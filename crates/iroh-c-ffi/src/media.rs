@@ -13,7 +13,7 @@ use std::{
 };
 
 use iroh::{protocol::Router, Endpoint, EndpointAddr, EndpointId};
-use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, BlobsProtocol, ALPN as BLOBS_ALPN};
+use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, ALPN as BLOBS_ALPN};
 use iroh_live::layout::LiveLayout;
 use iroh_live::media::{
     AudioSource, LocalBroadcast, SubscriptionExt as _, VideoEncoding, VideoFormat, VideoRendition, VideoSource,
@@ -3178,7 +3178,7 @@ pub fn media_live_recording_store() -> char_p::Box {
             let endpoint = idfon_core::relay::endpoint_builder().bind().await?;
             let store = FsStore::load(media_path("blobs")).await?;
             let router = Router::builder(endpoint.clone())
-                .accept(BLOBS_ALPN, BlobsProtocol::new(store.as_ref(), None))
+                .accept(BLOBS_ALPN, idfon_daemon::blob_serve::PolicedBlobs::new(store.as_ref()))
                 .spawn();
             *guard = Some(BlobProvider {
                 endpoint,

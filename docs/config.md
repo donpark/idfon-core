@@ -42,6 +42,9 @@ apply.
 [relay]
 urls = "https://relay.example:8443"
 only = false
+# which paths file transfers and call media may use (docs/relay-config.md)
+bulk = "auto"     # auto | direct-only | any
+media = "any"     # any | direct-only
 
 [edge]
 url = "https://idfon.net"

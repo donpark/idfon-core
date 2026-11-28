@@ -10,6 +10,8 @@ use rcan::{Capability as RcanCapability, Delegation, Expires};
 use serde::Serialize;
 use thiserror::Error;
 
+#[cfg(not(target_family = "wasm"))]
+pub mod affinity;
 pub mod alpn;
 pub mod path;
 // Gossip + tokio I/O are native-only; the wasm build (Cloudflare Worker) uses

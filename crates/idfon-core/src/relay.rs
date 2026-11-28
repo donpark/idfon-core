@@ -14,8 +14,12 @@
 //!
 //! A relay-only peer (no IP transports) is for enterprise NAT / tests; it is
 //! orthogonal to the map and merges sticky-true across sources.
+//!
+//! `bulk` and `media` say which paths file transfers and call media may use
+//! (stream affinity, idfon-home `docs/stream-affinity.md`); they resolve with
+//! the same precedence and are applied by [`crate::affinity`].
 
-use std::{path::PathBuf, sync::RwLock};
+use std::{fmt, path::PathBuf, str::FromStr, sync::RwLock};
 
 use iroh::{
     endpoint::{presets, Builder},
@@ -31,12 +35,112 @@ pub struct RelayConfig {
     pub token: Option<String>,
     /// Drop IP transports: relay-only.
     pub only: bool,
+    /// Which paths file transfers may use. `None` = unset.
+    pub bulk: Option<BulkPolicy>,
+    /// Which paths call media may use. `None` = unset.
+    pub media: Option<MediaPolicy>,
+}
+
+/// Which paths file-transfer data may use (`relay.bulk`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BulkPolicy {
+    /// Direct paths, or any relay except the public n0 relays.
+    #[default]
+    Auto,
+    /// Direct paths only.
+    DirectOnly,
+    /// No restriction (iroh's own path scheduling).
+    Any,
+}
+
+/// Which paths call media may use (`relay.media`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaPolicy {
+    /// No restriction: the relay is the fallback when direct paths fail.
+    #[default]
+    Any,
+    /// Direct paths only: media stops while only a relay path is open.
+    DirectOnly,
+}
+
+/// A policy value that is not one of the accepted words.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown policy {0:?} (expected {1})")]
+pub struct PolicyParseError(String, &'static str);
+
+impl FromStr for BulkPolicy {
+    type Err = PolicyParseError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "direct-only" => Ok(Self::DirectOnly),
+            "any" => Ok(Self::Any),
+            _ => Err(PolicyParseError(value.to_string(), "auto, direct-only or any")),
+        }
+    }
+}
+
+impl FromStr for MediaPolicy {
+    type Err = PolicyParseError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "any" => Ok(Self::Any),
+            "direct-only" => Ok(Self::DirectOnly),
+            _ => Err(PolicyParseError(value.to_string(), "any or direct-only")),
+        }
+    }
+}
+
+impl fmt::Display for BulkPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::DirectOnly => "direct-only",
+            Self::Any => "any",
+        })
+    }
+}
+
+impl fmt::Display for MediaPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Any => "any",
+            Self::DirectOnly => "direct-only",
+        })
+    }
+}
+
+/// Parses a policy setting named `name`; an empty value is unset, and an
+/// unknown word is logged and treated as unset.
+pub fn parse_policy<T: FromStr<Err = PolicyParseError>>(name: &str, value: Option<String>) -> Option<T> {
+    let value = non_empty(value)?;
+    match value.parse() {
+        Ok(policy) => Some(policy),
+        Err(error) => {
+            tracing::warn!(target: "idfon.relay", "{name}: {error}; ignored");
+            None
+        }
+    }
 }
 
 impl RelayConfig {
     /// True when this config contributes nothing.
     pub fn is_unset(&self) -> bool {
-        self.urls.is_none() && self.token.is_none() && !self.only
+        self.urls.is_none()
+            && self.token.is_none()
+            && !self.only
+            && self.bulk.is_none()
+            && self.media.is_none()
+    }
+
+    /// The effective file-transfer policy (default [`BulkPolicy::Auto`]).
+    pub fn bulk(&self) -> BulkPolicy {
+        self.bulk.unwrap_or_default()
+    }
+
+    /// The effective call-media policy (default [`MediaPolicy::Any`]).
+    pub fn media(&self) -> MediaPolicy {
+        self.media.unwrap_or_default()
     }
 
     /// Per-field merge: `over` wins where it sets a field; `only` is sticky.
@@ -44,6 +148,8 @@ impl RelayConfig {
         self.urls = over.urls.or(self.urls);
         self.token = over.token.or(self.token);
         self.only |= over.only;
+        self.bulk = over.bulk.or(self.bulk);
+        self.media = over.media.or(self.media);
         self
     }
 
@@ -51,7 +157,10 @@ impl RelayConfig {
         let urls = non_empty(std::env::var("IDFON_RELAY_URLS").ok());
         let token = non_empty(std::env::var("IDFON_RELAY_TOKEN").ok());
         let only = env_truthy("IDFON_RELAY_ONLY");
-        (urls.is_some() || token.is_some() || only).then_some(RelayConfig { urls, token, only })
+        let bulk = parse_policy("IDFON_RELAY_BULK", std::env::var("IDFON_RELAY_BULK").ok());
+        let media = parse_policy("IDFON_RELAY_MEDIA", std::env::var("IDFON_RELAY_MEDIA").ok());
+        let config = RelayConfig { urls, token, only, bulk, media };
+        (!config.is_unset()).then_some(config)
     }
 
     /// `[relay]` in `~/.idfon/config.toml` (the legacy `relay.conf` fills
@@ -61,7 +170,10 @@ impl RelayConfig {
         let token = non_empty(idfon_config::file_value("IDFON_RELAY_TOKEN"));
         let only = idfon_config::file_value("IDFON_RELAY_ONLY")
             .is_some_and(|value| is_truthy(&value));
-        (urls.is_some() || token.is_some() || only).then_some(RelayConfig { urls, token, only })
+        let bulk = parse_policy("relay.bulk", idfon_config::file_value("IDFON_RELAY_BULK"));
+        let media = parse_policy("relay.media", idfon_config::file_value("IDFON_RELAY_MEDIA"));
+        let config = RelayConfig { urls, token, only, bulk, media };
+        (!config.is_unset()).then_some(config)
     }
 
     /// The effective relay map: `Some(Custom)` when URLs are configured,
@@ -73,19 +185,38 @@ impl RelayConfig {
     }
 }
 
-/// Per-run parameter override. Empty/`None` fields stay unset and are filled
-/// from lower tiers; [`RelayConfig::default`] clears the override entirely.
+/// Per-run parameter override of the relay selection (`urls`, `token`,
+/// `only`). Empty/`None` fields stay unset and are filled from lower tiers;
+/// [`RelayConfig::default`] clears the override entirely. The path policy
+/// has its own slot ([`set_parameter_policy`]), so neither call clears the
+/// other.
 pub fn set_parameter_override(config: RelayConfig) {
+    let config = RelayConfig { bulk: None, media: None, ..config };
     let mut slot = PARAMETER.write().expect("relay parameter poisoned");
     *slot = (!config.is_unset()).then_some(config);
 }
 
+/// Per-run parameter override of the path policy. `None` leaves a field to
+/// the lower tiers.
+pub fn set_parameter_policy(bulk: Option<BulkPolicy>, media: Option<MediaPolicy>) {
+    *POLICY.write().expect("relay policy poisoned") = (bulk, media);
+}
+
 static PARAMETER: RwLock<Option<RelayConfig>> = RwLock::new(None);
+static POLICY: RwLock<(Option<BulkPolicy>, Option<MediaPolicy>)> = RwLock::new((None, None));
 
 /// The effective relay config: parameter > env > `~/.idfon/relay.conf` > default.
 pub fn resolve() -> RelayConfig {
+    let (bulk, media) = *POLICY.read().expect("relay policy poisoned");
+    let policy = RelayConfig { bulk, media, ..RelayConfig::default() };
+    let parameter = PARAMETER
+        .read()
+        .expect("relay parameter poisoned")
+        .clone()
+        .unwrap_or_default()
+        .merged(policy);
     resolve_from(
-        PARAMETER.read().expect("relay parameter poisoned").clone(),
+        (!parameter.is_unset()).then_some(parameter),
         RelayConfig::from_env(),
         RelayConfig::from_file(),
     )
@@ -206,22 +337,52 @@ mod tests {
         let file = Some(RelayConfig {
             urls: Some("https://file.example".into()),
             token: Some("file-tok".into()),
-            only: false,
+            bulk: Some(BulkPolicy::Any),
+            media: Some(MediaPolicy::DirectOnly),
+            ..RelayConfig::default()
         });
         let env = Some(RelayConfig {
-            urls: None,
             token: Some("env-tok".into()),
             only: true,
+            bulk: Some(BulkPolicy::DirectOnly),
+            ..RelayConfig::default()
         });
         let parameter = Some(RelayConfig {
             urls: Some("https://param.example".into()),
-            token: None,
-            only: false,
+            ..RelayConfig::default()
         });
         let config = resolve_from(parameter, env, file);
         assert_eq!(config.urls.as_deref(), Some("https://param.example"));
         assert_eq!(config.token.as_deref(), Some("env-tok"));
         assert!(config.only);
+        assert_eq!(config.bulk(), BulkPolicy::DirectOnly);
+        assert_eq!(config.media(), MediaPolicy::DirectOnly);
+    }
+
+    #[test]
+    fn policies_parse_and_default() {
+        assert_eq!("auto".parse(), Ok(BulkPolicy::Auto));
+        assert_eq!(" Direct-Only ".parse(), Ok(BulkPolicy::DirectOnly));
+        assert_eq!("any".parse(), Ok(BulkPolicy::Any));
+        assert!("relay".parse::<BulkPolicy>().is_err());
+        assert_eq!("direct-only".parse(), Ok(MediaPolicy::DirectOnly));
+        assert!("auto".parse::<MediaPolicy>().is_err());
+        assert_eq!(parse_policy::<BulkPolicy>("test", Some("bogus".into())), None);
+        assert_eq!(parse_policy::<BulkPolicy>("test", Some("  ".into())), None);
+        let config = RelayConfig::default();
+        assert_eq!(config.bulk(), BulkPolicy::Auto);
+        assert_eq!(config.media(), MediaPolicy::Any);
+        for policy in [BulkPolicy::Auto, BulkPolicy::DirectOnly, BulkPolicy::Any] {
+            assert_eq!(policy.to_string().parse(), Ok(policy));
+        }
+    }
+
+    #[test]
+    fn merge_keeps_lower_policy_fields() {
+        let merged = RelayConfig { bulk: Some(BulkPolicy::Any), ..RelayConfig::default() }
+            .merged(RelayConfig { only: true, ..RelayConfig::default() });
+        assert_eq!(merged.bulk, Some(BulkPolicy::Any));
+        assert!(merged.only);
     }
 
     #[test]

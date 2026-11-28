@@ -31,6 +31,9 @@ it at runtime. Precedence is **parameter > configuration > default**, merged
      token = "…"
      # relay-only: drop IP transports (enterprise NAT / tests)
      only = false
+     # path policy (below): file transfers / call media
+     bulk = "auto"
+     media = "any"
      ```
 
 3. **default** — the N0 public relay set (the iroh preset). Out of the box
@@ -50,6 +53,23 @@ patchbay lab) needs `IDFON_RELAY_CA_FILE=<pem>` — a PEM bundle trusted
 *instead of* the public roots (`idfon_core::relay::ca_override`). It can
 also be set as `relay.ca_file` in `config.toml`. Peer connections are unaffected — they authenticate with raw
 public keys, not PKI.
+
+**Path policy** (`bulk`, `media`; idfon-home `docs/stream-affinity.md`).
+Which network paths a stream's data may use, applied with iroh's stream
+affinity (`idfon_core::affinity`). It resolves with the same precedence:
+`--relay-bulk` / `--relay-media`, `IDFON_RELAY_BULK` / `IDFON_RELAY_MEDIA`,
+the apps' `-relaybulk` / `-relaymedia` launch args and `RelaySettings`, and
+the C-FFI `idfon_relay_policy_set(bulk, media)` (its own call, so it never
+clears the relay selection and vice versa).
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `bulk` | `auto`: direct paths, or a relay other than n0's public ones · `direct-only` · `any` | `auto` |
+| `media` | `any`: the relay is the call's fallback · `direct-only`: media groups only on direct paths | `any` |
+
+Under `auto`, a peer homed on its own relay (enterprise, paid) serves files
+over it; a peer on the n0 default never serves file data through n0, and a
+transfer with no direct path waits. Blobs of 256 KiB or less are exempt.
 
 Worked examples (per field):
 

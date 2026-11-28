@@ -7,12 +7,11 @@ use std::{
     },
 };
 
+use crate::blob_serve::PolicedBlobs;
 use idfon_core::transport::{IrohTransport, SideChannelGuard};
-use iroh::protocol::{ProtocolHandler, Router};
+use iroh::protocol::Router;
 use iroh::{address_lookup::memory::MemoryLookup, Endpoint};
-use iroh_blobs::{
-    store::fs::FsStore, ticket::BlobTicket, BlobFormat, BlobsProtocol, ALPN as BLOBS_ALPN,
-};
+use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, BlobFormat, ALPN as BLOBS_ALPN};
 
 /// The daemon's blob store, served on identity endpoints. Blobs ride the
 /// identity endpoint (a side channel on `BLOBS_ALPN`) instead of an endpoint
@@ -20,7 +19,8 @@ use iroh_blobs::{
 /// admits only known endpoint ids, and a random-key blob endpoint never is.
 struct BlobProvider {
     store: FsStore,
-    protocol: BlobsProtocol,
+    /// Serves fetches under the `bulk` path policy (`blob_serve`).
+    protocol: PolicedBlobs,
     /// Identity transports serving `BLOBS_ALPN`, by endpoint id. The transport
     /// is kept to notice a rebind (a new transport for the same id).
     served: HashMap<iroh::EndpointId, (Arc<IrohTransport>, SideChannelGuard)>,
@@ -56,7 +56,7 @@ fn serve_on(provider: &mut BlobProvider, transport: &Arc<IrohTransport>) {
         while let Some(connection) = rx.recv().await {
             let protocol = protocol.clone();
             tokio::spawn(async move {
-                let _ = protocol.accept(connection).await;
+                protocol.serve(connection).await;
             });
         }
     });
@@ -77,7 +77,7 @@ async fn providers_with(root: &Path) -> anyhow::Result<Providers> {
         .await;
     if !providers.contains_key(root) {
         let store = FsStore::load(root).await?;
-        let protocol = BlobsProtocol::new(store.as_ref(), None);
+        let protocol = PolicedBlobs::new(store.as_ref());
         providers.insert(
             root.to_path_buf(),
             BlobProvider {
@@ -425,7 +425,7 @@ mod tests {
             // Provider side, built by hand so we can shut it down.
             let provider = idfon_core::relay::endpoint_builder().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = BlobsProtocol::new(provider_store.as_ref(), None);
+            let protocol = PolicedBlobs::new(provider_store.as_ref());
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();

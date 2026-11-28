@@ -12,6 +12,7 @@ use idfon_config::paths;
 extern "C" {
     fn idfon_daemon_run(socket_path: *const c_char, data_dir: *const c_char, transport: *const c_char) -> i32;
     fn idfon_relay_settings_set(urls: *const c_char, token: *const c_char, only: bool);
+    fn idfon_relay_policy_set(bulk: *const c_char, media: *const c_char);
 }
 
 /// The idfon daemon. Usually started for you by `idfon` or the apps.
@@ -40,6 +41,12 @@ struct Args {
     /// Relay only for this run (no direct IP paths)
     #[arg(long = "relay-only")]
     relay_only: bool,
+    /// File-transfer paths for this run: auto, direct-only or any
+    #[arg(long = "relay-bulk")]
+    relay_bulk: Option<String>,
+    /// Call-media paths for this run: any or direct-only
+    #[arg(long = "relay-media")]
+    relay_media: Option<String>,
 }
 
 fn main() {
@@ -79,6 +86,14 @@ fn main() {
         };
         unsafe {
             idfon_relay_settings_set(as_ptr(&relay_urls_z), as_ptr(&relay_token_z), args.relay_only);
+        }
+    }
+    if args.relay_bulk.is_some() || args.relay_media.is_some() {
+        let bulk_z = args.relay_bulk.as_deref().map(|value| cstring(value, "--relay-bulk"));
+        let media_z = args.relay_media.as_deref().map(|value| cstring(value, "--relay-media"));
+        let as_ptr = |value: &Option<CString>| value.as_ref().map_or(std::ptr::null(), |value| value.as_ptr());
+        unsafe {
+            idfon_relay_policy_set(as_ptr(&bulk_z), as_ptr(&media_z));
         }
     }
     let code = unsafe {
