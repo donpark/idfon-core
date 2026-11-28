@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use iroh_live::layout::LiveLayout;
-use iroh_live::media::{LocalBroadcast, SubscriptionExt as _};
+use iroh_live::media::{EncodedVideo, LocalBroadcast, SubscriptionExt as _};
 use iroh_live::{Audience, BroadcastTicket, Node, NodeConfig, Reach};
 use moq_video::encode::{Config as EncodeConfig, Encoder};
 
@@ -87,7 +87,7 @@ impl VideoPublisher {
                 // Pre-encoded H.264 goes out as its one rendition; the preset
                 // ladder needs a decoded source (not wired for files yet).
                 let _ = &presets;
-                broadcast.set_encoded_video(FileVideoCapture::annexb(&path)?.into_annexb_stream())?;
+                broadcast.set_encoded_video(EncodedVideo::AnnexB(FileVideoCapture::annexb(&path)?.into_annexb_stream()))?;
                 let ticket = live.ticket(&name)?;
                 Ok::<_, anyhow::Error>((live, Some(broadcast), None, None, ticket))
             }
@@ -154,7 +154,7 @@ pub fn dial_to_peer(
                 Audience::peers([peer]),
                 |producer| LocalBroadcast::try_from(producer.clone()),
             )?;
-            broadcast.set_encoded_video(FileVideoCapture::annexb(&path)?.into_annexb_stream())?;
+            broadcast.set_encoded_video(EncodedVideo::AnnexB(FileVideoCapture::annexb(&path)?.into_annexb_stream()))?;
             let session = live.node.connect(addr).await.map_err(|err| anyhow::anyhow!("dial: {err}"))?;
             let started = std::time::Instant::now();
             match seconds {

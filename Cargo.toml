@@ -29,40 +29,42 @@ strip = "symbols"
 
 
 # Forks, pinned by rev (iroh-live upgrade, donpark/idfon-legacy#209):
-# - moq: donpark/moq branch liquid-codec-next, on moq-dev/moq 4a6f52248 (the rev
+# - moq: donpark/moq branch liquid-codec-8d8195b, on moq-dev/moq 8d8195bda (the rev
 #   iroh-live pins). LiquidCodec, libopus 1.6.1, opt-in gap recovery, Opus FEC knob.
-# - iroh-live: donpark/iroh-live branch audio-renditions-next, on n0-computer 60a3fcf.
+# - iroh-live: donpark/iroh-live branch iroh-1.5-05f690c, on n0-computer 05f690cd.
 #   Publisher-ordered audio renditions, player rendition choice, live bitrate retune,
-#   mDNS via iroh-mdns-address-lookup (iroh-mdns-peer-lookup declares no license).
+#   mDNS via iroh-mdns-address-lookup (iroh-mdns-peer-lookup declares no license),
+#   iroh 1.5 (upstream is on 1.4.1), StreamPaths (stream affinity).
+# Keep idfon-sdk's [patch] on the same revs: it builds these crates by path.
 [patch."https://github.com/moq-dev/moq"]
-hang = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-kio = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-kio-macros = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-audio = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-congestion = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-crypto = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-json = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-loc = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-msf = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-mux = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-net = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-nvenc = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-pattern = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-quic = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-sock = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-tokio = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-v4l = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-vaapi = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-moq-video = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
-qmux = { git = "https://github.com/donpark/moq", rev = "14598b93c" }
+hang = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+kio = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+kio-macros = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-audio = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-congestion = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-crypto = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-json = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-loc = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-msf = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-mux = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-net = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-nvenc = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-pattern = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-quic = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-sock = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-tokio = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-v4l = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-vaapi = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+moq-video = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+qmux = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
-iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
-moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "55f157e5" }
+iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }
+moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "e219a4f3" }

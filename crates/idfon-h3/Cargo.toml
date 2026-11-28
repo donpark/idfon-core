@@ -10,8 +10,8 @@ axum = "0.8"
 http = "1"
 idfon-core = { path = "../idfon-core" }
 iroh = "1.5"
-iroh-h3-axum = "0.4"
-iroh-h3-client = "0.5"
+iroh-h3-axum = "0.5"
+iroh-h3-client = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 
 [dev-dependencies]
