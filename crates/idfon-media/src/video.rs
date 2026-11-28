@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use iroh_live::layout::LiveLayout;
-use iroh_live::media::{EncodedVideo, LocalBroadcast, SubscriptionExt as _};
+use iroh_live::media::{EncodedVideo, LocalBroadcast, MediaFile, SubscriptionExt as _};
 use iroh_live::{Audience, BroadcastTicket, Node, NodeConfig, Reach};
 use moq_video::encode::{Config as EncodeConfig, Encoder};
 
@@ -48,15 +48,28 @@ impl VideoPublisher {
         relay: bool,
         presets: Vec<VideoPreset>,
     ) -> anyhow::Result<(Self, String)> {
+        // The daemon dispatches on tokio workers; runtime creation and
+        // block_on must happen on a fresh thread (as `LivePublisher::start`).
         let path = path.to_path_buf();
         let name = name.to_owned();
+        std::thread::spawn(move || Self::start_blocking(path, name, relay, presets))
+            .join()
+            .map_err(|_| anyhow::anyhow!("publisher thread panicked"))?
+    }
+
+    fn start_blocking(
+        path: std::path::PathBuf,
+        name: String,
+        relay: bool,
+        presets: Vec<VideoPreset>,
+    ) -> anyhow::Result<(Self, String)> {
         let presets = if presets.is_empty() { vec![VideoPreset::P720] } else { presets };
         let runtime = tokio::runtime::Runtime::new()?;
         let (live, broadcast, catalog, import_task, ticket) = runtime.block_on(async move {
             let endpoint = build_endpoint(relay).await?;
             let live = MountedNode::spawn(endpoint);
             let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
-            if matches!(extension.as_str(), "mp4" | "m4v" | "mov" | "cmfv" | "mkv" | "webm" | "ts" | "m2ts" | "flv") {
+            if matches!(extension.as_str(), "mkv" | "webm" | "ts" | "m2ts" | "flv") {
                 let broadcast_path = live.layout.path(live.node.id(), &name)?;
                 let (_publication, mut raw) = live
                     .node
@@ -68,8 +81,7 @@ impl VideoPublisher {
                 let format = match extension.as_str() {
                     "mkv" | "webm" => moq_mux::import::ContainerFormat::Mkv,
                     "ts" | "m2ts" => moq_mux::import::ContainerFormat::Ts,
-                    "flv" => moq_mux::import::ContainerFormat::Flv,
-                    _ => moq_mux::import::ContainerFormat::Fmp4,
+                    _ => moq_mux::import::ContainerFormat::Flv,
                 };
                 let init = moq_mux::import::ContainerInit::new(format, data[..first_chunk_len].to_vec());
                 let mut container = moq_mux::import::Container::new(raw, reserve, &init)?;
@@ -87,7 +99,7 @@ impl VideoPublisher {
                 // Pre-encoded H.264 goes out as its one rendition; the preset
                 // ladder needs a decoded source (not wired for files yet).
                 let _ = &presets;
-                broadcast.set_encoded_video(EncodedVideo::AnnexB(FileVideoCapture::annexb(&path)?.into_annexb_stream()))?;
+                set_file_video(&broadcast, &path).await?;
                 let ticket = live.ticket(&name)?;
                 Ok::<_, anyhow::Error>((live, Some(broadcast), None, None, ticket))
             }
@@ -96,10 +108,15 @@ impl VideoPublisher {
     }
 
     pub fn stop(self) {
-        if let Some(task) = self.import_task { task.abort(); }
-        drop(self.broadcast);
-        drop(self.catalog);
-        self.runtime.block_on(self.live.shutdown());
+        // Called from the daemon's tokio workers too: block on (and drop) the
+        // runtime on a fresh thread.
+        let _ = std::thread::spawn(move || {
+            if let Some(task) = self.import_task { task.abort(); }
+            drop(self.broadcast);
+            drop(self.catalog);
+            self.runtime.block_on(self.live.shutdown());
+        })
+        .join();
     }
 }
 
@@ -154,7 +171,7 @@ pub fn dial_to_peer(
                 Audience::peers([peer]),
                 |producer| LocalBroadcast::try_from(producer.clone()),
             )?;
-            broadcast.set_encoded_video(EncodedVideo::AnnexB(FileVideoCapture::annexb(&path)?.into_annexb_stream()))?;
+            set_file_video(&broadcast, &path).await?;
             let session = live.node.connect(addr).await.map_err(|err| anyhow::anyhow!("dial: {err}"))?;
             let started = std::time::Instant::now();
             match seconds {
@@ -167,6 +184,19 @@ pub fn dial_to_peer(
             Ok(elapsed)
         })
     }).join().map_err(|_| anyhow::anyhow!("video dial thread panicked"))?
+}
+
+/// Publishes a video file on `broadcast` as it is: an MP4 (plain or
+/// fragmented) through iroh-live's file publisher, anything else as an
+/// Annex-B H.264 stream.
+async fn set_file_video(broadcast: &LocalBroadcast, path: &Path) -> anyhow::Result<()> {
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(extension.as_str(), "mp4" | "m4v" | "mov" | "cmfv") {
+        broadcast.set_encoded_file(&MediaFile::open(path).await?)?;
+    } else {
+        broadcast.set_encoded_video(EncodedVideo::AnnexB(FileVideoCapture::annexb(path)?.into_annexb_stream()))?;
+    }
+    Ok(())
 }
 
 pub fn answer_to_h264(
@@ -216,11 +246,22 @@ async fn record_video(
     out: &Path,
     seconds: u64,
 ) -> anyhow::Result<VideoStats> {
-    let catalog = subscription
-        .remote_broadcast()
-        .catalog_within(std::time::Duration::from_secs(10))
-        .await
-        .map_err(|err| anyhow::anyhow!("video catalog: {err}"))?;
+    // Not `catalog_within`: that returns the first catalog, which a publisher
+    // importing a file sends before its video track is in it.
+    let remote = subscription.remote_broadcast();
+    let mut updates = remote.catalog();
+    let catalog = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(catalog) = updates.borrow_and_update().clone() {
+                if !catalog.video.renditions.is_empty() {
+                    return Ok::<_, anyhow::Error>(catalog);
+                }
+            }
+            updates.changed().await.map_err(|_| anyhow::anyhow!("video catalog: broadcast closed"))?;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("broadcast has no video track"))??;
     let (name, config) = wanted
         .and_then(|name| catalog.video.renditions.get_key_value(name))
         .or_else(|| catalog.video.ranked().next())
