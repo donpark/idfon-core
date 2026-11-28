@@ -10,6 +10,7 @@ use std::{
 };
 
 mod blob;
+pub mod blob_serve;
 mod build_info;
 mod doorbell;
 mod diag_views;

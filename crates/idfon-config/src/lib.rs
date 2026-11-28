@@ -38,6 +38,8 @@ pub const SETTINGS: &[Setting] = &[
     setting("IDFON_RELAY_URLS", "relay.urls", "relay URLs, comma-separated (default: n0 relays)"),
     secret("IDFON_RELAY_TOKEN", "relay.token", "relay bearer token"),
     setting("IDFON_RELAY_ONLY", "relay.only", "drop direct IP paths, relay only (true/false)"),
+    setting("IDFON_RELAY_BULK", "relay.bulk", "file transfers: auto (direct, or a relay other than n0's public ones), direct-only, or any"),
+    setting("IDFON_RELAY_MEDIA", "relay.media", "call media: any (relay fallback) or direct-only"),
     setting("IDFON_RELAY_CA_FILE", "relay.ca_file", "PEM bundle for a relay with a private CA"),
     setting("IDFON_EDGE_URL", "edge.url", "public edge base URL (gateway fallback, `publish`, `web`)"),
     secret("IDFON_EDGE_TOKEN", "edge.token", "edge bearer token"),

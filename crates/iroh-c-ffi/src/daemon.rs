@@ -31,7 +31,31 @@ pub extern "C" fn idfon_relay_settings_set(urls: *const c_char, token: *const c_
         urls: to_option(urls),
         token: to_option(token),
         only,
+        ..Default::default()
     });
+}
+
+/// Per-run path policy parameter (docs/relay-config.md, "Path policy"):
+/// `bulk` is `auto` | `direct-only` | `any`, `media` is `any` |
+/// `direct-only`. NULL or an empty string leaves a field to the lower tiers;
+/// an unknown word is logged and ignored. Independent of
+/// [`idfon_relay_settings_set`]: neither call clears the other. Call before
+/// binding endpoints.
+#[no_mangle]
+pub extern "C" fn idfon_relay_policy_set(bulk: *const c_char, media: *const c_char) {
+    let word = |pointer: *const c_char| -> Option<String> {
+        if pointer.is_null() {
+            return None;
+        }
+        unsafe { CStr::from_ptr(pointer) }
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    use idfon_core::relay::{parse_policy, set_parameter_policy};
+    set_parameter_policy(parse_policy("bulk", word(bulk)), parse_policy("media", word(media)));
 }
 
 /// Runs the daemon on the calling thread until it exits. `socket_path` and
