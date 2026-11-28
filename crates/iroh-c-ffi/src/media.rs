@@ -612,6 +612,7 @@ pub(crate) async fn session_handle() -> anyhow::Result<SessionHandle> {
             node: session.node.clone(),
         });
     }
+    apply_media_paths();
     // One endpoint per device: with the daemon in this process (iOS), the call
     // rides the active identity's endpoint, which the relay admits; otherwise
     // (the mac app, whose daemon is a child process) it binds its own.
@@ -656,6 +657,17 @@ pub(crate) async fn session_handle() -> anyhow::Result<SessionHandle> {
     session.sync_audience();
     *slot = Some(session);
     Ok(SessionHandle { endpoint, node })
+}
+
+/// Applies the call-media path policy (`relay.media`, idfon-home
+/// `docs/stream-affinity.md` §4) to the MoQ transports created from now on:
+/// under `direct-only`, media groups ride direct paths only.
+fn apply_media_paths() {
+    let paths = match idfon_core::relay::resolve().media() {
+        idfon_core::relay::MediaPolicy::Any => moq_transport_iroh::StreamPaths::Any,
+        idfon_core::relay::MediaPolicy::DirectOnly => moq_transport_iroh::StreamPaths::DirectOnly,
+    };
+    moq_transport_iroh::set_default_stream_paths(paths);
 }
 
 /// The call endpoint: idfon's relay selection (docs/relay-config.md, so a

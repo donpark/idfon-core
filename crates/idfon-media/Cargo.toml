@@ -30,6 +30,8 @@ iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "60a3fcfc0
 moq-audio = { git = "https://github.com/moq-dev/moq", rev = "4a6f52248", default-features = false, features = ["capture", "playback"] }
 moq-video = { git = "https://github.com/moq-dev/moq", rev = "4a6f52248" }
 n0-future = "0.3.2"
+# The call-media path policy (`relay.media`, stream affinity): `StreamPaths`.
+moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "60a3fcfc0dd2416f640496a2787404552b45cdb3" }
 # (A rustix pin once lived here for hick, pulled in by iroh-mdns-peer-lookup.
 # The iroh-live fork now uses iroh-mdns-address-lookup, so that chain is gone.)
 #
