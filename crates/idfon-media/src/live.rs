@@ -198,7 +198,19 @@ pub struct ListenStats {
     pub prebuffer_ms: u64,
 }
 
+/// Applies the call-media path policy (`relay.media`, idfon-home
+/// `docs/stream-affinity.md` §4) to the MoQ transports created from now on:
+/// under `direct-only`, media groups ride direct paths only.
+fn apply_media_paths() {
+    let paths = match idfon_core::relay::resolve().media() {
+        idfon_core::relay::MediaPolicy::Any => moq_transport_iroh::StreamPaths::Any,
+        idfon_core::relay::MediaPolicy::DirectOnly => moq_transport_iroh::StreamPaths::DirectOnly,
+    };
+    moq_transport_iroh::set_default_stream_paths(paths);
+}
+
 pub(crate) async fn build_endpoint(relay: bool) -> anyhow::Result<Endpoint> {
+    apply_media_paths();
     // N0 preset: n0 public relays as fallback transport + DNS discovery.
     // N0DisableRelay: no relay transport at all — direct connections only
     // (loopback/LAN tests, and keeps traffic off the rate-limited public
@@ -576,6 +588,21 @@ fn write_wav(path: &Path, samples: &[f32]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `relay.media` reaches the MoQ transports: the setting picks the
+    /// process default new transports take.
+    #[test]
+    fn media_policy_sets_the_transport_default() {
+        use idfon_core::relay::{set_parameter_policy, MediaPolicy};
+        use moq_transport_iroh::{default_stream_paths, StreamPaths};
+        set_parameter_policy(None, Some(MediaPolicy::DirectOnly));
+        apply_media_paths();
+        assert_eq!(default_stream_paths(), StreamPaths::DirectOnly);
+        set_parameter_policy(None, Some(MediaPolicy::Any));
+        apply_media_paths();
+        assert_eq!(default_stream_paths(), StreamPaths::Any);
+        set_parameter_policy(None, None);
+    }
 
     #[test]
     fn wav_header_is_wellformed() {

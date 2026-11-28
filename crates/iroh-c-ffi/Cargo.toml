@@ -56,6 +56,8 @@ moq-ext-publisher = { git = "https://github.com/n0-computer/iroh-live", rev = "6
 moq-ext-player = { git = "https://github.com/n0-computer/iroh-live", rev = "60a3fcfc0dd2416f640496a2787404552b45cdb3", default-features = false }
 moq-ext-sources = { git = "https://github.com/n0-computer/iroh-live", rev = "60a3fcfc0dd2416f640496a2787404552b45cdb3", default-features = false, features = ["capture"] }
 moq-ext-adaptive = { git = "https://github.com/n0-computer/iroh-live", rev = "60a3fcfc0dd2416f640496a2787404552b45cdb3" }
+# The call-media path policy (`relay.media`, stream affinity): `StreamPaths`.
+moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "60a3fcfc0dd2416f640496a2787404552b45cdb3" }
 moq-audio = { git = "https://github.com/moq-dev/moq", rev = "4a6f52248", default-features = false, features = ["capture", "playback"] }
 moq-video = { git = "https://github.com/moq-dev/moq", rev = "4a6f52248" }
 moq-net = { git = "https://github.com/moq-dev/moq", rev = "4a6f52248" }
