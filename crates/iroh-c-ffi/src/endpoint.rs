@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
-use iroh::endpoint::{presets, ConnectionError, VarInt};
+use iroh::endpoint::{ConnectionError, VarInt};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use safer_ffi::{prelude::*, slice, vec};
 use tokio::sync::RwLock;
@@ -255,7 +255,7 @@ pub async fn endpoint_bind(
         // C-ABI surface — it is configured at runtime, never compiled in.
         let mut builder = match config.relay_mode {
             RelayMode::Default => idfon_core::relay::endpoint_builder(),
-            other => iroh::Endpoint::builder(presets::N0).relay_mode(other.into()),
+            other => idfon_core::tls::n0_builder().relay_mode(other.into()),
         }
         .alpns(alpn_protocols)
         .secret_key(config.secret_key.deref().into());

@@ -21,10 +21,7 @@
 
 use std::{fmt, path::PathBuf, str::FromStr, sync::RwLock};
 
-use iroh::{
-    endpoint::{presets, Builder},
-    Endpoint, RelayMap, RelayMode,
-};
+use iroh::{endpoint::Builder, RelayMap, RelayMode};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayConfig {
@@ -234,9 +231,10 @@ fn resolve_from(
     config
 }
 
-/// The endpoint builder every bind site uses: N0 preset + resolved selection.
+/// The endpoint builder every bind site uses: N0 preset, hybrid post-quantum
+/// TLS ([`crate::tls`]), resolved relay selection.
 pub fn endpoint_builder() -> Builder {
-    apply(Endpoint::builder(presets::N0), &resolve())
+    apply(crate::tls::n0_builder(), &resolve())
 }
 
 /// Applies a resolved config to a builder: custom relay map when URLs are

@@ -49,6 +49,14 @@ reach, design the authorization first and add a negative test.
   call, and never a fixed broadcast name. Test:
   `only_call_members_can_subscribe_to_the_call` (re-run it on every iroh-live
   pin move).
+- **Every endpoint negotiates hybrid post-quantum key exchange.** Build iroh
+  endpoints from `idfon_core::tls::n0_builder()` (or `relay::endpoint_builder()`),
+  never `Endpoint::builder(presets::N0)`: iroh's presets pick `ring`, which is
+  X25519 only, so recorded calls and messages become decryptable once quantum
+  computers can break X25519. Never offer a standalone ML-KEM group either; the
+  X25519 half keeps the session safe if ML-KEM breaks. Tests:
+  `idfon_endpoints_agree_on_hybrid_post_quantum`,
+  `prefers_hybrid_and_never_offers_standalone_ml_kem`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that
