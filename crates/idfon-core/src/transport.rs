@@ -16,7 +16,7 @@ use idfon_protocol::{
     decode_frame, encode_frame, AckStatus, MessageAck, MessageEnvelope, MAX_FRAME_BYTES,
 };
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream},
+    endpoint::{Connection, RecvStream, SendStream},
     protocol::ProtocolHandler,
     Endpoint, EndpointAddr, EndpointId, SecretKey,
 };
@@ -271,7 +271,7 @@ impl IrohTransport {
             ))
             .build();
         let mut builder = crate::relay::apply(
-            Endpoint::builder(presets::N0)
+            crate::tls::n0_builder()
                 .alpns(vec![MESSAGE_ALPN.to_vec()])
                 .transport_config(transport_config),
             &relay,

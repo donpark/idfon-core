@@ -2519,6 +2519,7 @@ dependencies = [
  "noq-proto",
  "rand_core 0.10.1",
  "rcan",
+ "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
