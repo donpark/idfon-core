@@ -18,7 +18,6 @@ blake3 = "1"
 hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
 futures-util = "0.3"
 iroh-gossip = "0.103"
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 iroh = "1.5"
 iroh-blobs = "0.105"
 libc = "0.2"

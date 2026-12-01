@@ -15,7 +15,6 @@ crate-type = ["rlib"]
 [dependencies]
 anyhow = "1"
 bytes = "1"
-futures-util = "0.3"
 iroh = "1.5"
 # No "capture" feature: idfon is headless audio (file source + cpal), and
 # capture drags rusty-capture -> pipewire -> libspa on Linux, which fails to

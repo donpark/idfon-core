@@ -9,7 +9,7 @@ update the index.
 ## Layout
 
 - `crates/`: the Rust workspace (protocol, config, core, daemon, idfond, client,
-  media, voice, h1, h3, channel, gateway, mcp, edge, director, iroh-c-ffi).
+  media, voice, h3, gateway, mcp, edge, director, iroh-c-ffi).
 - `crates/iroh-c-ffi`: the C ABI behind `libiroh_c_ffi.dylib` / `.a`, which
   both apps link. Its artifact must be built before `idfond`.
 - `swift/`: Swift packages the apps reference from `../idfon-core/swift/`.

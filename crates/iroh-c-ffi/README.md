@@ -1,20 +1,7 @@
 # iroh `C` FFI
 
-> FFI bindings for [iroh](https://crates.io/crates/iroh).
-
-
-## Running Example
-
-```
-> cargo build
-> cc -o main{,.c} -L target/debug -l iroh_c_ffi -lSystem -lc -lm
-
-# Server
-> ./main server
-
-# Client
-> ./main client
-```
+The C ABI over the idfon core that the Apple apps link
+(`libiroh_c_ffi.dylib` / `.a`): daemon, IPC client, media and voice.
 
 ## Building C-headers
 

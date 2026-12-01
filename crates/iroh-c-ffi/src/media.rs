@@ -13,7 +13,6 @@ use std::{
 };
 
 use iroh::{protocol::Router, Endpoint, EndpointAddr, EndpointId};
-use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, ALPN as BLOBS_ALPN};
 use iroh_live::layout::LiveLayout;
 use iroh_live::media::{
     AudioSource, LocalBroadcast, SubscriptionExt as _, VideoEncoding, VideoFormat, VideoRendition, VideoSource,
@@ -70,20 +69,11 @@ pub(crate) fn underruns() -> u64 {
 pub(crate) fn video_enabled() -> bool {
     VIDEO_ENABLED.load(Ordering::Relaxed)
 }
-static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
-static RECORDING_DURATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static BLOB_PROVIDER: Mutex<Option<BlobProvider>> = Mutex::new(None);
 static VIDEO_QUEUE: Mutex<Option<(u32, u32, Vec<u8>, u64)>> = Mutex::new(None);
 static VIDEO_FRAMES_PUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VIDEO_FRAMES_CONSUMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PLAYBACK: Mutex<Option<Playback>> = Mutex::new(None);
-/// The looping call tone (donpark/idfon-legacy#15): its own playback thread so a
-/// tone stop never disturbs a recording playback and vice versa.
-static TONE: Mutex<Option<Playback>> = Mutex::new(None);
 static PLAYBACK_CONTROL: Mutex<Option<moq_audio::playback::Control>> = Mutex::new(None);
 static PLAYBACK_ENGINE: Mutex<Option<moq_audio::playback::Engine>> = Mutex::new(None);
-static INPUT_DEVICE: Mutex<Option<String>> = Mutex::new(None);
-static OUTPUT_DEVICE: Mutex<Option<String>> = Mutex::new(None);
 static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
 static BITRATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(36_000);
 
@@ -381,7 +371,7 @@ type AudioPlaybackFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u32
 /// bundled moq playback device; when set, the shell gets interleaved f32 PCM.
 static AUDIO_PLAYBACK_CB: Mutex<Option<(usize, AudioPlaybackFn)>> = Mutex::new(None);
 
-/// Register a shell audio renderer before `media_live_subscribe`.
+/// Register a shell audio renderer before `media_live_subscribe_with_addrs`.
 ///
 /// The callback runs on the seam's pacing thread and is handed a borrowed
 /// interleaved f32 PCM buffer valid only for the duration of the call; copy
@@ -704,19 +694,6 @@ struct Subscriber {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
-struct Recording {
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-struct BlobProvider {
-    endpoint: Endpoint,
-    store: FsStore,
-    _router: Router,
-}
-struct Playback {
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
 
 pub(crate) fn media_base() -> PathBuf {
     std::env::var_os("IDFON_MEDIA_DIR")
@@ -902,14 +879,11 @@ struct DevicePlayback {
 }
 
 impl DevicePlayback {
-    async fn open(device: Option<String>, input: AudioInput) -> anyhow::Result<Self> {
-        let engine = moq_audio::playback::Engine::open({
-            let mut config = moq_audio::playback::Config::default();
-            config.device = device;
-            config
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("playback engine: {err}"))?;
+    /// A sink on a new engine on the default output device.
+    async fn open(input: AudioInput) -> anyhow::Result<Self> {
+        let engine = moq_audio::playback::Engine::open(Default::default())
+            .await
+            .map_err(|err| anyhow::anyhow!("playback engine: {err}"))?;
         Self::on_engine(engine, input)
     }
 
@@ -1066,9 +1040,7 @@ fn start_live(
             } else if let Some(path) = file_audio {
                 Box::new(FileAudioCapture::open(&path, false).await?)
             } else {
-                Box::new(DeviceAudioCapture::new(
-                    INPUT_DEVICE.lock().unwrap().clone(),
-                ))
+                Box::new(DeviceAudioCapture::new(None))
             };
             broadcast.set_audio_renditions(capture.into_source(), audio_renditions_of(renditions))?;
             if let Some((rendition, total, channels)) = abr {
@@ -1526,11 +1498,6 @@ fn known_addr(ticket: &BroadcastTicket, addrs_json: &str) -> Option<EndpointAddr
     (addr.id == ticket.peer() && !addr.addrs.is_empty()).then_some(addr)
 }
 
-#[ffi_export]
-pub fn media_live_subscribe(ticket: char_p::Ref<'_>) -> u8 {
-    subscribe_inner(ticket.to_str(), None)
-}
-
 /// Subscribe with the peer's known addresses merged in (#157).
 ///
 /// A serialized live ticket carries the endpoint id only — `LiveTicket`'s
@@ -1542,21 +1509,18 @@ pub fn media_live_subscribe(ticket: char_p::Ref<'_>) -> u8 {
 /// the ticket has no addresses of its own, they are used directly.
 #[ffi_export]
 pub fn media_live_subscribe_with_addrs(ticket: char_p::Ref<'_>, addrs: char_p::Ref<'_>) -> u8 {
-    subscribe_inner(ticket.to_str(), Some(addrs.to_str()))
-}
-
-fn subscribe_inner(ticket: &str, addrs: Option<&str>) -> u8 {
     media_live_unsubscribe();
     SUB_KICK.store(false, Ordering::Relaxed);
     set_sub_state(SUB_CONNECTING);
-    let Ok(ticket) = ticket.parse::<BroadcastTicket>() else {
+    let Ok(ticket) = ticket.to_str().parse::<BroadcastTicket>() else {
         return 1;
     };
     // A ticket names the publisher's id only. The shell holds the contact's
     // dial address (the invite's `addr=`), which dials without discovery.
-    let addr = addrs
-        .filter(|addrs| !addrs.is_empty())
-        .and_then(|addrs| known_addr(&ticket, addrs));
+    let addrs = addrs.to_str();
+    let addr = (!addrs.is_empty())
+        .then(|| known_addr(&ticket, addrs))
+        .flatten();
     let session = match tokio_executor(session_handle()) {
         Ok(session) => session,
         Err(err) => {
@@ -2017,10 +1981,7 @@ async fn subscribe_decode_once(
                 let shared = PLAYBACK_ENGINE.lock().unwrap().clone();
                 let device_playback = match shared {
                     Some(engine) => DevicePlayback::on_engine(engine, input)?,
-                    None => {
-                        let device = OUTPUT_DEVICE.lock().unwrap().clone();
-                        DevicePlayback::open(device, input).await?
-                    }
+                    None => DevicePlayback::open(input).await?,
                 };
                 PLAYBACK_ENGINE
                     .lock()
@@ -2410,93 +2371,10 @@ fn frame_pts_gap_us(data: &[u8], channels: u32) -> u128 {
     (data.len() / 4) as u128 * 1_000_000 / (48_000 * channels as u128)
 }
 
-#[cfg(test)]
-fn write_wav(path: &std::path::Path, samples: &[f32], channels: u32) -> anyhow::Result<()> {
-    write_wav_at(path, samples, channels, 48_000)
-}
-
-fn write_wav_at(
-    path: &std::path::Path,
-    samples: &[f32],
-    channels: u32,
-    sample_rate: u32,
-) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))?;
-    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
-    let data_len = (samples.len() * 2) as u32;
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&(channels as u16).to_le_bytes());
-    bytes.extend_from_slice(&sample_rate.to_le_bytes());
-    bytes.extend_from_slice(&(sample_rate * channels * 2).to_le_bytes());
-    bytes.extend_from_slice(&((channels * 2) as u16).to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data_len.to_le_bytes());
-    for sample in samples {
-        bytes.extend_from_slice(&((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
-    }
-    std::fs::write(path, bytes)?;
-    Ok(())
-}
-
-/// The layout a WAV header declares: playback must honor it instead of
-/// assuming mono 48 kHz s16 (stereo memos and the shells' 16 kHz memos both
-/// arrive through the same file). Chunk walk, so extra chunks (e.g. `fact`)
-/// are skipped and `data` may precede `fmt `; a `data` length that overshoots
-/// the buffer is clamped so truncated captures still play what they have.
-struct WavFormat {
-    sample_rate: u32,
-    channels: u32,
-    bits_per_sample: u16,
-    data_offset: usize,
-    data_len: usize,
-}
-
-fn wav_format(data: &[u8]) -> Option<WavFormat> {
-    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut format: Option<(u32, u32, u16)> = None;
-    let mut payload: Option<(usize, usize)> = None;
-    let mut pos = 12;
-    while pos + 8 <= data.len() {
-        let id = &data[pos..pos + 4];
-        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let body = pos + 8;
-        if id == b"fmt " {
-            if len < 16 || body + 16 > data.len() {
-                return None;
-            }
-            format = Some((
-                u32::from_le_bytes(data[body + 4..body + 8].try_into().ok()?),
-                u16::from_le_bytes(data[body + 2..body + 4].try_into().ok()?) as u32,
-                u16::from_le_bytes(data[body + 14..body + 16].try_into().ok()?),
-            ));
-        } else if id == b"data" {
-            payload = Some((body, len.min(data.len() - body)));
-        } else if body.checked_add(len)? > data.len() {
-            return None;
-        }
-        pos = body.checked_add(len)? + (len & 1);
-    }
-    let (sample_rate, channels, bits_per_sample) = format?;
-    let (data_offset, data_len) = payload?;
-    Some(WavFormat {
-        sample_rate,
-        channels,
-        bits_per_sample,
-        data_offset,
-        data_len,
-    })
-}
-
 #[ffi_export]
 pub fn media_live_unsubscribe() {
-    media_recording_stop_playback();
+    PLAYBACK_CONTROL.lock().unwrap().take();
+    PLAYBACK_ENGINE.lock().unwrap().take();
     *INCOMING_AUDIO_CODEC
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = None;
@@ -2681,27 +2559,6 @@ pub fn media_video_push_frame(data: *const u8, len: usize, width: u32, height: u
 }
 
 #[ffi_export]
-pub fn media_audio_start() -> u8 {
-    AUDIO_ENABLED.store(true, Ordering::Relaxed);
-    0
-}
-#[ffi_export]
-pub fn media_audio_stop() {
-    AUDIO_ENABLED.store(false, Ordering::Relaxed);
-}
-#[ffi_export]
-pub fn media_audio_active() -> u8 {
-    u8::from(
-        SESSION
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .is_some_and(|session| session.publication.is_some() || !session.subscribers.is_empty())
-            || RECORDING.lock().unwrap().is_some()
-            || PLAYBACK.lock().unwrap().is_some(),
-    )
-}
-#[ffi_export]
 pub fn media_audio_probe(_duration_ms: u64) -> usize {
     audio_queue()
         .lock()
@@ -2732,51 +2589,6 @@ pub fn media_audio_set_volume(percent: u8) -> u8 {
     VOLUME.store(value, Ordering::Relaxed);
     if let Some(control) = PLAYBACK_CONTROL.lock().unwrap().as_ref() {
         control.set_volume(value as f32 / 100.0);
-    }
-    0
-}
-#[ffi_export]
-pub fn media_audio_switch_input(device: char_p::Ref<'_>) -> u8 {
-    let id = device.to_str().to_owned();
-    let found = tokio_executor(async {
-        moq_audio::capture::devices()
-            .await
-            .map(|devices| devices.into_iter().any(|item| item.id == id))
-            .unwrap_or(false)
-    });
-    if !found {
-        return 1;
-    }
-    *INPUT_DEVICE.lock().unwrap() = Some(id);
-    let config = LIVE_CONFIG.lock().unwrap().clone();
-    if let Some((audio, video, push, file, codec, sample_rate, channels)) = config {
-        media_live_stop();
-        if start_live(audio, video, push, file.clone(), codec, sample_rate, channels).is_ok() {
-            *LIVE_CONFIG.lock().unwrap() =
-                Some((audio, video, push, file, codec, sample_rate, channels));
-        }
-    }
-    0
-}
-#[ffi_export]
-pub fn media_audio_switch_output(device: char_p::Ref<'_>) -> u8 {
-    let id = device.to_str().to_owned();
-    let found = tokio_executor(async {
-        moq_audio::playback::devices()
-            .await
-            .map(|devices| devices.into_iter().any(|item| item.id == id))
-            .unwrap_or(false)
-    });
-    if !found {
-        return 1;
-    }
-    *OUTPUT_DEVICE.lock().unwrap() = Some(id.clone());
-    if let Some(engine) = PLAYBACK_ENGINE.lock().unwrap().as_ref() {
-        let mut config = moq_audio::playback::Config::default();
-        config.device = Some(id);
-        if tokio_executor(engine.switch(config)).is_err() {
-            return 1;
-        }
     }
     0
 }
@@ -2858,9 +2670,7 @@ fn rebuild_audio_track() -> u8 {
                 Err(_) => return 1,
             }
         } else {
-            Box::new(DeviceAudioCapture::new(
-                INPUT_DEVICE.lock().unwrap().clone(),
-            ))
+            Box::new(DeviceAudioCapture::new(None))
         };
         let source = capture.into_source();
         let abr = opus_abr_target(&renditions);
@@ -2888,322 +2698,6 @@ fn rebuild_audio_track() -> u8 {
     })
 }
 #[ffi_export]
-pub fn media_recording_start() -> u8 {
-    media_recording_stop();
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop.clone();
-    let handle = std::thread::spawn(move || {
-        let result = tokio_executor(async move {
-            // The microphone straight to PCM: no encode and no loopback publish
-            // (the old path published Opus to itself and decoded it back).
-            let mut config = moq_audio::capture::Config::default();
-            config.source =
-                moq_audio::capture::Source::Microphone(INPUT_DEVICE.lock().unwrap().clone());
-            let producer = moq_audio::capture::Producer::open(config).await?;
-            let mut reader = producer.consume();
-            let input = reader.input().clone();
-            let channels = input.layout.channels();
-            let sample_rate = input.sample_rate;
-            let mut capture = Box::pin(producer.run());
-            let mut samples = Vec::new();
-            let started = std::time::Instant::now();
-            let mut poll = tokio::time::interval(std::time::Duration::from_millis(50));
-            loop {
-                tokio::select! {
-                    result = &mut capture => {
-                        if let Err(err) = result {
-                            eprintln!("local recording capture ended: {err}");
-                        }
-                        break;
-                    }
-                    _ = poll.tick() => {
-                        if thread_stop.load(Ordering::Relaxed) { break; }
-                    }
-                    buffer = reader.read() => {
-                        let Ok(buffer) = buffer else { break };
-                        if thread_stop.load(Ordering::Relaxed) { break; }
-                        samples.extend_from_slice(&buffer.data);
-                    }
-                }
-            }
-            write_wav_at(&media_path("recording.wav"), &samples, channels, sample_rate)?;
-            RECORDING_DURATION.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-            anyhow::Ok(())
-        });
-        if let Err(err) = result {
-            eprintln!("local recording failed: {err:#}");
-        }
-    });
-    *RECORDING.lock().unwrap() = Some(Recording {
-        stop,
-        handle: Some(handle),
-    });
-    0
-}
-#[ffi_export]
-pub fn media_recording_stop() -> u8 {
-    if let Some(mut recording) = RECORDING.lock().unwrap().take() {
-        recording.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = recording.handle.take() {
-            let _ = handle.join();
-        }
-        0
-    } else {
-        1
-    }
-}
-#[ffi_export]
-pub fn media_recording_duration_ms() -> u64 {
-    RECORDING_DURATION.load(Ordering::Relaxed)
-}
-#[ffi_export]
-pub fn media_recording_persist(ticket: char_p::Ref<'_>) -> u8 {
-    let Ok(ticket) = ticket.to_str().parse::<BlobTicket>() else {
-        return 1;
-    };
-    let result = tokio_executor(async {
-        let endpoint = idfon_core::relay::endpoint_builder().bind().await?;
-        let root = media_path("persisted-blobs");
-        let store = FsStore::load(&root).await?;
-        store
-            .downloader(&endpoint)
-            .download(ticket.hash(), Some(ticket.addr().id))
-            .await?;
-        let output = media_path("fetched-blobs");
-        std::fs::create_dir_all(&output)?;
-        store
-            .blobs()
-            .export(ticket.hash(), output.join("received.wav"))
-            .await?;
-        endpoint.close().await;
-        anyhow::Ok(())
-    });
-    u8::from(result.is_err())
-}
-#[ffi_export]
-pub fn media_recording_play(ticket: char_p::Ref<'_>) -> u8 {
-    media_recording_stop_playback();
-    let path = if ticket.to_str().parse::<BlobTicket>().is_ok() {
-        media_path("fetched-blobs").join("received.wav")
-    } else {
-        media_path("recording.wav")
-    };
-    if !path.exists() {
-        return 1;
-    }
-    let Ok(data) = std::fs::read(&path) else {
-        return 1;
-    };
-    let Some(format) = wav_format(&data) else {
-        return 1;
-    };
-    if format.bits_per_sample != 16 {
-        return 1;
-    }
-    let samples = data[format.data_offset..format.data_offset + format.data_len].to_vec();
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop.clone();
-    let handle = std::thread::spawn(move || {
-        let result = tokio_executor(async {
-            let mut playback_config = moq_audio::playback::Config::default();
-            playback_config.device = OUTPUT_DEVICE.lock().unwrap().clone();
-            let engine = moq_audio::playback::Engine::open(playback_config).await?;
-            let mut input = moq_audio::playback::Input::default();
-            input.format = Format::S16;
-            input.sample_rate = format.sample_rate;
-            input.layout = moq_audio::Layout::from_channels(format.channels)
-                .map_err(|err| anyhow::anyhow!("playback channels {}: {err}", format.channels))?;
-            let mut sink = engine.sink(input)?;
-            let control = sink.control();
-            control.set_volume(VOLUME.load(Ordering::Relaxed) as f32 / 100.0);
-            *PLAYBACK_CONTROL.lock().unwrap() = Some(control);
-            // 20 ms of interleaved s16 at the declared rate and channel count.
-            let chunk_bytes = (format.sample_rate / 50) as usize * format.channels as usize * 2;
-            for chunk in samples.chunks(chunk_bytes) {
-                if thread_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let _ = sink.write(chunk)?;
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            anyhow::Ok(())
-        });
-        if let Err(err) = result {
-            eprintln!("playback failed: {err:#}");
-        }
-    });
-    *PLAYBACK.lock().unwrap() = Some(Playback {
-        stop,
-        handle: Some(handle),
-    });
-    0
-}
-#[ffi_export]
-pub fn media_recording_stop_playback() {
-    PLAYBACK_CONTROL.lock().unwrap().take();
-    PLAYBACK_ENGINE.lock().unwrap().take();
-    if let Some(mut playback) = PLAYBACK.lock().unwrap().take() {
-        playback.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = playback.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// In-app call tones (donpark/idfon-legacy#15, native shell): a small tone
-/// generator writing synthesized PCM through the same device playback the
-/// recordings use — no assets ship. `kind`: 0 stop, 1 ringback (loop),
-/// 2 ringtone (loop), 3 answered (one-shot), 4 ended (one-shot). Every call
-/// silences the previous tone first.
-#[ffi_export]
-pub fn media_call_tone(kind: u8) -> u8 {
-    if let Some(mut tone) = TONE.lock().unwrap().take() {
-        tone.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = tone.handle.take() {
-            let _ = handle.join();
-        }
-    }
-    if kind == 0 {
-        return 0;
-    }
-    if kind > 4 {
-        return 1;
-    }
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop.clone();
-    let handle = std::thread::spawn(move || {
-        let result = tokio_executor(async {
-            let mut playback_config = moq_audio::playback::Config::default();
-            playback_config.device = OUTPUT_DEVICE.lock().unwrap().clone();
-            let engine = moq_audio::playback::Engine::open(playback_config).await?;
-            let mut input = moq_audio::playback::Input::default();
-            input.format = Format::S16;
-            input.sample_rate = 48_000;
-            input.layout = moq_audio::Layout::Mono;
-            let mut sink = engine.sink(input)?;
-            let control = sink.control();
-            control.set_volume(VOLUME.load(Ordering::Relaxed) as f32 / 100.0);
-            let pattern = tone_pcm(kind);
-            loop {
-                for chunk in pattern.chunks(1_920) {
-                    if thread_stop.load(Ordering::Relaxed) {
-                        return anyhow::Ok(());
-                    }
-                    let _ = sink.write(chunk)?;
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                if kind >= 3 {
-                    return anyhow::Ok(()); // one-shot
-                }
-            }
-        });
-        if let Err(err) = result {
-            eprintln!("call tone failed: {err:#}");
-        }
-    });
-    *TONE.lock().unwrap() = Some(Playback {
-        stop,
-        handle: Some(handle),
-    });
-    0
-}
-
-/// One cadence of a call tone as S16 mono PCM at 48 kHz. Loops repeat the
-/// cadence; the short edge fade keeps the loop click-free.
-fn tone_pcm(kind: u8) -> Vec<u8> {
-    const SAMPLE_RATE: f64 = 48_000.0;
-    // (frequency Hz, seconds); 0 Hz is silence.
-    let segments: &[(f64, f64)] = match kind {
-        1 => &[(440.0, 0.6), (0.0, 0.6)],                // ringback
-        2 => &[(800.0, 0.35), (640.0, 0.35), (0.0, 1.1)], // ringtone
-        3 => &[(660.0, 0.12)],                            // answered
-        _ => &[(440.0, 0.12), (330.0, 0.12)],             // ended
-    };
-    let mut pcm = Vec::new();
-    for &(freq, secs) in segments {
-        let frames = (SAMPLE_RATE * secs) as usize;
-        for frame in 0..frames {
-            let t = frame as f64 / SAMPLE_RATE;
-            let edge = (frame.min(frames - frame) as f64 / 1_200.0).min(1.0); // ~25 ms fade
-            let sample = (2.0 * std::f64::consts::PI * freq * t).sin() * 0.25 * edge;
-            pcm.extend_from_slice(&((sample * i16::MAX as f64) as i16).to_le_bytes());
-        }
-    }
-    pcm
-}
-#[ffi_export]
-pub fn media_live_recording_samples() -> usize {
-    std::fs::read(media_path("recording.wav"))
-        .ok()
-        .and_then(|data| wav_format(&data))
-        // frames, not interleaved values: the waveform is a time axis
-        .map(|format| format.data_len / 2 / format.channels.max(1) as usize)
-        .unwrap_or(0)
-}
-
-/// Channel count the local recording's WAV header declares (1 when there is
-/// no readable recording) — the voice-message envelope's `channels=` line.
-#[ffi_export]
-pub fn media_recording_channels() -> u32 {
-    std::fs::read(media_path("recording.wav"))
-        .ok()
-        .and_then(|data| wav_format(&data))
-        .map(|format| format.channels)
-        .unwrap_or(1)
-}
-#[ffi_export]
-pub fn media_live_recording_store() -> char_p::Box {
-    let result = tokio_executor(async {
-        let mut guard = BLOB_PROVIDER
-            .lock()
-            .map_err(|_| anyhow::anyhow!("blob provider poisoned"))?;
-        if guard.is_none() {
-            let endpoint = idfon_core::relay::endpoint_builder().bind().await?;
-            let store = FsStore::load(media_path("blobs")).await?;
-            let router = Router::builder(endpoint.clone())
-                .accept(BLOBS_ALPN, idfon_daemon::blob_serve::PolicedBlobs::new(store.as_ref()))
-                .spawn();
-            *guard = Some(BlobProvider {
-                endpoint,
-                store,
-                _router: router,
-            });
-        }
-        let provider = guard.as_ref().unwrap();
-        let path = media_path("recording.wav");
-        anyhow::ensure!(path.exists(), "no recording available");
-        let content = provider.store.add_path(&path).await?;
-        Ok::<String, anyhow::Error>(format!(
-            "{}\n{}",
-            RECORDING_DURATION.load(Ordering::Relaxed),
-            BlobTicket::new(provider.endpoint.addr(), content.hash, content.format)
-        ))
-    });
-    result.unwrap_or_default().try_into().unwrap()
-}
-#[ffi_export]
-pub fn media_blob_fetch(ticket: char_p::Ref<'_>) -> u8 {
-    let Ok(ticket) = ticket.to_str().parse::<BlobTicket>() else {
-        return 1;
-    };
-    let result = tokio_executor(async {
-        let endpoint = idfon_core::relay::endpoint_builder().bind().await?;
-        let root = media_path("fetched-blobs");
-        let store = FsStore::load(&root).await?;
-        store
-            .downloader(&endpoint)
-            .download(ticket.hash(), Some(ticket.addr().id))
-            .await?;
-        store
-            .blobs()
-            .export(ticket.hash(), root.join("received.wav"))
-            .await?;
-        endpoint.close().await;
-        anyhow::Ok(())
-    });
-    u8::from(result.is_err())
-}
-#[ffi_export]
 pub fn media_set_scope(scope: char_p::Ref<'_>) -> u8 {
     let path = scoped_media_dir(Path::new(scope.to_str()));
     if std::fs::create_dir_all(&path).is_err() {
@@ -3216,19 +2710,6 @@ pub fn media_set_scope(scope: char_p::Ref<'_>) -> u8 {
 pub fn media_emergency_stop() {
     media_live_stop();
 }
-#[ffi_export]
-pub fn media_shutdown() {
-    media_live_unsubscribe();
-    media_recording_stop_playback();
-    media_recording_stop();
-    media_live_stop();
-    if let Some(provider) = BLOB_PROVIDER.lock().unwrap().take() {
-        tokio_executor(async {
-            provider.endpoint.close().await;
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::AudioCodec;
@@ -3481,53 +2962,6 @@ mod tests {
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Pcm, 1, false), redundancy::OFF);
         assert_eq!(derive(redundancy::TRANSPORT, AudioCodec::Opus, 1, false), redundancy::TRANSPORT);
         assert_eq!(derive(redundancy::OFF, AudioCodec::Opus, 2, true), redundancy::OFF);
-    }
-
-    #[test]
-    fn stereo_wav_header_declares_two_channels() {
-        let path = std::env::temp_dir().join(format!("idfon-stereo-{}.wav", std::process::id()));
-        super::write_wav(&path, &[0.0, 0.0, 0.5, -0.5], 2).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 2); // channels
-        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 192_000); // byte rate
-        assert_eq!(u16::from_le_bytes([bytes[32], bytes[33]]), 4); // block align
-    }
-
-    #[test]
-    fn wav_format_reads_the_declared_layout() {
-        // write_wav's own stereo output.
-        let path = std::env::temp_dir().join(format!("idfon-wavfmt-{}.wav", std::process::id()));
-        super::write_wav(&path, &[0.0; 960 * 2], 2).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        let format = super::wav_format(&bytes).unwrap();
-        assert_eq!(format.channels, 2);
-        assert_eq!(format.sample_rate, 48_000);
-        assert_eq!(format.bits_per_sample, 16);
-        assert_eq!(format.data_len, 960 * 2 * 2);
-        // The shells' memos: canonical 16 kHz mono s16 (AVAudioFile output
-        // shape) must parse the same way — playback honors it.
-        let mut memo = Vec::new();
-        memo.extend_from_slice(b"RIFF");
-        memo.extend_from_slice(&36u32.to_le_bytes());
-        memo.extend_from_slice(b"WAVEfmt ");
-        memo.extend_from_slice(&16u32.to_le_bytes());
-        memo.extend_from_slice(&1u16.to_le_bytes());
-        memo.extend_from_slice(&1u16.to_le_bytes());
-        memo.extend_from_slice(&16_000u32.to_le_bytes());
-        memo.extend_from_slice(&32_000u32.to_le_bytes());
-        memo.extend_from_slice(&2u16.to_le_bytes());
-        memo.extend_from_slice(&16u16.to_le_bytes());
-        memo.extend_from_slice(b"data");
-        memo.extend_from_slice(&4u32.to_le_bytes());
-        memo.extend_from_slice(&[0, 0, 0, 0]);
-        let format = super::wav_format(&memo).unwrap();
-        assert_eq!(format.channels, 1);
-        assert_eq!(format.sample_rate, 16_000);
-        assert_eq!(format.data_offset, 44);
-        assert_eq!(format.data_len, 4);
-        assert!(super::wav_format(&[0u8; 44]).is_none());
     }
 
     #[test]
