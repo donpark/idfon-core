@@ -55,8 +55,10 @@ static VIDEO_PTS_CLOCK: Mutex<VideoPtsClock> = Mutex::new(VideoPtsClock {
 });
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static MEDIA_SCOPE: Mutex<Option<PathBuf>> = Mutex::new(None);
-static LIVE_CONFIG: Mutex<Option<(bool, bool, bool, Option<PathBuf>, AudioCodec, u32, u32)>> =
-    Mutex::new(None);
+/// The running publisher's settings, kept for the summary and track rebuilds:
+/// (audio, video, push audio, audio file, codec, sample rate, channels).
+type LiveConfig = (bool, bool, bool, Option<PathBuf>, AudioCodec, u32, u32);
+static LIVE_CONFIG: Mutex<Option<LiveConfig>> = Mutex::new(None);
 static AUDIO_ENABLED: AtomicBool = AtomicBool::new(true);
 static VIDEO_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -69,7 +71,9 @@ pub(crate) fn underruns() -> u64 {
 pub(crate) fn video_enabled() -> bool {
     VIDEO_ENABLED.load(Ordering::Relaxed)
 }
-static VIDEO_QUEUE: Mutex<Option<(u32, u32, Vec<u8>, u64)>> = Mutex::new(None);
+/// The newest pushed camera frame: (width, height, RGBA pixels, pts in µs).
+type PushedFrame = (u32, u32, Vec<u8>, u64);
+static VIDEO_QUEUE: Mutex<Option<PushedFrame>> = Mutex::new(None);
 static VIDEO_FRAMES_PUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VIDEO_FRAMES_CONSUMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PLAYBACK_CONTROL: Mutex<Option<moq_audio::playback::Control>> = Mutex::new(None);
@@ -623,29 +627,40 @@ pub(crate) async fn session_handle() -> anyhow::Result<SessionHandle> {
             (endpoint, node, SessionAccept::Owned(router))
         }
     };
-    let mut slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(session) = slot.as_ref() {
-        // Another leg won the race: keep its session, drop ours.
-        let handle = SessionHandle {
-            endpoint: session.endpoint.clone(),
-            node: session.node.clone(),
-        };
-        drop(slot);
+    // Check and install under one lock; a leg that lost the race shuts its
+    // own accept side down after the lock is released.
+    let lost = {
+        let mut slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
+        match slot.as_ref() {
+            // Another leg won the race: keep its session, drop ours.
+            Some(session) => Some((
+                SessionHandle {
+                    endpoint: session.endpoint.clone(),
+                    node: session.node.clone(),
+                },
+                accept,
+            )),
+            None => {
+                tracing::info!(target: "idfon.media", id = %endpoint.id().fmt_short(), "call session started");
+                let session = CallSession {
+                    endpoint: endpoint.clone(),
+                    node: node.clone(),
+                    accept,
+                    publication: None,
+                    subscribers: HashMap::new(),
+                    audience: n0_watcher::Watchable::new(BTreeSet::new()),
+                    broadcast_name: format!("idfon-live-{:016x}", rand::random::<u64>()),
+                };
+                session.sync_audience();
+                *slot = Some(session);
+                None
+            }
+        }
+    };
+    if let Some((handle, accept)) = lost {
         accept.shutdown().await;
         return Ok(handle);
     }
-    tracing::info!(target: "idfon.media", id = %endpoint.id().fmt_short(), "call session started");
-    let session = CallSession {
-        endpoint: endpoint.clone(),
-        node: node.clone(),
-        accept,
-        publication: None,
-        subscribers: HashMap::new(),
-        audience: n0_watcher::Watchable::new(BTreeSet::new()),
-        broadcast_name: format!("idfon-live-{:016x}", rand::random::<u64>()),
-    };
-    session.sync_audience();
-    *slot = Some(session);
     Ok(SessionHandle { endpoint, node })
 }
 
@@ -717,7 +732,7 @@ pub(crate) fn media_path(name: &str) -> PathBuf {
 fn scoped_media_dir(scope: &Path) -> PathBuf {
     let relative = scope.is_relative();
     if relative {
-        let name = scope.file_name().unwrap_or_else(|| scope.as_os_str());
+        let name = scope.file_name().unwrap_or(scope.as_os_str());
         media_base().join(name)
     } else {
         scope.to_path_buf()
@@ -965,7 +980,7 @@ fn start_live(
     channels: u32,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
-        (8_000..=48_000).contains(&sample_rate) && sample_rate % 50 == 0,
+        (8_000..=48_000).contains(&sample_rate) && sample_rate.is_multiple_of(50),
         "unsupported live audio sample rate: {sample_rate}"
     );
     anyhow::ensure!(
@@ -1217,17 +1232,26 @@ pub fn media_live_start_with_profile(
     )
 }
 
+/// Mono push: `samples` f32 samples.
+///
+/// # Safety
+///
+/// `pcm` is NULL or valid for `samples` reads.
 #[ffi_export]
-pub fn media_audio_push_samples(pcm: *const f32, samples: usize) {
-    media_audio_push_frames(pcm, samples, 1)
+pub unsafe fn media_audio_push_samples(pcm: *const f32, samples: usize) {
+    unsafe { media_audio_push_frames(pcm, samples, 1) }
 }
 
 /// Stereo-aware push: `frames` frames of `channels` interleaved f32 samples.
 /// The channel count must match the live publisher's
 /// (`media_live_start_with_profile`); mismatched pushes are dropped so a mono
 /// meter cannot corrupt a stereo call's channel alignment.
+///
+/// # Safety
+///
+/// `pcm` is NULL or valid for `frames * channels` reads.
 #[ffi_export]
-pub fn media_audio_push_frames(pcm: *const f32, frames: usize, channels: u32) {
+pub unsafe fn media_audio_push_frames(pcm: *const f32, frames: usize, channels: u32) {
     if pcm.is_null() || frames == 0 {
         return;
     }
@@ -1719,8 +1743,8 @@ fn apply_playback_gain(data: &[u8]) -> Vec<u8> {
         return data.to_vec();
     }
     let mut out = Vec::with_capacity(data.len());
-    for chunk in data.chunks_exact(4) {
-        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in data.as_chunks::<4>().0 {
+        let sample = f32::from_le_bytes(*chunk);
         out.extend_from_slice(&(sample * gain).tanh().to_le_bytes());
     }
     out
@@ -1732,6 +1756,10 @@ fn apply_playback_gain(data: &[u8]) -> Vec<u8> {
 /// passes `None` and keeps no audio.
 /// Returns Ok(true) when the stop flag ended it, Ok(false) on an early track
 /// end (caller decides whether to retry), Err on transport/setup failure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one attempt's inputs plus the counters it carries across retries; a struct would only rename them at every call site"
+)]
 async fn subscribe_decode_once(
     session: SessionHandle,
     ticket: BroadcastTicket,
@@ -1963,10 +1991,7 @@ async fn subscribe_decode_once(
                     Box::new(move |pcm| {
                         let mut samples = scratch.lock().unwrap_or_else(|poison| poison.into_inner());
                         samples.clear();
-                        samples.extend(
-                            pcm.chunks_exact(4)
-                                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                        );
+                        samples.extend(pcm.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
                         member.push(&samples, channels);
                     }),
                 );
@@ -2294,8 +2319,8 @@ async fn subscribe_decode_once(
             // Audio has reached the sink: the call is audible again.
             set_sub_state(SUB_PLAYING);
             if let Some(samples) = samples.as_deref_mut() {
-                for chunk in frame.data.chunks_exact(4) {
-                    samples.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+                for chunk in frame.data.as_chunks::<4>().0 {
+                    samples.push(f32::from_le_bytes(*chunk));
                 }
             }
         }
@@ -2527,13 +2552,18 @@ pub fn media_live_member_count() -> u32 {
 /// CoreVideo capture is BGRA; `Surface::rgba` reads red first. Feeding BGRA
 /// straight in swaps red and blue, which encodes as blue skin on the wire.
 fn bgra_to_rgba(pixels: &mut [u8]) {
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
 }
 
+/// One camera frame: `width` x `height` BGRA pixels.
+///
+/// # Safety
+///
+/// `data` is NULL or valid for `len` reads.
 #[ffi_export]
-pub fn media_video_push_frame(data: *const u8, len: usize, width: u32, height: u32, pts_ms: u64) {
+pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, height: u32, pts_ms: u64) {
     if data.is_null() || width == 0 || height == 0 || len < width as usize * height as usize * 4 {
         return;
     }
@@ -3025,7 +3055,7 @@ mod tests {
             }
             for _ in 0..150u32 {
                 let frame = vec![0.05f32; 960];
-                super::media_audio_push_frames(frame.as_ptr(), 960, 1);
+                unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 1) };
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
@@ -3110,7 +3140,7 @@ mod tests {
         while super::media_live_state() != super::SUB_PLAYING
             && std::time::Instant::now() < deadline
         {
-            super::media_audio_push_frames(vec![0.05f32; 960].as_ptr(), 960, 1);
+            unsafe { super::media_audio_push_frames(vec![0.05f32; 960].as_ptr(), 960, 1) };
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(super::media_live_state(), super::SUB_PLAYING, "subscriber never played");
@@ -3182,7 +3212,7 @@ mod tests {
         std::thread::spawn(|| {
             for _ in 0..400u32 {
                 let frame = vec![0.05f32; 960];
-                super::media_audio_push_frames(frame.as_ptr(), 960, 1);
+                unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 1) };
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
@@ -3249,12 +3279,12 @@ mod tests {
         let pusher = std::thread::spawn(move || {
             for frame_index in 0..120u32 {
                 let mut frame = vec![0f32; 960 * 2];
-                for (n, pair) in frame.chunks_exact_mut(2).enumerate() {
+                for (n, pair) in frame.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let t = (frame_index as usize * 960 + n) as f32 / 48_000.0;
                     pair[0] = (2.0 * PI * 440.0 * t).sin() * 0.5;
                     pair[1] = (2.0 * PI * 880.0 * t).sin() * 0.5;
                 }
-                super::media_audio_push_frames(frame.as_ptr(), 960, 2);
+                unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 2) };
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
@@ -3457,7 +3487,7 @@ mod tests {
             // 80 ms bursts every 70 ms: the capture-side trim then keeps ~160 ms of slack for the pump.
             for _ in 0..40u32 {
                 let frame = vec![0.25f32; 1920];
-                super::media_audio_push_frames(frame.as_ptr(), 1920, 1);
+                unsafe { super::media_audio_push_frames(frame.as_ptr(), 1920, 1) };
                 std::thread::sleep(std::time::Duration::from_millis(70));
             }
         });
@@ -3672,7 +3702,7 @@ mod tests {
                         (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.25
                     })
                     .collect();
-                super::media_audio_push_frames(frame.as_ptr(), 1920, 1);
+                unsafe { super::media_audio_push_frames(frame.as_ptr(), 1920, 1) };
                 std::thread::sleep(std::time::Duration::from_millis(70));
             }
         });
@@ -3791,7 +3821,7 @@ mod tests {
                         (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.25
                     })
                     .collect();
-                super::media_audio_push_frames(frame.as_ptr(), 1920, 1);
+                unsafe { super::media_audio_push_frames(frame.as_ptr(), 1920, 1) };
                 std::thread::sleep(std::time::Duration::from_millis(70));
             }
         })
@@ -4116,7 +4146,7 @@ mod tests {
             assert_eq!((rate, channels), (48_000, 1), "one mono 48 kHz stream");
             let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
             GROUP_MIX.lock().unwrap().extend(
-                bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)),
             );
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), collect), 0);
@@ -4253,7 +4283,7 @@ mod tests {
                     let frame: Vec<f32> = (0..480)
                         .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (n + i) as f32 / 24_000.0).sin() * amplitude)
                         .collect();
-                    super::media_audio_push_frames(frame.as_ptr(), 480, 1);
+                    unsafe { super::media_audio_push_frames(frame.as_ptr(), 480, 1) };
                     n += 480;
                     let due = clock + std::time::Duration::from_micros(n as u64 * 1_000_000 / 24_000);
                     if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
@@ -4310,7 +4340,7 @@ mod tests {
         ) {
             let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
             GROUP_MIX.lock().unwrap().extend(
-                bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)),
             );
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), collect), 0);

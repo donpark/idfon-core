@@ -619,13 +619,16 @@ mod tests {
         assert_eq!(stale_endpoints(&admitted, &desired), vec![gone]);
     }
 
+    /// The requests a scripted relay-auth saw: (method, path, body).
+    type Captured = Arc<Mutex<Vec<(String, String, String)>>>;
+
     /// Scripted relay-auth: captures (method, path, body) and answers from a
     /// canned queue. reqwest may pipeline several requests over one
     /// connection, so the loop keeps reading until EOF.
-    fn serve(script: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<(String, String, String)>>>) {
+    fn serve(script: Vec<(u16, String)>) -> (String, Captured) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("addr"));
-        let captured: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured: Captured = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(script));
         let sink = Arc::clone(&captured);
         std::thread::spawn(move || {
@@ -734,7 +737,7 @@ mod tests {
                 "00112233445566778899aabbccddeeff",
                 &auth_origin(&client.base).expect("origin"),
             );
-            let raw = hex_bytes(enroll["signature"].as_str().expect("signature"));
+            let raw = hex::decode(enroll["signature"].as_str().expect("signature")).expect("hex");
             let signature =
                 Signature::from_bytes(<&[u8; 64]>::try_from(raw.as_slice()).expect("64 bytes"));
             signer
@@ -802,12 +805,5 @@ mod tests {
                 "/owner/entries",
             ]
         );
-    }
-
-    fn hex_bytes(value: &str) -> Vec<u8> {
-        (0..value.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).expect("hex"))
-            .collect()
     }
 }

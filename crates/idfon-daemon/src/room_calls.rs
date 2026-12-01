@@ -23,8 +23,8 @@ use idfon_protocol::room_call::{
 use idfon_protocol::{ErrorCode, Request, Response, PROTOCOL_VERSION};
 
 use super::{
-    error_response, identity_id_of, record_state_event, request_text, room_matches, room_send,
-    send_message, success, transport_not_ready, Store, TransportMode,
+    error_response, identity_id_of, record_state_event, request_identity, request_text,
+    room_matches, room_send, send_message, success, transport_not_ready, Store, TransportMode,
 };
 
 /// A send the state machine asked for: (identity, room id, effect).
@@ -120,7 +120,7 @@ fn call_json(call: &RoomCall, ended: bool) -> serde_json::Value {
 /// Queue the sends, and publish the new state as `room.call.updated` when
 /// what the app sees changed (`before`: the call's JSON before the change).
 fn apply(state: &mut Store, identity: &str, call: &RoomCall, effects: Vec<Effect>, before: Option<serde_json::Value>) {
-    let ended = effects.iter().any(|effect| *effect == Effect::Ended);
+    let ended = effects.contains(&Effect::Ended);
     for effect in effects {
         if matches!(effect, Effect::SendRoom(_) | Effect::SendDirect { .. }) {
             state.room_calls.outbox.push((identity.to_string(), call.room.clone(), effect));
@@ -250,11 +250,12 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
 }
 
 /// Resolve the request's room for its identity: (identity id, room).
+#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
 fn find_room(
     request: &Request,
     state: &Store,
 ) -> Result<(String, idfon_protocol::Room), Response> {
-    let identity_ref = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity_ref = request_identity(request);
     let identity_id = identity_id_of(state, &identity_ref);
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
     state

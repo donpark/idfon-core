@@ -452,8 +452,8 @@ async fn record_remote(
         };
         arrivals.push(base.elapsed().as_millis());
         pts.push(frame.timestamp.as_millis().unwrap_or(0));
-        for chunk in frame.data.chunks_exact(4) {
-            samples.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+        for chunk in frame.data.as_chunks::<4>().0 {
+            samples.push(f32::from_le_bytes(*chunk));
         }
     }
 
@@ -516,7 +516,7 @@ async fn record_remote(
 
 async fn listen_wav(
     ticket: &str,
-    out: &PathBuf,
+    out: &Path,
     seconds: u64,
     relay: bool,
 ) -> anyhow::Result<ListenStats> {
@@ -621,7 +621,7 @@ mod tests {
     #[test]
     fn jitter_is_zero_for_perfect_pacing() {
         // mirrors the interval math in listen_wav
-        let arrivals = vec![0u128, 20, 40, 60];
+        let arrivals = [0u128, 20, 40, 60];
         let intervals: Vec<u128> = arrivals.windows(2).map(|w| w[1] - w[0]).collect();
         let mean = intervals.iter().sum::<u128>() as f64 / intervals.len() as f64;
         let jitter = (intervals

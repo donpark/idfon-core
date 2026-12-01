@@ -61,7 +61,7 @@ impl IdentityKey {
 
     /// The secret as 64 hex chars (the key-file format).
     pub fn encode(&self) -> String {
-        encode_hex(&self.0.to_bytes())
+        hex::encode(self.0.to_bytes())
     }
 
     /// The secret bytes (also the iroh endpoint secret key).
@@ -71,7 +71,7 @@ impl IdentityKey {
 
     /// The public key as 64 hex chars: this identity's peer id.
     pub fn peer_id(&self) -> String {
-        encode_hex(self.0.verifying_key().as_bytes())
+        hex::encode(self.0.verifying_key().as_bytes())
     }
 
     pub fn signing_key(&self) -> &SigningKey {
@@ -116,8 +116,8 @@ pub fn new_traceparent() -> String {
     let bytes = digest.as_bytes();
     format!(
         "00-{}-{}-01",
-        encode_hex(&bytes[..16]),
-        encode_hex(&bytes[16..24])
+        hex::encode(&bytes[..16]),
+        hex::encode(&bytes[16..24])
     )
 }
 
@@ -129,7 +129,7 @@ pub fn new_traceparent() -> String {
 /// fine because refs are resolved by matching a field set, not by dispatching on
 /// shape (see the daemon's `resolve_peer_id`).
 pub fn account_alias(account_id: &str) -> String {
-    encode_hex(blake3::hash(account_id.as_bytes()).as_bytes())
+    hex::encode(blake3::hash(account_id.as_bytes()).as_bytes())
 }
 
 /// The short, DNS-safe host form of an endpoint id: z-base-32 (52 chars), the
@@ -204,7 +204,7 @@ pub fn sign_message_with_ticket(
     let signature = key.sign(&auth_bytes(&unsigned)?);
     Ok(MessageEnvelope {
         sender: PeerAuth {
-            signature: encode_hex(&signature.to_bytes()),
+            signature: hex::encode(signature.to_bytes()),
             ..sender
         },
         ..unsigned
@@ -318,12 +318,12 @@ impl CapabilityTicket {
 
     /// The issuer's peer id (lowercase hex).
     pub fn issuer(&self) -> String {
-        encode_hex(self.delegation.issuer().as_bytes())
+        hex::encode(self.delegation.issuer().as_bytes())
     }
 
     /// The subject endpoint id, or `None` for a public/bearer ticket.
     pub fn subject(&self) -> Option<String> {
-        (!self.doc.bearer).then(|| encode_hex(self.delegation.audience().as_bytes()))
+        (!self.doc.bearer).then(|| hex::encode(self.delegation.audience().as_bytes()))
     }
 
     pub fn capabilities(&self) -> &[Capability] {
@@ -368,7 +368,7 @@ impl CapabilityTicket {
 
     /// The issuer's ed25519 signature over the delegation, hex.
     pub fn signature_hex(&self) -> String {
-        encode_hex(&self.delegation.signature().to_bytes())
+        hex::encode(self.delegation.signature().to_bytes())
     }
 }
 
@@ -567,8 +567,8 @@ pub fn sign_relay_owner_proof(
     nonce: &str,
     origin: &str,
 ) -> String {
-    encode_hex(
-        &key.sign(&relay_owner_proof_bytes(identity, endpoint, nonce, origin))
+    hex::encode(
+        key.sign(&relay_owner_proof_bytes(identity, endpoint, nonce, origin))
             .to_bytes(),
     )
 }
@@ -602,7 +602,7 @@ pub fn sign_state_sync(
         events,
         signature: String::new(),
     };
-    envelope.signature = encode_hex(&key.sign(&state_sync_bytes(&envelope)).to_bytes());
+    envelope.signature = hex::encode(key.sign(&state_sync_bytes(&envelope)).to_bytes());
     envelope
 }
 
@@ -610,12 +610,8 @@ pub fn verify_state_sync(envelope: &idfon_protocol::StateSyncEnvelope) -> Result
     let public = decode_fixed::<32>(&envelope.account_id).ok_or(AuthError::InvalidPeerId)?;
     let key = VerifyingKey::from_bytes(&public).map_err(|_| AuthError::InvalidPeerId)?;
     let signature = decode_fixed::<64>(&envelope.signature)
-        .ok_or(AuthError::InvalidSignature)
-        .and_then(|bytes| {
-            Signature::from_bytes(&bytes)
-                .try_into()
-                .map_err(|_| AuthError::InvalidSignature)
-        })?;
+        .map(|bytes| Signature::from_bytes(&bytes))
+        .ok_or(AuthError::InvalidSignature)?;
     key.verify(&state_sync_bytes(envelope), &signature)
         .map_err(|_| AuthError::VerificationFailed)
 }
@@ -633,12 +629,8 @@ pub fn verify_message(message: &MessageEnvelope) -> Result<(), AuthError> {
     let public = decode_fixed::<32>(&message.sender.peer_id).ok_or(AuthError::InvalidPeerId)?;
     let verifying_key = VerifyingKey::from_bytes(&public).map_err(|_| AuthError::InvalidPeerId)?;
     let signature = decode_fixed::<64>(&message.sender.signature)
-        .ok_or(AuthError::InvalidSignature)
-        .and_then(|bytes| {
-            Signature::from_bytes(&bytes)
-                .try_into()
-                .map_err(|_| AuthError::InvalidSignature)
-        })?;
+        .map(|bytes| Signature::from_bytes(&bytes))
+        .ok_or(AuthError::InvalidSignature)?;
     verifying_key
         .verify(&auth_bytes(message)?, &signature)
         .map_err(|_| AuthError::VerificationFailed)
@@ -669,7 +661,7 @@ pub fn sign_introduction(
         sig: String::new(),
     };
     intro.check_shape(issued)?;
-    intro.sig = encode_hex(&key.sign(&intro.signing_bytes()).to_bytes());
+    intro.sig = hex::encode(key.sign(&intro.signing_bytes()).to_bytes());
     Ok(intro)
 }
 
@@ -713,34 +705,11 @@ fn auth_bytes(message: &MessageEnvelope) -> Result<Vec<u8>, AuthError> {
     .map_err(|_| AuthError::Serialization)
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0xf) as usize] as char);
-    }
-    output
-}
-
+/// Decodes exactly `N` bytes of hex (either case).
 fn decode_fixed<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 {
-        return None;
-    }
     let mut bytes = [0; N];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        bytes[index] = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
-    }
+    hex::decode_to_slice(value, &mut bytes).ok()?;
     Some(bytes)
-}
-
-fn hex_digit(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1218,7 +1187,7 @@ mod tests {
             // still rejected.
             let mut forged = ok.clone();
             forged.note = Some(too_long);
-            forged.sig = encode_hex(&key.sign(&forged.signing_bytes()).to_bytes());
+            forged.sig = hex::encode(key.sign(&forged.signing_bytes()).to_bytes());
             assert_eq!(verify_introduction(&forged, NOW), Err(IntroError::NoteTooLong));
         }
 

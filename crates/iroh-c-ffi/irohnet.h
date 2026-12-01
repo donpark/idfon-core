@@ -45,6 +45,10 @@ media_audio_probe (
  *  The channel count must match the live publisher's
  *  (`media_live_start_with_profile`); mismatched pushes are dropped so a mono
  *  meter cannot corrupt a stereo call's channel alignment.
+ *
+ *  # Safety
+ *
+ *  `pcm` is NULL or valid for `frames * channels` reads.
  */
 void
 media_audio_push_frames (
@@ -52,7 +56,13 @@ media_audio_push_frames (
     size_t frames,
     uint32_t channels);
 
-/** <No documentation available> */
+/** \brief
+ *  Mono push: `samples` f32 samples.
+ *
+ *  # Safety
+ *
+ *  `pcm` is NULL or valid for `samples` reads.
+ */
 void
 media_audio_push_samples (
     float const * pcm,
@@ -374,7 +384,13 @@ media_video_clear_render_cb (void);
 char *
 media_video_last_error (void);
 
-/** <No documentation available> */
+/** \brief
+ *  One camera frame: `width` x `height` BGRA pixels.
+ *
+ *  # Safety
+ *
+ *  `data` is NULL or valid for `len` reads.
+ */
 void
 media_video_push_frame (
     uint8_t const * data,

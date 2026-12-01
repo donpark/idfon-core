@@ -28,8 +28,13 @@ pub const IDFON_EINVALID: i32 = -7; // response is not a valid protocol Response
 /// Returns the number of bytes written excluding the NUL, or `IDFON_EARG`
 /// when `out` is null or the buffer is too small. A NULL or empty `profile`
 /// reads the `IDFON_PROFILE` environment variable.
+///
+/// # Safety
+///
+/// `profile` is NULL or a NUL-terminated string; `out` is NULL or valid for
+/// `cap` bytes of writes.
 #[no_mangle]
-pub extern "C" fn idfon_client_socket_path(
+pub unsafe extern "C" fn idfon_client_socket_path(
     profile: *const c_char,
     out: *mut u8,
     cap: usize,
@@ -64,8 +69,14 @@ pub extern "C" fn idfon_client_socket_path(
 /// - `req` is the already-encoded request JSON; it is forwarded verbatim
 ///   (the daemon validates it).
 /// - Thread-safe: each call uses its own connection.
+///
+/// # Safety
+///
+/// `socket_path` is a NUL-terminated string; `req` is valid for `req_len`
+/// bytes (NULL only when `req_len` is 0); `out` and `out_len` are valid for
+/// one write each; `ok` is NULL or valid for one write.
 #[no_mangle]
-pub extern "C" fn idfon_client_request(
+pub unsafe extern "C" fn idfon_client_request(
     socket_path: *const c_char,
     req: *const u8,
     req_len: usize,
@@ -105,7 +116,7 @@ pub extern "C" fn idfon_client_request(
     if !ok.is_null() {
         unsafe { ok.write(u8::from(response.ok)) };
     }
-    let boxed: Box<[u8]> = response.body.into_boxed_slice().into();
+    let boxed: Box<[u8]> = response.body.into_boxed_slice();
     unsafe {
         *out_len = boxed.len();
         *out = Box::into_raw(boxed).cast();
@@ -115,12 +126,17 @@ pub extern "C" fn idfon_client_request(
 
 /// Frees a response buffer returned by `idfon_client_request`. Passing a
 /// null pointer is a no-op; `len` must be the value written to `*out_len`.
+///
+/// # Safety
+///
+/// `ptr`/`len` are NULL/0 or a buffer and length this library returned and
+/// has not freed.
 #[no_mangle]
-pub extern "C" fn idfon_client_result_free(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn idfon_client_result_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(ptr, len))) };
+    unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len))) };
 }
 
 fn error_code(error: &ClientError) -> i32 {
@@ -156,16 +172,16 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut buf = [0u8; 128];
-        let written = idfon_client_socket_path(std::ptr::null(), buf.as_mut_ptr(), buf.len());
+        let written = unsafe { idfon_client_socket_path(std::ptr::null(), buf.as_mut_ptr(), buf.len()) };
         assert!(written > 0);
         assert_eq!(&buf[..written as usize], b"/tmp/idfon/idfond.sock");
         // Buffer too small and null out are argument errors.
         assert_eq!(
-            idfon_client_socket_path(std::ptr::null(), std::ptr::null_mut(), 0),
+            unsafe { idfon_client_socket_path(std::ptr::null(), std::ptr::null_mut(), 0) },
             IDFON_EARG
         );
         assert_eq!(
-            idfon_client_socket_path(std::ptr::null(), buf.as_mut_ptr(), 4),
+            unsafe { idfon_client_socket_path(std::ptr::null(), buf.as_mut_ptr(), 4) },
             IDFON_EARG
         );
     }
@@ -180,27 +196,31 @@ mod tests {
         let mut ok: u8 = 255;
         let request = b"{}".to_vec();
         assert_eq!(
-            idfon_client_request(
-                std::ptr::null(),
-                request.as_ptr(),
-                request.len(),
-                &mut out,
-                &mut out_len,
-                &mut ok,
-                0
-            ),
+            unsafe {
+                idfon_client_request(
+                    std::ptr::null(),
+                    request.as_ptr(),
+                    request.len(),
+                    &mut out,
+                    &mut out_len,
+                    &mut ok,
+                    0,
+                )
+            },
             IDFON_EARG
         );
         assert_eq!(
-            idfon_client_request(
-                b"/tmp/x\0".as_ptr().cast(),
-                std::ptr::null(),
-                5,
-                &mut out,
-                &mut out_len,
-                &mut ok,
-                0
-            ),
+            unsafe {
+                idfon_client_request(
+                    c"/tmp/x".as_ptr(),
+                    std::ptr::null(),
+                    5,
+                    &mut out,
+                    &mut out_len,
+                    &mut ok,
+                    0,
+                )
+            },
             IDFON_EARG
         );
     }
@@ -211,21 +231,23 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let dir = unique_dir("absent");
-        let path = dir.join("s").to_str().unwrap().to_owned();
+        let path = std::ffi::CString::new(dir.join("s").to_str().unwrap()).unwrap();
         let mut out: *mut u8 = std::ptr::null_mut();
         let mut out_len: usize = 0;
         let mut ok: u8 = 255;
         let request = b"{}".to_vec();
         assert_eq!(
-            idfon_client_request(
-                path.as_ptr().cast(),
-                request.as_ptr(),
-                request.len(),
-                &mut out,
-                &mut out_len,
-                &mut ok,
-                0
-            ),
+            unsafe {
+                idfon_client_request(
+                    path.as_ptr(),
+                    request.as_ptr(),
+                    request.len(),
+                    &mut out,
+                    &mut out_len,
+                    &mut ok,
+                    0,
+                )
+            },
             IDFON_ECONNECT
         );
         assert!(out.is_null());
@@ -253,26 +275,28 @@ mod tests {
                 .unwrap();
             stream.write_all(&response).unwrap();
         });
-        let path = path.to_str().unwrap().to_owned();
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         let request = br#"{"version":1,"id":"t1","method":"status","params":{}}"#.to_vec();
         let mut out: *mut u8 = std::ptr::null_mut();
         let mut out_len: usize = 0;
         let mut ok: u8 = 255;
         assert_eq!(
-            idfon_client_request(
-                path.as_ptr().cast(),
-                request.as_ptr(),
-                request.len(),
-                &mut out,
-                &mut out_len,
-                &mut ok,
-                0
-            ),
+            unsafe {
+                idfon_client_request(
+                    path.as_ptr(),
+                    request.as_ptr(),
+                    request.len(),
+                    &mut out,
+                    &mut out_len,
+                    &mut ok,
+                    0,
+                )
+            },
             IDFON_OK
         );
         assert_eq!(ok, 1);
         let body = unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec();
-        idfon_client_result_free(out, out_len);
+        unsafe { idfon_client_result_free(out, out_len) };
         assert!(String::from_utf8(body).unwrap().contains("\"ok\":true"));
         server.join().unwrap();
     }

@@ -2,7 +2,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -18,7 +18,7 @@ fn temp_root() -> PathBuf {
     ))
 }
 
-fn wait_for_socket(path: &PathBuf) {
+fn wait_for_socket(path: &Path) {
     for _ in 0..100 {
         if path.exists() {
             return;

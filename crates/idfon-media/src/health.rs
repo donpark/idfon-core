@@ -155,7 +155,7 @@ pub enum Progress {
     /// Sampling is running: `elapsed_ms` of `total_ms` done.
     Sampling { elapsed_ms: u64, total_ms: u64 },
     /// The check is over.
-    Done { report: Report },
+    Done { report: Box<Report> },
 }
 
 // --- Per-call quality record (docs/media-adaptation.md §C1) --------------
@@ -371,7 +371,7 @@ pub fn decimate(points: &[NetPoint], cap: usize) -> Vec<NetPoint> {
     if points.len() <= cap || cap == 0 {
         return points.to_vec();
     }
-    let stride = (points.len() + cap - 1) / cap;
+    let stride = points.len().div_ceil(cap);
     let mut out: Vec<NetPoint> = points.iter().step_by(stride).copied().collect();
     if out.last() != points.last() {
         out.push(points[points.len() - 1]);

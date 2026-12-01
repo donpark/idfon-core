@@ -100,4 +100,7 @@ reach, design the authorization first and add a negative test.
   diagnostics are markers to a user-configured monitor, and control surfaces
   are tier-approved over iroh. If a change would add a new party to the table,
   update that table first.
-- Rust: `cargo test -p <crate>` and `cargo check --workspace --all-targets`.
+- Rust: `cargo test -p <crate>`, `cargo check --workspace --all-targets`, and
+  `pnpm lint` (`cargo clippy --workspace --all-targets -- -D warnings`; `pnpm
+  test` runs it first). Fix a clippy warning rather than allowing it; a
+  targeted `#[allow(..., reason = "...")]` only where the fix is worse.

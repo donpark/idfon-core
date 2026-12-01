@@ -35,7 +35,7 @@ unsafe extern "C" fn collect(
 ) {
     let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
     let samples: Vec<f32> =
-        bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let mut mix = MIX.lock().unwrap();
     // Fold to mono for the tone check.
     let width = channels.max(1) as usize;
@@ -143,7 +143,7 @@ fn main() {
                 let frame: Vec<f32> = (0..480)
                     .map(|i| (2.0 * std::f32::consts::PI * hz * (n + i) as f32 / 24_000.0).sin() * 0.25)
                     .collect();
-                media::media_audio_push_frames(frame.as_ptr(), 480, 1);
+                unsafe { media::media_audio_push_frames(frame.as_ptr(), 480, 1) };
                 n += 480;
                 // Real time: 20 ms per push, against the start, not the last push.
                 let due = started + Duration::from_micros(n as u64 * 1_000_000 / 24_000);

@@ -14,8 +14,12 @@ pub const IDFON_DAEMON_EFAILED: i32 = -2; // daemon exited with an error (alread
 /// persisted configuration and `IDFON_RELAY_*` per field. Empty strings leave
 /// a field unset (a lower source fills it). Call before `idfon_daemon_run`;
 /// it applies to every endpoint this process binds.
+///
+/// # Safety
+///
+/// `urls` and `token` are NULL or NUL-terminated strings.
 #[no_mangle]
-pub extern "C" fn idfon_relay_settings_set(urls: *const c_char, token: *const c_char, only: bool) {
+pub unsafe extern "C" fn idfon_relay_settings_set(urls: *const c_char, token: *const c_char, only: bool) {
     let to_option = |pointer: *const c_char| -> Option<String> {
         if pointer.is_null() {
             return None;
@@ -41,8 +45,12 @@ pub extern "C" fn idfon_relay_settings_set(urls: *const c_char, token: *const c_
 /// an unknown word is logged and ignored. Independent of
 /// [`idfon_relay_settings_set`]: neither call clears the other. Call before
 /// binding endpoints.
+///
+/// # Safety
+///
+/// `bulk` and `media` are NULL or NUL-terminated strings.
 #[no_mangle]
-pub extern "C" fn idfon_relay_policy_set(bulk: *const c_char, media: *const c_char) {
+pub unsafe extern "C" fn idfon_relay_policy_set(bulk: *const c_char, media: *const c_char) {
     let word = |pointer: *const c_char| -> Option<String> {
         if pointer.is_null() {
             return None;
@@ -63,8 +71,13 @@ pub extern "C" fn idfon_relay_policy_set(bulk: *const c_char, media: *const c_ch
 /// ("iroh"; the only other valid value is "fake"). Returns
 /// `IDFON_DAEMON_OK` after a clean ctrl_c shutdown, or a negative code with
 /// the error already printed to stderr.
+///
+/// # Safety
+///
+/// `socket_path`, `data_dir` and `transport` are NULL or NUL-terminated
+/// strings.
 #[no_mangle]
-pub extern "C" fn idfon_daemon_run(
+pub unsafe extern "C" fn idfon_daemon_run(
     socket_path: *const c_char,
     data_dir: *const c_char,
     transport: *const c_char,
@@ -104,8 +117,14 @@ pub extern "C" fn idfon_daemon_run(
 /// plus a heap buffer freed with `idfon_client_result_free`; `ok` (optional)
 /// receives 1/0 for response.ok. `IDFON_ECONNECT` means the feature set has
 /// not finished starting — retry, exactly like the bridge's connect error.
+///
+/// # Safety
+///
+/// `req` is valid for `req_len` bytes (NULL only when `req_len` is 0);
+/// `out` and `out_len` are valid for one write each; `ok` is NULL or valid for
+/// one write.
 #[no_mangle]
-pub extern "C" fn idfon_request(
+pub unsafe extern "C" fn idfon_request(
     req: *const u8,
     req_len: usize,
     out: *mut *mut u8,

@@ -6,9 +6,9 @@
 //! - `none`  — lost frame becomes silence (today's moq-audio stack behavior)
 //! - `plc`   — Opus packet-loss concealment at the hole
 //! - `fec`   — encoder in-band FEC; the frame after a hole carries an LBRR
-//!             copy recovered with `opus_decode(..., decode_fec = 1)`
+//!   copy recovered with `opus_decode(..., decode_fec = 1)`
 //! - `red`   — simulated RFC 2198: each packet carries the previous frame in
-//!             full (≈2× wire bytes), recovered at full quality
+//!   full (≈2× wire bytes), recovered at full quality
 //!
 //! `fec`/`red` fall back to PLC at a double loss (what a real receiver does),
 //! so the rows compare the redundancy mechanism itself on top of PLC.
@@ -135,7 +135,7 @@ fn synthetic_speech(frames: usize) -> Vec<f32> {
         }
         // Pause: 0.2–0.5 s.
         let pause = ((0.2 + rng.next_f64() * 0.3) * RATE as f64) as usize;
-        pcm.extend(std::iter::repeat(0.0).take(pause));
+        pcm.extend(std::iter::repeat_n(0.0, pause));
     }
     pcm.truncate(frames * FRAME);
     pcm
@@ -165,7 +165,7 @@ impl Enc {
 
     fn encode(&mut self, pcm: &[f32]) -> Vec<Vec<u8>> {
         let mut packets = Vec::with_capacity(pcm.len() / FRAME);
-        for chunk in pcm.chunks_exact(FRAME) {
+        for chunk in pcm.as_chunks::<FRAME>().0 {
             let mut buf = [0u8; 1500];
             let n = unsafe {
                 opus_encode_float(
@@ -368,7 +368,7 @@ fn decode_red(wires: &[Vec<u8>], lost: &[bool]) -> Vec<f32> {
 fn seg_snr(reference: &[f32], out: &[f32]) -> f64 {
     let mut acc = 0.0;
     let mut n = 0;
-    for (r, o) in reference.chunks_exact(FRAME).zip(out.chunks_exact(FRAME)) {
+    for (r, o) in reference.as_chunks::<FRAME>().0.iter().zip(out.as_chunks::<FRAME>().0) {
         let energy: f64 = r.iter().map(|s| (*s as f64).powi(2)).sum();
         if (energy / FRAME as f64).sqrt() < 0.01 {
             continue; // inactive frame
@@ -396,7 +396,7 @@ fn seg_snr(reference: &[f32], out: &[f32]) -> f64 {
 /// Milliseconds of active reference audio dropped entirely (silent output).
 fn hole_ms(reference: &[f32], out: &[f32]) -> f64 {
     let mut ms = 0.0;
-    for (r, o) in reference.chunks_exact(FRAME).zip(out.chunks_exact(FRAME)) {
+    for (r, o) in reference.as_chunks::<FRAME>().0.iter().zip(out.as_chunks::<FRAME>().0) {
         let energy: f64 = r.iter().map(|s| (*s as f64).powi(2)).sum();
         let silent = o.iter().all(|s| s.abs() < 1e-9);
         if (energy / FRAME as f64).sqrt() >= 0.01 && silent {

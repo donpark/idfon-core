@@ -170,10 +170,9 @@ fn percent_decode_path_segment(segment: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) =
-                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
-            {
-                decoded.push((high << 4) | low);
+            let mut byte = [0u8];
+            if hex::decode_to_slice(&bytes[index + 1..index + 3], &mut byte).is_ok() {
+                decoded.push(byte[0]);
                 index += 3;
                 continue;
             }
@@ -182,15 +181,6 @@ fn percent_decode_path_segment(segment: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&decoded).into_owned()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 impl Caller {
@@ -295,12 +285,12 @@ pub fn issue_scoped_token(
     if account.is_empty() || !path_prefix.ends_with('/') || !safe_resource_path(path_prefix) {
         return None;
     }
-    let account = hex(account.as_bytes());
-    let path = hex(path_prefix.as_bytes());
+    let account = hex::encode(account);
+    let path = hex::encode(path_prefix);
     let payload = format!("v1.{expires_at}.{account}.{path}");
     let key = *blake3::hash(secret.as_bytes()).as_bytes();
     let signature = blake3::keyed_hash(&key, payload.as_bytes());
-    Some(format!("{payload}.{}", hex(signature.as_bytes())))
+    Some(format!("{payload}.{}", hex::encode(signature.as_bytes())))
 }
 
 fn verify_scoped_token(secret: &str, token: &str) -> Option<ResourceScope> {
@@ -320,12 +310,12 @@ fn verify_scoped_token(secret: &str, token: &str) -> Option<ResourceScope> {
     }
     let payload = format!("v1.{expiry}.{account_hex}.{path_hex}");
     let key = *blake3::hash(secret.as_bytes()).as_bytes();
-    let expected = hex(blake3::keyed_hash(&key, payload.as_bytes()).as_bytes());
+    let expected = hex::encode(blake3::keyed_hash(&key, payload.as_bytes()).as_bytes());
     if !constant_time_eq(signature_hex.as_bytes(), expected.as_bytes()) {
         return None;
     }
-    let account = String::from_utf8(unhex(account_hex)?).ok()?;
-    let path_prefix = String::from_utf8(unhex(path_hex)?).ok()?;
+    let account = String::from_utf8(hex::decode(account_hex).ok()?).ok()?;
+    let path_prefix = String::from_utf8(hex::decode(path_hex).ok()?).ok()?;
     if account.is_empty() || !path_prefix.ends_with('/') || !safe_resource_path(&path_prefix) {
         return None;
     }
@@ -333,27 +323,6 @@ fn verify_scoped_token(secret: &str, token: &str) -> Option<ResourceScope> {
         account,
         path_prefix,
     })
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(DIGITS[(byte >> 4) as usize] as char);
-        output.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
-
-fn unhex(value: &str) -> Option<Vec<u8>> {
-    let bytes = value.as_bytes();
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    bytes
-        .chunks_exact(2)
-        .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
-        .collect()
 }
 
 fn now_seconds() -> u64 {
@@ -1012,7 +981,7 @@ fn query_token(uri: &Uri) -> Option<String> {
     })
 }
 
-fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<String> {
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(header::COOKIE)?
         .to_str()
@@ -1357,9 +1326,12 @@ mod tests {
         }
     }
 
+    /// One observed request: (path, status, caller, account).
+    type Observed = (String, u16, Option<String>, Option<String>);
+
     #[derive(Default)]
     struct TestObserver {
-        events: Mutex<Vec<(String, u16, Option<String>, Option<String>)>>,
+        events: Mutex<Vec<Observed>>,
     }
 
     impl RequestObserver for TestObserver {

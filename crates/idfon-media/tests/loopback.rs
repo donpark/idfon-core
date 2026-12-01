@@ -39,8 +39,10 @@ fn write_tone(path: &Path, seconds: f32) {
 fn rms_of_wav(path: &Path) -> f64 {
     let bytes = std::fs::read(path).unwrap();
     let samples: Vec<f64> = bytes[44..]
-        .chunks_exact(2)
-        .map(|pair| f64::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f64::from(i16::from_le_bytes(*pair)) / 32768.0)
         .collect();
     if samples.is_empty() {
         return 0.0;

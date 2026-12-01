@@ -144,7 +144,7 @@ fn derive_id(body: &BlockBody, index: usize) -> String {
             None => format!("reference-{index}"),
         },
         // Indexed, not headed: two envelopes of the same kind must not collide.
-        BlockBody::Unparsed { header: _, .. } => format!("unparsed-{index}"),
+        BlockBody::Unparsed { .. } => format!("unparsed-{index}"),
     };
     tag
 }

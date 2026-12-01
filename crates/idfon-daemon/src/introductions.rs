@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use idfon_protocol::intro::{parse_share, share_label, MAX_INTRO_NOTE_CHARS};
 use idfon_protocol::{AddLink, ErrorCode, Introduction, Request, RequestIntroduction, Response};
 
-use super::{error_response, now, request_text, success, Store};
+use super::{error_response, now, request_identity, request_text, success, Store};
 
 /// An introduction token this identity attaches to every message it sends a
 /// contact until a message from that contact arrives (persisted).
@@ -149,7 +149,7 @@ pub(crate) fn contact_introduce(request: &Request, store: &Arc<Mutex<Store>>) ->
     let Some(reference) = request_text(&request.params, "ref") else {
         return invalid(request, "ref is required");
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let note = request_text(&request.params, "note").filter(|note| !note.is_empty());
     if note
         .as_deref()
@@ -180,11 +180,7 @@ pub(crate) fn contact_introduce(request: &Request, store: &Arc<Mutex<Store>>) ->
     if recipient.as_deref() == Some(subject.id.as_str()) {
         return invalid(request, "cannot introduce a contact to themselves");
     }
-    let Some(me) = state
-        .identities
-        .iter()
-        .find(|candidate| candidate.id == identity || candidate.name == identity)
-    else {
+    let Some(me) = state.find_identity(&identity) else {
         return invalid(request, "unknown identity");
     };
     let key = match state.identity_key(&me.id) {
@@ -240,7 +236,7 @@ pub(crate) fn contact_inspect(request: &Request, store: &Arc<Mutex<Store>>) -> R
         Ok(link) => link,
         Err(message) => return invalid(request, &message),
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let state = store.lock().expect("store mutex poisoned");
     let me = own_peer_id(&state, &identity).unwrap_or_default();
     let card = &link.contact;
@@ -278,13 +274,9 @@ pub(crate) fn identity_update(request: &Request, store: &Arc<Mutex<Store>>) -> R
         Ok(share) => share,
         Err(message) => return invalid(request, &message),
     };
-    let identity_ref = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity_ref = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(index) = state
-        .identities
-        .iter()
-        .position(|identity| identity.id == identity_ref || identity.name == identity_ref)
-    else {
+    let Some(index) = state.identity_index(&identity_ref) else {
         return invalid(request, "unknown identity");
     };
     state.identities[index].share = share;

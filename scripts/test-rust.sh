@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Lint first: clippy must stay clean (warnings are errors).
+cargo clippy --workspace --all-targets -- -D warnings
+
 # The thin idfond binary links the C-FFI dylib (crates/idfond/build.rs),
 # so it must exist before the workspace build.
 cargo build --release -p iroh-c-ffi

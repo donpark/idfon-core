@@ -58,6 +58,10 @@ pub trait AudioPlayback: Send {
     }
 }
 
+/// Where [`PacedPlayback`] hands each paced chunk of interleaved PCM: called
+/// on the pacing thread with a borrowed buffer; copy before returning.
+pub type PcmSink = Box<dyn Fn(&[u8]) + Send + Sync>;
+
 /// A frame-stream audio source (shell push or file decode).
 /// Jitter-buffered playout in front of a raw emit closure — the "real jitter
 /// buffer" a shell playback adapter needs (docs/media-adapter-seam.md): the
@@ -94,7 +98,7 @@ struct PacedState {
     /// packets carry more than one chunk (LiquidCodec: 80 ms) must keep at
     /// least a packet plus slack queued, or playout runs dry between packets.
     floor_us: std::sync::atomic::AtomicU64,
-    emit: Box<dyn Fn(&[u8]) + Send + Sync>,
+    emit: PcmSink,
 }
 
 /// Prebuffer before the first emit (and after an underrun): three 20 ms
@@ -169,7 +173,7 @@ impl ArrivalJitter {
 impl PacedPlayback {
     /// `emit` is called on the pacing thread with borrowed interleaved PCM;
     /// copy before returning.
-    pub fn new(input: AudioInput, emit: Box<dyn Fn(&[u8]) + Send + Sync>) -> Self {
+    pub fn new(input: AudioInput, emit: PcmSink) -> Self {
         let shared = Arc::new(PacedState {
             queue: std::sync::Mutex::new(VecDeque::new()),
             wake: std::sync::Condvar::new(),
@@ -222,17 +226,19 @@ impl PacedPlayback {
         let mut data: Vec<u8> = Vec::with_capacity(chunk);
         loop {
             let mut queue = shared.queue.lock().unwrap();
-            while !started {
-                if shared.done.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
+            if !started {
+                loop {
+                    if shared.done.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    // The target adapts on the write side; re-read it each wait so
+                    // a grown prebuffer takes effect at the next (re)prebuffer.
+                    let target = (shared.target_us.load(std::sync::atomic::Ordering::Relaxed) as usize * bytes_per_ms) / 1000;
+                    if queue.len() >= target {
+                        break;
+                    }
+                    queue = shared.wake.wait(queue).unwrap();
                 }
-                // The target adapts on the write side; re-read it each wait so
-                // a grown prebuffer takes effect at the next (re)prebuffer.
-                let target = (shared.target_us.load(std::sync::atomic::Ordering::Relaxed) as usize * bytes_per_ms) / 1000;
-                if queue.len() >= target {
-                    break;
-                }
-                queue = shared.wake.wait(queue).unwrap();
             }
             if shared.done.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
@@ -261,9 +267,8 @@ impl PacedPlayback {
             }
             let volume = f32::from_bits(shared.volume.load(std::sync::atomic::Ordering::Relaxed));
             if volume != 1.0 {
-                for sample in data.chunks_exact_mut(4) {
-                    let value = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
-                    sample.copy_from_slice(&(value * volume).to_le_bytes());
+                for sample in data.as_chunks_mut::<4>().0 {
+                    *sample = (f32::from_le_bytes(*sample) * volume).to_le_bytes();
                 }
             }
             (shared.emit)(&data);
@@ -385,8 +390,8 @@ fn tracing_warn(message: &str) {
 /// Interleaved s16le to interleaved f32le.
 pub fn s16_to_f32(data: &[u8]) -> bytes::Bytes {
     let mut out = Vec::with_capacity(data.len() * 2);
-    for pair in data.chunks_exact(2) {
-        let value = f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0;
+    for pair in data.as_chunks::<2>().0 {
+        let value = f32::from(i16::from_le_bytes(*pair)) / 32768.0;
         out.extend_from_slice(&value.to_le_bytes());
     }
     bytes::Bytes::from(out)
