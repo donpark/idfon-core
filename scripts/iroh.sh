@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build or clean the iroh C FFI dylib (libiroh_c_ffi): the single C-ABI library
-# the native shells and idfond link. Build it before idfond — idfond's
+# the apps and idfond link. Build it before idfond — idfond's
 # build.rs links the release dylib (docs/build.md).
 #
 #   pnpm iroh build

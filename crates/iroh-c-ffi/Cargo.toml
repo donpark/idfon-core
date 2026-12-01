@@ -7,15 +7,10 @@ description = "C ABI over the idfon core for the Apple apps: daemon, client, med
 
 [lib]
 crate-type = [
-  "staticlib",  # Ensure it gets compiled as a (static) C library
-  "cdylib",     # If you want a shared/dynamic C library (advanced)
-  "lib",        # For `generate-headers` and other downstream rust dependents
-                # such as integration `tests/`, doctests, and `examples/`
+  "staticlib",  # the iOS app links the static library
+  "cdylib",     # the mac app and idfond link the dylib (macOS/Linux)
+  "lib",        # `examples/` link the Rust library
 ]
-
-[[bin]]
-name = "generate_headers"
-required-features = ["headers"]  # Do not build unless generating headers.
 
 [dependencies]
 anyhow = "1"
@@ -85,5 +80,3 @@ default = ["linux-vaapi"]
 # GitHub's Ubuntu runners have incompatible libva headers; native Linux builds
 # keep it enabled by default.
 linux-vaapi = ["iroh-live/vaapi", "idfon-daemon/linux-vaapi"]
-# generate headers
-headers = ["safer-ffi/headers"]

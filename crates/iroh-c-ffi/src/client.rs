@@ -61,8 +61,8 @@ pub unsafe extern "C" fn idfon_client_socket_path(
 /// Sends one request frame to the daemon and reads one response frame.
 ///
 /// - `connect_timeout_ms` = 0 performs a single connect attempt; a positive
-///   value polls every 100ms until the deadline (the Zig host calls with 0
-///   first, launches the daemon, then retries with a 5000ms window).
+///   value polls every 100ms until the deadline (a caller that launches the
+///   daemon calls with 0 first, then retries with a window).
 /// - On success returns `IDFON_OK`, writes a heap-allocated response body
 ///   (excluding the length prefix) to `*out`/`*out_len` — freed with
 ///   `idfon_client_result_free` — and writes 0/1 to `*ok` when non-null.

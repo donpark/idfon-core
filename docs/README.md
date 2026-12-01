@@ -61,6 +61,5 @@ kept because it records decisions; **design** = not all implemented.
 | `observability.md` | unified telemetry: shared subscriber, structured fields, `trace` correlation, opt-in OTLP, the external-agent seam (as-built; open items in §10) |
 | `diag.md` | `IDFON-DIAG/1` app diagnostics over iroh: protocol, app reporter, the `monitor` filing agent, query examples (issue #63) |
 | `disk-hygiene.md` | the ANE/CoreAI compile leftovers (scratch workdirs, coreai-cache registrations, daemon caches): the mechanism, `pnpm ane list`/`pnpm ane clean` usage, the output contract for scripts and agents, the flush experiment |
-| `dylib-refactoring-plan.md` | shared-dylib build as-built + follow-up log |
 The edge and relay-auth docs (`idfon-edge.md`, `edge-deploy-checklist.md`,
 `relay-auth.md`, `relay-test-plan.md`) moved to the idfon-edge repo.

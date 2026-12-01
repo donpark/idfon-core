@@ -55,7 +55,7 @@ the voice-agent runner live in idfon-sdk.
 
 | Crate | What it is |
 | --- | --- |
-| `iroh-c-ffi` | The C ABI the iOS/mac/native apps link: daemon, client, media, and voice surfaces in one dylib/staticlib. |
+| `iroh-c-ffi` | The C ABI the iOS and mac apps link: daemon, client, media, and voice surfaces in one dylib/staticlib. |
 
 ## Building one
 

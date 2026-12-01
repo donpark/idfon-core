@@ -366,7 +366,7 @@ actions:
   owns the pure health-check tracing feature only: the probe, the merge of
   both ends' records, and a structured result plus progress events. Each
   shell owns how it runs and renders that (iOS: a sheet with check progress
-  and action buttons; mac and the native GUI their own). The result schema
+  and action buttons; mac its own). The result schema
   and progress events are the contract; the two sides improve
   independently and incrementally.
 
@@ -450,10 +450,10 @@ Measure first — everything below needs the same instrumentation to prove out.
      and rebuilding on top of it costs another second. Trade: a genuinely dead
      direct path takes ~5 s instead of ~3 s unless its close event lands first.
    - the shell sees it: `media_live_state()` (idle/connecting/playing/
-     reconnecting/failed) drives the call bar's status line, `media_live_path()`
-     shows the carrying path (`direct 192.168.1.42` / `relay`), and
-     `PathSwitch` records the selected path's local + remote address so a
-     record tells Wi-Fi from cellular after the fact.
+     reconnecting/failed) drives the call bar's status line,
+     `media_live_summary()` says direct or relay, and `PathSwitch` records the
+     selected path's local + remote address so a record tells Wi-Fi from
+     cellular after the fact.
    Still open: live tickets carry no addresses (`iroh-live` serializes the
    endpoint id only), so every subscribe resolves the publisher through
    pkarr/DNS — that is what failed with "No addressing information available"
@@ -743,10 +743,10 @@ Design shape: one **redundancy mode** in the media profile (B2),
 `off | inband | dred | transport`, chosen by the ladder and the call mode
 (C11), same seam as the FEC flip. Shipped 2026-10-30 first as the two-flag
 approximation of that mode split (`Settings::fec` + `Settings::dred`,
-flipped together by the stereo step), then the same day as the full knob:
-`media_audio_set_redundancy(mode)` (`0` auto, `1` off, `2` inband, `3` dred,
-`4` transport), with `media_audio_set_fec` kept as the ladder's stereo-step
-entry (`on` → `inband`, `off` → auto). The auto split gives the audio of
+flipped together by the stereo step), then the same day as the full knob
+`media_audio_set_redundancy(mode)`. No app called that knob and it was removed
+2026-11-30: `media_audio_set_fec` is the one entry, the ladder's stereo step
+(`on` → `inband`, `off` → auto). The auto split gives the audio of
 any **video call** to DRED (user ruling 2026-10-30): video is the shed
 rung, its audio must survive it.
 
@@ -755,8 +755,9 @@ rung, its audio must survive it.
   recovery without touching the image, and the 1 s span covers handover
   blackholes that no frame-level mechanism reaches. Stereo rates (≥ 96 kbps)
   afford DRED's chunk budget; mono resilience rates do not (see below).
-- `transport` as the codec-independent floor — **shipped 2026-10-30** on
-  the audio track: `moq_audio::parity` puts one XOR parity block per window
+- `transport` as the codec-independent floor — **shipped 2026-10-30**, since
+  removed with the old fork (the recovering decoder covers bursts with DRED).
+  As it was, on the audio track: `moq_audio::parity` puts one XOR parity block per window
   of encoded packets on a `{track}.parity` sidecar (window 4, ~25% wire),
   so a receiver that misses one packet of a block rebuilds it exactly —
   codec-independent, and the one redundancy that spans holes longer than

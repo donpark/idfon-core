@@ -1,6 +1,6 @@
 //! Current native media bridge built on the current iroh-live/moq-media APIs.
 //!
-//! The old iroh-live media backend was intentionally removed. Native shells push
+//! The old iroh-live media backend was intentionally removed. The apps push
 //! frames/samples into the current source model; capture and decode ownership
 //! stays in moq-audio/moq-video.
 
@@ -85,9 +85,9 @@ static BITRATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// burst this long recovers instead of concealing.
 const DRED_COVER: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// Redundancy modes for [`redundancy_for`] and `media_audio_set_redundancy`:
-/// docs/media-adaptation.md §D7.1's `off | inband | dred | transport`, plus
-/// `auto` as the default the ladder does not override.
+/// Redundancy modes for [`redundancy_for`]: docs/media-adaptation.md §D7.1's
+/// `off | inband | dred`, plus `auto`, the default unless the ladder forces
+/// `inband` (`media_audio_set_fec`).
 mod redundancy {
     /// Derive from the call shape (see [`super::redundancy_for`]).
     pub const AUTO: u8 = 0;
@@ -97,14 +97,11 @@ mod redundancy {
     pub const INBAND: u8 = 2;
     /// Opus deep redundancy (DRED).
     pub const DRED: u8 = 3;
-    /// Was the codec-independent parity sidecar; now an alias for [`DRED`], which
-    /// the recovering decoder covers bursts with.
-    pub const TRANSPORT: u8 = 4;
 }
 static REDUNDANCY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(redundancy::AUTO);
 
-/// The redundancy mode in effect for a call: an explicit override from
-/// `media_audio_set_redundancy`, else the automatic §D7.1 split — DRED for
+/// The redundancy mode in effect for a call: an explicit override (the
+/// ladder's `media_audio_set_fec`), else the automatic §D7.1 split — DRED for
 /// quality calls (stereo, and the audio of any video call: video is the shed
 /// rung, its audio must survive it), LBRR for mono voice, nothing for
 /// non-Opus.
@@ -160,14 +157,11 @@ fn call_options(
     }
     // §D7.1's split: `inband` is Opus LBRR (mono voice), `dred` the stereo-safe deep
     // redundancy (needs the 48 kbps per channel floor above). The receiver rebuilds lost
-    // packets from either through moq-audio's recovering decode (`recover: Some(true)`).
-    // `transport` (the codec-independent parity sidecar) is gone with the old fork: the
-    // recovering decoder covers single holes from LBRR and bursts from DRED, so it maps
-    // to DRED.
+    // packets from either through moq-audio's recovering decode (`recover: Some(true)`):
+    // single holes from LBRR, bursts from DRED.
     if codec == AudioCodec::Opus {
         options.fec = mode == redundancy::INBAND;
-        options.dred =
-            matches!(mode, redundancy::DRED | redundancy::TRANSPORT).then_some(DRED_COVER);
+        options.dred = (mode == redundancy::DRED).then_some(DRED_COVER);
     }
     if codec == AudioCodec::Liquid {
         // Fixed 80 ms frames; the codec carries its own redundancy, not the encoder knobs.
@@ -390,13 +384,6 @@ pub fn media_audio_set_playback_cb(
     *AUDIO_PLAYBACK_CB.lock().unwrap() = Some((ctx as usize, cb));
     MIXER.lock().unwrap_or_else(|poison| poison.into_inner()).take();
     0
-}
-
-#[ffi_export]
-pub fn media_audio_clear_playback_cb() {
-    *AUDIO_PLAYBACK_CB.lock().unwrap() = None;
-    // The mixer calls the old callback; it must not outlive it.
-    MIXER.lock().unwrap_or_else(|poison| poison.into_inner()).take();
 }
 
 /// Sums the listen legs for the shell callback (crate::mixer). Started by the
@@ -1097,19 +1084,6 @@ fn start_live(
     }
 }
 
-#[ffi_export]
-pub fn media_live_start(audio: u8, video: u8) -> char_p::Box {
-    media_live_start_inner(
-        audio != 0,
-        video != 0,
-        false,
-        None,
-        AudioCodec::Opus,
-        48_000,
-        1,
-    )
-}
-
 fn media_live_start_inner(
     audio: bool,
     video: bool,
@@ -1135,28 +1109,6 @@ fn media_live_start_inner(
         }
         Err(_) => String::new().try_into().unwrap(),
     }
-}
-
-#[ffi_export]
-pub fn media_live_start_with_source(audio: u8, video: u8, source: char_p::Ref<'_>) -> char_p::Box {
-    let source = source.to_str();
-    let file = source
-        .strip_prefix("file:")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-    if source != "mic" && source != "push" && file.is_none() {
-        *LAST_ERROR.lock().unwrap() = Some(format!("unknown live source: {source}"));
-        return String::new().try_into().unwrap();
-    }
-    media_live_start_inner(
-        audio != 0,
-        video != 0,
-        source == "push",
-        file,
-        AudioCodec::Opus,
-        48_000,
-        1,
-    )
 }
 
 fn supported_audio_profile(codec: AudioCodec, sample_rate: u32) -> bool {
@@ -2539,16 +2491,6 @@ pub fn media_live_member_levels() -> char_p::Box {
         .try_into()
         .unwrap_or_else(|_| char_p::new("{}"))
 }
-
-/// How many remote members the call holds (listen legs).
-#[ffi_export]
-pub fn media_live_member_count() -> u32 {
-    SESSION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_ref()
-        .map_or(0, |session| session.subscribers.len() as u32)
-}
 /// CoreVideo capture is BGRA; `Surface::rgba` reads red first. Feeding BGRA
 /// straight in swaps red and blue, which encodes as blue skin on the wire.
 fn bgra_to_rgba(pixels: &mut [u8]) {
@@ -2652,23 +2594,6 @@ pub fn media_audio_set_fec(fec: u8) -> u8 {
     rebuild_audio_track()
 }
 
-/// Set the redundancy mode for the live audio track and every call after it
-/// (docs/media-adaptation.md §D7.1). Modes: `0` auto — DRED for stereo and
-/// for the audio of any video call (video is the shed rung, its audio must
-/// survive it), LBRR for mono voice; `1` off (holes as sent); `2` inband
-/// (Opus LBRR); `3` dred (Opus deep redundancy); `4` transport (formerly the
-/// parity sidecar; now the same as dred). Returns 0 on
-/// success, 1 without a live audio track (the mode still applies to the next
-/// call), 2 for an unknown mode.
-#[ffi_export]
-pub fn media_audio_set_redundancy(mode: u8) -> u8 {
-    if mode > redundancy::TRANSPORT {
-        return 2;
-    }
-    REDUNDANCY.store(mode, Ordering::Relaxed);
-    rebuild_audio_track()
-}
-
 /// Replace the live audio track with one built from the current
 /// [`call_options`]. Replacing restarts the encoder, which the ladder's
 /// channel change costs anyway. Runs inside the shared executor: the shells
@@ -2743,6 +2668,21 @@ pub fn media_emergency_stop() {
 #[cfg(test)]
 mod tests {
     use super::AudioCodec;
+
+    /// Drop the shell playback callback (and the mixer that calls it).
+    fn clear_playback_cb() {
+        *super::AUDIO_PLAYBACK_CB.lock().unwrap() = None;
+        super::MIXER.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+    }
+
+    /// How many remote members the call holds (listen legs).
+    fn member_count() -> usize {
+        super::SESSION
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map_or(0, |session| session.subscribers.len())
+    }
 
     /// A listener on its own endpoint and node, as the far phone would be. The
     /// call session is per process, so an in-process listener on the session's
@@ -2845,7 +2785,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        crate::liquid::media_liquid_unregister();
+        moq_audio::external::register_liquid(None);
         let refused =
             super::media_live_start_with_profile(1, 0, c"push".into(), c"liquid".into(), 24_000, 1);
         assert!(refused.to_str().is_empty(), "liquid must be refused");
@@ -2971,9 +2911,6 @@ mod tests {
         // This test thread has no tokio runtime, exactly like the call site.
         assert_eq!(super::media_audio_set_fec(0), 0);
         assert_eq!(super::media_audio_set_fec(1), 0);
-        assert_eq!(super::media_audio_set_redundancy(super::redundancy::DRED), 0);
-        assert_eq!(super::media_audio_set_redundancy(super::redundancy::TRANSPORT), 0);
-        assert_eq!(super::media_audio_set_redundancy(9), 2);
         // Leaves the mode on auto for the other tests.
         assert_eq!(super::media_audio_set_fec(0), 0);
         super::media_live_stop();
@@ -2981,7 +2918,7 @@ mod tests {
 
     /// The §D7.1 automatic split: DRED for stereo and for the audio of any
     /// video call (video is the shed rung, its audio must survive it), LBRR
-    /// for mono voice, nothing for non-Opus. Explicit modes override it.
+    /// for mono voice, nothing for non-Opus. The ladder's forced FEC overrides it.
     #[test]
     fn redundancy_derives_from_the_call_shape() {
         use super::redundancy;
@@ -2990,8 +2927,7 @@ mod tests {
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Opus, 2, false), redundancy::DRED);
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Opus, 1, true), redundancy::DRED);
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Pcm, 1, false), redundancy::OFF);
-        assert_eq!(derive(redundancy::TRANSPORT, AudioCodec::Opus, 1, false), redundancy::TRANSPORT);
-        assert_eq!(derive(redundancy::OFF, AudioCodec::Opus, 2, true), redundancy::OFF);
+        assert_eq!(derive(redundancy::INBAND, AudioCodec::Opus, 2, true), redundancy::INBAND);
     }
 
     #[test]
@@ -3106,7 +3042,7 @@ mod tests {
         );
 
         super::media_live_unsubscribe();
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
     }
 
     /// Hanging up the publication first leaves the listen leg resubscribing to
@@ -3157,7 +3093,7 @@ mod tests {
             done_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
             "unsubscribe hung on a leg waiting for a gone broadcast"
         );
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
     }
 
     /// One endpoint per device: with the daemon running in this process (as on
@@ -3226,7 +3162,7 @@ mod tests {
 
         super::media_live_stop();
         super::media_live_unsubscribe();
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
         assert!(!super::call_live(), "the session is gone after hangup");
         assert!(!transport.endpoint().is_closed(), "hangup left the daemon's endpoint open");
 
@@ -3329,7 +3265,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
         super::media_live_stop();
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
         super::tokio_executor(async move {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
@@ -3382,7 +3318,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
 
-        crate::liquid::media_liquid_unregister();
+        moq_audio::external::register_liquid(None);
         let refused =
             super::media_live_start_with_profile(1, 0, c"push".into(), c"liquid".into(), 24_000, 1);
         assert!(
@@ -3528,8 +3464,8 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
         super::media_live_stop();
-        super::media_audio_clear_playback_cb();
-        crate::liquid::media_liquid_unregister();
+        clear_playback_cb();
+        moq_audio::external::register_liquid(None);
         super::tokio_executor(async move {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
@@ -3710,7 +3646,7 @@ mod tests {
         let unregister = std::thread::spawn(move || {
             decoding();
             std::thread::sleep(std::time::Duration::from_secs(3));
-            crate::liquid::media_liquid_unregister();
+            moq_audio::external::register_liquid(None);
         });
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watchdog = {
@@ -3762,7 +3698,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
         super::media_live_stop();
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
         super::media_live_set_audio_preference(c"".into());
         super::tokio_executor(async move {
             listener.node.shutdown().await;
@@ -3942,8 +3878,8 @@ mod tests {
         pusher.join().unwrap();
         watchdog.join().unwrap();
         super::media_live_stop();
-        super::media_audio_clear_playback_cb();
-        crate::liquid::media_liquid_unregister();
+        clear_playback_cb();
+        moq_audio::external::register_liquid(None);
         super::tokio_executor(async move {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
@@ -4059,7 +3995,7 @@ mod tests {
         pusher.join().unwrap();
         killer.join().unwrap();
         super::media_live_stop();
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
         super::tokio_executor(async move {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
@@ -4163,7 +4099,7 @@ mod tests {
         // Adding a member twice is refused.
         let again = std::ffi::CString::new(members[0].ticket.clone()).unwrap();
         assert_eq!(super::media_live_add_member(again.as_c_str().into(), c"".into()), 2);
-        assert_eq!(super::media_live_member_count(), 3);
+        assert_eq!(member_count(), 3);
 
         // Wait for every member's tone, then judge a fresh 1.5 s window.
         let heard = |window: &[f32], hz: f32| tone_power(window, hz) > 1e-4;
@@ -4196,7 +4132,7 @@ mod tests {
         let leaving = members[1].ticket.clone();
         let leaving = std::ffi::CString::new(leaving).unwrap();
         assert_eq!(super::media_live_remove_member(leaving.as_c_str().into()), 0);
-        assert_eq!(super::media_live_member_count(), 2);
+        assert_eq!(member_count(), 2);
         std::thread::sleep(std::time::Duration::from_millis(300));
         GROUP_MIX.lock().unwrap().clear();
         std::thread::sleep(std::time::Duration::from_millis(1_500));
@@ -4207,9 +4143,9 @@ mod tests {
         assert!(!heard(&rest, 660.0), "the removed member left the mix: {powers:?}");
 
         super::media_live_unsubscribe();
-        assert_eq!(super::media_live_member_count(), 0);
+        assert_eq!(member_count(), 0);
         assert!(super::MIXER.lock().unwrap().is_none(), "the mixer stops with the last leg");
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
         for member in members {
             super::tokio_executor(async move {
                 let _ = member.router.shutdown().await;
@@ -4313,9 +4249,9 @@ mod tests {
         let resumed = decoded() - after_silence.load(Ordering::Relaxed);
         let during = after_silence.load(Ordering::Relaxed) - mid_silence.load(Ordering::Relaxed);
         super::media_live_stop();
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
         if codec == AudioCodec::Liquid {
-            crate::liquid::media_liquid_unregister();
+            moq_audio::external::register_liquid(None);
         }
         super::tokio_executor(async move {
             listener.node.shutdown().await;
@@ -4409,13 +4345,13 @@ mod tests {
             assert_eq!(add(&members[1]), 0, "re-add round {round}");
         }
         assert!(wait_for_mix(&tones, &[], std::time::Duration::from_secs(15)), "all three after churn");
-        assert_eq!(super::media_live_member_count(), 3);
+        assert_eq!(member_count(), 3);
 
         // 2. A member whose publisher dies: the others keep playing; removing it works.
         let dead = members.remove(2);
         shutdown_publishers(vec![dead]);
         assert!(wait_for_mix(&[440.0, 660.0], &[990.0], std::time::Duration::from_secs(10)), "the others play on");
-        assert_eq!(super::media_live_member_count(), 3, "its leg still retries until removed");
+        assert_eq!(member_count(), 3, "its leg still retries until removed");
 
         // 3. Hand-over: down to one member (straight through), then two again (mixed).
         assert_eq!(remove(&members[1]), 0);
@@ -4429,13 +4365,13 @@ mod tests {
         for filler in &fillers {
             assert_eq!(add(filler), 0);
         }
-        assert_eq!(super::media_live_member_count(), super::MAX_REMOTE_MEMBERS as u32);
+        assert_eq!(member_count(), super::MAX_REMOTE_MEMBERS);
         let extra = tone_publisher(3_000.0);
         assert_eq!(add(&extra), 3, "the 12th remote member is refused");
 
         super::media_live_unsubscribe();
-        assert_eq!(super::media_live_member_count(), 0);
-        super::media_audio_clear_playback_cb();
+        assert_eq!(member_count(), 0);
+        clear_playback_cb();
         shutdown_publishers(members);
         shutdown_publishers(fillers);
         shutdown_publishers(vec![extra]);
@@ -4464,7 +4400,7 @@ mod tests {
         assert!(heard, "every member in the mix: {powers:?}");
         assert!(peak <= 0.901, "the limiter holds the mix under its ceiling: {peak}");
         super::media_live_unsubscribe();
-        super::media_audio_clear_playback_cb();
+        clear_playback_cb();
         shutdown_publishers(members);
     }
 

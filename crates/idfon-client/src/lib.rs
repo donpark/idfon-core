@@ -5,8 +5,8 @@
 //!
 //! This is the single source of truth for client-side framing, socket-path
 //! resolution, connect-retry policy, and response validation. Consumers:
-//! the FFI wrapper in `crates/iroh-c-ffi/src/client.rs` (used by the
-//! Zig app host) and the `idfon` CLI.
+//! the FFI wrapper in `crates/iroh-c-ffi/src/client.rs` (used by the apps)
+//! and the `idfon` CLI.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -19,8 +19,7 @@ const CONNECT_POLL: Duration = Duration::from_millis(100);
 
 /// Methods whose daemon responses are hand-encoded binary payloads instead of
 /// a JSON `Response` (see the connection loop in `crates/idfond/src/main.rs`).
-/// The historical Zig host accepted them via the `"ok":false` sniff, i.e. as
-/// ok=true with raw bytes.
+/// The client returns them as ok=true with the raw bytes.
 /// Canonical names; legacy spellings are mapped first (`rpc::canonical_method`).
 const BINARY_RESPONSE_METHODS: [&str; 3] = ["peer.list.compact", "identity.list.compact", "event.list.compact"];
 
@@ -150,11 +149,10 @@ fn request_expects_binary_response(request: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// Resolves the daemon socket path for a profile, mirroring the historical
-/// Zig `profilePaths` logic exactly:
+/// Resolves the daemon socket path for a profile:
 /// - `profile` None/empty -> use the `IDFON_PROFILE` env var (if set)
-/// - "default", empty, invalid characters, or longer than 64 chars (Zig
-///   truncates at 64 before validating) -> fall back to the default path
+/// - a profile longer than 64 chars is truncated to 64 before validating
+/// - "default", empty, or invalid characters -> fall back to the default path
 /// - otherwise `/tmp/idfon-{profile}/idfond.sock`
 pub fn socket_path_for(profile: Option<&[u8]>) -> String {
     // Non-UTF-8 bytes can never form a valid profile: default path.
@@ -246,8 +244,8 @@ mod tests {
         assert_eq!(socket_path_for(Some(b"")), "/tmp/idfon/idfond.sock");
         assert_eq!(socket_path_for(Some(b"alice")), "/tmp/idfon-alice/idfond.sock");
         assert_eq!(socket_path_for(Some(b"a-b_9")), "/tmp/idfon-a-b_9/idfond.sock");
-        // Invalid characters, invalid UTF-8, and >64 chars fall back
-        // (mirroring Zig's truncate-then-validate).
+        // Invalid characters and invalid UTF-8 fall back; >64 chars is
+        // truncated, then validated.
         assert_eq!(socket_path_for(Some(b"../evil")), "/tmp/idfon/idfond.sock");
         assert_eq!(socket_path_for(Some(b"sp ace")), "/tmp/idfon/idfond.sock");
         assert_eq!(socket_path_for(Some(&[0xff, b'x'])), "/tmp/idfon/idfond.sock");

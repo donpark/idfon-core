@@ -198,12 +198,6 @@ pub fn media_liquid_register(
     0
 }
 
-/// Remove the shell's LiquidCodec implementation. Open streams keep theirs.
-#[ffi_export]
-pub fn media_liquid_unregister() {
-    external::register_liquid(None);
-}
-
 /// 1 when a LiquidCodec implementation is registered, else 0.
 #[ffi_export]
 pub fn media_liquid_available() -> u8 {
