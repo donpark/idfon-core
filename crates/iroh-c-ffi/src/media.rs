@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ffi::c_void,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     sync::{Arc, Mutex},
 };
@@ -54,7 +54,6 @@ static VIDEO_PTS_CLOCK: Mutex<VideoPtsClock> = Mutex::new(VideoPtsClock {
     media_origin_us: 0,
 });
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-static MEDIA_SCOPE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// The running publisher's settings, kept for the summary and track rebuilds:
 /// (audio, video, push audio, audio file, codec, sample rate, channels).
 type LiveConfig = (bool, bool, bool, Option<PathBuf>, AudioCodec, u32, u32);
@@ -695,35 +694,6 @@ fn release_session_if_idle() {
 struct Subscriber {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
-}
-
-pub(crate) fn media_base() -> PathBuf {
-    std::env::var_os("IDFON_MEDIA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("idfon"))
-}
-
-pub(crate) fn media_path(name: &str) -> PathBuf {
-    let root = MEDIA_SCOPE
-        .lock()
-        .ok()
-        .and_then(|scope| scope.clone())
-        .unwrap_or_else(media_base);
-    root.join(name)
-}
-
-/// Resolve a caller-supplied scope to a directory. A bare conversation id is
-/// not a path: `create_dir_all` on it would drop a directory into the process
-/// cwd, so only an absolute scope is honored as-is and anything else is placed
-/// under the media root.
-fn scoped_media_dir(scope: &Path) -> PathBuf {
-    let relative = scope.is_relative();
-    if relative {
-        let name = scope.file_name().unwrap_or(scope.as_os_str());
-        media_base().join(name)
-    } else {
-        scope.to_path_buf()
-    }
 }
 
 fn audio_queue() -> Arc<Mutex<VecDeque<f32>>> {
@@ -2652,13 +2622,11 @@ fn rebuild_audio_track() -> u8 {
         0
     })
 }
+/// Does nothing. It scoped the `video-frame.jpg` fallback, the last media
+/// file this library wrote. Kept only because the mac app still calls it;
+/// delete it once that call is gone.
 #[ffi_export]
-pub fn media_set_scope(scope: char_p::Ref<'_>) -> u8 {
-    let path = scoped_media_dir(Path::new(scope.to_str()));
-    if std::fs::create_dir_all(&path).is_err() {
-        return 1;
-    }
-    *MEDIA_SCOPE.lock().unwrap() = Some(path);
+pub fn media_set_scope(_scope: char_p::Ref<'_>) -> u8 {
     0
 }
 #[ffi_export]
@@ -2834,11 +2802,6 @@ mod tests {
         assert!(!super::supported_audio_profile(AudioCodec::Opus, 16_000));
     }
 
-    #[test]
-    fn media_path_is_stable() {
-        assert!(super::media_path("x").ends_with("x"));
-    }
-
     /// The stall watchdog is 4 s direct / 2 s relay normally and 1.5 s after the shell asks for
     /// an immediate answer (foreground return) or the OS reports a path
     /// change. That shortening is what turns a 6 s transition hole into ~2 s.
@@ -2928,16 +2891,6 @@ mod tests {
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Opus, 1, true), redundancy::DRED);
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Pcm, 1, false), redundancy::OFF);
         assert_eq!(derive(redundancy::INBAND, AudioCodec::Opus, 2, true), redundancy::INBAND);
-    }
-
-    #[test]
-    fn relative_scope_stays_out_of_cwd() {
-        let dir = super::scoped_media_dir(std::path::Path::new("peer-abc"));
-        assert!(dir.is_absolute(), "bare scope must not be cwd-relative: {dir:?}");
-        assert_eq!(dir.file_name().unwrap(), "peer-abc");
-        // An absolute scope is used verbatim (the mac app passes one).
-        let abs = super::scoped_media_dir(std::path::Path::new("/var/tmp/x"));
-        assert_eq!(abs, std::path::PathBuf::from("/var/tmp/x"));
     }
 
     /// The health card's source of truth (docs/media-adaptation.md §C1): two

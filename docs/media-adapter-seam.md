@@ -14,8 +14,10 @@
   `FileAudioCapture` / `FileVideoCapture` / `DeviceAudioCapture`.
 - `idfon-media` call sites route through the seam (`live.rs`, `video.rs`).
 - `iroh-c-ffi` capture adapters (`ShellAudioCapture`, `ShellVideoCapture`)
-  route `start_live`; the render loop takes a `Box<dyn VideoRender>` with a
-  `DiskRender` fallback (`video-frame.jpg`, used only when no callback is set).
+  route `start_live`; the render loop hands decoded frames to the shell's
+  callback (`CallbackRender`), and `media_video_start` fails without one. The
+  `DiskRender` fallback that wrote `video-frame.jpg` was removed 2026-12-01
+  along with its last user, the retired desktop shell.
 - New FFI: `media_video_set_render_cb` / `media_video_clear_render_cb`
   (`CallbackRender` hands decoded RGBA straight to the shell; `len == 0` = clear),
   and `media_audio_set_playback_cb` (decoded interleaved f32 PCM to the
@@ -29,8 +31,7 @@
   the VoiceProcessingIO echo reference (docs/audio-media.md). macOS keeps
   the bundled device.
 - iOS/mac Swift register the callback unconditionally and render frames in
-  memory; they no longer read `video-frame.jpg`, and no current app relies on
-  the `DiskRender` fallback. **Device-tested** (2026-10-18:
+  memory. **Device-tested** (2026-10-18:
   iPhone ↔ mac video calls, live video both ways; camera-off clear and
   rotation cases not separately reported).
 
@@ -61,7 +62,7 @@ moq changes, every shell changes.
 | `moq_audio::capture::devices()` / `playback::devices()` | `crates/iroh-c-ffi/src/media.rs` | `AudioCapture::devices` / `AudioPlayback::devices` |
 | `PLAYBACK_CONTROL` volume | `crates/iroh-c-ffi/src/media.rs` | `AudioPlayback::set_volume` |
 | `AudioConsumer::read()` → `write_wav` | `crates/idfon-media/src/live.rs` (`record_remote`) | decode bundled; live sink becomes `AudioPlayback::play` |
-| `track.recv()` → JPEG encode → `video-frame.jpg` → GUI timer | `crates/iroh-c-ffi/src/video.rs` | `VideoRender::present` |
+| `track.recv()` → RGBA → shell render callback | `crates/iroh-c-ffi/src/video.rs` | `CallbackRender::present` (done) |
 | `track.recv()` → re-encode → file | `crates/idfon-media/src/video.rs` (`record_video_track`) | stays (headless recording, not render) |
 
 The FFI push entry points (`media_audio_push_samples`,
@@ -119,16 +120,16 @@ adapter function. idfon code references the traits.
 - Swift shells can render in memory (`CGImage`/`CVPixelBuffer` from raw RGBA,
   `AVSampleBufferDisplayLayer`), but need an FFI callback or a memory-slot
   export to receive frames without disk.
-- iOS/mac capture already owns the device; only the receive/render side is
-  currently file-based.
+- iOS/mac capture already owns the device, and the receive/render side now
+  runs in memory through the render callback.
 
 ## Migration order
 
 1. ~~Establish the seam, no behavior change.~~ **Done** (`seam.rs`, adapters,
-   routing, `DiskRender` fallback). Verified with seam unit tests.
+   routing). Verified with seam unit tests.
 2. ~~Swift render adapter.~~ **Done**: iOS/mac register the callback and
-   render in memory; the file polling is deleted for those shells. Device
-   verification still pending — flip back if it regresses.
+   render in memory; the file polling and its `video-frame.jpg` fallback are
+   deleted.
 3. **Device I/O adapter.** Capture routes through `DeviceAudioCapture`; live
    subscribe plays through the shell playback callback (iOS: `AudioPlaybackSink`
    on the AEC-reference bus) or the bundled `DevicePlayback` (moq output device,
