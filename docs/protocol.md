@@ -441,12 +441,14 @@ Inbound `idfon/mcp/1` connections are spliced to the configured command
 endpoint has an `mcp.transport` grant. `idfon-mcp connect --uds SOCKET` is the
 stdio shim. `peer.show` reports `mcp_transport_granted` for the peer.
 
-**Contact ticket (M3).** `idfon-mcp serve --contact` mints an
+**Contact ticket (M3).** `idfon-mcp serve --contact --account-id ID` mints an
 `McpContactTicket { transport, peer, discover? }` — the dial address, the peer
-endpoint id, and a cached `server/discover` the bridge probed from the local
-server. `idfon peer add --mcp-ticket <json>` adds the peer offline. The cached
-`discover` is a hint only: refresh it with a live `server/discover` (respect
-`ttlMs`/`cacheScope`), and treat `serverInfo` as unverified display data.
+(`ID` and the endpoint id), and a cached `server/discover` the bridge probed
+from the local server. `--account-id` is required with `--contact` and refused
+without it. `idfon peer add --mcp-ticket <json>` adds the peer offline, with
+`ID` as its peer id. The cached `discover` is a hint only: refresh it with a
+live `server/discover` (respect `ttlMs`/`cacheScope`), and treat `serverInfo`
+as unverified display data.
 
 ### Media (resources/blobs)
 

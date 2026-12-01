@@ -32,11 +32,10 @@ BIN="$root/target/release/idfon-mcp"
 printf '%064d' 1 > "$work/serve.key"
 printf '%064d' 2 > "$work/connect.key"
 
-# `--account-id` only lands in a `--contact` ticket; serve requires it anyway.
+# Without --contact, serve needs no --account-id and prints the endpoint ticket.
 "$BIN" serve \
   --command "python3 $root/scripts/mcp-fixture.py server" \
   --key-file "$work/serve.key" \
-  --account-id mcp-e2e \
   >"$work/serve.out" 2>"$work/serve.err" &
 pids="$pids $!"
 
