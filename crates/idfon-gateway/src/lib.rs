@@ -347,11 +347,11 @@ fn hex(bytes: &[u8]) -> String {
 
 fn unhex(value: &str) -> Option<Vec<u8>> {
     let bytes = value.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
 }
@@ -1012,7 +1012,7 @@ fn query_token(uri: &Uri) -> Option<String> {
     })
 }
 
-fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<String> {
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(header::COOKIE)?
         .to_str()
@@ -1357,9 +1357,12 @@ mod tests {
         }
     }
 
+    /// One observed request: (path, status, caller, account).
+    type Observed = (String, u16, Option<String>, Option<String>);
+
     #[derive(Default)]
     struct TestObserver {
-        events: Mutex<Vec<(String, u16, Option<String>, Option<String>)>>,
+        events: Mutex<Vec<Observed>>,
     }
 
     impl RequestObserver for TestObserver {

@@ -337,10 +337,11 @@ mod tests {
         let issuer = idfon_core::CapabilityTicket::decode(&ticket).unwrap().issuer();
         assert_eq!(body["caller_id"], issuer.as_str());
         let (name, account) = open(body["sealed"].as_str().unwrap(), &private).unwrap();
-        let state = store.lock().unwrap();
-        let me = state.identities.iter().find(|identity| identity.id == "default").unwrap();
-        assert_eq!((name.as_str(), Some(account.as_str())), (me.name.as_str(), me.public_key.as_deref()));
-        drop(state);
+        {
+            let state = store.lock().unwrap();
+            let me = state.identities.iter().find(|identity| identity.id == "default").unwrap();
+            assert_eq!((name.as_str(), Some(account.as_str())), (me.name.as_str(), me.public_key.as_deref()));
+        }
         let again = ring_request(&request("phone"), &store).await;
         let idfon_protocol::ResponseBody::Success { result, .. } = &again.body else { panic!("{again:?}") };
         assert_eq!(result["skipped"], "recent");

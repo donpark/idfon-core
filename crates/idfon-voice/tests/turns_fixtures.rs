@@ -96,7 +96,7 @@ fn fixtures_match_the_python_rules() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|e| norm(e))
+                    .map(norm)
                     .collect();
                 assert_eq!(got, want, "{} hop {h} frame {i} events", case.name);
                 if let Some((_ev, audio)) = &fin {

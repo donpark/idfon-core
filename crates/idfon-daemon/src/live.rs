@@ -16,7 +16,7 @@ use idfon_protocol::{ErrorCode, Request, Response};
 /// persisted; entries live in an in-memory registry until stopped.
 enum Publisher {
     Audio(LivePublisher),
-    Video(VideoPublisher),
+    Video(Box<VideoPublisher>),
 }
 
 impl Publisher {
@@ -106,12 +106,12 @@ pub fn live_publish(request: &Request) -> Response {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let (publisher, ticket, kind) = if video {
-        let presets = match video_presets(&request) {
+        let presets = match video_presets(request) {
             Ok(presets) => presets,
             Err(message) => return error(&request.id, method, message),
         };
         match VideoPublisher::start(&path, &name, relay, presets) {
-            Ok((publisher, ticket)) => (Publisher::Video(publisher), ticket, "video"),
+            Ok((publisher, ticket)) => (Publisher::Video(Box::new(publisher)), ticket, "video"),
             Err(err) => return error(&request.id, method, format!("live publish failed: {err:#}")),
         }
     } else {

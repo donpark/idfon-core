@@ -656,7 +656,7 @@ fn run_check(
             Some(Ok(Some(remote))) => Report::merged(local, remote, context),
             _ => Report::one_sided(local, context),
         };
-        emit(&Progress::Done { report });
+        emit(&Progress::Done { report: Box::new(report) });
     });
     0
 }

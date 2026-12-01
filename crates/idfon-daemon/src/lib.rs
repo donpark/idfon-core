@@ -1308,6 +1308,7 @@ fn sync_sender_allowed(state: &Store, identity: &str, account_id: &str, remote: 
 /// appends them with local cursors: a remote cursor is the sender's, and
 /// keeping it would break cursor order (a `u64::MAX` cursor would freeze
 /// every later event's number).
+#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
 fn merge_synced_events(
     state: &mut Store,
     events: &[idfon_protocol::Event],
@@ -1809,7 +1810,7 @@ fn contact_export(
             let peer = state.peers.iter().find(|peer| {
                 peer.id == reference
                     || peer.name == reference
-                    || peer.aliases.iter().any(|alias| *alias == reference)
+                    || peer.aliases.contains(&reference)
                     || peer.knows_endpoint(&reference)
             });
             let Some(card) = peer.and_then(peer_card) else {
@@ -2313,31 +2314,20 @@ async fn publish_file(request: &Request) -> Result<serde_json::Value, String> {
         .await
         .map_err(|error| format!("edge unreachable: {error}"))?;
     let existed = uploaded.status().is_success();
+    let upload = Upload {
+        client: &client,
+        base: &base,
+        token: &token,
+        file: &path,
+        size,
+        expires_in,
+        permanent,
+    };
     if !existed {
-        upload(
-            &client,
-            &base,
-            &content_path,
-            &token,
-            &path,
-            size,
-            expires_in,
-            permanent,
-        )
-        .await?;
+        upload.put(&content_path).await?;
     }
     if let Some(name) = &name {
-        upload(
-            &client,
-            &base,
-            &format!("/files/{name}"),
-            &token,
-            &path,
-            size,
-            expires_in,
-            permanent,
-        )
-        .await?;
+        upload.put(&format!("/files/{name}")).await?;
     }
     Ok(serde_json::json!({
         "url": format!("{base}{content_path}"),
@@ -2358,40 +2348,46 @@ fn content_path(name: Option<&str>, sha256: &str) -> String {
     }
 }
 
-async fn upload(
-    client: &reqwest::Client,
-    base: &str,
-    path: &str,
-    token: &str,
-    file: &str,
+/// One file's upload to the edge: everything but the target path, which
+/// differs between the content URL and the name alias.
+struct Upload<'a> {
+    client: &'a reqwest::Client,
+    base: &'a str,
+    token: &'a str,
+    file: &'a str,
     size: u64,
     expires_in: Option<u64>,
     permanent: bool,
-) -> Result<(), String> {
-    let body = tokio::fs::File::open(file)
-        .await
-        .map_err(|error| format!("reading {file}: {error}"))?;
-    let mut request = client
-        .put(format!("{base}{path}"))
-        .bearer_auth(token)
-        .header(reqwest::header::CONTENT_LENGTH, size);
-    if let Some(seconds) = expires_in {
-        request = request.header("x-idfon-expires-in", seconds);
+}
+
+impl Upload<'_> {
+    async fn put(&self, path: &str) -> Result<(), String> {
+        let Self { client, base, token, file, size, expires_in, permanent } = *self;
+        let body = tokio::fs::File::open(file)
+            .await
+            .map_err(|error| format!("reading {file}: {error}"))?;
+        let mut request = client
+            .put(format!("{base}{path}"))
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_LENGTH, size);
+        if let Some(seconds) = expires_in {
+            request = request.header("x-idfon-expires-in", seconds);
+        }
+        if permanent {
+            request = request.header("x-idfon-pin", "permanent");
+        }
+        let response = request
+            .body(reqwest::Body::from(body))
+            .send()
+            .await
+            .map_err(|error| format!("uploading to {base}{path}: {error}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("edge returned {status}: {}", body.trim()));
+        }
+        Ok(())
     }
-    if permanent {
-        request = request.header("x-idfon-pin", "permanent");
-    }
-    let response = request
-        .body(reqwest::Body::from(body))
-        .send()
-        .await
-        .map_err(|error| format!("uploading to {base}{path}: {error}"))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("edge returned {status}: {}", body.trim()));
-    }
-    Ok(())
 }
 
 async fn hash_file(path: &str) -> std::io::Result<(String, u64)> {
@@ -2500,6 +2496,7 @@ struct ProviderState {
 /// ticket issued by this peer (bearer) or by a peer this peer granted
 /// `resource.read` (a delegate, e.g. the edge) (P3); otherwise fall back to the
 /// QUIC peer + `resource.read` grant (P0/P1).
+#[allow(clippy::result_large_err, reason = "the Err is the HTTP response the handler returns as is")]
 fn authorize_resource_read(
     state: &ProviderState,
     remote: &str,
@@ -3146,7 +3143,7 @@ fn request_text(params: &serde_json::Value, name: &str) -> Option<String> {
         return Some(value.to_owned());
     }
     let bytes = params
-        .get(&format!("{name}_bytes"))
+        .get(format!("{name}_bytes"))
         .and_then(serde_json::Value::as_array)?;
     let mut output = String::with_capacity(bytes.len());
     for byte in bytes {
@@ -4126,7 +4123,7 @@ fn send_message(
         &signing_key,
         identity.endpoint_id.unwrap_or_default(),
         message_id.clone(),
-        idfon_protocol::MessageContent::Text { text: text.into() },
+        idfon_protocol::MessageContent::Text { text },
         &key,
         conversation,
         capability_ticket,
@@ -4166,7 +4163,7 @@ fn send_message(
         request_fingerprint: Some(fingerprint),
         created_at: timestamp.clone(),
         updated_at: timestamp,
-        idempotency_key: Some(key.into()),
+        idempotency_key: Some(key),
         message_id: Some(envelope.message_id.clone()),
         outbound: Some(envelope.clone()),
         delivery: delivery_policy.clone(),
@@ -5400,7 +5397,7 @@ fn capability_ticket_issue(request: &Request, store: &Arc<Mutex<Store>>) -> Resp
             values
                 .iter()
                 .filter_map(serde_json::Value::as_str)
-                .filter_map(|value| capability(value))
+                .filter_map(capability)
                 .collect()
         })
         .unwrap_or_else(|| vec![idfon_protocol::Capability::MessageReceive]);
@@ -5423,13 +5420,13 @@ fn capability_ticket_issue(request: &Request, store: &Arc<Mutex<Store>>) -> Resp
     let conversation = request_text(&request.params, "conversation");
     let path_scope = request_text(&request.params, "path_scope");
     let Ok(ticket) = idfon_core::TicketSpec {
-        subject: subject,
-        conversation: conversation,
-        capabilities: capabilities,
-        expires_at: expires_at,
-        ticket_id: ticket_id.into(),
+        subject,
+        conversation,
+        capabilities,
+        expires_at,
+        ticket_id,
         voice: None,
-        path_scope: path_scope,
+        path_scope,
     }
     .issue(&key) else {
         return error_response(
@@ -6508,6 +6505,7 @@ fn identity_rename(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// default for the contact's kind), `Ok(Some(Some(score)))` otherwise.
 /// `ring_score` is an integer `0..=100`. The legacy `call_mode` param is still
 /// accepted (`bar`/`call_kit`/`auto`) and mapped to a score.
+#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
 fn requested_ring_score(request: &Request) -> Result<Option<Option<u8>>, Response> {
     let invalid = |message: &str| {
         error_response(
@@ -6652,7 +6650,7 @@ fn peer_add(
     }
     let mut peer = idfon_protocol::Peer {
         doorbell_key: None,
-        id: id.into(),
+        id,
         identity,
         name,
         endpoint_id: request
@@ -7920,6 +7918,7 @@ fn events_merge(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     )
 }
 
+#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
 fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result<(), Response> {
     let payload = &event.data;
     match event.r#type.as_str() {

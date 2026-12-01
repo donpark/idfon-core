@@ -120,7 +120,7 @@ fn call_json(call: &RoomCall, ended: bool) -> serde_json::Value {
 /// Queue the sends, and publish the new state as `room.call.updated` when
 /// what the app sees changed (`before`: the call's JSON before the change).
 fn apply(state: &mut Store, identity: &str, call: &RoomCall, effects: Vec<Effect>, before: Option<serde_json::Value>) {
-    let ended = effects.iter().any(|effect| *effect == Effect::Ended);
+    let ended = effects.contains(&Effect::Ended);
     for effect in effects {
         if matches!(effect, Effect::SendRoom(_) | Effect::SendDirect { .. }) {
             state.room_calls.outbox.push((identity.to_string(), call.room.clone(), effect));
@@ -250,6 +250,7 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
 }
 
 /// Resolve the request's room for its identity: (identity id, room).
+#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
 fn find_room(
     request: &Request,
     state: &Store,

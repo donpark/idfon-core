@@ -610,12 +610,8 @@ pub fn verify_state_sync(envelope: &idfon_protocol::StateSyncEnvelope) -> Result
     let public = decode_fixed::<32>(&envelope.account_id).ok_or(AuthError::InvalidPeerId)?;
     let key = VerifyingKey::from_bytes(&public).map_err(|_| AuthError::InvalidPeerId)?;
     let signature = decode_fixed::<64>(&envelope.signature)
-        .ok_or(AuthError::InvalidSignature)
-        .and_then(|bytes| {
-            Signature::from_bytes(&bytes)
-                .try_into()
-                .map_err(|_| AuthError::InvalidSignature)
-        })?;
+        .map(|bytes| Signature::from_bytes(&bytes))
+        .ok_or(AuthError::InvalidSignature)?;
     key.verify(&state_sync_bytes(envelope), &signature)
         .map_err(|_| AuthError::VerificationFailed)
 }
@@ -633,12 +629,8 @@ pub fn verify_message(message: &MessageEnvelope) -> Result<(), AuthError> {
     let public = decode_fixed::<32>(&message.sender.peer_id).ok_or(AuthError::InvalidPeerId)?;
     let verifying_key = VerifyingKey::from_bytes(&public).map_err(|_| AuthError::InvalidPeerId)?;
     let signature = decode_fixed::<64>(&message.sender.signature)
-        .ok_or(AuthError::InvalidSignature)
-        .and_then(|bytes| {
-            Signature::from_bytes(&bytes)
-                .try_into()
-                .map_err(|_| AuthError::InvalidSignature)
-        })?;
+        .map(|bytes| Signature::from_bytes(&bytes))
+        .ok_or(AuthError::InvalidSignature)?;
     verifying_key
         .verify(&auth_bytes(message)?, &signature)
         .map_err(|_| AuthError::VerificationFailed)
@@ -728,7 +720,7 @@ fn decode_fixed<const N: usize>(value: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut bytes = [0; N];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         bytes[index] = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
     }
     Some(bytes)

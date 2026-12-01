@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(socket_path_for(Some(&[0xff, b'x'])), "/tmp/idfon/idfond.sock");
         let long = vec![b'a'; 70];
         assert_eq!(socket_path_for(Some(&long)), format!("/tmp/idfon-{}/idfond.sock", "a".repeat(64)));
-        assert_eq!(socket_path_for(Some(&vec![b'a'; 64])), format!("/tmp/idfon-{}/idfond.sock", "a".repeat(64)));
+        assert_eq!(socket_path_for(Some(&[b'a'; 64])), format!("/tmp/idfon-{}/idfond.sock", "a".repeat(64)));
 
         std::env::set_var("IDFON_PROFILE", "bob");
         assert_eq!(socket_path_for(None), "/tmp/idfon-bob/idfond.sock");

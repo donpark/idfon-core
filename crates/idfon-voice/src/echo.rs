@@ -77,7 +77,7 @@ impl EchoSuppressor {
         let spoken_tokens: Vec<String> = self
             .spoken
             .split_whitespace()
-            .map(|token| normalize(token))
+            .map(normalize)
             .collect();
         let mut kept: Vec<String> = heard.split_whitespace().map(str::to_string).collect();
         loop {
@@ -125,7 +125,7 @@ fn longest_common_run_span(a: &[&str], b: &[&str]) -> Option<(usize, usize)> {
             while i + len < a.len() && j + len < b.len() && a[i + len] == b[j + len] {
                 len += 1;
             }
-            if best.map_or(true, |(_, best_len)| len > best_len) {
+            if best.is_none_or(|(_, best_len)| len > best_len) {
                 best = Some((j, len));
             }
         }

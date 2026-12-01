@@ -45,7 +45,7 @@ pub fn frame_energy(wav: &[f32]) -> Vec<f32> {
         .map(|i| {
             let seg = &wav[i * hop..(i + 1) * hop];
             let mean: f32 = seg.iter().map(|x| x * x).sum::<f32>() / seg.len() as f32;
-            (20.0 * ((mean + 1e-12).sqrt() + 1e-9).log10()) as f32
+            20.0 * ((mean + 1e-12).sqrt() + 1e-9).log10()
         })
         .collect()
 }
@@ -181,6 +181,11 @@ impl Event {
 fn r(x: f64, n: usize) -> f64 {
     format!("{:.*}", n, x).parse().unwrap()
 }
+
+/// What [`TurnSession::on_frame`] decided: the frame's events, the finished
+/// turn's end event with its audio (when this frame ended a turn), and
+/// whether the session reset for the next turn.
+pub type FrameDecision = (Vec<Event>, Option<(Event, Vec<f32>)>, bool);
 
 #[derive(Clone, Debug)]
 pub struct TurnSession {
@@ -356,7 +361,7 @@ impl TurnSession {
         outputs: [f32; 8],
         act_db: f64,
         left: usize,
-    ) -> (Vec<Event>, Option<(Event, Vec<f32>)>, bool) {
+    ) -> FrameDecision {
         let mut events = Vec::new();
         let slog = [outputs[0], outputs[1], outputs[2], outputs[3]];
         let (haz, yp, bcp, pep) = (outputs[4] as f64, outputs[5] as f64, outputs[6] as f64, outputs[7] as f64);

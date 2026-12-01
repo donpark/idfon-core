@@ -28,8 +28,12 @@ fn mode_str(mode: *const c_char) -> String {
 /// New session; `thresholds_json` overrides the live-tuned defaults
 /// (`Thresholds::tuned()`, tyger-s2s config/default.yaml — NULL/empty =
 /// tuned, invalid = NULL handle). Free with `idfon_voice_turn_free`.
+///
+/// # Safety
+///
+/// `thresholds_json` is NULL or a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_new(thresholds_json: *const c_char) -> *mut c_void {
+pub unsafe extern "C" fn idfon_voice_turn_new(thresholds_json: *const c_char) -> *mut c_void {
     let mut th = Thresholds::tuned();
     if !thresholds_json.is_null() {
         let s = unsafe { CStr::from_ptr(thresholds_json) }.to_string_lossy();
@@ -43,16 +47,24 @@ pub extern "C" fn idfon_voice_turn_new(thresholds_json: *const c_char) -> *mut c
     Box::into_raw(Box::new(TurnSession::new(th))) as *mut c_void
 }
 
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`, not used
+/// afterwards.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_free(sess: *mut c_void) {
+pub unsafe extern "C" fn idfon_voice_turn_free(sess: *mut c_void) {
     if !sess.is_null() {
         drop(unsafe { Box::from_raw(sess as *mut TurnSession) });
     }
 }
 
 /// Ask for the heads' context to start over before the next hop (rules.reset).
+///
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_reset(sess: *mut c_void) {
+pub unsafe extern "C" fn idfon_voice_turn_reset(sess: *mut c_void) {
     if let Some(s) = unsafe { (sess as *mut TurnSession).as_mut() } {
         s.reset();
     }
@@ -60,8 +72,12 @@ pub extern "C" fn idfon_voice_turn_reset(sess: *mut c_void) {
 
 /// The state the step consumes for the next frame (0=LISTEN, 1=HOLD, 2=SPEAK,
 /// 3=BACKCHANNEL).
+///
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_prev_state(sess: *const c_void) -> i32 {
+pub unsafe extern "C" fn idfon_voice_turn_prev_state(sess: *const c_void) -> i32 {
     unsafe { (sess as *const TurnSession).as_ref() }
         .map(|s| s.prev_state)
         .unwrap_or(0)
@@ -69,8 +85,14 @@ pub extern "C" fn idfon_voice_turn_prev_state(sess: *const c_void) -> i32 {
 
 /// Before a hop's frames: pending reset, window sliding, turn audio
 /// (rules.begin_hop). Returns 1 when the heads' context must start over.
+///
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`; `user` and
+/// `agent` are NULL or valid for `samples` reads; `mode` is NULL or a
+/// NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_begin_hop(
+pub unsafe extern "C" fn idfon_voice_turn_begin_hop(
     sess: *mut c_void,
     user: *const f32,
     agent: *const f32,
@@ -94,8 +116,13 @@ pub extern "C" fn idfon_voice_turn_begin_hop(
 }
 
 /// A change between listening and speaking; returns 1 when it took effect.
+///
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`; `mode` is
+/// NULL or a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_switch_mode(sess: *mut c_void, mode: *const c_char) -> u8 {
+pub unsafe extern "C" fn idfon_voice_turn_switch_mode(sess: *mut c_void, mode: *const c_char) -> u8 {
     let Some(s) = (unsafe { (sess as *mut TurnSession).as_mut() }) else {
         return 0;
     };
@@ -103,8 +130,13 @@ pub extern "C" fn idfon_voice_turn_switch_mode(sess: *mut c_void, mode: *const c
 }
 
 /// The user's words so far, from the ASR thread (feeds PARTIAL events).
+///
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`; `words` is
+/// NULL or a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_set_words(sess: *mut c_void, words: *const c_char) {
+pub unsafe extern "C" fn idfon_voice_turn_set_words(sess: *mut c_void, words: *const c_char) {
     let Some(s) = (unsafe { (sess as *mut TurnSession).as_mut() }) else {
         return;
     };
@@ -116,8 +148,13 @@ pub extern "C" fn idfon_voice_turn_set_words(sess: *mut c_void, words: *const c_
 }
 
 /// The PARTIAL event when the words changed (rules.words_event); JSON, or NULL.
+///
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`; `mode` is
+/// NULL or a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_words_event(sess: *mut c_void, mode: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn idfon_voice_turn_words_event(sess: *mut c_void, mode: *const c_char) -> *mut c_char {
     let Some(s) = (unsafe { (sess as *mut TurnSession).as_mut() }) else {
         return std::ptr::null_mut();
     };
@@ -135,8 +172,14 @@ pub extern "C" fn idfon_voice_turn_words_event(sess: *mut c_void, mode: *const c
 /// args); when a turn ended (`final`), its audio is handed over through
 /// `out_audio`/`out_audio_len` (NULL when none — free with
 /// `idfon_voice_turn_free_audio`).
+///
+/// # Safety
+///
+/// `sess` is NULL or a live handle from `idfon_voice_turn_new`; `outputs` is
+/// NULL or valid for 8 reads; `mode` is NULL or a NUL-terminated string;
+/// `out_audio` and `out_audio_len` are NULL or valid for one write each.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_on_frame(
+pub unsafe extern "C" fn idfon_voice_turn_on_frame(
     sess: *mut c_void,
     outputs: *const f32,
     act_db: f64,
@@ -180,8 +223,13 @@ pub extern "C" fn idfon_voice_turn_on_frame(
 }
 
 /// Frees turn audio handed out by `idfon_voice_turn_on_frame`.
+///
+/// # Safety
+///
+/// `ptr`/`len` are NULL or audio and its length from
+/// `idfon_voice_turn_on_frame`, not freed before.
 #[no_mangle]
-pub extern "C" fn idfon_voice_turn_free_audio(ptr: *mut f32, len: usize) {
+pub unsafe extern "C" fn idfon_voice_turn_free_audio(ptr: *mut f32, len: usize) {
     if !ptr.is_null() {
         drop(unsafe { Vec::from_raw_parts(ptr, len, len) });
     }
@@ -190,8 +238,12 @@ pub extern "C" fn idfon_voice_turn_free_audio(ptr: *mut f32, len: usize) {
 /// Barge-in filter (P5): whether `text` may cancel playback. The client owns
 /// the barge-in state; this reuses the Rust rule (backchannel/sub-minimum and
 /// the tool-action window never cancel).
+///
+/// # Safety
+///
+/// `text` is NULL or a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn idfon_voice_is_cancellable(
+pub unsafe extern "C" fn idfon_voice_is_cancellable(
     text: *const c_char,
     playing: u8,
     in_tool_window: u8,
@@ -208,8 +260,12 @@ pub extern "C" fn idfon_voice_is_cancellable(
 }
 
 /// Text-layer echo check (P5): nonzero when `heard` is our own `spoken` text.
+///
+/// # Safety
+///
+/// `spoken` and `heard` are NULL or NUL-terminated strings.
 #[no_mangle]
-pub extern "C" fn idfon_voice_is_echo(spoken: *const c_char, heard: *const c_char) -> u8 {
+pub unsafe extern "C" fn idfon_voice_is_echo(spoken: *const c_char, heard: *const c_char) -> u8 {
     if spoken.is_null() || heard.is_null() {
         return 0;
     }
@@ -225,8 +281,13 @@ pub extern "C" fn idfon_voice_is_echo(spoken: *const c_char, heard: *const c_cha
 /// into `out`. Returns the result's full length (size-first, like
 /// `idfon_client_socket_path`: a null `out` sizes the buffer). Mixed
 /// transcripts keep the caller's part; pure echo yields an empty string.
+///
+/// # Safety
+///
+/// `spoken` and `heard` are NULL or NUL-terminated strings; `out` is NULL or
+/// valid for `out_len` bytes of writes.
 #[no_mangle]
-pub extern "C" fn idfon_voice_strip_echo(
+pub unsafe extern "C" fn idfon_voice_strip_echo(
     spoken: *const c_char,
     heard: *const c_char,
     out: *mut c_char,
@@ -287,30 +348,32 @@ mod turn_tests {
     #[test]
     fn turn_abi_round_trip() {
         let bad = CString::new("{not json").unwrap().into_raw();
-        assert!(idfon_voice_turn_new(bad).is_null());
+        assert!(unsafe { idfon_voice_turn_new(bad) }.is_null());
         unsafe { drop(CString::from_raw(bad)) };
 
-        let s = idfon_voice_turn_new(std::ptr::null());
+        let s = unsafe { idfon_voice_turn_new(std::ptr::null()) };
         assert!(!s.is_null());
-        assert_eq!(idfon_voice_turn_prev_state(s), 0);
+        assert_eq!(unsafe { idfon_voice_turn_prev_state(s) }, 0);
         let hop = vec![0f32; idfon_voice::turns::HOP_N];
         // the first hop always starts the heads over
         assert_eq!(
-            idfon_voice_turn_begin_hop(s, hop.as_ptr(), hop.as_ptr(), hop.len(), std::ptr::null()),
+            unsafe { idfon_voice_turn_begin_hop(s, hop.as_ptr(), hop.as_ptr(), hop.len(), std::ptr::null()) },
             1
         );
         let outs = [0f32; 8];
         let mut audio: *mut f32 = std::ptr::null_mut();
         let mut alen = 0usize;
-        let evs = idfon_voice_turn_on_frame(
-            s,
-            outs.as_ptr(),
-            -100.0,
-            idfon_voice::turns::HOP_FRAMES - 1,
-            b"listen\0".as_ptr() as *const c_char,
-            &mut audio,
-            &mut alen,
-        );
+        let evs = unsafe {
+            idfon_voice_turn_on_frame(
+                s,
+                outs.as_ptr(),
+                -100.0,
+                idfon_voice::turns::HOP_FRAMES - 1,
+                c"listen".as_ptr(),
+                &mut audio,
+                &mut alen,
+            )
+        };
         assert!(!evs.is_null());
         let text = unsafe { CStr::from_ptr(evs) }.to_str().unwrap().to_string();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -323,18 +386,20 @@ mod turn_tests {
         assert_eq!(v["reset"], false);
         unsafe { drop(CString::from_raw(evs)) };
         // bad args return NULL instead of crashing
-        assert!(idfon_voice_turn_on_frame(
-            s,
-            std::ptr::null(),
-            0.0,
-            0,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut()
-        )
+        assert!(unsafe {
+            idfon_voice_turn_on_frame(
+                s,
+                std::ptr::null(),
+                0.0,
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
         .is_null());
-        idfon_voice_turn_free(s);
-        idfon_voice_turn_free(std::ptr::null_mut()); // double-free guard: NULL is a no-op
+        unsafe { idfon_voice_turn_free(s) };
+        unsafe { idfon_voice_turn_free(std::ptr::null_mut()) }; // double-free guard: NULL is a no-op
     }
 }
 

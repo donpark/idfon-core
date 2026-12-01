@@ -619,13 +619,16 @@ mod tests {
         assert_eq!(stale_endpoints(&admitted, &desired), vec![gone]);
     }
 
+    /// The requests a scripted relay-auth saw: (method, path, body).
+    type Captured = Arc<Mutex<Vec<(String, String, String)>>>;
+
     /// Scripted relay-auth: captures (method, path, body) and answers from a
     /// canned queue. reqwest may pipeline several requests over one
     /// connection, so the loop keeps reading until EOF.
-    fn serve(script: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<(String, String, String)>>>) {
+    fn serve(script: Vec<(u16, String)>) -> (String, Captured) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("addr"));
-        let captured: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured: Captured = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(script));
         let sink = Arc::clone(&captured);
         std::thread::spawn(move || {

@@ -237,11 +237,10 @@ mod tests {
     fn envelopes_are_never_spoken_even_when_split_across_deltas() {
         let mut speaker = speaker();
         assert!(
-            speaker
+            !speaker
                 .push(MessageDelta::new("turn-1", 0, 0, "Here is the chart."))
                 .unwrap()
-                .len()
-                > 0
+                .is_empty()
         );
         // The marker arrives split across two deltas; nothing after it speaks.
         assert!(speaker

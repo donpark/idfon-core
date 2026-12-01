@@ -87,7 +87,7 @@ fn prune_runs(dir: &std::path::Path, current: u32, keep: usize) {
         run.1 = run.1.max(modified);
     }
     let mut runs: Vec<_> = runs.into_values().collect();
-    runs.sort_by(|a, b| b.1.cmp(&a.1));
+    runs.sort_by_key(|run| std::cmp::Reverse(run.1));
     for (files, _) in runs.into_iter().skip(keep) {
         for file in files {
             let _ = std::fs::remove_file(file);
