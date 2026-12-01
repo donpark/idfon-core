@@ -18,19 +18,19 @@
   `DiskRender` fallback (`video-frame.jpg`, used only when no callback is set).
 - New FFI: `media_video_set_render_cb` / `media_video_clear_render_cb`
   (`CallbackRender` hands decoded RGBA straight to the shell; `len == 0` = clear),
-  and `media_audio_set_playback_cb` / `media_audio_clear_playback_cb` (decoded
-  interleaved f32 PCM to the shell). The live subscribe path picks the shell
+  and `media_audio_set_playback_cb` (decoded interleaved f32 PCM to the
+  shell). The live subscribe path picks the shell
   playback callback when registered, else the bundled `DevicePlayback` (moq
   output device).
 - Audio playback is paced: `seam::PacedPlayback` is the real jitter buffer a
   shell playback adapter needs (the per-frame adapter without one crackled and
   was reverted; keep the buffer or do not bring the callback back). iOS
   registers `AudioPlaybackSink`, which renders on `AudioIO`'s playback bus —
-  the VoiceProcessingIO echo reference (docs/audio-media.md). macOS/native
-  keep the bundled device.
+  the VoiceProcessingIO echo reference (docs/audio-media.md). macOS keeps
+  the bundled device.
 - iOS/mac Swift register the callback unconditionally and render frames in
-  memory; they no longer read `video-frame.jpg`. The Native SDK GUI does not
-  register one, so it keeps using the artifact. **Device-tested** (2026-10-18:
+  memory; they no longer read `video-frame.jpg`, and no current app relies on
+  the `DiskRender` fallback. **Device-tested** (2026-10-18:
   iPhone ↔ mac video calls, live video both ways; camera-off clear and
   rotation cases not separately reported).
 
@@ -116,11 +116,6 @@ adapter function. idfon code references the traits.
 
 ## Platform facts that constrain the render seam
 
-- The Native SDK image registry (`@native-sdk/core`) loads `ImageSource` only
-  from `path` / `url` / `cachePath` — **no in-memory bytes**. The native GUI
-  cannot consume decoded frames directly without a Native SDK change or a
-  file-backed handoff. Deleting `video-frame.jpg` for the native GUI is
-  therefore not a self-contained idfon slice.
 - Swift shells can render in memory (`CGImage`/`CVPixelBuffer` from raw RGBA,
   `AVSampleBufferDisplayLayer`), but need an FFI callback or a memory-slot
   export to receive frames without disk.
@@ -134,9 +129,7 @@ adapter function. idfon code references the traits.
 2. ~~Swift render adapter.~~ **Done**: iOS/mac register the callback and
    render in memory; the file polling is deleted for those shells. Device
    verification still pending — flip back if it regresses.
-3. **Native GUI render.** Requires a Native SDK image path from memory, or an
-   agreed file/cache handoff. Deferred until the Native SDK supports it.
-4. **Device I/O adapter.** Capture routes through `DeviceAudioCapture`; live
+3. **Device I/O adapter.** Capture routes through `DeviceAudioCapture`; live
    subscribe plays through the shell playback callback (iOS: `AudioPlaybackSink`
    on the AEC-reference bus) or the bundled `DevicePlayback` (moq output device,
    own thread) when no callback is set. Shell playback is paced through
@@ -144,7 +137,7 @@ adapter function. idfon code references the traits.
    is not to come back without one. **Device-tested** (2026-10-18: live call
    audio/video, `.voiceChat` mode; call volume normal at unity gain — audio
    and video calls both verified on device).
-5. **Codec adapter.** Only if a platform needs it; gated by capability
+4. **Codec adapter.** Only if a platform needs it; gated by capability
    negotiation. Opus stays bundled unless the codec fork is taken.
 
 ## Verification

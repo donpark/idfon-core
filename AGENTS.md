@@ -104,3 +104,7 @@ reach, design the authorization first and add a negative test.
   `pnpm lint` (`cargo clippy --workspace --all-targets -- -D warnings`; `pnpm
   test` runs it first). Fix a clippy warning rather than allowing it; a
   targeted `#[allow(..., reason = "...")]` only where the fix is worse.
+- `scripts/mcp-e2e.sh`: the `idfon/mcp/1` wire binding through `idfon-mcp
+  serve`/`connect`, no daemon (discover, tools, a relayed version error, a
+  subscription, framing). Nothing else runs it; run it after changing
+  `idfon-mcp` or the transport's side channels.

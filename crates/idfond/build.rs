@@ -1,6 +1,6 @@
 fn main() {
     // Always link the release dylib, even for debug builds: the release dylib
-    // is rebuilt unconditionally by native/build.sh and scripts/test-*.sh, so
+    // is rebuilt unconditionally by the build and test scripts, so
     // this keeps debug idfond on the freshest code with no profile-matching
     // ceremony. Debug daemon debugging would need a profile-matched debug
     // dylib (plus a Swift-stdlib rpath; the debug dylib links @rpath/
@@ -13,8 +13,8 @@ fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let workspace_target = std::path::Path::new(&manifest_dir).join("../../target");
     // Cross builds (--target <triple>) place the dylib under
-    // target/<triple>/release; host builds (native/build.zig,
-    // scripts/test-*.sh, host build-cli.sh) use target/release.
+    // target/<triple>/release; host builds (scripts/test-*.sh, host
+    // build-cli.sh) use target/release.
     let target = std::env::var("TARGET").unwrap();
     let host = std::env::var("HOST").unwrap();
     let lib_dir = if target == host {
@@ -25,7 +25,7 @@ fn main() {
     .canonicalize()
     .unwrap_or_else(|_| {
         eprintln!(
-            "idfond: iroh-c-ffi dylib for {target} missing; build it first (scripts/build-cli.sh {target} or zig build in native/)"
+            "idfond: iroh-c-ffi dylib for {target} missing; build it first (cargo build --release -p iroh-c-ffi --target {target})"
         );
         std::path::PathBuf::from("/nonexistent")
     });

@@ -1,7 +1,7 @@
-//! Voice C ABI for the native shells.
+//! Voice C ABI for the apps.
 //!
 //! - **Filters (all Apple platforms)**: `idfon_voice_is_cancellable` and
-//!   `idfon_voice_is_echo` reuse the Rust P5 barge-in/echo rules so the shells
+//!   `idfon_voice_is_echo` reuse the Rust P5 barge-in/echo rules so the apps
 //!   do not reimplement them.
 //! - **Apple engine bridge (iOS)**: the app registers its Swift engine with
 //!   `idfon_voice_set_bindings`; `idfon_voice_apple_selftest` runs a full

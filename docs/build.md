@@ -2,7 +2,7 @@
 
 This repo is one Cargo workspace — all of `crates/*`, including the C-FFI
 crate `crates/iroh-c-ffi`. Several projects consume the shared Rust core (the
-CLI, the daemon, the three apps, the eve agents). Each consumes it through its
+CLI, the daemon, the two apps, the eve agents). Each consumes it through its
 own entrypoint, and cargo/SwiftPM/Xcode cache per target dir — so a change only
 needs the subprojects that actually link it. **When you change something shared,
 say which subprojects must be rebuilt.**
@@ -38,13 +38,12 @@ the iOS link args.
 | `crates/idfon-core` | the workspace. A change to `transport`/`relay` (relay selection, `docs/relay-config.md`) also needs the c-FFI libs rebuilt — `ios/build-deps.sh` (device staticlib) and the `iroh-c-ffi` dylib, then `idfond` — or the apps won't pick it up. |
 | `crates/idfon-daemon` (feature functions) | `cargo test -p idfon-daemon`, then the c-FFI libs rebuilt (`ios/build-deps.sh`, the `iroh-c-ffi` dylib, then `idfond`) — every app links the feature core through `libiroh_c_ffi`, whether it reaches it over the RPC socket or in-process (`idfon_request`). |
 | `crates/idfon-director` (voice-agent harness) | `cargo test -p idfon-director`; the Apple staticlib is `cargo build -p idfon-director --features afm --target aarch64-apple-ios --release` (produces `libidfon_director.a`). `ios/build-deps.sh` builds and stages it into `ios/Vendor/device/`, and the Xcode project links it, so `pnpm ios build` covers it. `--features afm` links Apple Foundation Models via `fm-rs` and is Apple-only; the crate builds without it everywhere. It wraps `yoagent` (decision #31); the portable contract is `docs/voice-agent-loop-contract.md`. The mac app does **not** link it yet. |
-| `crates/iroh-c-ffi/src/*` | the c-ffi artifact, then every consumer that links it: cli, mac, native, ios (staticlib) |
-| `crates/idfond` (daemon) | `pnpm cli build`, `pnpm mac build`, `pnpm native build` (all bundle `idfond`) |
+| `crates/iroh-c-ffi/src/*` | the c-ffi artifact, then every consumer that links it: cli, mac, ios (staticlib). An export change also needs the apps' own C headers changed: nothing generates them |
+| `crates/idfond` (daemon) | `pnpm cli build`, `pnpm mac build` (both bundle `idfond`) |
 | `crates/idfon-cli` (CLI binary) | `pnpm cli build` |
 | Apple SwiftPM pins (`ios/Idfon.xcodeproj/…/swiftpm/Package.resolved`, `mac/Package.swift` + `Package.resolved`) | **both** `pnpm ios build` and `pnpm mac build` — the two resolve independently, so one succeeding proves nothing about the other. FluidAudio is `FluidInference/FluidAudio` `.upToNextMinor(0.18.3)` in all Apple pins (`mac/`, `ios/`, `mac/Idfon.xcodeproj`); `tools/asr-tap-latency` and `tools/asr-bundle-swap` pin the v0.18.3 revision (`c8b41f98`) so they build offline. v0.18.3 ships upstream #1109 (`setEncoderOutputCallback`, the tap path); the `donpark/FluidAudio` fork is retired. |
 | `ios/Idfon/*` (Swift) | `pnpm ios build` |
 | `mac/Sources/*` (Swift) | `pnpm mac build`, or `mac/Idfon.xcodeproj` (same sources; run-script phases build + embed the Rust deps) |
-| `native/src/*`, `native/build.zig`, `native/app.json` | `pnpm native build` |
 | `integrations/eve-idfon` or `agents/*` | `pnpm eve build` or `pnpm agent build <name>` |
 | `crates/idfon-voice`, `crates/idfon-voice-agent` | `pnpm voice build` (dylib + the `eve-idfon-voice` holder + the `agents/voice` bundle) |
 | `crates/idfon-radio` (station programming) | `cargo test -p idfon-radio`; the holder links it, so `pnpm voice build` ships it |
@@ -78,7 +77,6 @@ command fails with `iroh-c-ffi dylib ... missing`.
 | `pnpm voice build` / `pnpm voice clean` | `scripts/voice.sh` | the voice stack alone: iroh dylib + `eve-idfon-voice` (signed) + `agents/voice` bundle |
 | `pnpm cli build [TARGET]` | `scripts/build-cli.sh` | dylib + `idfond` + `idfon` → `cli/<platform>/bin/` |
 | `pnpm mac build` | `mac/build.sh` → `mac/build-deps.sh` + `swift build` | `mac/build/Idfon.app` |
-| `pnpm native build` | `native/build-mac.sh` → `zig build` | `native/zig-out/bin/Idfon` + `Idfon.app` |
 | `pnpm ios build` | `ios/build.sh` → `ios/build-deps.sh` + `xcodebuild` | device `.app` in `ios/.derived/` (device only, no simulator) |
 | `pnpm ios ship` | `ios/upload.sh` | TestFlight upload: build bump → archive → CLI export → gates (entitlements + profile `aps-environment=production`) → `ios/build/export/Idfon.ipa` → altool upload (see `docs/testflight-plan.md` "How to ship an app update") |
 | `pnpm ios archive` | `ios/upload.sh archive` | same export + gates, stops before upload at `ios/build/export/Idfon.ipa` (no Organizer staging — the raw archive is development-entitled) |

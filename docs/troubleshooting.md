@@ -686,62 +686,23 @@ Diagnostics must go through `tracing` (`tmp/idfon-<pid>.log`): plain
 **Rule of thumb.** `idfon get` live capture defaults to 15 seconds — pass a
 longer window when recording long broadcasts, or every repro looks broken.
 
-## GUI sends rejected with `idempotency_key_conflict` (2026-08-30)
+## Sends rejected with `idempotency_key_conflict` (2026-08-30)
 
-**Symptom.** Sending a chat message from one GUI instance to another was
-silently not received. The GUI showed the message as failed (or nothing at
-all); no `message.received` event ever appeared on the other side, and no new
-operation was created in the daemon store.
+The daemon deduplicates `message.send` on `(target, idempotency_key)` and
+compares the request fingerprint when a pair matches: a different fingerprint
+is refused with `idempotency_key_conflict`, and a matching one is answered
+with the stored operation's status without sending again. That is intended
+(safe retries). A client that builds keys from state that resets on restart
+(history length, a per-session counter) reuses keys of operations stored days
+earlier, so a new message is refused or, worse, reported delivered without
+being sent. Keys must be unique per distinct send over the daemon's stored
+operations, not per client session. (Found in the retired desktop client.)
 
-**Diagnosis path.**
-
-1. GUI trace logs (`/tmp/idfon-<pid>.log`, written by the FFI tracing
-   subscriber in `crates/iroh-c-ffi/src/util.rs`, enabled from
-   `native/src/iroh_ffi.zig`) showed the daemon's response to `message.send`:
-   `{"ok":false,"error":{"code":"idempotency_key_conflict",...}}`.
-2. The daemon store (`/tmp/idfon*/state.json`) contained operations from
-   *previous* testing sessions with the same `(target, idempotency_key)` pair
-   but a different request fingerprint.
-3. The GUI (`native/src/core.ts`) built the idempotency key as
-   `gui-${model.history.length}` — a value derived only from in-memory state
-   that resets on every app restart. Every fresh session started keying sends
-   `gui-0`, `gui-1`, ... again, colliding with operations persisted days
-   earlier.
-
-**Root cause.** The daemon deduplicates `message.send` on
-`(target, idempotency_key)` and compares the request fingerprint when a pair
-matches. That behavior is correct and intentional (safe retries, see
-*Operations and retries* in the architecture plan). The bug was client-side:
-the GUI reused keys across process restarts, so a brand-new message looked
-like a replay of an old one and was rejected — or worse, would have been
-answered with the *stale* operation's `delivered` status without being sent.
-
-**Fix.** Send keys are now unique per message *and* per session:
-`gui-${tickAt}-${history.length}`, where `tickAt` is the timestamp delivered
-by the 1-second event-poll timer (`poll_events` msg). This survives restarts
-and cannot collide across sessions. Note the Native SDK checker forbids
-reading `Date.now()` inside `update` (updates must stay deterministic);
-ambient time must arrive through the subscription tick instead.
-
-**Lesson.** Idempotency keys derived from client-local state that resets
-(history length, per-session counters) are not unique across restarts. Keys
-must be unique per distinct send over the *daemon's* lifetime of stored
-operations, not per GUI session.
-
-**Testing note.** Testing two identities (Alice/Bob) on one computer is a
-test-only setup: both app instances normally talk to the same default-profile
-daemon unless each is launched with its own profile
-(`native/run-profile.sh <name>` sets `IDFON_PROFILE`, giving each instance its
-own socket and data directory under `/tmp/idfon-<name>/`). The bug above was
-independent of that setup — it would bite identically between two machines —
-but the shared-daemon setup made the stale operations from earlier sessions
-visible in one `state.json`, which helped diagnosis.
-
-## Related: stale daemon lock after a crash (2026-08-30)
+## Stale daemon lock after a crash (2026-08-30)
 
 A crashed daemon left `/tmp/idfon/state.lock` behind (its `Drop` never ran),
 and every subsequent daemon start failed with
-`data directory is already locked: ...`, which the GUI surfaced as
+`data directory is already locked: ...`, which the app surfaced as
 `daemon_unavailable`. Fixed in `DataLock::acquire`
 (`crates/idfond/src/main.rs`): the lock file records the holder's PID, and a
 new daemon now takes the lock over when that PID is dead. See the
@@ -786,31 +747,13 @@ They cannot share state. `DataLock` takes an exclusive lock on
 `data directory is already locked: …/state.lock`. Kill an orphaned test daemon
 by its socket path rather than by binary name, or you may stop the app's.
 
-## Garbage text in the call-error banner (2026-09-09)
+## Garbage text from a Rust string (2026-09-09)
 
-**Symptom.** Pressing the video-call button showed a banner of mojibake
-(white tofu blocks with printable fragments like `al%R`) instead of the
-failure reason. The banner length was correct; only the contents were garbage.
-
-**Diagnosis path.**
-
-1. GUI trace log (`/tmp/idfon-<pid>.log`) showed the sequence:
-   `media.session.start` OK, then `media.live.video_start` completing
-   `ok=false bytes=24` — 24 bytes matches the real error
-   "input stream not running", so the failure text itself was fine.
-2. That text comes from `media_live_last_error()` (Rust,
-   `crates/iroh-c-ffi/src/media.rs`), fetched by `last_live_error()`
-   in `native/src/iroh_ffi.zig`.
-
-**Root cause.** Use-after-free. `last_live_error()` had
-`defer ffi.rust_free_string(err)` and returned the span **into** the caller,
-which only then called `complete(...)` — the `defer` ran first, so
-`complete()` copied freed heap memory. Correct length, garbage bytes.
-
-**Fix.** `last_live_error()` now copies the string into a module-level buffer
-before the `defer` frees it. Rule of thumb: an FFI helper that returns a
-span into Rust-owned memory must not free that memory itself when the
-consumer runs after the return.
+A call-error banner showed mojibake of the right length. The text came from
+`media_live_last_error()`, and the caller's helper freed it
+(`rust_free_string`) before its own caller copied it: a use-after-free. An FFI
+helper that hands out a view into a Rust-owned string must copy it before
+freeing it. (Found in the retired desktop client.)
 
 ## iOS camera capture migration: silent AVCaptureVideoDataOutput (2026-09-09, FIXED)
 

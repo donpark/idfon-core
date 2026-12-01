@@ -331,6 +331,9 @@ mod tests {
         assert!((peak - 0.5).abs() < 1e-3, "summed level {peak}");
         drop(b);
         assert_eq!(mixer.member_count(), 1);
+        // A mix tick computed before the drop may still reach the sink; let it
+        // land before clearing.
+        std::thread::sleep(TICK * 3);
         // Alone again: its audio passes straight through.
         out.lock().unwrap().clear();
         a.push(&[0.25; 960], 1);

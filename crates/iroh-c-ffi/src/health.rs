@@ -245,21 +245,6 @@ pub(crate) fn network_summary() -> Option<NetworkSummary> {
     })
 }
 
-/// The selected path as one short line for the call UI: `direct 192.168.1.42`
-/// or `relay`. Empty when no connection is attached. The local IP is what
-/// says which network carries the call (192.168.x vs a cellular address) —
-/// the record keeps the same value, so one test answers "did it move?".
-#[ffi_export]
-pub fn media_live_path() -> char_p::Box {
-    match selected_path() {
-        Some((_, relay, _, _)) if relay => "relay".to_string(),
-        Some((_, _, local, _)) => format!("direct {local}"),
-        None => String::new(),
-    }
-    .try_into()
-    .unwrap()
-}
-
 /// Sample the attached session for the length of a call. Starts with
 /// [`attach`]; the record is produced by [`finish_call_sampling`]. A re-attach
 /// (the re-subscribe loop) keeps the same record accumulating — only a fresh
@@ -557,31 +542,11 @@ pub fn media_health_check(
     run_check(ctx, cb, duration_ms, None)
 }
 
-/// The bi-directional check: like [`media_health_check`], and the far end
-/// (its iroh endpoint address as JSON) samples its own downlink over the
-/// same window on the health ALPN. The `done` report merges both legs.
-/// Returns 0 when started, 1 when no live session is attached, 2 when the
-/// address does not parse.
-#[ffi_export]
-pub fn media_health_check_remote(
-    ctx: *const c_void,
-    cb: unsafe extern "C" fn(*const c_void, *const u8, usize, u8),
-    duration_ms: u64,
-    peer_addr: char_p::Ref<'_>,
-) -> u8 {
-    let Some(endpoint) = session_endpoint() else {
-        return 1;
-    };
-    let Ok(addr) = serde_json::from_str::<EndpointAddr>(peer_addr.to_str()) else {
-        return 2;
-    };
-    run_check(ctx, cb, duration_ms, Some((endpoint, addr)))
-}
-
-/// The shell-friendly bi-directional check: the far end is named by its
-/// `LiveTicket` (what call setup already holds) instead of a raw address.
-/// Returns 0 when started, 1 when no live session is attached, 2 when the
-/// ticket does not parse.
+/// The bi-directional check: like [`media_health_check`], and the far end,
+/// named by its `LiveTicket` (what call setup already holds), samples its own
+/// downlink over the same window on the health ALPN. The `done` report merges
+/// both legs. Returns 0 when started, 1 when no live session is attached, 2
+/// when the ticket does not parse.
 #[ffi_export]
 pub fn media_health_check_ticket(
     ctx: *const c_void,

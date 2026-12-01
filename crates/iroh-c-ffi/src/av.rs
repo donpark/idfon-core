@@ -89,11 +89,12 @@ pub fn decide(pts_us: u64) -> Decision {
 mod tests {
     use super::*;
 
-    // The anchor is process-global; serialize tests against each other.
-    static LOCK: Mutex<()> = Mutex::new(());
-
+    // The anchor is process-global, and the media tests' audio receive loops
+    // re-anchor it: serialize against them, not only against each other.
     fn locked() -> std::sync::MutexGuard<'static, ()> {
-        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+        crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     #[test]
