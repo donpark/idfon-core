@@ -616,7 +616,7 @@ pub(crate) async fn session_handle() -> anyhow::Result<SessionHandle> {
     // One endpoint per device: with the daemon in this process (iOS), the call
     // rides the active identity's endpoint, which the relay admits; otherwise
     // (the mac app, whose daemon is a child process) it binds its own.
-    let (endpoint, node, accept) = match idfon_daemon::in_process_transport().await {
+    let (endpoint, node, accept) = match idfon_daemon::in_process_transport() {
         Some(transport) => {
             let endpoint = transport.endpoint().clone();
             let node = Node::new(endpoint.clone(), LiveLayout::default().config());
@@ -812,47 +812,36 @@ fn audio_stream(
         std::time::Duration::from_millis(20),
     );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    Box::pin(unfold(
-        (queue, ticker, None::<std::time::Instant>),
-        move |(queue, mut ticker, last_tick)| async move {
-            ticker.tick().await;
-            let now = std::time::Instant::now();
-            let tick_gap_us = last_tick
-                .map(|last| now.duration_since(last).as_micros())
-                .unwrap_or(20_000);
-            let mut data = vec![0.0f32; frame_samples];
-            let (missing, depth) = if AUDIO_ENABLED.load(Ordering::Relaxed) {
-                let mut q = queue.lock().ok()?;
-                let available = q.len().min(frame_samples);
-                for sample in data.iter_mut() {
-                    *sample = q.pop_front().unwrap_or(0.0);
-                }
-                (frame_samples - available, q.len())
-            } else {
-                if let Ok(mut q) = queue.lock() {
-                    q.clear();
-                }
-                (0, 0)
-            };
-            if missing > 0 {
-                AUDIO_QUEUE_UNDERRUN_SAMPLES.fetch_add(missing as u64, Ordering::Relaxed);
+    Box::pin(unfold((queue, ticker), move |(queue, mut ticker)| async move {
+        ticker.tick().await;
+        let now = std::time::Instant::now();
+        // The frame's one allocation: the bytes move into the frame.
+        let mut bytes = Vec::with_capacity(frame_samples * 4);
+        let missing = if AUDIO_ENABLED.load(Ordering::Relaxed) {
+            let mut q = queue.lock().ok()?;
+            let available = q.len().min(frame_samples);
+            for _ in 0..frame_samples {
+                bytes.extend_from_slice(&q.pop_front().unwrap_or(0.0).to_le_bytes());
             }
-            let encoded = AUDIO_FRAMES_ENCODED.fetch_add(1, Ordering::Relaxed) + 1;
-            if encoded <= 3 || encoded % 50 == 0 || missing > 0 || tick_gap_us > 30_000 {
-                eprintln!(
-                    "[media] audio frame={} rate={} queue={} underflow={} samples tick_gap={}us",
-                    encoded, sample_rate, depth, missing, tick_gap_us
-                );
+            frame_samples - available
+        } else {
+            if let Ok(mut q) = queue.lock() {
+                q.clear();
             }
-            let bytes: Vec<u8> = data.into_iter().flat_map(f32::to_le_bytes).collect();
-            let pts = media_pts_us(epoch, now);
-            let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
-            Some((
-                AudioFrame::new(bytes::Bytes::from(bytes), timestamp),
-                (queue, ticker, Some(now)),
-            ))
-        },
-    ))
+            bytes.resize(frame_samples * 4, 0);
+            0
+        };
+        if missing > 0 {
+            AUDIO_QUEUE_UNDERRUN_SAMPLES.fetch_add(missing as u64, Ordering::Relaxed);
+        }
+        AUDIO_FRAMES_ENCODED.fetch_add(1, Ordering::Relaxed);
+        let pts = media_pts_us(epoch, now);
+        let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
+        Some((
+            AudioFrame::new(bytes::Bytes::from(bytes), timestamp),
+            (queue, ticker),
+        ))
+    }))
 }
 
 fn video_stream() -> BoxStream<VideoFrame> {
@@ -1272,33 +1261,20 @@ pub fn media_audio_push_frames(pcm: *const f32, frames: usize, channels: u32) {
     }
     let expected = AUDIO_PUSH_CHANNELS.load(Ordering::Relaxed);
     if channels != expected {
-        eprintln!(
-            "[media] audio push with {channels} channels dropped (publisher runs {expected})"
+        tracing::debug!(
+            target: "idfon.media",
+            channels,
+            expected,
+            "audio push dropped: channel count differs from the publisher's"
         );
         return;
     }
     let samples = frames * channels as usize;
     let rate = AUDIO_QUEUE_RATE.load(Ordering::Relaxed) as u64;
-    let pushed = AUDIO_SAMPLES_PUSHED.fetch_add(samples as u64, Ordering::Relaxed) + samples as u64;
-    if pushed <= 2_000 || pushed % rate < samples as u64 {
-        eprintln!(
-            "[media] audio samples pushed total={} rate={}",
-            pushed, rate
-        );
-    }
+    AUDIO_SAMPLES_PUSHED.fetch_add(samples as u64, Ordering::Relaxed);
     let input = unsafe { std::slice::from_raw_parts(pcm, samples) };
     let nonzero = input.iter().filter(|sample| sample.abs() > 0.0001).count() as u64;
     AUDIO_SAMPLES_NONZERO.fetch_add(nonzero, Ordering::Relaxed);
-    if pushed <= 2_000 || pushed % rate < samples as u64 {
-        let peak = input
-            .iter()
-            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-        let rms = (input.iter().map(|sample| sample * sample).sum::<f32>() / samples as f32).sqrt();
-        eprintln!(
-            "[media] pushed audio samples={} nonzero={} rms={:.5} peak={:.5}",
-            samples, nonzero, rms, peak
-        );
-    }
     let queue = audio_queue();
     let result = queue.lock();
     if let Ok(mut q) = result {
@@ -2007,19 +1983,26 @@ async fn subscribe_decode_once(
         let playout_floor =
             liquid_track.then_some(std::time::Duration::from_millis(LIQUID_PLAYOUT_FLOOR_MS));
         let mut floor_handle: Option<idfon_media::seam::PlayoutFloor> = None;
-        let mut playback: Box<dyn AudioPlayback> = match *AUDIO_PLAYBACK_CB.lock().unwrap() {
+        // Copied out: the fallback arm awaits, and the guard must not live
+        // across it.
+        let playback_cb = *AUDIO_PLAYBACK_CB.lock().unwrap();
+        let mut playback: Box<dyn AudioPlayback> = match playback_cb {
             Some((ctx, cb)) => {
                 // Every leg feeds the mixer, which hands the shell one stream
                 // (a 1:1 call is a mix of one).
                 let member = mixer_member(ctx, cb, ticket.to_string(), input.channels);
                 let channels = input.channels;
+                // Reused per 10 ms chunk; only the pacing thread takes it.
+                let scratch = Mutex::new(Vec::<f32>::new());
                 let paced = PacedPlayback::new(
                     input,
                     Box::new(move |pcm| {
-                        let samples: Vec<f32> = pcm
-                            .chunks_exact(4)
-                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                            .collect();
+                        let mut samples = scratch.lock().unwrap_or_else(|poison| poison.into_inner());
+                        samples.clear();
+                        samples.extend(
+                            pcm.chunks_exact(4)
+                                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                        );
                         member.push(&samples, channels);
                     }),
                 );
@@ -2293,9 +2276,6 @@ async fn subscribe_decode_once(
                 losses.concealed.saturating_sub(losses_seen.concealed),
             );
             losses_seen = losses;
-            if decoded <= 3 || decoded % 100 == 0 || arrival_gap_us > 30_000 || media_gap_us > 1_000 {
-                eprintln!("[media] audio frame decoded #{} arrival_gap={}us media_gap={}us samples={}", decoded, arrival_gap_us, media_gap_us, frame_samples);
-            }
             media_samples += frame_samples;
             if let Some(timing) = timing.as_deref_mut() {
                 timing.push_str(&format!("{decoded},{arrival_us},{arrival_gap_us},{pts_us},{media_gap_us},{frame_samples},{:.2}\n", playback.buffered().as_secs_f64() * 1_000.0));
@@ -2694,16 +2674,7 @@ pub fn media_video_push_frame(data: *const u8, len: usize, width: u32, height: u
     let mut pixels =
         unsafe { std::slice::from_raw_parts(data, width as usize * height as usize * 4) }.to_vec();
     bgra_to_rgba(&mut pixels);
-    let count = VIDEO_FRAMES_PUSHED.fetch_add(1, Ordering::Relaxed) + 1;
-    if count <= 3 || count % 150 == 0 {
-        eprintln!(
-            "[media] video frame pushed #{} {}x{} enabled={}",
-            count,
-            width,
-            height,
-            VIDEO_ENABLED.load(Ordering::Relaxed)
-        );
-    }
+    VIDEO_FRAMES_PUSHED.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut slot) = VIDEO_QUEUE.lock() {
         *slot = Some((width, height, pixels, pts_us));
     }
@@ -3747,7 +3718,7 @@ mod tests {
         let daemon = std::thread::spawn(move || idfon_daemon::run_blocking(config));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let transport = loop {
-            if let Some(transport) = super::tokio_executor(idfon_daemon::in_process_transport()) {
+            if let Some(transport) = idfon_daemon::in_process_transport() {
                 break transport;
             }
             assert!(std::time::Instant::now() < deadline, "daemon never bound");

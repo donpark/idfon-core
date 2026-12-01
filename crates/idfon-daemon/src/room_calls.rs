@@ -311,8 +311,7 @@ pub(super) fn join(
         let effects = call.join(local, now_ms(), new_call_id);
         let call = call.clone();
         apply(&mut state, &identity, &call, effects, Some(before));
-        let dir = state.data_dir.clone();
-        let _ = state.save(&dir);
+        state.save_or_warn();
         call
     };
     flush(store, transport);
@@ -342,8 +341,7 @@ pub(super) fn leave(
         let effects = call.leave(now_ms());
         let call = call.clone();
         apply(&mut state, &identity, &call, effects, Some(before));
-        let dir = state.data_dir.clone();
-        let _ = state.save(&dir);
+        state.save_or_warn();
         call
     };
     flush(store, transport);

@@ -620,19 +620,14 @@ fn run_check(
                 unsafe { cb(ctx as *const c_void, json.as_ptr(), json.len(), done) };
             }
         };
-        // The far leg samples its own window on request; ask first so both
-        // windows run concurrently.
-        let runtime = remote.as_ref().map(|_| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("health check runtime")
-        });
-        let remote_leg = runtime.as_ref().and_then(|rt| {
-            let (endpoint, addr) = remote.clone().unwrap();
-            Some(rt.spawn(async move {
-                fetch_remote_leg(endpoint, addr, duration.as_millis() as u64).await
-            }))
+        // The far leg samples its own window on request; ask first, on the
+        // shared runtime, so both windows run concurrently.
+        let remote_leg = remote.map(|(endpoint, addr)| {
+            crate::util::TOKIO_EXECUTOR.spawn(fetch_remote_leg(
+                endpoint,
+                addr,
+                duration.as_millis() as u64,
+            ))
         });
         let start = Instant::now();
         let underruns_at_start = crate::media::underruns();
@@ -657,11 +652,8 @@ fn run_check(
             video_on: crate::media::video_enabled(),
             stereo: CHANNELS.load(Ordering::Relaxed) > 1,
         };
-        let report = match (remote_leg, runtime) {
-            (Some(handle), Some(rt)) => match rt.block_on(handle) {
-                Ok(Some(remote)) => Report::merged(local, remote, context),
-                _ => Report::one_sided(local, context),
-            },
+        let report = match remote_leg.map(crate::util::tokio_executor) {
+            Some(Ok(Some(remote))) => Report::merged(local, remote, context),
             _ => Report::one_sided(local, context),
         };
         emit(&Progress::Done { report });

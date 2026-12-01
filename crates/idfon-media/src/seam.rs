@@ -218,6 +218,8 @@ impl PacedPlayback {
         let chunk = PLAYOUT_CHUNK.as_millis() as usize * bytes_per_ms;
         let mut started = false;
         let mut next = std::time::Instant::now();
+        // Reused for every chunk.
+        let mut data: Vec<u8> = Vec::with_capacity(chunk);
         loop {
             let mut queue = shared.queue.lock().unwrap();
             while !started {
@@ -244,7 +246,8 @@ impl PacedPlayback {
                 continue;
             }
             let take = queue.len().min(chunk);
-            let data: Vec<u8> = queue.drain(..take).collect();
+            data.clear();
+            data.extend(queue.drain(..take));
             drop(queue);
             if take == 0 {
                 // Underrun: re-prebuffer instead of burst-catching-up.
@@ -257,16 +260,13 @@ impl PacedPlayback {
                 next = std::time::Instant::now();
             }
             let volume = f32::from_bits(shared.volume.load(std::sync::atomic::Ordering::Relaxed));
-            if volume == 1.0 {
-                (shared.emit)(&data);
-            } else {
-                let mut scaled = Vec::with_capacity(data.len());
-                for sample in data.chunks_exact(4) {
+            if volume != 1.0 {
+                for sample in data.chunks_exact_mut(4) {
                     let value = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
-                    scaled.extend_from_slice(&(value * volume).to_le_bytes());
+                    sample.copy_from_slice(&(value * volume).to_le_bytes());
                 }
-                (shared.emit)(&scaled);
             }
+            (shared.emit)(&data);
         }
     }
 }
