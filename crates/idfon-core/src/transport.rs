@@ -4,12 +4,12 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, RwLock},
+    sync::mpsc,
 };
 
 use idfon_protocol::{
@@ -437,7 +437,7 @@ impl IrohTransport {
                         // Expected noise, per iroh's Incoming::accept docs: the
                         // QUIC socket receives unsolicited datagrams that abort
                         // handshakes. Sends retry, so delivery is unaffected.
-                        tracing::warn!(target: "idfon.core", error = %error, "message connection handshake aborted (background UDP noise)");
+                        tracing::debug!(target: "idfon.core", error = %error, "message connection handshake aborted (background UDP noise)");
                         return;
                     }
                 };
@@ -485,7 +485,6 @@ impl IrohTransport {
                 .await;
                 if let Err(error) = result {
                     tracing::warn!(target: "idfon.core", error = %error, "message protocol failed");
-                    tracing::warn!("message protocol failed: {error}");
                     connection.close(1u8.into(), b"message rejected");
                 }
             });
@@ -603,6 +602,8 @@ impl Drop for Node {
 
 /// Owns the active endpoint and swaps it only after the replacement is bound.
 pub struct TransportManager {
+    /// A std lock, never held across an await: every access is a map read
+    /// or a swap after the replacement is bound.
     current: RwLock<HashMap<String, Arc<IrohTransport>>>,
 }
 
@@ -622,28 +623,28 @@ impl TransportManager {
     }
 
     pub fn endpoint_id(&self, identity: &str) -> Option<String> {
-        self.current
-            .try_read()
-            .ok()?
-            .get(identity)
+        self.current(identity)
             .map(|transport| transport.endpoint().id().to_string())
     }
 
     pub fn endpoint_ticket(&self, identity: &str) -> Option<Vec<u8>> {
-        serde_json::to_vec(
-            &self
-                .current
-                .try_read()
-                .ok()?
-                .get(identity)?
-                .endpoint()
-                .addr(),
-        )
-        .ok()
+        serde_json::to_vec(&self.current(identity)?.endpoint().addr()).ok()
     }
 
-    pub async fn current(&self, identity: &str) -> Option<Arc<IrohTransport>> {
-        self.current.read().await.get(identity).cloned()
+    pub fn current(&self, identity: &str) -> Option<Arc<IrohTransport>> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(identity)
+            .cloned()
+    }
+
+    /// Swaps in `transport` for `identity`, returning the one it replaced.
+    fn install(&self, identity: &str, transport: Arc<IrohTransport>) -> Option<Arc<IrohTransport>> {
+        self.current
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(identity.into(), transport)
     }
 
     pub async fn add_identity(
@@ -655,10 +656,7 @@ impl TransportManager {
         // default identity only.
         let transport = Arc::new(IrohTransport::bind_with(Some(key), None).await?);
         let endpoint_id = transport.endpoint().id().to_string();
-        self.current
-            .write()
-            .await
-            .insert(identity.into(), transport);
+        self.install(identity, transport);
         Ok(endpoint_id)
     }
 
@@ -670,7 +668,6 @@ impl TransportManager {
         loop {
             let current = self
                 .current(identity)
-                .await
                 .ok_or_else(|| TransportError::Failed("identity transport not found".into()))?;
             match current.serve(handler.clone()).await {
                 // A rebind closed the old endpoint: serve the new one.
@@ -694,7 +691,6 @@ impl TransportManager {
         loop {
             let current = self
                 .current(identity)
-                .await
                 .ok_or_else(|| TransportError::Failed("identity transport not found".into()))?;
             match current.serve_with_remote_addr(handler.clone()).await {
                 // A rebind closed the old endpoint: serve the new one.
@@ -711,12 +707,7 @@ impl TransportManager {
     ) -> Result<String, TransportError> {
         let replacement = Arc::new(IrohTransport::bind_with(key, None).await?);
         let id = replacement.endpoint().id().to_string();
-        let old = self
-            .current
-            .write()
-            .await
-            .insert(identity.into(), replacement);
-        if let Some(old) = old {
+        if let Some(old) = self.install(identity, replacement) {
             old.endpoint().close().await;
         }
         Ok(id)
@@ -729,7 +720,6 @@ impl TransportManager {
         message: &MessageEnvelope,
     ) -> Result<MessageAck, TransportError> {
         self.current(identity)
-            .await
             .ok_or_else(|| TransportError::Failed("identity transport not found".into()))?
             .send(target, message)
             .await

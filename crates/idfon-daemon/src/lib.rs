@@ -106,36 +106,13 @@ impl TransportMode {
         }
     }
 
-    /// Sync accessor for an identity's iroh transport (blocking resolve on a
-    /// throwaway runtime, same pattern as `ensure_identity`).
+    /// An identity's iroh transport (`None` with the fake transport).
     fn current_transport(
         &self,
         identity: &str,
     ) -> Option<Arc<idfon_core::transport::IrohTransport>> {
-        let Self::Iroh(manager) = self else {
-            return None;
-        };
-        let manager = manager.clone();
-        let identity = identity.to_string();
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let runtime = tokio::runtime::Runtime::new().ok()?;
-                    runtime.block_on(manager.current(&identity))
-                })
-                .join()
-                .ok()?
-        })
-    }
-
-    /// Async accessor for an identity's iroh transport, for handlers that
-    /// already run on the daemon runtime (unlike [`Self::current_transport`]).
-    async fn current_transport_async(
-        &self,
-        identity: &str,
-    ) -> Option<Arc<idfon_core::transport::IrohTransport>> {
         match self {
-            Self::Iroh(manager) => manager.current(identity).await,
+            Self::Iroh(manager) => manager.current(identity),
             Self::Fake(_) => None,
         }
     }
@@ -160,18 +137,11 @@ impl TransportMode {
         if let Some(endpoint_id) = manager.endpoint_id(identity) {
             return Ok(Some(endpoint_id));
         }
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let runtime = tokio::runtime::Runtime::new()?;
-                    runtime
-                        .block_on(manager.add_identity(identity, key))
-                        .map(Some)
-                        .map_err(io::Error::other)
-                })
-                .join()
-                .map_err(|_| io::Error::other("identity bind worker panicked"))?
-        })
+        // Bound on the daemon runtime, so the endpoint's tasks outlive this
+        // request.
+        block_on_runtime(manager.add_identity(identity, key))
+            .map(Some)
+            .map_err(io::Error::other)
     }
 
     fn send(
@@ -217,22 +187,20 @@ impl TransportMode {
     ) -> io::Result<idfon_protocol::MessageAck> {
         let target = serde_json::from_str(address)
             .map_err(|error| io::Error::other(format!("invalid endpoint address: {error}")))?;
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let runtime = tokio::runtime::Runtime::new()?;
-                    match self {
-                        Self::Fake(transport) => runtime.block_on(transport.send(&target, message)),
-                        Self::Iroh(transport) => {
-                            runtime.block_on(transport.send(identity, &target, message))
-                        }
-                    }
-                    .map_err(io::Error::other)
-                })
-                .join()
-                .map_err(|_| io::Error::other("transport worker panicked"))?
-        })
+        match self {
+            Self::Fake(transport) => block_on_runtime(transport.send(&target, message)),
+            Self::Iroh(transport) => block_on_runtime(transport.send(identity, &target, message)),
+        }
+        .map_err(io::Error::other)
     }
+}
+
+/// Runs `future` to completion from a sync handler on the daemon runtime that
+/// called it: from a `spawn_blocking` worker (sends) or from a runtime worker
+/// (`dispatch`), where `block_in_place` hands the worker's other tasks off
+/// first. The daemon runtime is multi-thread (`run_blocking`).
+fn block_on_runtime<F: std::future::Future>(future: F) -> F::Output {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
 }
 
 /// The device-delivery loop (`docs/multi-device.md`): no policy or `One`
@@ -686,6 +654,14 @@ impl Store {
         std::fs::write(&temporary, bytes)?;
         std::fs::rename(temporary, data_dir.join("state.json"))
     }
+
+    /// [`Self::save`] to the store's own data dir, for callers that go on
+    /// either way: a failed save is logged, not returned.
+    fn save_or_warn(&self) {
+        if let Err(error) = self.save(&self.data_dir) {
+            tracing::warn!(target: "idfon.daemon", error = %error, "saving state failed");
+        }
+    }
 }
 
 /// Daemon configuration for [`run`]/[`run_blocking`]. `transport` defaults
@@ -719,11 +695,11 @@ static LIVE: RwLock<Option<Live>> = RwLock::new(None);
 /// daemon) put call media on this endpoint rather than one of their own: a
 /// webhook-mode relay admits only known endpoint ids (idfon-edge
 /// docs/relay-auth.md), and the identity endpoint is one.
-pub async fn in_process_transport() -> Option<Arc<IrohTransport>> {
+pub fn in_process_transport() -> Option<Arc<IrohTransport>> {
     let live = LIVE.read().ok()?.clone()?;
     let transport = live.transport?;
     let identity = active_identity(&live.store);
-    transport.current_transport_async(&identity).await
+    transport.current_transport(&identity)
 }
 
 /// Registers [`LIVE`] while a `run` is active and clears it on exit (panic
@@ -935,7 +911,7 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     if data_dir.join("blobs").is_dir() {
         if let TransportMode::Iroh(manager) = transport.as_ref() {
             for (identity, _) in &bound_keys {
-                if let Some(identity_transport) = manager.current(identity).await {
+                if let Some(identity_transport) = manager.current(identity) {
                     let root = data_dir.join("blobs");
                     // Off the daemon runtime: the blob worker blocks on its own.
                     tokio::task::spawn_blocking(move || {
@@ -1168,6 +1144,23 @@ async fn handle_request(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
+    if request.method == "operation.wait" {
+        // Without `timeout_ms` it answers at once (the CLI waits in rounds).
+        let timeout = request
+            .params
+            .get("timeout_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(300_000);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
+        loop {
+            let response = dispatch_with_transport(request.clone(), store, transport);
+            if operation_settled(&response) || tokio::time::Instant::now() >= deadline {
+                return encode_json(&response).map_err(io::Error::other);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
     if request.method == "peer.list.compact" {
         return Ok(compact_peers(
             store,
@@ -1237,7 +1230,7 @@ async fn wire_sync_identity(
     let TransportMode::Iroh(manager) = transport.as_ref() else {
         return;
     };
-    let Some(endpoint) = manager.current(&identity).await else {
+    let Some(endpoint) = manager.current(&identity) else {
         return;
     };
     let (tx, mut rx) = mpsc::channel::<Connection>(16);
@@ -1417,8 +1410,7 @@ fn resume_queued(
             }
         }
         if !claimed.is_empty() {
-            let data_dir = state.data_dir.clone();
-            let _ = state.save(&data_dir);
+            state.save_or_warn();
         }
         claimed
     };
@@ -1601,7 +1593,7 @@ fn wire_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identi
     });
     let gossip_manager = Arc::clone(&manager);
     tokio::spawn(async move {
-        if let Some(current) = gossip_manager.current(&identity).await {
+        if let Some(current) = gossip_manager.current(&identity) {
             current.enable_gossip();
         }
         let rooms = store
@@ -2190,7 +2182,7 @@ async fn gateway_start(
         .lock()
         .expect("gateway registry poisoned")
         .remove(identity);
-    let Some(iroh) = transport.current_transport_async(identity).await else {
+    let Some(iroh) = transport.current_transport(identity) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -2702,7 +2694,7 @@ async fn provider_start(
             )
         }
     };
-    let Some(iroh) = transport.current_transport_async(identity).await else {
+    let Some(iroh) = transport.current_transport(identity) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -3302,7 +3294,7 @@ async fn join_gossip_room(
     {
         return;
     }
-    let Some(iroh) = manager.current(&identity).await else {
+    let Some(iroh) = manager.current(&identity) else {
         return;
     };
     let service = iroh.enable_gossip();
@@ -3463,7 +3455,7 @@ fn gossip_room_send(
             durable: false,
         };
         state.operations.push(operation.clone());
-        let _ = state.save(&state.data_dir);
+        state.save_or_warn();
         (operation, envelope, room.members)
     };
     let operation_id = operation.operation_id.clone();
@@ -3592,8 +3584,7 @@ fn room_create(
         "room.created",
         serde_json::json!({"room": room}),
     );
-    let dir = state.data_dir.clone();
-    let _ = state.save(&dir);
+    state.save_or_warn();
     let identity = room.identity.clone();
     let members = room.members.clone();
     let room_id = room.id.clone();
@@ -3757,8 +3748,7 @@ fn room_update(
         "room.updated",
         serde_json::json!({"room": room}),
     );
-    let dir = state.data_dir.clone();
-    let _ = state.save(&dir);
+    state.save_or_warn();
     drop(state);
     if members_changed {
         let key = format!("{}:{}", room.identity, room.id);
@@ -3798,8 +3788,7 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .rooms
         .retain(|room| !(room.identity == identity_id && room_matches(room, &room_ref)));
     let removed = before != state.rooms.len();
-    let dir = state.data_dir.clone();
-    let _ = state.save(&dir);
+    state.save_or_warn();
     drop(state);
     if let Some(room_id) = topic_room_id {
         let key = format!("{identity_id}:{room_id}");
@@ -5319,6 +5308,18 @@ fn operation_wait(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         ),
     }
+}
+
+/// Whether an `operation.wait` answer is final: an error, or an operation in a
+/// terminal status (a durable send resting at `queued` is not).
+fn operation_settled(response: &Response) -> bool {
+    let ResponseBody::Success { result, .. } = &response.body else {
+        return true;
+    };
+    matches!(
+        result["operation"]["status"].as_str(),
+        Some("delivered" | "failed" | "expired" | "cancelled")
+    )
 }
 
 fn capability(value: &str) -> Option<idfon_protocol::Capability> {
@@ -8534,6 +8535,64 @@ mod tests {
         assert!(response.ok);
     }
 
+    /// `operation.wait` with `timeout_ms` polls until the operation is
+    /// terminal; without it, it answers at once.
+    #[test]
+    fn operation_wait_honors_timeout_ms() {
+        let dir = temp_dir("operation-wait");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let identity = store.lock().unwrap().identities[0].id.clone();
+        store.lock().unwrap().operations.push(idfon_protocol::Operation {
+            identity: identity.clone(),
+            operation_id: "op_wait".into(),
+            method: "message.send".into(),
+            status: idfon_protocol::OperationStatus::Queued,
+            target: None,
+            request_fingerprint: None,
+            created_at: now(),
+            updated_at: now(),
+            idempotency_key: None,
+            message_id: None,
+            outbound: None,
+            delivery: None,
+            durable: true,
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let wait = |params: serde_json::Value| -> serde_json::Value {
+            let frame = runtime
+                .block_on(handle_request(
+                    Request {
+                        version: PROTOCOL_VERSION,
+                        id: "w".into(),
+                        method: "operation.wait".into(),
+                        params,
+                    },
+                    &store,
+                    None,
+                    &mut identity.clone(),
+                ))
+                .unwrap();
+            let response: Response = serde_json::from_slice(&frame).unwrap();
+            let ResponseBody::Success { result, .. } = response.body else {
+                panic!("operation.wait failed");
+            };
+            result["operation"]["status"].clone()
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(wait(serde_json::json!({"operation_id": "op_wait"})), "queued");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        let worker = Arc::clone(&store);
+        let deliver = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let mut state = worker.lock().unwrap();
+            state.operations[0].status = idfon_protocol::OperationStatus::Delivered;
+        });
+        let status = wait(serde_json::json!({"operation_id": "op_wait", "timeout_ms": 10_000}));
+        deliver.join().unwrap();
+        assert_eq!(status, "delivered");
+    }
+
     /// Canonical names, legacy aliases, the `peer` param and a `null`
     /// identity all reach the same handlers.
     #[test]
@@ -9336,8 +9395,7 @@ mod tests {
         // The provider router registers a side channel; dispatching needs the
         // transport's accept loop running.
         let serving = transport
-            .current_transport_async("default")
-            .await
+            .current_transport("default")
             .expect("default transport bound");
         let server_addr = serving.endpoint().addr();
         let accept_transport = Arc::clone(&serving);
@@ -9450,8 +9508,7 @@ mod tests {
             .await
             .unwrap();
         let producer = producer_transport
-            .current_transport_async("e2e")
-            .await
+            .current_transport("e2e")
             .expect("producer transport bound");
         let producer_addr = producer.endpoint().addr();
         {

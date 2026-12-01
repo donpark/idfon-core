@@ -35,7 +35,7 @@ pub async fn spawn_inbound(
     store: Arc<Mutex<Store>>,
     identity: String,
 ) {
-    let Some(transport) = manager.current(&identity).await else {
+    let Some(transport) = manager.current(&identity) else {
         return;
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -246,7 +246,7 @@ async fn outbound(
     target: EndpointAddr,
     stream: tokio::net::UnixStream,
 ) -> Result<()> {
-    let Some(transport): Option<Arc<IrohTransport>> = manager.current(&identity).await else {
+    let Some(transport): Option<Arc<IrohTransport>> = manager.current(&identity) else {
         anyhow::bail!("no transport for identity {identity}");
     };
     let (connection, send, recv) = transport

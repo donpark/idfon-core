@@ -336,7 +336,7 @@ queued send (`operation.cancel`) withdraws it; nothing left the device.
 | method | params | result |
 |---|---|---|
 | `operation.get` | `{ operation_id, timeout_ms? }` | `{ operation: { status, ... } }` |
-| `operation.wait` | `{ operation_id, timeout_ms? }` | polls server-side until a terminal status |
+| `operation.wait` | `{ operation_id, timeout_ms? }` | polls server-side until a terminal status or `timeout_ms` passes (capped at 300000), then returns the operation; without `timeout_ms` it answers at once |
 | `operation.cancel` | `{ operation_id }` | `{}` |
 | `operation.resume` | `{ target? }` (peer id, name or alias) | `{ resumed }` — retries queued sends now (all peers, or `target`'s); returns how many it claimed |
 
