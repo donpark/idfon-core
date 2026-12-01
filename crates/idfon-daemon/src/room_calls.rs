@@ -23,8 +23,8 @@ use idfon_protocol::room_call::{
 use idfon_protocol::{ErrorCode, Request, Response, PROTOCOL_VERSION};
 
 use super::{
-    error_response, identity_id_of, record_state_event, request_text, room_matches, room_send,
-    send_message, success, transport_not_ready, Store, TransportMode,
+    error_response, identity_id_of, record_state_event, request_identity, request_text,
+    room_matches, room_send, send_message, success, transport_not_ready, Store, TransportMode,
 };
 
 /// A send the state machine asked for: (identity, room id, effect).
@@ -255,7 +255,7 @@ fn find_room(
     request: &Request,
     state: &Store,
 ) -> Result<(String, idfon_protocol::Room), Response> {
-    let identity_ref = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity_ref = request_identity(request);
     let identity_id = identity_id_of(state, &identity_ref);
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
     state

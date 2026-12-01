@@ -17,6 +17,7 @@ base64 = "0.23"
 blake3 = "1"
 hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
 futures-util = "0.3"
+hex = "0.4"
 iroh-gossip = "0.103"
 iroh = "1.5"
 iroh-blobs = "0.105"

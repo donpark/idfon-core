@@ -662,6 +662,19 @@ impl Store {
             tracing::warn!(target: "idfon.daemon", error = %error, "saving state failed");
         }
     }
+
+    /// Index of the identity `reference` names: its id or its display name.
+    fn identity_index(&self, reference: &str) -> Option<usize> {
+        self.identities
+            .iter()
+            .position(|identity| identity.id == reference || identity.name == reference)
+    }
+
+    /// The identity `reference` names: its id or its display name.
+    fn find_identity(&self, reference: &str) -> Option<&Identity> {
+        self.identity_index(reference)
+            .map(|index| &self.identities[index])
+    }
 }
 
 /// Daemon configuration for [`run`]/[`run_blocking`]. `transport` defaults
@@ -1618,15 +1631,7 @@ fn wire_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identi
 /// Resolves the request's `identity` param to the stored identity id (same
 /// lookup as message.send; falls back to the raw ref).
 fn resolved_identity_id(request: &Request, store: &Arc<Mutex<Store>>) -> String {
-    let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
-    let state = store.lock().expect("store mutex poisoned");
-    state
-        .identities
-        .iter()
-        .find(|identity| identity.id == identity_ref || identity.name == identity_ref)
-        .map(|identity| identity.id.clone())
-        .unwrap_or(identity_ref)
+    identity_id_of(&store.lock().expect("store mutex poisoned"), &request_identity(request))
 }
 
 /// Every endpoint id (primary and devices) of the identity's contacts: who
@@ -1784,14 +1789,8 @@ fn contact_export(
         None => {
             // An identity's own card: `identity` names the line by id or name
             // (like `status`), defaulting to `default`.
-            let identity_ref =
-                request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
             let bound = state
-                .identities
-                .iter()
-                .find(|identity| {
-                    identity.id == identity_ref || identity.name == identity_ref
-                })
+                .find_identity(&request_identity(request))
                 .and_then(|identity| contact_ticket_value(&state, transport, &identity.id));
             match bound {
                 Some(ticket) => ticket,
@@ -1898,7 +1897,7 @@ fn contact_ticket(
         return transport_not_ready(request);
     };
     let state = store.lock().expect("store mutex poisoned");
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     match contact_ticket_value(&state, Some(transport), &identity) {
         Some(ticket) => success(
             request,
@@ -2403,13 +2402,7 @@ async fn hash_file(path: &str) -> std::io::Result<(String, u64)> {
         hasher.update(&buffer[..read]);
         size += read as u64;
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok((hex, size))
+    Ok((hex::encode(hasher.finalize()), size))
 }
 
 /// A setting: env var, else `~/.idfon/config.toml` (see `idfon_config`).
@@ -2704,9 +2697,7 @@ async fn provider_start(
     let peer_id = {
         let state = store.lock().expect("store mutex poisoned");
         state
-            .identities
-            .iter()
-            .find(|candidate| candidate.id == identity || candidate.name == identity)
+            .find_identity(identity)
             .and_then(|candidate| candidate.public_key.clone())
     };
     let h3 = serve_router(
@@ -2826,12 +2817,7 @@ fn dispatch_with_transport(
         "request.unblock" => request_unblock(&request, store),
         "daemon.status" => {
             let state = store.lock().expect("store mutex poisoned");
-            let identity_ref =
-                request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
-            let identity = state
-                .identities
-                .iter()
-                .find(|identity| identity.id == identity_ref || identity.name == identity_ref);
+            let identity = state.find_identity(&request_identity(&request));
             let identity_id = identity
                 .map(|identity| identity.id.as_str())
                 .unwrap_or("default");
@@ -2991,10 +2977,10 @@ fn dispatch_with_transport(
                 .get("name")
                 .and_then(serde_json::Value::as_str);
             let mut state = store.lock().expect("store mutex poisoned");
-            let found = state.identities.iter().any(|identity| {
-                name.is_some_and(|name| identity.id == name || identity.name == name)
-            });
-            if !found {
+            let Some(identity_id) = name
+                .and_then(|name| state.find_identity(name))
+                .map(|identity| identity.id.clone())
+            else {
                 return error_response(
                     request.id,
                     &request.method,
@@ -3002,16 +2988,7 @@ fn dispatch_with_transport(
                     "identity not found".into(),
                     false,
                 );
-            }
-            let identity_id = state
-                .identities
-                .iter()
-                .find(|identity| {
-                    identity.id == name.unwrap_or_default()
-                        || identity.name == name.unwrap_or_default()
-                })
-                .map(|identity| identity.id.clone())
-                .unwrap();
+            };
             for identity in &mut state.identities {
                 identity.active = identity.id == identity_id;
             }
@@ -3138,6 +3115,11 @@ fn dispatch_with_transport(
     response
 }
 
+/// The request's `identity` param, `default` when absent.
+fn request_identity(request: &Request) -> String {
+    request_text(&request.params, "identity").unwrap_or_else(|| "default".into())
+}
+
 fn request_text(params: &serde_json::Value, name: &str) -> Option<String> {
     if let Some(value) = params.get(name).and_then(serde_json::Value::as_str) {
         return Some(value.to_owned());
@@ -3208,11 +3190,8 @@ fn peer_sees(state: &Store, peer: &idfon_protocol::Peer, aspect: &str) -> bool {
 
 fn identity_id_of(state: &Store, identity_ref: &str) -> String {
     state
-        .identities
-        .iter()
-        .find(|identity| identity.id == identity_ref || identity.name == identity_ref)
-        .map(|identity| identity.id.clone())
-        .unwrap_or_else(|| identity_ref.to_owned())
+        .find_identity(identity_ref)
+        .map_or_else(|| identity_ref.to_owned(), |identity| identity.id.clone())
 }
 
 /// D20: a send rides the relationship's line. An explicit `identity` param
@@ -3354,7 +3333,7 @@ fn gossip_room_send(
     transport: &Arc<TransportMode>,
 ) -> Option<Response> {
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let room_ref = request_text(&request.params, "room")?;
     let text = request_text(&request.params, "text")?;
     let key = request_text(&request.params, "idempotency_key")?;
@@ -3383,11 +3362,7 @@ fn gossip_room_send(
         .and_then(|value| serde_json::from_value(value).ok());
     let (operation, envelope, members) = {
         let mut state = store.lock().expect("store mutex poisoned");
-        let identity = state
-            .identities
-            .iter()
-            .find(|identity| identity.id == identity_id || identity.name == identity_id)?
-            .clone();
+        let identity = state.find_identity(&identity_id)?.clone();
         let room = state
             .rooms
             .iter()
@@ -3512,7 +3487,7 @@ fn room_create(
         return transport_not_ready(request);
     };
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let id = request_text(&request.params, "id").unwrap_or_else(random_room_id);
     let name = request_text(&request.params, "name");
     // P6 project metadata: type + icon + repo (D5 keeps "task" out of here).
@@ -3619,7 +3594,7 @@ fn room_join(
         }
     };
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let identity_id = {
         let state = store.lock().expect("store mutex poisoned");
         identity_id_of(&state, &identity_ref)
@@ -3666,7 +3641,7 @@ fn room_join(
 /// `room.list` — rooms for the calling identity.
 fn room_list(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);
     let rooms: Vec<idfon_protocol::Room> = state
@@ -3690,7 +3665,7 @@ fn room_update(
 ) -> Response {
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let member_refs: Option<Vec<String>> = request
         .params
         .get("members")
@@ -3772,7 +3747,7 @@ fn room_update(
 fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);
     let topic_room_id = state
@@ -3819,7 +3794,7 @@ fn room_send(
     let text = request_text(&request.params, "text");
     let base_key = request_text(&request.params, "idempotency_key");
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     if room_ref.is_none() || text.is_none() || base_key.is_none() {
         return error_response(
             request.id.clone(),
@@ -3987,12 +3962,7 @@ fn send_message(
     // as queryable views (`docs/mcp-control.md` slice 1). Best-effort.
     let mut state = store.lock().expect("store mutex poisoned");
     crate::diag_views::record(&state.data_dir, &text);
-    let identity = match state
-        .identities
-        .iter()
-        .find(|identity| identity.id == identity_id || identity.name == identity_id)
-        .cloned()
-    {
+    let identity = match state.find_identity(&identity_id).cloned() {
         Some(identity) => identity,
         None => {
             return error_response(
@@ -4434,7 +4404,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     }
     let state = store.lock().expect("store mutex poisoned");
     let receiving_identity =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     tracing::info!(target: "idfon.daemon", identity = %receiving_identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, sender_endpoint = %envelope.sender.endpoint_id, trace = ?envelope.trace, telemetry = ?envelope.telemetry, "message receive authenticated");
     if let Some(token) = &envelope.capability_ticket {
         let Ok(ticket) = idfon_core::CapabilityTicket::decode(token) else {
@@ -4751,9 +4721,7 @@ fn contact_request_id(identity: &str, peer_id: &str, message_id: &str) -> String
         hasher.update(part.as_bytes());
         hasher.update([0]);
     }
-    let digest = hasher.finalize();
-    let hex: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("req_{hex}")
+    format!("req_{}", hex::encode(&hasher.finalize()[..8]))
 }
 
 fn push_event(
@@ -5253,7 +5221,7 @@ fn request_unblock(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let before = state.blocked_senders.len();
     state
@@ -5387,7 +5355,7 @@ fn has_grant_for_conversation(
 }
 
 fn capability_ticket_issue(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let subject = request_text(&request.params, "subject");
     let capabilities = request
         .params
@@ -5450,12 +5418,10 @@ fn capability_ticket_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Res
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let issuer = state
-        .identities
-        .iter()
-        .find(|item| item.id == identity || item.name == identity)
+        .find_identity(&identity)
         .and_then(|item| item.public_key.clone())
         .unwrap_or_default();
     if issuer.is_empty() {
@@ -5757,9 +5723,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
     );
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(identity) = state
-        .identities
-        .iter()
-        .find(|candidate| candidate.id == identity_ref || candidate.name == identity_ref)
+        .find_identity(&identity_ref)
         .map(|candidate| candidate.id.clone())
     else {
         return error_response(
@@ -5931,7 +5895,7 @@ fn media_resource_put(
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let resource_path = {
         let state = store.lock().expect("store mutex poisoned");
         match staging_file(&state.data_dir, &identity, id) {
@@ -6190,7 +6154,7 @@ fn media_resource_fetch(
     {
         // Dial from the requesting identity's endpoint (relay-admitted).
         let identity =
-            request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+            request_identity(request);
         let endpoint = transport
             .and_then(|transport| transport.current_transport(&identity))
             .map(|transport| transport.endpoint().clone());
@@ -6456,11 +6420,7 @@ fn identity_rename(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let identity_ref = request_text(&request.params, "identity").unwrap_or_default();
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(index) = state
-        .identities
-        .iter()
-        .position(|identity| identity.id == identity_ref || identity.name == identity_ref)
-    else {
+    let Some(index) = state.identity_index(&identity_ref) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6621,7 +6581,7 @@ fn peer_add(
         // folds FN into it), so cards name themselves.
         .or_else(|| device_ticket.as_ref().and_then(|ticket| ticket.label.clone()))
         .unwrap_or_else(|| id.clone());
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let ring_score = match requested_ring_score(request) {
         Ok(score) => score.flatten(),
         Err(response) => return response,
@@ -7022,7 +6982,7 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(peer) = state.peers.iter_mut().find(|peer| {
         peer.identity == identity
@@ -7242,7 +7202,7 @@ fn peer_device_add(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let device = match peer_device_from_params(request) {
         Ok(device) => device,
         Err(message) => {
@@ -7319,7 +7279,7 @@ fn peer_device_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let replacement = match peer_device_from_params(request) {
         Ok(device) => device,
         Err(message) => {
@@ -7400,7 +7360,7 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(peer) = state.peers.iter_mut().find(|peer| {
         peer.identity == identity
@@ -7456,7 +7416,7 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+    let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let before = state.peers.len();
     let removed = state
@@ -7561,13 +7521,9 @@ fn compact_identities(store: &Arc<Mutex<Store>>) -> Vec<u8> {
 
 fn compact_peers(store: &Arc<Mutex<Store>>, identity: Option<&str>) -> Vec<u8> {
     let state = store.lock().expect("store mutex poisoned");
-    let identity_id = identity.and_then(|value| {
-        state
-            .identities
-            .iter()
-            .find(|item| item.id == value || item.name == value)
-            .map(|item| item.id.as_str())
-    });
+    let identity_id = identity
+        .and_then(|value| state.find_identity(value))
+        .map(|item| item.id.as_str());
     let peers: Vec<_> = state
         .peers
         .iter()
@@ -7595,13 +7551,9 @@ fn compact_events(
     identity: Option<&str>,
 ) -> Vec<u8> {
     let state = store.lock().expect("store mutex poisoned");
-    let identity_id = identity.and_then(|value| {
-        state
-            .identities
-            .iter()
-            .find(|item| item.id == value || item.name == value)
-            .map(|item| item.id.as_str())
-    });
+    let identity_id = identity
+        .and_then(|value| state.find_identity(value))
+        .map(|item| item.id.as_str());
     let events: Vec<_> = state
         .events
         .iter()
@@ -7673,7 +7625,7 @@ fn events_sync(
         return transport_not_ready(request);
     };
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let target = request_text(&request.params, "to");
     let Some(target) = target else {
         return error_response(
@@ -7804,7 +7756,7 @@ fn events_sync(
 
 fn events_export(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let identity_ref =
-        request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
+        request_identity(request);
     let after = request_text(&request.params, "after");
     let state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);

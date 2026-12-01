@@ -9,6 +9,7 @@ description = "Loopback HTTP gateway for idfon:// resources; policy and provider
 bytes = "1"
 blake3 = "1"
 futures-util = "0.3"
+hex = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }

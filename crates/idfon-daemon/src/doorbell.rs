@@ -21,7 +21,7 @@ use hpke::{
 };
 use idfon_protocol::{ErrorCode, Request, Response};
 
-use crate::{error_response, request_text, success, Store};
+use crate::{error_response, request_identity, request_text, success, Store};
 
 /// HPKE `info` for doorbells; the apps use the same.
 const INFO: &[u8] = b"idfon-doorbell/1";
@@ -131,12 +131,7 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
     let fail = |code: ErrorCode, message: String| error_response(request.id.clone(), &request.method, code, message, false);
     let ring = {
         let state = store.lock().expect("store mutex poisoned");
-        let identity_ref = request_text(&request.params, "identity").unwrap_or_else(|| "default".into());
-        let Some(identity) = state
-            .identities
-            .iter()
-            .find(|identity| identity.id == identity_ref || identity.name == identity_ref)
-        else {
+        let Some(identity) = state.find_identity(&request_identity(request)) else {
             return fail(ErrorCode::InvalidRequest, "unknown identity".into());
         };
         let Some(reference) = request_text(&request.params, "peer") else {

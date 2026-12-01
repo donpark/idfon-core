@@ -737,7 +737,7 @@ mod tests {
                 "00112233445566778899aabbccddeeff",
                 &auth_origin(&client.base).expect("origin"),
             );
-            let raw = hex_bytes(enroll["signature"].as_str().expect("signature"));
+            let raw = hex::decode(enroll["signature"].as_str().expect("signature")).expect("hex");
             let signature =
                 Signature::from_bytes(<&[u8; 64]>::try_from(raw.as_slice()).expect("64 bytes"));
             signer
@@ -805,12 +805,5 @@ mod tests {
                 "/owner/entries",
             ]
         );
-    }
-
-    fn hex_bytes(value: &str) -> Vec<u8> {
-        (0..value.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).expect("hex"))
-            .collect()
     }
 }
