@@ -816,7 +816,9 @@ iPhone's remote pane stayed black. Reverse direction (iPhone→mac) worked.
 The FFI decoded mac's stream fine the whole time — the phone's
 `video-frame.jpg` (pullable via `xcrun devicectl device copy from
 --domain-type appDataContainer --domain-identifier com.idfon.ios`) was a
-perfect 1280x720 frame of the mac's camera, rewritten until hangup.
+perfect 1280x720 frame of the mac's camera, rewritten until hangup. (That
+file is gone: the apps render frames in memory, and the `video-frame.jpg`
+fallback was removed 2026-12-01.)
 
 **Root cause.** `ios/Idfon/VideoCall.swift` was not `@MainActor`, so
 `answer()`'s `Task { await join(ticket:) }` ran on the cooperative pool.

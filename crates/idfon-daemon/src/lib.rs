@@ -1634,18 +1634,57 @@ fn resolved_identity_id(request: &Request, store: &Arc<Mutex<Store>>) -> String 
     identity_id_of(&store.lock().expect("store mutex poisoned"), &request_identity(request))
 }
 
-/// Every endpoint id (primary and devices) of the identity's contacts: who
-/// `media.live.answer` accepts when the request names no caller.
-fn contact_endpoints(store: &Arc<Mutex<Store>>, identity_id: &str) -> Vec<String> {
-    let state = store.lock().expect("store mutex poisoned");
-    let mut ids = Vec::new();
-    for peer in state.peers.iter().filter(|peer| peer.identity == identity_id) {
-        ids.extend(peer.endpoint_id.iter().cloned());
-        ids.extend(peer.devices.iter().map(|device| device.endpoint_id.clone()));
-    }
+/// The endpoint ids (primary and devices) `live.answer` accepts calls from.
+/// Without `from`: every contact of the identity. With `from`: the one
+/// contact it names (id, name, alias or endpoint id), so a caller on any of
+/// that contact's devices gets through; a name that matches more than one
+/// contact is refused, never guessed. A `from` that names no contact but is
+/// an endpoint id stays a caller of its own (answering a stranger by id is a
+/// local choice, and the e2e scripts rely on it).
+fn answer_callers(
+    state: &Store,
+    identity_id: &str,
+    from: Option<&str>,
+) -> Result<Vec<String>, (ErrorCode, String)> {
+    let endpoints = |peer: &idfon_protocol::Peer| {
+        let devices = peer.devices.iter().map(|device| device.endpoint_id.clone());
+        peer.endpoint_id.iter().cloned().chain(devices).collect::<Vec<_>>()
+    };
+    let is_endpoint = |id: &str| id.parse::<iroh::EndpointId>().is_ok();
+    let mut ids = match from {
+        None => state
+            .peers
+            .iter()
+            .filter(|peer| peer.identity == identity_id)
+            .flat_map(endpoints)
+            .collect(),
+        Some(reference) => match find_peer(state, Some(identity_id), reference) {
+            Ok(peer) => {
+                let mut ids = endpoints(peer);
+                // A caller named by an endpoint id is accepted as before.
+                if is_endpoint(reference) {
+                    ids.push(reference.to_owned());
+                }
+                if ids.is_empty() {
+                    return Err((
+                        ErrorCode::InvalidRequest,
+                        format!("contact {reference:?} has no endpoint id to answer"),
+                    ));
+                }
+                ids
+            }
+            Err(PeerLookup::NotFound) if is_endpoint(reference) => vec![reference.to_owned()],
+            Err(PeerLookup::NotFound) => {
+                return Err((ErrorCode::InvalidRequest, "peer not found".into()))
+            }
+            Err(PeerLookup::Ambiguous) => {
+                return Err((ErrorCode::AmbiguousPeer, "peer reference is ambiguous".into()))
+            }
+        },
+    };
     ids.sort();
     ids.dedup();
-    ids
+    Ok(ids)
 }
 
 /// Resolves the dial target peer (MessageSend grant enforced, matching the
@@ -2945,8 +2984,18 @@ fn dispatch_with_transport(
         "live.dial" => live_dial_dispatch(&request, store),
         "live.answer" => {
             let identity_id = resolved_identity_id(&request, store);
-            let contacts = contact_endpoints(store, &identity_id);
-            live::live_answer(&request, transport, &identity_id, contacts)
+            let from = request_text(&request.params, "from").filter(|from| !from.is_empty());
+            let callers = answer_callers(
+                &store.lock().expect("store mutex poisoned"),
+                &identity_id,
+                from.as_deref(),
+            );
+            match callers {
+                Ok(callers) => live::live_answer(&request, transport, &identity_id, callers),
+                Err((code, message)) => {
+                    error_response(request.id, &request.method, code, message, false)
+                }
+            }
         }
         "live.stop" => live::live_stop(&request),
         "live.subscribe" => live::live_subscribe(&request),
@@ -3061,34 +3110,18 @@ fn dispatch_with_transport(
                 .get("ref")
                 .and_then(serde_json::Value::as_str);
             let state = store.lock().expect("store mutex poisoned");
-            let identity = request_text(&request.params, "identity");
-            let matches: Vec<_> = state
-                .peers
-                .iter()
-                .filter(|peer| {
-                    identity
-                        .as_deref()
-                        .is_none_or(|value| peer.identity == value)
-                })
-                .filter(|peer| {
-                    reference.is_some_and(|reference| {
-                        peer.id == reference
-                            || peer.name == reference
-                            || peer.aliases.iter().any(|alias| alias == reference)
-                            || peer.knows_endpoint(reference)
-                    })
-                })
-                .collect();
-            match matches.as_slice() {
-                [peer] => success(&request, serde_json::json!({"peer": peer})),
-                [] => error_response(
+            let identity = request_text(&request.params, "identity")
+                .map(|identity| identity_id_of(&state, &identity));
+            match reference.map(|reference| find_peer(&state, identity.as_deref(), reference)) {
+                Some(Ok(peer)) => success(&request, serde_json::json!({"peer": peer})),
+                None | Some(Err(PeerLookup::NotFound)) => error_response(
                     request.id,
                     &request.method,
                     ErrorCode::InvalidRequest,
                     "peer not found".into(),
                     false,
                 ),
-                _ => error_response(
+                Some(Err(PeerLookup::Ambiguous)) => error_response(
                     request.id,
                     &request.method,
                     ErrorCode::AmbiguousPeer,
@@ -3226,6 +3259,36 @@ fn ensure_account_alias(peer: &mut idfon_protocol::Peer) {
     let handle = idfon_core::account_alias(&peer.id);
     if !peer.aliases.iter().any(|alias| alias == &handle) {
         peer.aliases.push(handle);
+    }
+}
+
+/// Why [`find_peer`] found no single peer.
+#[derive(Debug, PartialEq)]
+enum PeerLookup {
+    NotFound,
+    Ambiguous,
+}
+
+/// The one stored peer `reference` names: its id, name, an alias, or one of
+/// its endpoint ids (primary or device). `identity` (an id) narrows the search
+/// to that identity's contacts. Two or more matches are an error, never a
+/// guess: callers that act on the peer (grants, answering) must not pick one.
+fn find_peer<'a>(
+    state: &'a Store,
+    identity: Option<&str>,
+    reference: &str,
+) -> Result<&'a idfon_protocol::Peer, PeerLookup> {
+    let mut matches = state.peers.iter().filter(|peer| {
+        identity.is_none_or(|identity| peer.identity == identity)
+            && (peer.id == reference
+                || peer.name == reference
+                || peer.aliases.iter().any(|alias| alias == reference)
+                || peer.knows_endpoint(reference))
+    });
+    match (matches.next(), matches.next()) {
+        (Some(peer), None) => Ok(peer),
+        (None, _) => Err(PeerLookup::NotFound),
+        (Some(_), Some(_)) => Err(PeerLookup::Ambiguous),
     }
 }
 
@@ -11664,6 +11727,64 @@ mod tests {
             }
         ));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `live.answer --from` names a contact, not one endpoint: every endpoint
+    /// of the contact it resolves to may call, a shared name is refused, and a
+    /// bare endpoint id that is no contact still names that one caller.
+    #[test]
+    fn answer_callers_resolve_from_to_the_contacts_endpoints() {
+        let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public().to_string();
+        let (phone, mac, other, stranger) = (endpoint(1), endpoint(2), endpoint(3), endpoint(4));
+        let dir = temp_dir("answer-callers");
+        let mut store = Store::load(&dir).unwrap();
+        let mut bob = test_peer("bob-account", "default", "bob");
+        bob.endpoint_id = Some(phone.clone());
+        bob.aliases = vec!["robert".into()];
+        bob.devices.push(idfon_protocol::PeerDevice {
+            endpoint_id: mac.clone(),
+            endpoint_addr: None,
+            label: None,
+            device_class: None,
+            capabilities: Vec::new(),
+        });
+        let mut carol = test_peer("carol-account", "default", "carol");
+        carol.endpoint_id = Some(other.clone());
+        carol.aliases = vec!["robert".into()];
+        let endpointless = test_peer("dave-account", "default", "dave");
+        store.peers.extend([bob, carol, endpointless]);
+
+        let mut bobs = vec![phone.clone(), mac.clone()];
+        bobs.sort();
+        for reference in ["bob", "bob-account", phone.as_str(), mac.as_str()] {
+            let callers = answer_callers(&store, "default", Some(reference)).unwrap();
+            assert_eq!(callers, bobs, "from {reference}");
+        }
+        let mut everyone = vec![phone.clone(), mac.clone(), other.clone()];
+        everyone.sort();
+        assert_eq!(answer_callers(&store, "default", None).unwrap(), everyone);
+        assert_eq!(
+            answer_callers(&store, "default", Some(&stranger)).unwrap(),
+            vec![stranger.clone()]
+        );
+        assert_eq!(
+            answer_callers(&store, "default", Some("robert")).unwrap_err().0,
+            ErrorCode::AmbiguousPeer
+        );
+        assert_eq!(
+            answer_callers(&store, "default", Some("nobody")).unwrap_err().0,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            answer_callers(&store, "default", Some("dave")).unwrap_err().0,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            answer_callers(&store, "other-identity", Some("bob")).unwrap_err().0,
+            ErrorCode::InvalidRequest,
+            "another identity's contacts are not searched"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

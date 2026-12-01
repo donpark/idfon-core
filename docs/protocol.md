@@ -441,12 +441,14 @@ Inbound `idfon/mcp/1` connections are spliced to the configured command
 endpoint has an `mcp.transport` grant. `idfon-mcp connect --uds SOCKET` is the
 stdio shim. `peer.show` reports `mcp_transport_granted` for the peer.
 
-**Contact ticket (M3).** `idfon-mcp serve --contact` mints an
+**Contact ticket (M3).** `idfon-mcp serve --contact --account-id ID` mints an
 `McpContactTicket { transport, peer, discover? }` — the dial address, the peer
-endpoint id, and a cached `server/discover` the bridge probed from the local
-server. `idfon peer add --mcp-ticket <json>` adds the peer offline. The cached
-`discover` is a hint only: refresh it with a live `server/discover` (respect
-`ttlMs`/`cacheScope`), and treat `serverInfo` as unverified display data.
+(`ID` and the endpoint id), and a cached `server/discover` the bridge probed
+from the local server. `--account-id` is required with `--contact` and refused
+without it. `idfon peer add --mcp-ticket <json>` adds the peer offline, with
+`ID` as its peer id. The cached `discover` is a hint only: refresh it with a
+live `server/discover` (respect `ttlMs`/`cacheScope`), and treat `serverInfo`
+as unverified display data.
 
 ### Media (resources/blobs)
 
@@ -460,7 +462,8 @@ fetch).
 | `blob.get` | `{ resource_id, blob_ticket, offset?, length? }` | `{ bytes: [..], total_size }` — chunked fetch; the ticket is required |
 | `live.publish` | `{ file, loop?, relay?, name? }` | `{ ticket, id }` — broadcast; ticket is a bearer capability |
 | `live.dial` | `{ to, file, relay?, seconds? }` | 1:1 session; blocks until the callee hangs up; no ticket (session-scoped) |
-| `live.answer` / `live.subscribe` | — | callee/subscription side |
+| `live.answer` | `{ from?, out?, seconds?, wait?, video?, quality? }` | callee side; blocks for a caller. Accepts every contact's endpoints, or with `from` (a contact's id, name, alias or endpoint id) all endpoints of that one contact; an ambiguous `from` is `ambiguous_peer`, and a `from` that is no contact must be an endpoint id |
+| `live.subscribe` | — | subscription side |
 | `live.list` | — | `{ ids: [..], publishers: [{ id, kind, ticket, file }] }` |
 | `live.stop` | `{ id }` | graceful stop |
 | `session.list` / `session.start` / `session.stop` | — | session registry |

@@ -5,7 +5,6 @@ use iroh_live::{BroadcastTicket, Reach};
 use safer_ffi::prelude::*;
 use std::{
     ffi::c_void,
-    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -14,8 +13,6 @@ use std::{
 };
 
 use moq_video::Frame as VideoFrame;
-
-use crate::media::media_path;
 
 static VIDEO: Mutex<Option<VideoSession>> = Mutex::new(None);
 static VIDEO_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
@@ -122,8 +119,7 @@ fn record_presented_frame(size: (u32, u32)) {
 /// Stored as `usize` so the function pointer survives a static `Mutex`.
 type RenderFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u32, u32, u64);
 
-/// Optional shell-owned in-memory renderer. When absent, decoded frames fall
-/// back to the on-disk `video-frame.jpg` artifact.
+/// The shell's in-memory renderer. `media_video_start` fails without one.
 static VIDEO_RENDER_CB: Mutex<Option<(usize, RenderFn)>> = Mutex::new(None);
 
 /// Register an in-memory video renderer before `media_video_start`.
@@ -145,10 +141,10 @@ pub fn media_video_clear_render_cb() {
     *VIDEO_RENDER_CB.lock().unwrap() = None;
 }
 
-/// How long the frame artifact survives without a new decoded frame. The
+/// How long the shell keeps showing a frame without a new decoded one. The
 /// publisher keeps its video track open while the camera is off (the encoder
-/// idles), so silence is "peer camera off": remove the artifact so the shell
-/// clears the stale picture instead of presenting it as live.
+/// idles), so silence is "peer camera off": clear the renderer so the shell
+/// drops the stale picture instead of presenting it as live.
 const FRAME_IDLE: Duration = Duration::from_secs(2);
 /// How often the loop re-checks the stop flag while waiting on the peer.
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -163,31 +159,39 @@ struct VideoSession {
     stop: Arc<AtomicBool>,
 }
 
+/// Watch the peer video in `ticket`, handing decoded frames to the renderer
+/// registered with `media_video_set_render_cb`. Returns a non-empty string
+/// when the watch starts; an empty string means it did not (no renderer is
+/// registered, or the ticket does not parse), and `media_video_last_error`
+/// says why. Later failures also land in `media_video_last_error`.
 #[ffi_export]
 pub fn media_video_start(ticket: char_p::Ref<'_>) -> char_p::Box {
     media_video_stop();
     video_error(""); // a stale error from the previous session must not fail this one
-    let ticket = ticket.to_str().to_owned();
-    let frame_path = media_path("video-frame.jpg");
-    let temp_path = media_path("video-frame.jpg.tmp");
-    let _ = std::fs::remove_file(&frame_path);
-    let _ = std::fs::remove_file(&temp_path);
-    let render: Box<dyn VideoRender> = match *VIDEO_RENDER_CB.lock().unwrap() {
-        Some((ctx, cb)) => Box::new(CallbackRender { ctx, cb }),
-        None => Box::new(DiskRender::new(&frame_path, &temp_path)),
+    let not_started = || -> char_p::Box { String::new().try_into().unwrap() };
+    let Some((ctx, cb)) = *VIDEO_RENDER_CB.lock().unwrap() else {
+        video_error("no video renderer: call media_video_set_render_cb first");
+        return not_started();
     };
+    let ticket = match ticket.to_str().parse::<BroadcastTicket>() {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            video_error(format!("ticket parse failed: {error}"));
+            return not_started();
+        }
+    };
+    let render = CallbackRender { ctx, cb };
     *VIDEO_LAST_FRAME_AT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
-    let return_path = frame_path.to_string_lossy().into_owned();
     // A dedicated thread drives the loop on the shared executor's runtime, so
     // the call session's node and this subscription share one reactor.
     let runtime = crate::util::TOKIO_EXECUTOR.handle().clone();
     std::thread::spawn(move || {
-        runtime.block_on(video_loop(&ticket, render, thread_stop));
+        runtime.block_on(video_loop(ticket, render, thread_stop));
     });
     *VIDEO.lock().unwrap() = Some(VideoSession { stop });
-    return_path.try_into().unwrap()
+    "ok".to_owned().try_into().unwrap()
 }
 
 #[ffi_export]
@@ -210,65 +214,14 @@ pub fn media_video_stop() {
     }
 }
 
-/// Where decoded frames go. Frames arrive shared (`Arc`) from the player, so a
-/// renderer borrows them; `idfon_media::seam::VideoRender` takes them by value.
-trait VideoRender: Send + Sync {
-    fn present(&self, frame: &VideoFrame);
-    /// No live frames are available any more (peer camera off / track ended).
-    fn clear(&self) {}
-}
-
-/// Disk artifact renderer: the fallback when no shell callback is registered.
-struct DiskRender {
-    frame_path: PathBuf,
-    temp_path: PathBuf,
-}
-
-impl DiskRender {
-    fn new(frame_path: &Path, temp_path: &Path) -> Self {
-        Self {
-            frame_path: frame_path.to_path_buf(),
-            temp_path: temp_path.to_path_buf(),
-        }
-    }
-}
-
-impl VideoRender for DiskRender {
-    fn present(&self, frame: &VideoFrame) {
-        let Ok(rgba) = frame.surface.to_rgba(&moq_video::convert::Config::default()) else {
-            return;
-        };
-        let mut jpeg = Vec::new();
-        let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
-        if encoder
-            .encode(
-                rgba.data(),
-                rgba.width() as u16,
-                rgba.height() as u16,
-                jpeg_encoder::ColorType::Rgba,
-            )
-            .is_ok()
-        {
-            if std::fs::write(&self.temp_path, &jpeg).is_ok() {
-                let _ = std::fs::rename(&self.temp_path, &self.frame_path);
-            }
-        } else {
-            video_error("video JPEG encode failed");
-        }
-    }
-
-    fn clear(&self) {
-        let _ = std::fs::remove_file(&self.frame_path);
-    }
-}
-
-/// In-memory renderer: hands decoded RGBA frames straight to the shell.
+/// The shell's in-memory renderer: decoded RGBA frames go straight to its
+/// callback. Frames arrive shared (`Arc`) from the player, so it borrows them.
 struct CallbackRender {
     ctx: usize,
     cb: RenderFn,
 }
 
-impl VideoRender for CallbackRender {
+impl CallbackRender {
     fn present(&self, frame: &VideoFrame) {
         let Ok(rgba) = frame.surface.to_rgba(&moq_video::convert::Config::default()) else {
             return;
@@ -287,19 +240,13 @@ impl VideoRender for CallbackRender {
         }
     }
 
+    /// No live frames are available any more (peer camera off / track ended).
     fn clear(&self) {
         unsafe { (self.cb)(self.ctx as *const c_void, std::ptr::null(), 0, 0, 0, 0) };
     }
 }
 
-async fn video_loop(ticket: &str, render: Box<dyn VideoRender>, stop: Arc<AtomicBool>) {
-    let ticket = match ticket.parse::<BroadcastTicket>() {
-        Ok(ticket) => ticket,
-        Err(error) => {
-            video_error(format!("ticket parse failed: {error}"));
-            return;
-        }
-    };
+async fn video_loop(ticket: BroadcastTicket, render: CallbackRender, stop: Arc<AtomicBool>) {
     // The call session's node: the audio leg's subscription already holds a
     // session to this peer, so the video subscription rides it.
     let session = match crate::media::session_handle().await {
@@ -424,4 +371,33 @@ async fn video_loop(ticket: &str, render: Box<dyn VideoRender>, stop: Arc<Atomic
     render.clear();
     drop(player);
     drop(subscription);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn ignore_frame(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+
+    fn last_error() -> String {
+        media_video_last_error().to_str().to_owned()
+    }
+
+    /// No renderer, no watch: the empty string says it did not start and the
+    /// error names the call the shell is missing (there is no disk fallback).
+    #[test]
+    fn video_start_needs_a_renderer() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        media_video_clear_render_cb();
+        assert_eq!(media_video_start(c"not-a-ticket".into()).to_str(), "");
+        assert!(last_error().contains("media_video_set_render_cb"), "{}", last_error());
+
+        media_video_set_render_cb(std::ptr::null(), ignore_frame);
+        assert_eq!(media_video_start(c"not-a-ticket".into()).to_str(), "");
+        assert!(last_error().starts_with("ticket parse failed"), "{}", last_error());
+        media_video_clear_render_cb();
+        assert!(VIDEO.lock().unwrap().is_none(), "a refused start leaves no session");
+    }
 }

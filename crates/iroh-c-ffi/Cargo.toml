@@ -30,7 +30,6 @@ iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd6
 # version iroh-live uses, so the watchable is the same type.
 n0-watcher = "1.0.1"
 tokio = { version = "1.45.1", features = ["rt-multi-thread"] }
-jpeg-encoder = "0.7"
 rand = "0.10"
 safer-ffi = { version = "0.1.13" ,features = ["async-fn"]}
 tracing = "0.1"

@@ -42,11 +42,13 @@ enum Mode {
         mcp_command: String,
         /// Print an M3 contact ticket (transport + peer + a probed
         /// server/discover cache) instead of the bare endpoint ticket.
-        #[arg(long)]
+        /// Requires --account-id.
+        #[arg(long, requires = "account_id")]
         contact: bool,
-        /// Stable account/virtual ID to include in the contact ticket.
-        #[arg(long = "account-id")]
-        account_id: String,
+        /// Stable account/virtual ID for the contact ticket (only with
+        /// --contact); the adding daemon stores the peer under this id.
+        #[arg(long = "account-id", value_name = "ID", requires = "contact")]
+        account_id: Option<String>,
     },
     /// Dial a peer and splice the bi-stream to this process's stdio.
     Connect {
@@ -99,9 +101,9 @@ fn main() -> Result<()> {
             match cli.mode {
                 Mode::Serve {
                     mcp_command,
-                    contact,
+                    contact: _,
                     account_id,
-                } => serve(key, mcp_command, contact, account_id).await,
+                } => serve(key, mcp_command, account_id).await,
                 Mode::Connect { peer, uds } => connect(key, peer, uds).await,
                 Mode::Expose { root, account } => expose(key, root, account).await,
                 Mode::Fs { .. } => unreachable!("handled before the runtime"),
@@ -137,12 +139,9 @@ fn load_key(key_file: Option<&Path>) -> Result<[u8; 32]> {
     }
 }
 
-async fn serve(
-    key: [u8; 32],
-    mcp_command: String,
-    contact: bool,
-    account_id: String,
-) -> Result<()> {
+/// `contact_account` is the `--account-id` of a `--contact` serve (clap
+/// requires the two together); `None` prints the bare endpoint ticket.
+async fn serve(key: [u8; 32], mcp_command: String, contact_account: Option<String>) -> Result<()> {
     let transport = std::sync::Arc::new(
         IrohTransport::builder().secret_key(key).port_from_config().bind()
             .await
@@ -179,12 +178,12 @@ async fn serve(
     let address = transport.endpoint().addr();
     // The bridge is the only place that parses JSON-RPC, and only for the
     // optional M3 discovery cache; everything else is a byte pump.
-    let ticket = if contact {
+    let ticket = if let Some(account_id) = contact_account {
         match probe_discover(&mcp_command).await {
             Ok(discover) => serde_json::to_string(&McpContactTicket {
                 transport: serde_json::to_string(&address).unwrap_or_default(),
                 peer: McpPeer {
-                    account_id: account_id.clone(),
+                    account_id,
                     endpoint_id: address.id.to_string(),
                     name: None,
                 },
