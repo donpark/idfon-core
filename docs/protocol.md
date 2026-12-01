@@ -462,7 +462,8 @@ fetch).
 | `blob.get` | `{ resource_id, blob_ticket, offset?, length? }` | `{ bytes: [..], total_size }` — chunked fetch; the ticket is required |
 | `live.publish` | `{ file, loop?, relay?, name? }` | `{ ticket, id }` — broadcast; ticket is a bearer capability |
 | `live.dial` | `{ to, file, relay?, seconds? }` | 1:1 session; blocks until the callee hangs up; no ticket (session-scoped) |
-| `live.answer` / `live.subscribe` | — | callee/subscription side |
+| `live.answer` | `{ from?, out?, seconds?, wait?, video?, quality? }` | callee side; blocks for a caller. Accepts every contact's endpoints, or with `from` (a contact's id, name, alias or endpoint id) all endpoints of that one contact; an ambiguous `from` is `ambiguous_peer`, and a `from` that is no contact must be an endpoint id |
+| `live.subscribe` | — | subscription side |
 | `live.list` | — | `{ ids: [..], publishers: [{ id, kind, ticket, file }] }` |
 | `live.stop` | `{ id }` | graceful stop |
 | `session.list` / `session.start` / `session.stop` | — | session registry |

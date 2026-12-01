@@ -494,7 +494,8 @@ methods! {
         pub delivery: Option<DeliveryPolicy>,
     }
     "live.answer" => LiveAnswer {
-        /// Only answer this peer.
+        /// Only answer this contact (id, name, alias or endpoint id; the
+        /// daemon accepts any of its endpoints), or this bare endpoint id.
         #[serde(rename = "from", alias = "peer", default, skip_serializing_if = "Option::is_none")]
         pub peer: Option<String>,
         pub out: String,

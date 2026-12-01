@@ -366,15 +366,17 @@ pub fn live_dial(request: &Request, peer_addr: &str) -> Response {
 /// `media.live.answer` — wait for an inbound 1:1 call and record it.
 /// Params: `out` (optional WAV path), `seconds` (capture window, default
 /// 60, cap 600), `wait` (seconds to wait for a caller, default 120, cap
-/// 600), `from` (optional caller endpoint id). Without `from`, only the
-/// identity's contacts (`contacts`, their endpoint ids) may call. Blocking.
-/// Requires the real iroh transport: the call rides the daemon's transport
-/// endpoint via a side-channel ALPN for the duration.
+/// 600), `from` (optional caller: a contact's id, name, alias or endpoint
+/// id, or a bare endpoint id). The dispatcher turns `from` into `callers`,
+/// the endpoint ids that may call (every contact's without `from`; see
+/// `answer_callers`). Blocking. Requires the real iroh transport: the call
+/// rides the daemon's transport endpoint via a side-channel ALPN for the
+/// duration.
 pub fn live_answer(
     request: &Request,
     transport: Option<&std::sync::Arc<TransportMode>>,
     identity_id: &str,
-    contacts: Vec<String>,
+    callers: Vec<String>,
 ) -> Response {
     let method = &request.method;
     let Some(transport) = transport else {
@@ -395,15 +397,6 @@ pub fn live_answer(
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(120)
         .clamp(1, 600);
-    let from = request
-        .params
-        .get("from")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty());
-    let callers = match from {
-        Some(id) => vec![id.to_string()],
-        None => contacts,
-    };
     let video = request
         .params
         .get("video")
