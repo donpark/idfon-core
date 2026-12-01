@@ -2622,13 +2622,6 @@ fn rebuild_audio_track() -> u8 {
         0
     })
 }
-/// Does nothing. It scoped the `video-frame.jpg` fallback, the last media
-/// file this library wrote. Kept only because the mac app still calls it;
-/// delete it once that call is gone.
-#[ffi_export]
-pub fn media_set_scope(_scope: char_p::Ref<'_>) -> u8 {
-    0
-}
 #[ffi_export]
 pub fn media_emergency_stop() {
     media_live_stop();
