@@ -3,13 +3,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use iroh_live::media::{
-    audio_encoding, AudioMode, LocalBroadcast, Player, PlayerConfig, SubscriptionExt as _,
-};
-use iroh_live::{BroadcastTicket, EndpointConfig, Node, NodeConfig};
-
-use crate::live::MountedNode;
-use crate::seam::{AudioCapture, DeviceAudioCapture};
 use idfon_protocol::{MediaKind, MediaSession};
 use thiserror::Error;
 
@@ -19,8 +12,6 @@ pub enum MediaServiceError {
     NotFound,
     #[error("media session is already stopped")]
     AlreadyStopped,
-    #[error("media backend unavailable")]
-    MediaUnavailable,
     #[error("media resource is already started")]
     AlreadyStarted,
     #[error("media resource is not started")]
@@ -31,22 +22,8 @@ pub enum MediaServiceError {
 pub struct MediaSessionHandle {
     session: MediaSession,
     state: Arc<Mutex<SessionState>>,
-    publisher: Arc<Mutex<Option<LivePublisher>>>,
-    subscriber: Arc<Mutex<Option<LiveSubscriber>>>,
     recording: Arc<Mutex<Option<LocalResource>>>,
     playback: Arc<Mutex<Option<LocalResource>>>,
-}
-
-struct LivePublisher {
-    live: MountedNode,
-    _broadcast: LocalBroadcast,
-}
-
-struct LiveSubscriber {
-    node: Node,
-    endpoint: iroh::Endpoint,
-    _subscription: iroh_live::Subscription,
-    _player: Option<Player>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,99 +87,12 @@ impl MediaSessionHandle {
         Ok(())
     }
 
-    pub async fn start_publisher(&self) -> Result<String, MediaServiceError> {
-        if self.session.kind != MediaKind::LiveAudio || !self.is_active() {
-            return Err(MediaServiceError::AlreadyStopped);
-        }
-        let endpoint = EndpointConfig::from_env()
-            .map_err(|_| MediaServiceError::MediaUnavailable)?
-            .bind()
-            .await
-            .map_err(|_| MediaServiceError::MediaUnavailable)?;
-        let live = MountedNode::spawn(endpoint);
-        let name = format!("idfon-session-{}", self.session.session_id);
-        let broadcast: LocalBroadcast = live
-            .layout
-            .publish(&live.node, &name)
-            .map_err(|_| MediaServiceError::MediaUnavailable)?;
-        broadcast
-            .set_audio(
-                Box::new(DeviceAudioCapture::new(None)).into_source(),
-                audio_encoding::voice(),
-            )
-            .map_err(|_| MediaServiceError::MediaUnavailable)?;
-        let ticket = live
-            .ticket(&name)
-            .map_err(|_| MediaServiceError::MediaUnavailable)?;
-        *self.publisher.lock().expect("publisher poisoned") = Some(LivePublisher {
-            live,
-            _broadcast: broadcast,
-        });
-        Ok(ticket)
-    }
-
-    pub async fn stop_publisher(&self) -> Result<(), MediaServiceError> {
-        let publisher = self.publisher.lock().expect("publisher poisoned").take();
-        if let Some(publisher) = publisher {
-            publisher.live.shutdown().await;
-        }
-        Ok(())
-    }
-
-    pub async fn start_subscriber(&self, ticket: &str) -> Result<(), MediaServiceError> {
-        if self.session.kind != MediaKind::LiveAudio || !self.is_active() {
-            return Err(MediaServiceError::AlreadyStopped);
-        }
-        let ticket: BroadcastTicket = ticket
-            .parse()
-            .map_err(|_| MediaServiceError::MediaUnavailable)?;
-        let endpoint = EndpointConfig::from_env()
-            .map_err(|_| MediaServiceError::MediaUnavailable)?
-            .bind()
-            .await
-            .map_err(|_| MediaServiceError::MediaUnavailable)?;
-        let node = Node::new(endpoint.clone(), NodeConfig::default());
-        let subscription = node
-            .subscribe_ticket(&ticket)
-            .await
-            .map_err(|_| MediaServiceError::MediaUnavailable)?;
-        // Plays through the default output device when one opens; headless
-        // daemons keep the subscription without playback.
-        let player = match moq_audio::playback::Engine::open(Default::default()).await {
-            Ok(engine) => subscription
-                .remote_broadcast()
-                .play(PlayerConfig::default().with_audio(AudioMode::Play(engine)))
-                .ok(),
-            Err(_) => None,
-        };
-        *self.subscriber.lock().expect("subscriber poisoned") = Some(LiveSubscriber {
-            node,
-            endpoint,
-            _subscription: subscription,
-            _player: player,
-        });
-        Ok(())
-    }
-
-    pub async fn stop_subscriber(&self) -> Result<(), MediaServiceError> {
-        let subscriber = self.subscriber.lock().expect("subscriber poisoned").take();
-        if let Some(subscriber) = subscriber {
-            drop(subscriber._player);
-            drop(subscriber._subscription);
-            subscriber.node.shutdown().await;
-            subscriber.endpoint.close().await;
-        }
-        Ok(())
-    }
-
     pub fn stop(&self) -> Result<(), MediaServiceError> {
         let mut state = self.state.lock().expect("media session poisoned");
         if *state == SessionState::Stopped {
             return Err(MediaServiceError::AlreadyStopped);
         }
         *state = SessionState::Stopped;
-        let _ = self.publisher.lock().expect("publisher poisoned").take();
-        let _ = self.subscriber.lock().expect("subscriber poisoned").take();
         let _ = self.recording.lock().expect("recording poisoned").take();
         let _ = self.playback.lock().expect("playback poisoned").take();
         Ok(())
@@ -237,8 +127,6 @@ impl MediaService {
         let handle = MediaSessionHandle {
             session,
             state: Arc::new(Mutex::new(SessionState::Active)),
-            publisher: Arc::new(Mutex::new(None)),
-            subscriber: Arc::new(Mutex::new(None)),
             recording: Arc::new(Mutex::new(None)),
             playback: Arc::new(Mutex::new(None)),
         };

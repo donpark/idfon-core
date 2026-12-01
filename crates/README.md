@@ -29,8 +29,6 @@ the voice-agent runner live in idfon-sdk.
 
 | Crate | What it is |
 | --- | --- |
-| `idfon-channel` | WebSocket-shaped message channels over one ordered iroh bi-stream, no HTTP. Library only, no consumer yet. |
-| `idfon-h1` | HTTP/1.1 over iroh: serve an existing `axum::Router` (WebSockets, SSE, chunked bodies work unmodified) + client. |
 | `idfon-h3` | HTTP/3 over iroh on a side-channel ALPN beside the message ALPN + client. |
 | `idfon-gateway` | Reusable loopback HTTP gateway for `idfon://` resources; policy and providers arrive as a `Backend` + `Authorizer`. |
 

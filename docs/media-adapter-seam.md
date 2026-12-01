@@ -12,8 +12,7 @@
 - `crates/idfon-media/src/seam.rs`: `AudioCapture` / `VideoCapture` /
   `VideoRender` / `AudioPlayback` traits, `AudioInput`, and bundled
   `FileAudioCapture` / `FileVideoCapture` / `DeviceAudioCapture`.
-- `idfon-media` call sites route through the seam (`live.rs`, `video.rs`,
-  `service.rs` device capture).
+- `idfon-media` call sites route through the seam (`live.rs`, `video.rs`).
 - `iroh-c-ffi` capture adapters (`ShellAudioCapture`, `ShellVideoCapture`)
   route `start_live`; the render loop takes a `Box<dyn VideoRender>` with a
   `DiskRender` fallback (`video-frame.jpg`, used only when no callback is set).
@@ -53,13 +52,12 @@ moq changes, every shell changes.
 
 | Current binding | Location | Intended adapter |
 |---|---|---|
-| `AudioSource::Device(AudioCaptureConfig::default())` | `crates/idfon-media/src/service.rs` (`start_publisher`) | `DeviceAudioCapture` (platform) |
-| `AudioSource::Device(… capture::Source::Microphone(INPUT_DEVICE))` | `crates/iroh-c-ffi/src/media.rs` (`start_live`) | `DeviceAudioCapture` |
+| `AudioSource::Device(… capture::Source::Microphone(None))` (default input) | `crates/iroh-c-ffi/src/media.rs` (`start_live`) | `DeviceAudioCapture` |
 | `AudioSource::Frames { audio_stream(queue) }` (shell push) | `crates/iroh-c-ffi/src/media.rs` | `ShellAudioCapture` — already adapter-shaped |
 | `AudioSource::Frames { AudioFile }` | `crates/idfon-media/src/live.rs` | `FileAudioCapture` (bundled, stays) |
 | `VideoSource::Frames(video_stream())` (shell push) | `crates/iroh-c-ffi/src/media.rs` | `ShellVideoCapture` — already adapter-shaped |
 | `VideoSource::AnnexB(stream)` | `crates/idfon-media/src/video.rs` (`annexb_source`) | `FileVideoCapture` (bundled, stays) |
-| `broadcast.audio().set_with(..)` / `video().set_renditions(..)` | `media.rs`, `service.rs`, `live.rs`, `video.rs` | behind `audio_source()` / `video_source()` |
+| `broadcast.audio().set_with(..)` / `video().set_renditions(..)` | `media.rs`, `live.rs`, `video.rs` | behind `audio_source()` / `video_source()` |
 | `moq_audio::capture::devices()` / `playback::devices()` | `crates/iroh-c-ffi/src/media.rs` | `AudioCapture::devices` / `AudioPlayback::devices` |
 | `PLAYBACK_CONTROL` volume | `crates/iroh-c-ffi/src/media.rs` | `AudioPlayback::set_volume` |
 | `AudioConsumer::read()` → `write_wav` | `crates/idfon-media/src/live.rs` (`record_remote`) | decode bundled; live sink becomes `AudioPlayback::play` |

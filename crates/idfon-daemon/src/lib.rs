@@ -5817,119 +5817,22 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         active: true,
         created_at: now(),
     };
-    let media_handle = MEDIA_SERVICE.get().map(|service| {
+    if let Some(service) = MEDIA_SERVICE.get() {
         service.start(
             session.session_id.clone(),
             session.identity.clone(),
             session.peer.clone(),
             session.kind.clone(),
             session.capability.clone(),
-        )
-    });
-    let mode = request
-        .params
-        .get("mode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("record");
+        );
+    }
     tracing::info!(
         target: "idfon.daemon",
         session_id = %session.session_id,
         identity = %session.identity,
         peer = %session.peer,
-        mode = %mode,
         "media session authorized"
     );
-    let live_ticket = if session.kind == idfon_protocol::MediaKind::LiveAudio && mode == "publish" {
-        let Some(handle) = media_handle.clone() else {
-            return error_response(
-                request.id.clone(),
-                &request.method,
-                ErrorCode::Internal,
-                "media service unavailable".into(),
-                true,
-            );
-        };
-        match std::thread::spawn(move || {
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(handle.start_publisher())
-        })
-        .join()
-        {
-            Ok(Ok(ticket)) => Some(ticket),
-            Ok(Err(error)) => {
-                return error_response(
-                    request.id.clone(),
-                    &request.method,
-                    ErrorCode::Internal,
-                    error.to_string(),
-                    true,
-                )
-            }
-            Err(_) => {
-                return error_response(
-                    request.id.clone(),
-                    &request.method,
-                    ErrorCode::Internal,
-                    "media worker panicked".into(),
-                    true,
-                )
-            }
-        }
-    } else if session.kind == idfon_protocol::MediaKind::LiveAudio && mode == "subscribe" {
-        let Some(ticket) = request
-            .params
-            .get("ticket")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return error_response(
-                request.id.clone(),
-                &request.method,
-                ErrorCode::InvalidRequest,
-                "ticket is required".into(),
-                false,
-            );
-        };
-        let Some(handle) = media_handle else {
-            return error_response(
-                request.id.clone(),
-                &request.method,
-                ErrorCode::Internal,
-                "media service unavailable".into(),
-                true,
-            );
-        };
-        let ticket = ticket.to_owned();
-        match std::thread::spawn(move || {
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(handle.start_subscriber(&ticket))
-        })
-        .join()
-        {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => {
-                return error_response(
-                    request.id.clone(),
-                    &request.method,
-                    ErrorCode::Internal,
-                    error.to_string(),
-                    true,
-                )
-            }
-            Err(_) => {
-                return error_response(
-                    request.id.clone(),
-                    &request.method,
-                    ErrorCode::Internal,
-                    "media worker panicked".into(),
-                    true,
-                )
-            }
-        }
-    } else {
-        None
-    };
     state.sessions.push(session.clone());
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
@@ -5944,13 +5847,9 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
     tracing::info!(
         target: "idfon.daemon",
         session_id = %session.session_id,
-        live_ticket_len = ?live_ticket.as_ref().map(String::len),
         "media session started"
     );
-    success(
-        request,
-        serde_json::json!({"session": session, "live_ticket": live_ticket}),
-    )
+    success(request, serde_json::json!({"session": session}))
 }
 
 fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
@@ -5992,14 +5891,6 @@ fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     );
     session.active = false;
     if let Some(service) = MEDIA_SERVICE.get() {
-        if let Ok(handle) = service.get(id) {
-            let _ = std::thread::spawn(move || {
-                tokio::runtime::Runtime::new()
-                    .unwrap()
-                    .block_on(handle.stop_publisher())
-            })
-            .join();
-        }
         let _ = service.stop(id);
     }
     tracing::info!(

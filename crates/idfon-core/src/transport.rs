@@ -495,7 +495,7 @@ impl IrohTransport {
 impl IrohTransport {
     /// The front door: `IrohTransport::builder().secret_key(k).spawn().await?`
     /// binds an endpoint and keeps it accepting, so protocols registered on
-    /// it (`idfon_h1::serve_router`, `idfon_h3`, `idfon_channel`, MCP) get
+    /// it (`idfon_h3::serve_router`, MCP) get
     /// their connections without a hand-run accept loop.
     pub fn builder() -> NodeBuilder {
         NodeBuilder::default()
