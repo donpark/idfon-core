@@ -36,8 +36,8 @@ app "Share Contact Card"                                      ▼
 | Surface | Where |
 |---|---|
 | Codec (fold/escape/base64url, the add envelope with `intro`) | `crates/idfon-protocol/src/vcf.rs` (tests: `tests/vcf.rs`) |
-| `contact.export {ref?}` → `{vcard, link}`, `contact.import {text}` → `{peers}` | daemon (`docs/protocol.md` "Contact exchange"); `peer.add` also accepts `contact_ticket` and names the peer from its `label` |
-| CLI `idfon contact export [--peer REF] [--out F]` / `idfon contact import [FILE\|-]` | `crates/idfon-cli` |
+| `contact.export {ref?, direct?}` → `{vcard, link}`, `contact.import {text}` → `{peers}` | daemon (`docs/protocol.md` "Contact exchange"); `peer.add` also accepts `contact_ticket` and names the peer from its `label` |
+| CLI `idfon contact export [--peer REF] [--direct] [--out F]` / `idfon contact import [FILE\|-]` | `crates/idfon-cli` |
 | `idfon://add/<base64url>` verb | `IdfonURL` (both apps); iOS `SceneDelegate`, mac `AppDelegate` |
 | My Card (QR + Share + Save to Contacts) | iOS Contacts tab → Add menu → "My Card"; mac sidebar → "My Card…" (exports the active identity's card) |
 | Share an identity's card (any line) | iOS Identities list → tap a row (swipe "Ticket" copies the raw ticket token); mac sidebar → identity submenu → "Share Contact Card…" |
