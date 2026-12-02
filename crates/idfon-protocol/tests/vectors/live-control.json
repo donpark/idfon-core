@@ -1,0 +1,321 @@
+{
+  "about": "Conformance vectors for the 1:1 IDFON-LIVE/1 control (docs/live-control.md). Every codec must decode `wire` to `control` (null: not a 1:1 control; absent fields take their defaults), and when `canonical` is true, encode `control` to exactly `wire`. Run by idfon-protocol (tests/live_control.rs) and IdfonShared (LiveControlTests).",
+  "vectors": [
+    {
+      "name": "every field, in canonical order",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c9\nmedia=video-call\nticket=ilv1:t\nreturn=1\naddr=eyJpZCI6IjxtZWRpYT4ifQ==\nreturn_addr=eyJpZCI6IjxkYWVtb24+In0=\naudio_codec=opus\naudio_sample_rate=48000\nscore=70\nurgent=1\nvideo=1\ncall_mode=call_kit\nstt=s1\ntts=t1\nstt_side=client\ntts_side=server\ncontext_b64=c2hvdz1MaXZl\nposition=12.5\nduration=60.0\nreason=unavailable\ntext_b64=aGk=\nnext_field=1",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "c9",
+        "media": "video-call",
+        "ticket": "ilv1:t",
+        "return": true,
+        "addr": "{\"id\":\"<media>\"}",
+        "return_addr": "{\"id\":\"<daemon>\"}",
+        "audio_codec": "opus",
+        "audio_sample_rate": 48000,
+        "score": 70,
+        "urgent": true,
+        "video": true,
+        "call_mode": "call_kit",
+        "stt": "s1",
+        "tts": "t1",
+        "stt_side": "client",
+        "tts_side": "server",
+        "context": "show=Live",
+        "position": 12.5,
+        "duration": 60.0,
+        "reason": "unavailable",
+        "text": "hi",
+        "extra": [
+          [
+            "next_field",
+            "1"
+          ]
+        ]
+      },
+      "note": "Pins the canonical order. No real control carries all of these."
+    },
+    {
+      "name": "an audio dial to an agent",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=6F9619FF-8B86-D011-B42D-00C04FC964FF\nticket=ilv1:aaaa/idfon-live-1\naddr=eyJpZCI6IjxlbmRwb2ludD4iLCJhZGRycyI6W3siSXAiOiIxOTIuMC4yLjc6NDQzMyJ9LHsiUmVsYXkiOiJodHRwczovL3JlbGF5LmV4YW1wbGUuLyJ9XX0=\nreturn_addr=eyJpZCI6IjxkYWVtb24+IiwiYWRkcnMiOltdfQ==\naudio_codec=opus\naudio_sample_rate=48000\nscore=80\nurgent=1\nstt=deepgram:nova-3\ntts=deepgram:aura-2\nstt_side=client\ncontext_b64=Q2xpZW50IGNhc2NhZGU6IFNUVD1BcHBsZSBCdWlsdC1pbg==",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+        "ticket": "ilv1:aaaa/idfon-live-1",
+        "addr": "{\"id\":\"<endpoint>\",\"addrs\":[{\"Ip\":\"192.0.2.7:4433\"},{\"Relay\":\"https://relay.example./\"}]}",
+        "return_addr": "{\"id\":\"<daemon>\",\"addrs\":[]}",
+        "audio_codec": "opus",
+        "audio_sample_rate": 48000,
+        "score": 80,
+        "urgent": true,
+        "stt": "deepgram:nova-3",
+        "tts": "deepgram:aura-2",
+        "stt_side": "client",
+        "context": "Client cascade: STT=Apple Built-in"
+      }
+    },
+    {
+      "name": "a camera call with the caller's camera on",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c2\nmedia=video-call\nticket=ilv1:bbbb/idfon-live-2\naddr=eyJpZCI6IjxlbmRwb2ludD4iLCJhZGRycyI6W3siSXAiOiIxOTIuMC4yLjc6NDQzMyJ9LHsiUmVsYXkiOiJodHRwczovL3JlbGF5LmV4YW1wbGUuLyJ9XX0=\naudio_codec=opus\nscore=50\nvideo=1",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "c2",
+        "media": "video-call",
+        "ticket": "ilv1:bbbb/idfon-live-2",
+        "addr": "{\"id\":\"<endpoint>\",\"addrs\":[{\"Ip\":\"192.0.2.7:4433\"},{\"Relay\":\"https://relay.example./\"}]}",
+        "audio_codec": "opus",
+        "score": 50,
+        "video": true
+      }
+    },
+    {
+      "name": "a return leg",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:cccc/voice-1\nreturn=1\naudio_codec=pcm\naudio_sample_rate=24000",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "c1",
+        "ticket": "ilv1:cccc/voice-1",
+        "return": true,
+        "audio_codec": "pcm",
+        "audio_sample_rate": 24000
+      }
+    },
+    {
+      "name": "a channel's return leg for an on-demand show",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c3\nticket=ilv1:dddd/radio-1\nreturn=1\naudio_codec=opus\naudio_sample_rate=48000\nposition=754.2\nduration=1800.0",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "c3",
+        "ticket": "ilv1:dddd/radio-1",
+        "return": true,
+        "audio_codec": "opus",
+        "audio_sample_rate": 48000,
+        "position": 754.2,
+        "duration": 1800.0
+      }
+    },
+    {
+      "name": "a channel dial with its show in the context",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c4\nticket=ilv1:eeee/idfon-live-4\ncontext_b64=c2hvdz1OZXdzL01vcm5pbmcKcG9zaXRpb249NzU0LjI=",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "c4",
+        "ticket": "ilv1:eeee/idfon-live-4",
+        "context": "show=News/Morning\nposition=754.2"
+      }
+    },
+    {
+      "name": "a hang-up",
+      "wire": "IDFON-LIVE/1\naction=stop\ncall_id=c1\nticket=ilv1:aaaa/idfon-live-1",
+      "canonical": true,
+      "control": {
+        "action": "stop",
+        "call_id": "c1",
+        "ticket": "ilv1:aaaa/idfon-live-1"
+      }
+    },
+    {
+      "name": "a busy reply",
+      "wire": "IDFON-LIVE/1\naction=stop\ncall_id=c5\nticket=ilv1:ffff/idfon-live-5\nreason=busy",
+      "canonical": true,
+      "control": {
+        "action": "stop",
+        "call_id": "c5",
+        "ticket": "ilv1:ffff/idfon-live-5",
+        "reason": "busy"
+      }
+    },
+    {
+      "name": "a decline of a camera call",
+      "wire": "IDFON-LIVE/1\naction=stop\ncall_id=c2\nmedia=video-call\nticket=ilv1:bbbb/idfon-live-2\nreason=declined",
+      "canonical": true,
+      "control": {
+        "action": "stop",
+        "call_id": "c2",
+        "media": "video-call",
+        "ticket": "ilv1:bbbb/idfon-live-2",
+        "reason": "declined"
+      }
+    },
+    {
+      "name": "a ringing acknowledgement",
+      "wire": "IDFON-LIVE/1\naction=ringing\ncall_id=c1\nticket=ilv1:aaaa/idfon-live-1",
+      "canonical": true,
+      "control": {
+        "action": "ringing",
+        "call_id": "c1",
+        "ticket": "ilv1:aaaa/idfon-live-1"
+      }
+    },
+    {
+      "name": "caller text for an agent",
+      "wire": "IDFON-LIVE/1\naction=text\ntext_b64=d2hhdCdzIHRoZSB3ZWF0aGVyIGxpa2U=",
+      "canonical": true,
+      "control": {
+        "action": "text",
+        "text": "what's the weather like"
+      }
+    },
+    {
+      "name": "a one-way share",
+      "wire": "IDFON-LIVE/1\naction=start\nmedia=video\nticket=ilv1:gggg/share-1",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "media": "video",
+        "ticket": "ilv1:gggg/share-1"
+      }
+    },
+    {
+      "name": "the legacy ring marker",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c6\nticket=ilv1:hhhh/idfon-live-6\nscore=90\ncall_mode=call_kit",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "c6",
+        "ticket": "ilv1:hhhh/idfon-live-6",
+        "score": 90,
+        "call_mode": "call_kit"
+      }
+    },
+    {
+      "name": "a field this codec does not know",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:t\nhold_music=jazz",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "ticket": "ilv1:t",
+        "extra": [
+          [
+            "hold_music",
+            "jazz"
+          ]
+        ]
+      },
+      "note": "Unknown keys are kept in order and re-encoded after the known ones."
+    },
+    {
+      "name": "an action this codec does not know",
+      "wire": "IDFON-LIVE/1\naction=hold\ncall_id=c1",
+      "canonical": true,
+      "control": {
+        "action": "hold",
+        "call_id": "c1"
+      }
+    },
+    {
+      "name": "fields in another order",
+      "wire": "IDFON-LIVE/1\naction=start\nscore=80\nticket=ilv1:t\ncall_id=c1\nreturn=1",
+      "canonical": false,
+      "control": {
+        "action": "start",
+        "call_id": "c1",
+        "ticket": "ilv1:t",
+        "return": true,
+        "score": 80
+      },
+      "note": "Order does not matter, except that action comes first."
+    },
+    {
+      "name": "explicit audio media",
+      "wire": "IDFON-LIVE/1\naction=stop\nmedia=audio\nticket=ilv1:t",
+      "canonical": false,
+      "control": {
+        "action": "stop",
+        "ticket": "ilv1:t"
+      }
+    },
+    {
+      "name": "an empty value reads as absent",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=\ncall_id=\nstt=",
+      "canonical": false,
+      "control": {
+        "action": "start"
+      }
+    },
+    {
+      "name": "a later line of the same key wins",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:old\nticket=ilv1:new",
+      "canonical": false,
+      "control": {
+        "action": "start",
+        "ticket": "ilv1:new"
+      }
+    },
+    {
+      "name": "a score above 100 is clamped",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:t\nscore=250",
+      "canonical": false,
+      "control": {
+        "action": "start",
+        "ticket": "ilv1:t",
+        "score": 100
+      }
+    },
+    {
+      "name": "values a known key cannot hold read as absent",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:t\naudio_sample_rate=fast\nscore=high\nposition=-3\nduration=0\nstt_side=both\nreason=maybe\ncontext_b64=%%%\nurgent=yes",
+      "canonical": false,
+      "control": {
+        "action": "start",
+        "ticket": "ilv1:t"
+      }
+    },
+    {
+      "name": "lines without = are skipped",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:t\n\ngarbage",
+      "canonical": false,
+      "control": {
+        "action": "start",
+        "ticket": "ilv1:t"
+      }
+    },
+    {
+      "name": "a value may contain =",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:t\naddr=e309",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "ticket": "ilv1:t",
+        "addr": "{}="
+      }
+    },
+    {
+      "name": "a group-call control is not a 1:1 control",
+      "wire": "IDFON-LIVE/1\naction=join\nroom=r1\ncall_id=c1\nticket=ilv1:t",
+      "canonical": true,
+      "control": null
+    },
+    {
+      "name": "action must be the first line",
+      "wire": "IDFON-LIVE/1\nticket=ilv1:t\naction=start",
+      "canonical": true,
+      "control": null
+    },
+    {
+      "name": "an empty action",
+      "wire": "IDFON-LIVE/1\naction=\nticket=ilv1:t",
+      "canonical": true,
+      "control": null
+    },
+    {
+      "name": "other text",
+      "wire": "hello",
+      "canonical": true,
+      "control": null
+    },
+    {
+      "name": "another envelope",
+      "wire": "IDFON-CALL/1\n{}",
+      "canonical": true,
+      "control": null
+    }
+  ]
+}

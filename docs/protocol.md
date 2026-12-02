@@ -5,6 +5,9 @@ desktop). Reference implementation: `crates/idfon-protocol` (types) and
 `crates/idfon-daemon/src/lib.rs` (dispatch). Regression coverage:
 `scripts/test-cli.sh`.
 
+Call signaling between peers rides messages and has its own page:
+`live-control.md` (1:1, `IDFON-LIVE/1`).
+
 ## Transport
 
 Unix domain socket (path ≤ ~104 bytes: device sandbox paths fit without the
