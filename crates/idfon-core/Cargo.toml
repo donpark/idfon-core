@@ -5,6 +5,11 @@ edition = "2021"
 license.workspace = true
 description = "Identity, capabilities, signed paths, relay selection, and transport seams; native and wasm."
 
+[features]
+# Direct paths for contacts only (src/direct_gate.rs). Needs the iroh and noq
+# forks the workspace Cargo.toml pins; off, idfon-core builds against stock iroh.
+relay-gate = []
+
 [dependencies]
 rustls-pki-types = { version = "1", features = ["std"] }
 ed25519-dalek = { version = "3", features = ["rand_core"] }

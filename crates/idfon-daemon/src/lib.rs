@@ -87,7 +87,7 @@ impl TransportMode {
     async fn new(name: &str, key: Option<[u8; 32]>, port: Option<u16>) -> io::Result<Self> {
         match name {
             "fake" => Ok(Self::Fake(FakeTransport::default())),
-            "iroh" => idfon_core::transport::TransportManager::bind(key, port)
+            "iroh" => Self::bind_iroh(key, port)
                 .await
                 .map(Arc::new)
                 .map(Self::Iroh)
@@ -97,6 +97,32 @@ impl TransportMode {
                 "transport must be fake or iroh",
             )),
         }
+    }
+
+    /// Gated (direct paths for contacts only) unless `IDFON_DIRECT_PATHS` is
+    /// `everyone` (agents, servers, enterprise deployments on a trusted network).
+    #[cfg(feature = "relay-gate")]
+    async fn bind_iroh(
+        key: Option<[u8; 32]>,
+        port: Option<u16>,
+    ) -> Result<idfon_core::transport::TransportManager, idfon_core::transport::TransportError> {
+        use idfon_core::transport::TransportManager;
+        match idfon_config::get("IDFON_DIRECT_PATHS").as_deref().map(str::trim) {
+            Some("everyone") => TransportManager::bind(key, port).await,
+            Some("contacts") | None => TransportManager::bind_gated(key, port).await,
+            Some(other) => {
+                tracing::warn!(target: "idfon.daemon", value = other, "IDFON_DIRECT_PATHS must be contacts or everyone; using contacts");
+                TransportManager::bind_gated(key, port).await
+            }
+        }
+    }
+
+    #[cfg(not(feature = "relay-gate"))]
+    async fn bind_iroh(
+        key: Option<[u8; 32]>,
+        port: Option<u16>,
+    ) -> Result<idfon_core::transport::TransportManager, idfon_core::transport::TransportError> {
+        idfon_core::transport::TransportManager::bind(key, port).await
     }
 
     fn endpoint_ticket_for(&self, identity: &str) -> Option<Vec<u8>> {
@@ -347,6 +373,21 @@ struct Store {
     /// Group-call sessions (G1): runtime only, rebuilt as members re-announce.
     #[serde(skip)]
     room_calls: room_calls::RoomCalls,
+    /// The bound endpoints' direct-path gates, refreshed on every save.
+    #[cfg(feature = "relay-gate")]
+    #[serde(skip)]
+    direct_gates: Option<DirectGates>,
+}
+
+/// The transport manager whose identity endpoints carry direct-path gates.
+#[cfg(feature = "relay-gate")]
+struct DirectGates(Arc<idfon_core::transport::TransportManager>);
+
+#[cfg(feature = "relay-gate")]
+impl std::fmt::Debug for DirectGates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectGates")
+    }
 }
 
 /// A sender blocked from making contact requests to `identity`.
@@ -437,6 +478,8 @@ impl Store {
                     ring_score_v1: true,
                     data_dir: data_dir.to_path_buf(),
                     room_calls: Default::default(),
+                    #[cfg(feature = "relay-gate")]
+                    direct_gates: None,
                 };
                 let mut store = store;
                 store.ensure_identity_keys(data_dir)?;
@@ -640,6 +683,10 @@ impl Store {
     }
 
     fn save(&self, data_dir: &Path) -> io::Result<()> {
+        // Every peer change is saved, whether made here, synced from our
+        // other devices, or carried by a remote's accept.
+        #[cfg(feature = "relay-gate")]
+        self.refresh_direct_gates();
         let snapshot = serde_json::to_string(self).map_err(io::Error::other)?;
         let connection = Self::db(data_dir)?;
         connection
@@ -657,6 +704,31 @@ impl Store {
 
     /// [`Self::save`] to the store's own data dir, for callers that go on
     /// either way: a failed save is logged, not returned.
+    /// Allows direct paths to each identity's peers: contacts (room members
+    /// are peers too) and our own enrolled devices. Everyone else stays on the
+    /// relay (security review H10, idfon-home docs/ip-exposure.md).
+    #[cfg(feature = "relay-gate")]
+    fn refresh_direct_gates(&self) {
+        let Some(DirectGates(manager)) = &self.direct_gates else {
+            return;
+        };
+        for identity in &self.identities {
+            let Some(gate) = manager.direct_gate(&identity.id) else {
+                return;
+            };
+            let allowed = self
+                .peers
+                .iter()
+                .filter(|peer| peer.identity == identity.id)
+                .flat_map(|peer| {
+                    let devices = peer.devices.iter().map(|device| device.endpoint_id.as_str());
+                    peer.endpoint_id.as_deref().into_iter().chain(devices)
+                })
+                .filter_map(|id| id.parse::<iroh::EndpointId>().ok());
+            gate.set_allowed(allowed);
+        }
+    }
+
     fn save_or_warn(&self) {
         if let Err(error) = self.save(&self.data_dir) {
             tracing::warn!(target: "idfon.daemon", error = %error, "saving state failed");
@@ -904,6 +976,11 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             if let Some(endpoint_id) = manager.endpoint_id(&identity.id) {
                 identity.endpoint_id = Some(endpoint_id);
             }
+        }
+        // The save below fills the gates' allow lists.
+        #[cfg(feature = "relay-gate")]
+        {
+            state.direct_gates = Some(DirectGates(Arc::clone(manager)));
         }
         let data_dir = state.data_dir.clone();
         state.save(&data_dir)?;
@@ -11732,6 +11809,45 @@ mod tests {
     /// `live.answer --from` names a contact, not one endpoint: every endpoint
     /// of the contact it resolves to may call, a shared name is refused, and a
     /// bare endpoint id that is no contact still names that one caller.
+    /// Security review H10: a save allows direct paths to the identity's
+    /// contacts (every device) and own enrolled devices, and nobody else.
+    #[cfg(feature = "relay-gate")]
+    #[tokio::test]
+    async fn saving_allows_direct_paths_to_contacts_only() {
+        let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public();
+        let (phone, mac, own_ipad, stranger) = (endpoint(1), endpoint(2), endpoint(3), endpoint(4));
+        let dir = temp_dir("direct-gates");
+        let mut store = Store::load(&dir).unwrap();
+        let mut bob = test_peer("bob-account", "default", "bob");
+        bob.endpoint_id = Some(phone.to_string());
+        bob.devices.push(idfon_protocol::PeerDevice {
+            endpoint_id: mac.to_string(),
+            endpoint_addr: None,
+            label: None,
+            device_class: None,
+            capabilities: Vec::new(),
+        });
+        let mut own = test_peer("my-account", "default", "my iPad");
+        own.endpoint_id = Some(own_ipad.to_string());
+        store.peers.extend([bob, own]);
+
+        let manager = Arc::new(idfon_core::transport::TransportManager::bind_gated(None, None).await.unwrap());
+        let gate = manager.direct_gate("default").unwrap();
+        store.direct_gates = Some(DirectGates(Arc::clone(&manager)));
+        assert!(!gate.is_allowed(&phone), "allowed before the save");
+        store.save(&dir).unwrap();
+        for allowed in [phone, mac, own_ipad] {
+            assert!(gate.is_allowed(&allowed));
+        }
+        assert!(!gate.is_allowed(&stranger));
+
+        // Removing a contact revokes it at the next save.
+        store.peers.retain(|peer| peer.id != "bob-account");
+        store.save(&dir).unwrap();
+        assert!(!gate.is_allowed(&phone) && !gate.is_allowed(&mac));
+        assert!(gate.is_allowed(&own_ipad));
+    }
+
     #[test]
     fn answer_callers_resolve_from_to_the_contacts_endpoints() {
         let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public().to_string();

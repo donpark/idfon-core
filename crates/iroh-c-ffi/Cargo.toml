@@ -79,3 +79,4 @@ default = ["linux-vaapi"]
 # GitHub's Ubuntu runners have incompatible libva headers; native Linux builds
 # keep it enabled by default.
 linux-vaapi = ["iroh-live/vaapi", "idfon-daemon/linux-vaapi"]
+relay-gate = ["idfon-daemon/relay-gate"]

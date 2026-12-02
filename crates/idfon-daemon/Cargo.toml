@@ -8,6 +8,9 @@ description = "Daemon feature functions and request dispatch: blobs, live sessio
 [features]
 default = []
 linux-vaapi = ["idfon-media/linux-vaapi"]
+# Direct paths for contacts only: strangers stay on the relay (idfon-core
+# src/direct_gate.rs). `IDFON_DIRECT_PATHS=everyone` turns the gate off.
+relay-gate = ["idfon-core/relay-gate"]
 
 [dependencies]
 idfon-config = { path = "../idfon-config" }

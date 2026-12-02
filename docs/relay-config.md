@@ -80,6 +80,20 @@ Worked examples (per field):
 - app settings set `urls`, launch passes `-relaytoken X` → settings URLs with
   token `X` for that run only; the next launch uses the settings again.
 
+## Direct paths for contacts only (`relay-gate`)
+
+Built with the `relay-gate` feature (idfon-core, idfon-daemon, iroh-c-ffi),
+the identity endpoints keep everyone except your peers on the relay: a
+stranger who connects learns none of your IP addresses from the connection,
+and you never send to theirs. Cards still carry them until they drop direct
+addresses (idfon-home `docs/ip-exposure.md` plan step 4). Peers are your contacts, room members and your own devices; a
+contact goes direct once both of you have the other as a peer.
+`endpoint.direct_paths` / `IDFON_DIRECT_PATHS` = `contacts` (default) or
+`everyone` (agents, servers, enterprise deployments on a trusted network).
+It needs the iroh and noq forks pinned in the workspace `Cargo.toml`
+(n0-computer/iroh#3535); without the feature, nothing changes. Background:
+idfon-home `docs/ip-exposure.md`.
+
 ## What each process does
 
 | Process | Configuration | Parameter |
