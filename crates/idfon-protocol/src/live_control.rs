@@ -36,6 +36,9 @@ pub enum LiveAction {
     Stop,
     /// The callee's device rings (caller side: "Calling…" → "Ringing…").
     Ringing,
+    /// The callee answered; its return leg follows once its media is up
+    /// (caller side: "Ringing…" → connected, without waiting for the media).
+    Answered,
     /// Caller text for an agent (`text_b64`): on-device speech recognition.
     Text,
     /// An action this codec does not know; receivers log and ignore it.
@@ -48,6 +51,7 @@ impl From<String> for LiveAction {
             "start" => Self::Start,
             "stop" => Self::Stop,
             "ringing" => Self::Ringing,
+            "answered" => Self::Answered,
             "text" => Self::Text,
             _ => Self::Other(value),
         }
@@ -66,6 +70,7 @@ impl LiveAction {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Ringing => "ringing",
+            Self::Answered => "answered",
             Self::Text => "text",
             Self::Other(value) => value,
         }
@@ -138,9 +143,6 @@ pub struct LiveControl {
     /// The caller starts with its camera on.
     #[serde(skip_serializing_if = "is_false")]
     pub video: bool,
-    /// Legacy ring marker (`call_kit`), from before scores.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub call_mode: Option<String>,
     /// Speech-to-text option chosen for an agent call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stt: Option<String>,
@@ -262,9 +264,6 @@ impl LiveControl {
         if self.video {
             line("video", "1");
         }
-        if let Some(mode) = &self.call_mode {
-            line("call_mode", mode);
-        }
         if let Some(stt) = &self.stt {
             line("stt", stt);
         }
@@ -349,7 +348,6 @@ impl LiveControl {
                 "score" => control.score = value.parse::<i64>().ok().map(|s| s.clamp(0, 100) as u8),
                 "urgent" => control.urgent = value == "1",
                 "video" => control.video = value == "1",
-                "call_mode" => control.call_mode = text(value),
                 "stt" => control.stt = text(value),
                 "tts" => control.tts = text(value),
                 "stt_side" => control.stt_side = side(value),

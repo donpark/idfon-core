@@ -3,7 +3,7 @@
   "vectors": [
     {
       "name": "every field, in canonical order",
-      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c9\nmedia=video-call\nticket=ilv1:t\nreturn=1\naddr=eyJpZCI6IjxtZWRpYT4ifQ==\nreturn_addr=eyJpZCI6IjxkYWVtb24+In0=\naudio_codec=opus\naudio_sample_rate=48000\nscore=70\nurgent=1\nvideo=1\ncall_mode=call_kit\nstt=s1\ntts=t1\nstt_side=client\ntts_side=server\ncontext_b64=c2hvdz1MaXZl\nposition=12.5\nduration=60.0\nreason=unavailable\ntext_b64=aGk=\nnext_field=1",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c9\nmedia=video-call\nticket=ilv1:t\nreturn=1\naddr=eyJpZCI6IjxtZWRpYT4ifQ==\nreturn_addr=eyJpZCI6IjxkYWVtb24+In0=\naudio_codec=opus\naudio_sample_rate=48000\nscore=70\nurgent=1\nvideo=1\nstt=s1\ntts=t1\nstt_side=client\ntts_side=server\ncontext_b64=c2hvdz1MaXZl\nposition=12.5\nduration=60.0\nreason=unavailable\ntext_b64=aGk=\nnext_field=1",
       "canonical": true,
       "control": {
         "action": "start",
@@ -18,7 +18,6 @@
         "score": 70,
         "urgent": true,
         "video": true,
-        "call_mode": "call_kit",
         "stt": "s1",
         "tts": "t1",
         "stt_side": "client",
@@ -155,6 +154,15 @@
       }
     },
     {
+      "name": "an answer signal",
+      "wire": "IDFON-LIVE/1\naction=answered\ncall_id=c1",
+      "canonical": true,
+      "control": {
+        "action": "answered",
+        "call_id": "c1"
+      }
+    },
+    {
       "name": "caller text for an agent",
       "wire": "IDFON-LIVE/1\naction=text\ntext_b64=d2hhdCdzIHRoZSB3ZWF0aGVyIGxpa2U=",
       "canonical": true,
@@ -174,16 +182,32 @@
       }
     },
     {
-      "name": "the legacy ring marker",
-      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c6\nticket=ilv1:hhhh/idfon-live-6\nscore=90\ncall_mode=call_kit",
+      "name": "a ring score",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c6\nticket=ilv1:hhhh/idfon-live-6\nscore=90",
       "canonical": true,
       "control": {
         "action": "start",
         "call_id": "c6",
         "ticket": "ilv1:hhhh/idfon-live-6",
-        "score": 90,
-        "call_mode": "call_kit"
+        "score": 90
       }
+    },
+    {
+      "name": "the retired ring marker is an unknown field",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c6\nticket=ilv1:t\ncall_mode=call_kit",
+      "canonical": true,
+      "control": {
+        "action": "start",
+        "call_id": "c6",
+        "ticket": "ilv1:t",
+        "extra": [
+          [
+            "call_mode",
+            "call_kit"
+          ]
+        ]
+      },
+      "note": "call_mode was dropped with scores; an old sender's line survives as an unknown key."
     },
     {
       "name": "a field this codec does not know",
