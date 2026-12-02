@@ -14,6 +14,7 @@ kept because it records decisions; **design** = not all implemented.
 | `communication-model.md` | identities, peers, messages, grants | anything about the core model |
 | `daemon.md` | why there is a daemon at all; the daemon as packaging of the feature functions | questioning the process model |
 | `protocol.md` | daemon JSON IPC methods/params, contact requests (unknown senders), introductions (the signed token, `contact.introduce`/`contact.inspect`) | adding/changing an RPC or a client |
+| `live-control.md` | the 1:1 call control envelope (`IDFON-LIVE/1`): actions, fields, flows, the call id, the two codecs (Rust `idfon_protocol::live_control`, Swift IdfonShared) and their shared conformance vectors | changing call signaling, or adding a call-control field |
 | `build.md` | which subprojects to rebuild after a change; the Rust/FFI target dirs; `pnpm build`/`pnpm voice build` orchestration; build-time options (`IDFON_TTS_PHONON`) | touching a shared crate or the c-ffi crate, unsure what needs rebuilding, building/cleaning everything, or toggling a build-time option |
 
 ## Platforms and apps
