@@ -1167,7 +1167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.9",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -2809,8 +2809,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "iroh"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40ac5d8330439176254581b6db4bc6f1d947d7cc741fda4e04b96d758addf1db"
+source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
 dependencies = [
  "axum",
  "backon",
@@ -2861,8 +2860,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eff8f9146946feac461ef2e5fcf7b4b795eff44958ef6faa85cba3cecea62ab3"
+source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2954,8 +2952,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf4ac424ab7e13357c7bff7b6320b865e6ffc2320d726b58d1c8162f52a1406"
+source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3179,8 +3176,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aef6e9c979c78b0dadf6a2aac4ff629c4ffb91ec34586275673524248dc72f55"
+source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
 dependencies = [
  "blake3",
  "bytes",
@@ -4598,8 +4594,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c2cf8bf3b78c2684a8485782c3357344416f264050f8d08a06c45c4642d87a2"
+source = "git+https://github.com/donpark/noq?rev=c92bb93c50d9fc08d4116eee52b31652544d97aa#c92bb93c50d9fc08d4116eee52b31652544d97aa"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4620,8 +4615,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afb15c81d1f9b529d0c1f5095ee2e799eca9f361aa5f712424e758ce90f825d3"
+source = "git+https://github.com/donpark/noq?rev=c92bb93c50d9fc08d4116eee52b31652544d97aa#c92bb93c50d9fc08d4116eee52b31652544d97aa"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -4650,8 +4644,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "716df6621d528211d75608903c0dd54bee78745444cdcbb791bcfbc55717a29f"
+source = "git+https://github.com/donpark/noq?rev=c92bb93c50d9fc08d4116eee52b31652544d97aa#c92bb93c50d9fc08d4116eee52b31652544d97aa"
 dependencies = [
  "cfg_aliases",
  "libc",

@@ -245,19 +245,33 @@ impl IrohTransport {
         key: Option<[u8; 32]>,
         port: Option<u16>,
     ) -> Result<Self, TransportError> {
-        match Self::try_bind(key, port).await {
+        Self::bind_configured(key, port, &|builder| builder).await
+    }
+
+    /// [`Self::bind_with`], with `configure` applied to the endpoint builder
+    /// last (e.g. a [`DirectGate`](crate::direct_gate::DirectGate)).
+    async fn bind_configured(
+        key: Option<[u8; 32]>,
+        port: Option<u16>,
+        configure: &(dyn Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder + Send + Sync),
+    ) -> Result<Self, TransportError> {
+        match Self::try_bind(key, port, configure).await {
             Ok(transport) => Ok(transport),
             // A pinned port can be taken (another profile, a stale process);
             // fall back to ephemeral rather than fail to start.
             Err(error) if port.is_some() => {
                 tracing::warn!(target: "idfon.core", port = ?port, error = %error, "endpoint port unavailable; binding ephemeral");
-                Self::try_bind(key, None).await
+                Self::try_bind(key, None, configure).await
             }
             Err(error) => Err(error),
         }
     }
 
-    async fn try_bind(key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
+    async fn try_bind(
+        key: Option<[u8; 32]>,
+        port: Option<u16>,
+        configure: &(dyn Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder + Send + Sync),
+    ) -> Result<Self, TransportError> {
         // A self-hosted/enterprise relay overrides N0 (relay selection:
         // parameter > configuration > default, docs/relay-config.md). A relay
         // is the fallback when direct UDP is impossible (enterprise NAT); its
@@ -293,7 +307,7 @@ impl IrohTransport {
         if relay.only {
             builder = builder.clear_ip_transports();
         }
-        let endpoint = builder
+        let endpoint = configure(builder)
             .bind()
             .await
             .map_err(|error| TransportError::Failed(error.to_string()))?;
@@ -605,6 +619,10 @@ pub struct TransportManager {
     /// A std lock, never held across an await: every access is a map read
     /// or a swap after the replacement is bound.
     current: RwLock<HashMap<String, Arc<IrohTransport>>>,
+    /// Each identity's direct-path gate, kept across rebinds; `None` when the
+    /// manager binds ungated endpoints.
+    #[cfg(feature = "relay-gate")]
+    gates: Option<RwLock<HashMap<String, Arc<crate::direct_gate::DirectGate>>>>,
 }
 
 impl TransportManager {
@@ -612,14 +630,66 @@ impl TransportManager {
     /// so paired apps keep its address; `None` = ephemeral). Additional
     /// identities always bind ephemeral, so a pinned port cannot conflict.
     pub async fn bind(key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
-        let mut transports = HashMap::new();
-        transports.insert(
-            "default".into(),
-            Arc::new(IrohTransport::bind_with(key, port).await?),
-        );
-        Ok(Self {
-            current: RwLock::new(transports),
-        })
+        Self {
+            current: RwLock::default(),
+            #[cfg(feature = "relay-gate")]
+            gates: None,
+        }
+        .bind_default(key, port)
+        .await
+    }
+
+    /// [`Self::bind`], with a [`DirectGate`](crate::direct_gate::DirectGate)
+    /// on every identity's endpoint: remotes stay on the relay until
+    /// [`Self::direct_gate`]'s allow list names them. Empty at first.
+    #[cfg(feature = "relay-gate")]
+    pub async fn bind_gated(
+        key: Option<[u8; 32]>,
+        port: Option<u16>,
+    ) -> Result<Self, TransportError> {
+        Self {
+            current: RwLock::default(),
+            gates: Some(RwLock::default()),
+        }
+        .bind_default(key, port)
+        .await
+    }
+
+    async fn bind_default(self, key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
+        let transport = IrohTransport::bind_configured(key, port, &self.configure("default")).await?;
+        self.install("default", Arc::new(transport));
+        Ok(self)
+    }
+
+    /// The identity's direct-path gate (`None` when ungated).
+    #[cfg(feature = "relay-gate")]
+    pub fn direct_gate(&self, identity: &str) -> Option<Arc<crate::direct_gate::DirectGate>> {
+        let gates = self.gates.as_ref()?;
+        if let Some(gate) = gates.read().unwrap_or_else(PoisonError::into_inner).get(identity) {
+            return Some(Arc::clone(gate));
+        }
+        let mut gates = gates.write().unwrap_or_else(PoisonError::into_inner);
+        Some(Arc::clone(gates.entry(identity.into()).or_default()))
+    }
+
+    /// What to apply to `identity`'s endpoint builder: its gate, if any.
+    fn configure(
+        &self,
+        identity: &str,
+    ) -> impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder + Send + Sync {
+        #[cfg(feature = "relay-gate")]
+        {
+            let gate = self.direct_gate(identity);
+            move |builder| match &gate {
+                Some(gate) => gate.attach(builder),
+                None => builder,
+            }
+        }
+        #[cfg(not(feature = "relay-gate"))]
+        {
+            let _ = identity;
+            |builder| builder
+        }
     }
 
     pub fn endpoint_id(&self, identity: &str) -> Option<String> {
@@ -654,7 +724,8 @@ impl TransportManager {
     ) -> Result<String, TransportError> {
         // Extra identities stay ephemeral: the pinned port belongs to the
         // default identity only.
-        let transport = Arc::new(IrohTransport::bind_with(Some(key), None).await?);
+        let transport =
+            Arc::new(IrohTransport::bind_configured(Some(key), None, &self.configure(identity)).await?);
         let endpoint_id = transport.endpoint().id().to_string();
         self.install(identity, transport);
         Ok(endpoint_id)
@@ -705,7 +776,8 @@ impl TransportManager {
         identity: &str,
         key: Option<[u8; 32]>,
     ) -> Result<String, TransportError> {
-        let replacement = Arc::new(IrohTransport::bind_with(key, None).await?);
+        let replacement =
+            Arc::new(IrohTransport::bind_configured(key, None, &self.configure(identity)).await?);
         let id = replacement.endpoint().id().to_string();
         if let Some(old) = self.install(identity, replacement) {
             old.endpoint().close().await;

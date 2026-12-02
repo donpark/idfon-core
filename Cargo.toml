@@ -35,7 +35,20 @@ strip = "symbols"
 #   Publisher-ordered audio renditions, player rendition choice, live bitrate retune,
 #   mDNS via iroh-mdns-address-lookup (iroh-mdns-peer-lookup declares no license),
 #   iroh 1.5 (upstream is on 1.4.1), StreamPaths (stream affinity).
+# - iroh + noq: donpark/iroh and donpark/noq branch relay-gate, on the 1.5.0 releases.
+#   Nat traversal gate: an endpoint with hooks keeps strangers on the relay until it
+#   allows direct paths (n0-computer/iroh#3535; idfon-home docs/ip-exposure.md).
+#   Without hooks, behaves as 1.5.0. Used by the `relay-gate` feature of idfon-core.
 # Keep idfon-sdk's [patch] on the same revs: it builds these crates by path.
+[patch.crates-io]
+iroh = { git = "https://github.com/donpark/iroh", rev = "573dd69a8d565deadc99c6f3e19fd2d453b2bf58" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "573dd69a8d565deadc99c6f3e19fd2d453b2bf58" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "573dd69a8d565deadc99c6f3e19fd2d453b2bf58" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "573dd69a8d565deadc99c6f3e19fd2d453b2bf58" }
+noq = { git = "https://github.com/donpark/noq", rev = "c92bb93c50d9fc08d4116eee52b31652544d97aa" }
+noq-proto = { git = "https://github.com/donpark/noq", rev = "c92bb93c50d9fc08d4116eee52b31652544d97aa" }
+noq-udp = { git = "https://github.com/donpark/noq", rev = "c92bb93c50d9fc08d4116eee52b31652544d97aa" }
+
 [patch."https://github.com/moq-dev/moq"]
 hang = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
 kio = { git = "https://github.com/donpark/moq", rev = "8607cc414" }

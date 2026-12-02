@@ -12,6 +12,8 @@ use thiserror::Error;
 
 #[cfg(not(target_family = "wasm"))]
 pub mod affinity;
+#[cfg(all(feature = "relay-gate", not(target_family = "wasm")))]
+pub mod direct_gate;
 pub mod alpn;
 pub mod path;
 // Gossip + tokio I/O are native-only; the wasm build (Cloudflare Worker) uses
