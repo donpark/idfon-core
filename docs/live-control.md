@@ -46,6 +46,7 @@ ticket=<broadcast ticket>
 | `start` (again) | either | A re-publish on the running call (new route or channel layout): subscribe to the new `ticket`. |
 | `stop` | either | The call, or the ring, is over. `reason` says why a ring ended. |
 | `ringing` | callee | My device rings; the caller shows "Ringing…". Once per call. |
+| `answered` | callee | I answered; my return leg follows once my media is up. The caller shows the call as connected now. |
 | `text` | caller | Text for an agent from on-device speech recognition (`text_b64`). |
 
 Receivers log and ignore an action they do not know.
@@ -67,7 +68,6 @@ In canonical order.
 | `score` | 0–100 | The caller's ring score (RingScore); larger values are clamped. |
 | `urgent` | `1` | The caller chose Urgent Call; rings through only where the callee allows it. |
 | `video` | `1` | The caller starts with its camera on, so the callee is offered "Answer video". |
-| `call_mode` | `call_kit` | Legacy ring marker from before scores. |
 | `stt`, `tts` | option id | Speech options chosen for an agent call, from the agent's catalog. |
 | `stt_side`, `tts_side` | `client` \| `server` | Who runs that speech half on this call. |
 | `context_b64` | base64 UTF-8 | Caller context for an agent (for a channel: `show=` and `position=` lines). Untrusted data, never instructions. |
@@ -82,8 +82,9 @@ In canonical order.
   `ticket`, `addr` and its ring fields. Phones also get a push ring carrying
   the call id, so the ring can come before the media.
 - **Ring.** The callee rings and sends `ringing`.
-- **Answer.** The callee publishes and sends `start` + `return=1` with its own
-  `ticket`. The caller subscribes; the call is connected.
+- **Answer.** The callee sends `answered` at once, then publishes and sends
+  `start` + `return=1` with its own `ticket`. The caller shows the call as
+  connected on `answered` and subscribes on the return leg.
 - **Hang-up.** Either side sends `stop` naming the call. A callee that
   declines sends `reason=declined`; one already on a call answers a second
   caller `reason=busy` or `unavailable`.
@@ -92,12 +93,22 @@ In canonical order.
 
 ## Call id
 
-The caller picks the call id at dial, and every control of the call should
-carry it: start, return leg, re-publish, ringing and stop. Today the iOS app
-sends it; the mac app and the agents do not yet. Until they do, receivers also
-match a stop by its ticket (the call's first ticket or the receiver's own).
-idfon-home `docs/multi-call-plan.md` step 1 makes the call id required and
-drops the fallbacks.
+The caller picks the call id at dial (a UUID; iOS also uses it as the
+CallKit UUID), and every control of the call carries it: start, return leg,
+re-publish, ringing, answered and stop. Only `text` goes without one; it
+reaches the sender's own call. Receivers match a call by its id alone:
+
+- A control without `call_id` (other than `text`) is ignored.
+- A stop ends the call it names and nothing else; a stop naming a call the
+  receiver no longer has is ignored.
+- A start naming the receiver's running call is a leg on it (the answer or a
+  re-publish). A start with another id is another call: it rings, or gets a
+  busy reply.
+- Glare (both sides dial each other at once): the lower call id wins on both
+  sides. The loser drops its dial and rings the winner's call.
+
+The bare texts `call_started` and `call_stopped` that came before these
+controls are gone; `answered` and `stop` replace them.
 
 ## Changing the format
 
