@@ -18,12 +18,15 @@
   callback (`CallbackRender`), and `media_video_start` fails without one. The
   `DiskRender` fallback that wrote `video-frame.jpg` was removed 2026-12-01
   along with its last user, the retired desktop shell.
-- New FFI: `media_video_set_render_cb` / `media_video_clear_render_cb`
-  (`CallbackRender` hands decoded RGBA straight to the shell; `len == 0` = clear),
-  and `media_audio_set_playback_cb` (decoded interleaved f32 PCM to the
-  shell). The live subscribe path picks the shell
+- New FFI: `media_video_set_render_cb(call, ..)` / `media_video_clear_render_cb(call)`
+  (`CallbackRender` hands decoded RGBA straight to the shell; `len == 0` = clear;
+  one renderer per call), and `media_audio_set_playback_cb` (decoded
+  interleaved f32 PCM to the shell; one per process, every call's legs mixed
+  into it). The live subscribe path picks the shell
   playback callback when registered, else the bundled `DevicePlayback` (moq
-  output device).
+  output device). The capture pushes (`media_audio_push_frames`,
+  `media_video_push_frame`) are per device too and fan out to every focused
+  call whose send switch is on (`crates/iroh-c-ffi/README.md`, "Calls").
 - Audio playback is paced: `seam::PacedPlayback` is the real jitter buffer a
   shell playback adapter needs (the per-frame adapter without one crackled and
   was reverted; keep the buffer or do not bring the callback back). iOS

@@ -3,7 +3,8 @@
 //! Drives the same FFI the apps use, with its own daemon for signaling:
 //! publishes a tone, joins the room's call through `idfon room call join`,
 //! follows `room call status` and keeps the mix matched to the roster
-//! (`media_live_add_member` / `media_live_remove_member`), and records the mix
+//! (`media_live_add_member` / `media_live_remove_member` on one call handle
+//! from `media_call_open`), and records the mix
 //! from the playback callback. At the end it reports which tones it heard.
 //!
 //! ```text
@@ -119,11 +120,15 @@ fn take_string(ptr: safer_ffi::prelude::char_p::Box) -> String {
 fn main() {
     let args = args();
     media::media_audio_set_playback_cb(std::ptr::null(), collect);
+    // The room call's media handle: every per-call entry below takes it.
+    let call_id = CString::new(format!("group-{}", args.room)).unwrap();
+    let media_call = media::media_call_open(call_id.as_c_str().into());
 
     // Publish a tone through the push source, as the apps push their mic.
     let source = CString::new("push").unwrap();
     let codec = CString::new(args.codec.clone()).unwrap();
     let ticket = take_string(media::media_live_start_with_profile(
+        media_call,
         1,
         0,
         source.as_c_str().into(),
@@ -131,7 +136,7 @@ fn main() {
         24_000,
         1,
     ));
-    assert!(!ticket.is_empty(), "publish failed: {}", take_string(media::media_live_last_error()));
+    assert!(!ticket.is_empty(), "publish failed: {}", take_string(media::media_live_last_error(media_call)));
     let stop = Arc::new(AtomicBool::new(false));
     let pusher = {
         let stop = stop.clone();
@@ -153,7 +158,7 @@ fn main() {
             }
         })
     };
-    let addr = take_string(media::media_live_endpoint_addr());
+    let addr = take_string(media::media_live_endpoint_addr(media_call));
     let joined = cli(
         &args,
         &["room", "call", "join", &args.room, "--ticket", &ticket, "--addr", &addr, "--audio-codec", &args.codec],
@@ -170,8 +175,7 @@ fn main() {
         if let Some(after) = args.leave_after {
             if !left && started.elapsed() >= Duration::from_secs(after) {
                 cli(&args, &["room", "call", "leave", &args.room]);
-                media::media_live_unsubscribe();
-                media::media_live_stop();
+                media::media_call_close(media_call);
                 stop.store(true, Ordering::Relaxed);
                 left = true;
                 eprintln!("[group_member {}] left", args.hz);
@@ -209,7 +213,7 @@ fn main() {
             for (peer, ticket) in playing.clone() {
                 if roster.get(&peer).map(|(t, _)| t) != Some(&ticket) {
                     let t = CString::new(ticket).unwrap();
-                    media::media_live_remove_member(t.as_c_str().into());
+                    media::media_live_remove_member(media_call, t.as_c_str().into());
                     playing.remove(&peer);
                     eprintln!("[group_member {}] member left {}", args.hz, &peer[..8]);
                 }
@@ -220,7 +224,7 @@ fn main() {
                 }
                 let t = CString::new(ticket.clone()).unwrap();
                 let a = CString::new(addr.clone()).unwrap();
-                let result = media::media_live_add_member(t.as_c_str().into(), a.as_c_str().into());
+                let result = media::media_live_add_member(media_call, t.as_c_str().into(), a.as_c_str().into());
                 eprintln!("[group_member {}] member joined {} result={result}", args.hz, &peer[..8]);
                 if result == 0 || result == 2 {
                     playing.insert(peer.clone(), ticket.clone());
@@ -251,8 +255,7 @@ fn main() {
     );
     if !left {
         cli(&args, &["room", "call", "leave", &args.room]);
-        media::media_live_unsubscribe();
-        media::media_live_stop();
+        media::media_call_close(media_call);
         stop.store(true, Ordering::Relaxed);
     }
     let _ = pusher.join();

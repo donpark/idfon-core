@@ -18,6 +18,10 @@
 //! `LocalBroadcast::set_audio_bitrate` (the iroh-live fork,
 //! `audio-renditions-next`). With several peers reading the call, the lowest
 //! target wins: the broadcast is one encoding for all of them.
+//!
+//! One driver per process, following the newest call that published (or
+//! rebuilt) Opus audio. Every call shares the media plane's node, so the
+//! driver follows only the sessions of the call's own members.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -38,19 +42,20 @@ const BAND_MAX: u64 = 64_000;
 /// How often the driver looks for new sessions to follow.
 const SESSION_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The running driver; dropping it (call end, or a new call) stops it.
-static DRIVER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+/// The running driver and the call (media handle) it drives; dropping it
+/// (call end, or a newer call) stops it.
+static DRIVER: Mutex<Option<(u64, tokio::task::JoinHandle<()>)>> = Mutex::new(None);
 
-/// Start driving rendition `rendition` of the call's broadcast from the send
-/// estimates of the call's sessions. Returns whether ABR runs: `false` when the
-/// configured rate is outside the voice band (the caller's explicit choice
-/// stands).
+/// Start driving rendition `rendition` of call `call`'s broadcast from the
+/// send estimates of the call's sessions, in place of any running driver.
+/// Returns whether ABR runs: `false` when the configured rate is outside the
+/// voice band (the caller's explicit choice stands).
 ///
 /// The driver holds neither the node nor the broadcast: it looks the call up
 /// at each step (`crate::media::call_publication`), so a hung-up call's path is
-/// free at once, and it ends when no call is live.
-pub(crate) fn start(rendition: String, configured_bps: u64, channels: u32) -> bool {
-    stop();
+/// free at once, and it ends when the call is closed.
+pub(crate) fn start(call: u64, rendition: String, configured_bps: u64, channels: u32) -> bool {
+    stop_driver();
     let Some(policy) = voice_policy(configured_bps, channels) else {
         return false;
     };
@@ -59,11 +64,13 @@ pub(crate) fn start(rendition: String, configured_bps: u64, channels: u32) -> bo
         let applied = std::sync::Arc::new(Mutex::new(configured_bps));
         let mut followed: Vec<iroh_live::Session> = Vec::new();
         loop {
-            let Some(sessions) = crate::media::call_publication()
-                .map(|(node, _)| node.sessions().get())
-            else {
+            let Some(sessions) = crate::media::call_publication(call).map(|(node, _, members)| {
+                let mut sessions = node.sessions().get();
+                sessions.retain(|session| members.contains(&session.peer()));
+                sessions
+            }) else {
                 // Not published yet (the call is starting), or the call is gone.
-                if !crate::media::call_live() {
+                if crate::media::lookup(call).is_none() {
                     break;
                 }
                 tokio::time::sleep(SESSION_POLL).await;
@@ -101,7 +108,7 @@ pub(crate) fn start(rendition: String, configured_bps: u64, channels: u32) -> bo
                         if *applied == lowest {
                             return;
                         }
-                        let Some((_, broadcast)) = crate::media::call_publication() else {
+                        let Some((_, broadcast, _)) = crate::media::call_publication(call) else {
                             return;
                         };
                         match broadcast.set_audio_bitrate(&rendition, Rate::from_bps(lowest)) {
@@ -130,13 +137,23 @@ pub(crate) fn start(rendition: String, configured_bps: u64, channels: u32) -> bo
             tokio::time::sleep(SESSION_POLL).await;
         }
     });
-    *DRIVER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(task);
+    *DRIVER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some((call, task));
     true
 }
 
-/// Call end: stop the driver. Its per-session followers end as the sessions close.
-pub(crate) fn stop() {
-    if let Some(task) = DRIVER.lock().unwrap_or_else(|poison| poison.into_inner()).take() {
+/// Call `call` ended (or dropped its Opus audio): stop the driver if it
+/// drives that call. Its per-session followers end as the sessions close.
+pub(crate) fn stop(call: u64) {
+    let mut driver = DRIVER.lock().unwrap_or_else(|poison| poison.into_inner());
+    if driver.as_ref().is_some_and(|(driven, _)| *driven == call) {
+        if let Some((_, task)) = driver.take() {
+            task.abort();
+        }
+    }
+}
+
+fn stop_driver() {
+    if let Some((_, task)) = DRIVER.lock().unwrap_or_else(|poison| poison.into_inner()).take() {
         task.abort();
     }
 }

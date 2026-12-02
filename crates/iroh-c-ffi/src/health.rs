@@ -4,6 +4,11 @@
 //! signals over a check window and emit `idfon_media::health::Progress` JSON
 //! through a callback. Shells own progress presentation and action buttons;
 //! this module only traces.
+//!
+//! Process-wide, not per call: one attachment and one per-call record, which
+//! follow the newest call whose leg attached (call handles grow). An older
+//! call's leg re-attaching does not take them back, and only that call's stop
+//! folds the record. Per-call health is a follow-up.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,30 +102,49 @@ static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
 static CONN: Mutex<Option<Connection>> = Mutex::new(None);
 
 /// Serve the health ALPN on a call session's router, alongside MoQ
-/// (`media::CallSession` mounts it once per session endpoint).
+/// (`media::plane` mounts it once on the media plane's own endpoint).
 pub(crate) fn serve(router: iroh::protocol::RouterBuilder) -> iroh::protocol::RouterBuilder {
     router.accept(HEALTH_ALPN, Arc::new(HealthProtocol))
 }
 
-/// Attach the live session's connection and signals so checks and the
-/// per-call record can sample them. Call it when a subscription is
-/// established; the last one wins per call, and a re-attach (the re-subscribe
-/// loop) keeps the record accumulating rather than starting a new one.
-pub(crate) fn attach(endpoint: &Endpoint, conn: &Connection, signals: watch::Receiver<NetworkSignals>) {
+/// The call (media handle) the attachment and the record follow; 0 = none.
+static OWNER: Mutex<u64> = Mutex::new(0);
+
+/// Attach call `call`'s live session connection and signals so checks and
+/// the per-call record can sample them. Call it when a subscription is
+/// established; the last one wins, and a re-attach (the re-subscribe loop)
+/// keeps the record accumulating rather than starting a new one. A call older
+/// than the one attached is ignored (health follows the newest call).
+pub(crate) fn attach(
+    call: u64,
+    endpoint: &Endpoint,
+    conn: &Connection,
+    signals: watch::Receiver<NetworkSignals>,
+) {
+    let mut owner = OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
+    if *owner > call {
+        return;
+    }
+    *owner = call;
     *ENDPOINT.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(endpoint.clone());
     *CONN.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(conn.clone());
     *SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
     start_call_sampling();
+    drop(owner);
 }
 
 /// Attach the video leg separately so an audio resubscribe cannot replace the
 /// goodput source that gates video admission.
 pub(crate) fn attach_video(
+    call: u64,
     endpoint: &Endpoint,
     conn: &Connection,
     signals: watch::Receiver<NetworkSignals>,
 ) {
-    attach(endpoint, conn, signals.clone());
+    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) > call {
+        return;
+    }
+    attach(call, endpoint, conn, signals.clone());
     *VIDEO_SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
 }
 
@@ -418,10 +442,18 @@ fn build_record(call: &CallSampler) -> CallRecord {
     }
 }
 
-/// Produce the per-call quality record at hangup: fold the call's timeline,
-/// path switches and audio stats; log it (telemetry); keep it for
-/// [`media_health_last_report`] so the shell can ship it to `Diag`.
-pub(crate) fn finish_call_sampling() {
+/// Produce the per-call quality record at call `call`'s hangup: fold the
+/// call's timeline, path switches and audio stats; log it (telemetry); keep
+/// it for [`media_health_last_report`] so the shell can ship it to `Diag`.
+/// No-op unless health follows `call`.
+pub(crate) fn finish_call_sampling(call: u64) {
+    {
+        let mut owner = OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
+        if *owner != call {
+            return;
+        }
+        *owner = 0;
+    }
     let Some(call) = CALL.lock().unwrap_or_else(|poison| poison.into_inner()).take() else {
         return;
     };

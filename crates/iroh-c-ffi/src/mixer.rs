@@ -13,6 +13,11 @@
 //!
 //! The device fallback needs none of this: moq's playback `Engine` already
 //! mixes every sink opened on it, so legs share one engine instead.
+//!
+//! Every call's legs feed the one mixer (the shell has one playback bus). A
+//! member of a call on hold stays in the mixer but is not audible: it is left
+//! out of the mix and of the one-member pass-through, so the focused call's
+//! lone leg still passes straight through.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,8 +40,13 @@ const MAX_QUEUE_FRAMES: usize = (RATE as usize) / 10;
 pub(crate) type Sink = Box<dyn Fn(&[f32], u32) + Send + Sync>;
 
 struct Member {
-    /// Who this is (the leg's endpoint id), for levels.
+    /// The call the leg belongs to, for per-call levels.
+    group: u64,
+    /// Who this is (the leg's broadcast ticket), for levels.
     label: String,
+    /// Whether the member is heard: its call's focus. A member that is not
+    /// is dropped from the mix, its pushes discarded.
+    audible: Arc<AtomicBool>,
     queue: VecDeque<f32>,
     started: bool,
     largest_chunk: usize,
@@ -86,8 +96,15 @@ impl Mixer {
         }
     }
 
-    /// Add a member, named `label`, whose audio arrives with `channels` channels.
-    pub(crate) fn add(&self, label: impl Into<String>, channels: u32) -> MemberInput {
+    /// Add a member of call `group`, named `label`, whose audio arrives with
+    /// `channels` channels and is heard while `audible` is set.
+    pub(crate) fn add(
+        &self,
+        group: u64,
+        label: impl Into<String>,
+        channels: u32,
+        audible: Arc<AtomicBool>,
+    ) -> MemberInput {
         self.inner
             .channels
             .lock()
@@ -101,7 +118,9 @@ impl Mixer {
             .insert(
                 id,
                 Member {
+                    group,
                     label: label.into(),
+                    audible,
                     queue: VecDeque::new(),
                     started: false,
                     largest_chunk: 0,
@@ -114,11 +133,14 @@ impl Mixer {
         }
     }
 
-    /// Each member's current level (smoothed RMS, 0..1), by label.
-    pub(crate) fn levels(&self) -> Vec<(String, f32)> {
+    /// The current level (smoothed RMS, 0..1) of each member of call `group`, by label.
+    pub(crate) fn levels(&self, group: u64) -> Vec<(String, f32)> {
         let members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
-        let mut levels: Vec<(String, f32)> =
-            members.values().map(|member| (member.label.clone(), member.level)).collect();
+        let mut levels: Vec<(String, f32)> = members
+            .values()
+            .filter(|member| member.group == group)
+            .map(|member| (member.label.clone(), member.level))
+            .collect();
         levels.sort_by(|a, b| a.0.cmp(&b.0));
         levels
     }
@@ -141,9 +163,15 @@ impl Drop for Mixer {
     }
 }
 
+impl Member {
+    fn audible(&self) -> bool {
+        self.audible.load(Ordering::Relaxed)
+    }
+}
+
 impl MemberInput {
     /// Queue interleaved f32 `pcm` with `channels` channels, converting to the
-    /// mix's channel count.
+    /// mix's channel count. Discarded while the member is not audible.
     pub(crate) fn push(&self, pcm: &[f32], channels: u32) {
         let out = self
             .inner
@@ -156,10 +184,19 @@ impl MemberInput {
             .members
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let solo = members.len() == 1;
+        let heard = members.values().filter(|member| member.audible()).count();
         let Some(member) = members.get_mut(&self.id) else {
             return;
         };
+        if !member.audible() {
+            // On hold: nothing to hear, nothing to show. Its prebuffer starts
+            // over when it is heard again.
+            member.level = 0.0;
+            member.queue.clear();
+            member.started = false;
+            return;
+        }
+        let solo = heard == 1;
         let channels = channels.max(1) as usize;
         let out = out as usize;
         if !pcm.is_empty() {
@@ -260,11 +297,11 @@ fn run(inner: Arc<Inner>) {
                 .members
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            // One member passes through on its own thread (see `push`).
-            if members.len() < 2 {
+            // One audible member passes through on its own thread (see `push`).
+            if members.values().filter(|member| member.audible()).count() < 2 {
                 continue;
             }
-            for member in members.values_mut() {
+            for member in members.values_mut().filter(|member| member.audible()) {
                 if !member.started {
                     let prebuffer = MIN_PREBUFFER_FRAMES.max(member.largest_chunk * 2) * width;
                     if member.queue.len() < prebuffer {
@@ -304,6 +341,11 @@ fn run(inner: Arc<Inner>) {
 mod tests {
     use super::*;
 
+    /// An audible member of call 1.
+    fn add(mixer: &Mixer, label: impl Into<String>, channels: u32) -> MemberInput {
+        mixer.add(1, label, channels, Arc::new(AtomicBool::new(true)))
+    }
+
     fn collect() -> (Sink, Arc<Mutex<Vec<f32>>>) {
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink_out = out.clone();
@@ -319,8 +361,8 @@ mod tests {
     fn two_members_sum_and_a_removed_member_leaves_the_mix() {
         let (sink, out) = collect();
         let mixer = Mixer::start(sink);
-        let a = mixer.add("m", 1);
-        let b = mixer.add("m", 1);
+        let a = add(&mixer, "m", 1);
+        let b = add(&mixer, "m", 1);
         // 100 ms (the queue cap) of constant 0.25 from each, in 20 ms chunks.
         for _ in 0..5 {
             a.push(&[0.25; 960], 1);
@@ -345,8 +387,8 @@ mod tests {
     fn stereo_member_folds_into_a_mono_mix() {
         let (sink, out) = collect();
         let mixer = Mixer::start(sink);
-        let mono = mixer.add("m", 1);
-        let stereo = mixer.add("s", 2);
+        let mono = add(&mixer, "m", 1);
+        let stereo = add(&mixer, "s", 2);
         let frame: Vec<f32> = [0.2f32, 0.4].repeat(960);
         // The mix's channel count stays the first member's after it leaves.
         drop(mono);
@@ -360,7 +402,7 @@ mod tests {
     fn a_lone_member_passes_straight_through() {
         let (sink, out) = collect();
         let mixer = Mixer::start(sink);
-        let a = mixer.add("m", 1);
+        let a = add(&mixer, "m", 1);
         a.push(&[0.25; 960], 1);
         // Delivered at once, on the pushing thread: no prebuffer, no tick.
         assert_eq!(out.lock().unwrap().len(), 960);
@@ -371,17 +413,17 @@ mod tests {
     fn levels_follow_each_member_and_decay() {
         let (sink, _out) = collect();
         let mixer = Mixer::start(sink);
-        let loud = mixer.add("loud", 1);
-        let quiet = mixer.add("quiet", 1);
+        let loud = add(&mixer, "loud", 1);
+        let quiet = add(&mixer, "quiet", 1);
         loud.push(&[0.5; 960], 1);
         quiet.push(&[0.05; 960], 1);
-        let levels = mixer.levels();
+        let levels = mixer.levels(1);
         assert_eq!(levels[0].0, "loud");
         assert!((levels[0].1 - 0.5).abs() < 1e-3 && (levels[1].1 - 0.05).abs() < 1e-3, "{levels:?}");
         for _ in 0..10 {
             loud.push(&[0.0; 960], 1);
         }
-        let after = mixer.levels()[0].1;
+        let after = mixer.levels(1)[0].1;
         assert!(after < 0.06, "decays in silence: {after}");
     }
 
@@ -389,7 +431,7 @@ mod tests {
     fn loud_members_are_limited_not_clipped() {
         let (sink, out) = collect();
         let mixer = Mixer::start(sink);
-        let members: Vec<MemberInput> = (0..6).map(|i| mixer.add(format!("m{i}"), 1)).collect();
+        let members: Vec<MemberInput> = (0..6).map(|i| add(&mixer, format!("m{i}"), 1)).collect();
         for _ in 0..5 {
             for member in &members {
                 member.push(&[0.5; 960], 1);
@@ -406,12 +448,47 @@ mod tests {
     fn a_member_queue_is_capped() {
         let (sink, _out) = collect();
         let mixer = Mixer::start(sink);
-        let a = mixer.add("m", 1);
-        let _b = mixer.add("m", 1);
+        let a = add(&mixer, "m", 1);
+        let _b = add(&mixer, "m", 1);
         for _ in 0..100 {
             a.push(&[0.1; 960], 1);
         }
         let len = mixer.inner.members.lock().unwrap()[&a.id].queue.len();
         assert!(len <= MAX_QUEUE_FRAMES, "queue {len}");
+    }
+
+    /// Hold: a member of a held call is out of the mix and shows no level,
+    /// and the focused call's lone member passes straight through again.
+    #[test]
+    fn a_held_member_is_silent_and_the_focused_one_passes_through() {
+        let (sink, out) = collect();
+        let mixer = Mixer::start(sink);
+        let focused = Arc::new(AtomicBool::new(true));
+        let held_focus = Arc::new(AtomicBool::new(true));
+        let a = mixer.add(1, "a", 1, focused.clone());
+        let held = mixer.add(2, "b", 1, held_focus.clone());
+        held.push(&[0.5; 960], 1);
+        assert!(mixer.levels(2)[0].1 > 0.4, "heard while focused");
+        held_focus.store(false, Ordering::Relaxed);
+        held.push(&[0.5; 960], 1);
+        assert_eq!(mixer.levels(2), vec![("b".to_string(), 0.0)], "no level on hold");
+        assert_eq!(mixer.levels(1).len(), 1, "levels are per call");
+        // Two members, one audible: it passes through at once, on its own thread.
+        std::thread::sleep(TICK * 3);
+        out.lock().unwrap().clear();
+        a.push(&[0.25; 960], 1);
+        assert_eq!(out.lock().unwrap().len(), 960, "passed straight through");
+        let peak = out.lock().unwrap().iter().cloned().fold(0.0f32, f32::max);
+        assert!((peak - 0.25).abs() < 1e-3, "only the focused call: {peak}");
+        // Back from hold: both are mixed.
+        held_focus.store(true, Ordering::Relaxed);
+        for _ in 0..5 {
+            a.push(&[0.25; 960], 1);
+            held.push(&[0.25; 960], 1);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let peak = out.lock().unwrap().iter().cloned().fold(0.0f32, f32::max);
+        assert!((peak - 0.5).abs() < 1e-3, "both mixed again: {peak}");
+        assert_eq!(mixer.member_count(), 2, "the held member never left");
     }
 }

@@ -1,4 +1,9 @@
-//! Current decoded-video FFI bridge.
+//! Current decoded-video FFI bridge: each call's incoming video.
+//!
+//! A call (crate::media::MediaCall) watches at most one peer video
+//! (`media_video_start`) and hands its frames to the call's own renderer
+//! (`media_video_set_render_cb`). Health reads the process-wide counters
+//! below: frames presented and the newest frame any call presented.
 
 use iroh_live::media::{PlayerConfig, SubscriptionExt as _, IMMEDIATE_LATENCY};
 use iroh_live::{BroadcastTicket, Reach};
@@ -7,27 +12,58 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
 
 use moq_video::Frame as VideoFrame;
 
-static VIDEO: Mutex<Option<VideoSession>> = Mutex::new(None);
-static VIDEO_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+use crate::media::{lookup, MediaCall, STALE_HANDLE};
+
 static VIDEO_FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
+/// The newest frame any call presented, and its rendition, for health.
 static VIDEO_LAST_FRAME_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static VIDEO_RENDITION: Mutex<Option<String>> = Mutex::new(None);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// One call's incoming video: the running watch, the shell's renderer, the
+/// last error, and what the call's status line shows.
+pub(crate) struct CallVideo {
+    /// The running watch's stop flag.
+    watch: Mutex<Option<Arc<AtomicBool>>>,
+    /// The shell's in-memory renderer. `media_video_start` fails without one.
+    render: Mutex<Option<(usize, RenderFn)>>,
+    error: Mutex<String>,
+    info: Mutex<VideoInfo>,
+}
+
+impl CallVideo {
+    pub(crate) const fn new() -> Self {
+        Self {
+            watch: Mutex::new(None),
+            render: Mutex::new(None),
+            error: Mutex::new(String::new()),
+            info: Mutex::new(VideoInfo::new()),
+        }
+    }
+
+    fn set_error(&self, message: impl Into<String>) {
+        *lock(&self.error) = message.into();
+    }
+}
+
 /// What the call's status line shows about incoming video: the decoder in use, the last frame's size, and the
 /// presented frame rate over the last second.
-static VIDEO_INFO: Mutex<VideoInfo> = Mutex::new(VideoInfo::new());
-
 struct VideoInfo {
     rendition: Option<String>,
     bitrate: Option<u64>,
     decoder: Option<String>,
     size: Option<(u32, u32)>,
+    last_frame_at: Option<Instant>,
     window_start: Option<Instant>,
     window_frames: u32,
     fps: Option<f32>,
@@ -40,6 +76,7 @@ impl VideoInfo {
             bitrate: None,
             decoder: None,
             size: None,
+            last_frame_at: None,
             window_start: None,
             window_frames: 0,
             fps: None,
@@ -49,6 +86,7 @@ impl VideoInfo {
     fn frame(&mut self, size: (u32, u32)) {
         self.size = Some(size);
         let now = Instant::now();
+        self.last_frame_at = Some(now);
         let start = *self.window_start.get_or_insert(now);
         self.window_frames += 1;
         let elapsed = now.duration_since(start).as_secs_f32();
@@ -70,13 +108,12 @@ pub(crate) struct IncomingVideo {
     pub bitrate: Option<u64>,
 }
 
-pub(crate) fn incoming_video() -> Option<IncomingVideo> {
-    if last_frame_age_ms().is_none_or(|age| age > 2_000) {
+/// The call's incoming video for its status line, while frames are arriving.
+pub(crate) fn incoming_video(video: &CallVideo) -> Option<IncomingVideo> {
+    let info = lock(&video.info);
+    if info.last_frame_at.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
         return None;
     }
-    let info = VIDEO_INFO
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
     let (width, height) = info.size?;
     Some(IncomingVideo {
         rendition: info.rendition.clone(),
@@ -93,52 +130,50 @@ pub(crate) fn frames_presented() -> u64 {
 }
 
 pub(crate) fn current_rendition() -> Option<String> {
-    VIDEO_RENDITION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
+    lock(&VIDEO_RENDITION).clone()
 }
 
 pub(crate) fn last_frame_age_ms() -> Option<u64> {
-    VIDEO_LAST_FRAME_AT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+    lock(&VIDEO_LAST_FRAME_AT)
         .as_ref()
         .map(|last| last.elapsed().as_millis() as u64)
 }
 
-fn record_presented_frame(size: (u32, u32)) {
-    VIDEO_INFO
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .frame(size);
+fn record_presented_frame(video: &CallVideo, size: (u32, u32)) {
+    lock(&video.info).frame(size);
     VIDEO_FRAMES_PRESENTED.fetch_add(1, Ordering::Relaxed);
-    *VIDEO_LAST_FRAME_AT.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+    *lock(&VIDEO_LAST_FRAME_AT) = Some(Instant::now());
 }
 
 /// Stored as `usize` so the function pointer survives a static `Mutex`.
 type RenderFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u32, u32, u64);
 
-/// The shell's in-memory renderer. `media_video_start` fails without one.
-static VIDEO_RENDER_CB: Mutex<Option<(usize, RenderFn)>> = Mutex::new(None);
-
-/// Register an in-memory video renderer before `media_video_start`.
+/// Register the call's in-memory video renderer before `media_video_start`.
+/// Returns 0, or 1 for an unknown call.
 ///
 /// The callback runs on a Rust media thread and is handed a borrowed RGBA
 /// buffer valid only for the duration of the call; copy before returning.
 /// `len == 0` signals "no live frame" (peer camera off / track ended).
 #[ffi_export]
 pub fn media_video_set_render_cb(
+    call: u64,
     ctx: *const c_void,
     cb: unsafe extern "C" fn(*const c_void, *const u8, usize, u32, u32, u64),
 ) -> u8 {
-    *VIDEO_RENDER_CB.lock().unwrap() = Some((ctx as usize, cb));
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    *lock(&call.video.render) = Some((ctx as usize, cb));
     0
 }
 
+/// Forget the call's renderer (a running watch keeps the one it started with).
+/// No-op for an unknown call.
 #[ffi_export]
-pub fn media_video_clear_render_cb() {
-    *VIDEO_RENDER_CB.lock().unwrap() = None;
+pub fn media_video_clear_render_cb(call: u64) {
+    if let Some(call) = lookup(call) {
+        *lock(&call.video.render) = None;
+    }
 }
 
 /// How long the shell keeps showing a frame without a new decoded one. The
@@ -149,68 +184,77 @@ const FRAME_IDLE: Duration = Duration::from_secs(2);
 /// How often the loop re-checks the stop flag while waiting on the peer.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
-fn video_error(message: impl Into<String>) {
-    if let Ok(mut error) = VIDEO_ERROR.get_or_init(|| Mutex::new(String::new())).lock() {
-        *error = message.into();
-    }
-}
-
-struct VideoSession {
-    stop: Arc<AtomicBool>,
-}
-
-/// Watch the peer video in `ticket`, handing decoded frames to the renderer
-/// registered with `media_video_set_render_cb`. Returns a non-empty string
-/// when the watch starts; an empty string means it did not (no renderer is
-/// registered, or the ticket does not parse), and `media_video_last_error`
-/// says why. Later failures also land in `media_video_last_error`.
+/// Watch the peer video in `ticket` for the call, handing decoded frames to
+/// the renderer registered with `media_video_set_render_cb(call, ..)`. Replaces
+/// the call's running watch. Returns a non-empty string when the watch starts;
+/// an empty string means it did not (unknown call, no renderer registered, or
+/// a ticket that does not parse), and `media_video_last_error(call)` says why.
+/// Later failures also land there.
 #[ffi_export]
-pub fn media_video_start(ticket: char_p::Ref<'_>) -> char_p::Box {
-    media_video_stop();
-    video_error(""); // a stale error from the previous session must not fail this one
+pub fn media_video_start(call: u64, ticket: char_p::Ref<'_>) -> char_p::Box {
     let not_started = || -> char_p::Box { String::new().try_into().unwrap() };
-    let Some((ctx, cb)) = *VIDEO_RENDER_CB.lock().unwrap() else {
-        video_error("no video renderer: call media_video_set_render_cb first");
+    let Some(call) = lookup(call) else {
+        return not_started();
+    };
+    stop(&call);
+    call.video.set_error(""); // a stale error from the previous watch must not fail this one
+    let Some((ctx, cb)) = *lock(&call.video.render) else {
+        call.video.set_error("no video renderer: call media_video_set_render_cb first");
         return not_started();
     };
     let ticket = match ticket.to_str().parse::<BroadcastTicket>() {
         Ok(ticket) => ticket,
         Err(error) => {
-            video_error(format!("ticket parse failed: {error}"));
+            call.video.set_error(format!("ticket parse failed: {error}"));
             return not_started();
         }
     };
     let render = CallbackRender { ctx, cb };
-    *VIDEO_LAST_FRAME_AT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    lock(&call.video.info).last_frame_at = None;
     let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop.clone();
+    {
+        let mut watch = lock(&call.video.watch);
+        if call.closed() {
+            return not_started();
+        }
+        *watch = Some(stop.clone());
+    }
     // A dedicated thread drives the loop on the shared executor's runtime, so
-    // the call session's node and this subscription share one reactor.
+    // the plane's node and this subscription share one reactor.
     let runtime = crate::util::TOKIO_EXECUTOR.handle().clone();
     std::thread::spawn(move || {
-        runtime.block_on(video_loop(ticket, render, thread_stop));
+        runtime.block_on(video_loop(call, ticket, render, stop));
     });
-    *VIDEO.lock().unwrap() = Some(VideoSession { stop });
     "ok".to_owned().try_into().unwrap()
 }
 
+/// Why the call's video watch failed; empty when it did not. For a stale
+/// handle, says so.
 #[ffi_export]
-pub fn media_video_last_error() -> char_p::Box {
-    VIDEO_ERROR
-        .get_or_init(|| Mutex::new(String::new()))
-        .lock()
-        .map(|error| error.clone())
-        .unwrap_or_default()
-        .try_into()
-        .unwrap()
+pub fn media_video_last_error(call: u64) -> char_p::Box {
+    let error = match lookup(call) {
+        Some(call) => lock(&call.video.error).clone(),
+        None => STALE_HANDLE.to_string(),
+    };
+    error.try_into().unwrap()
 }
 
+/// Stop the call's video watch. No-op for an unknown call.
 #[ffi_export]
-pub fn media_video_stop() {
-    *VIDEO_RENDITION.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-    *VIDEO_LAST_FRAME_AT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-    if let Some(session) = VIDEO.lock().unwrap().take() {
-        session.stop.store(true, Ordering::Relaxed);
+pub fn media_video_stop(call: u64) {
+    if let Some(call) = lookup(call) {
+        stop(&call);
+    }
+}
+
+/// Stop `call`'s video watch: its loop sees the flag within [`STOP_POLL`],
+/// clears the picture, and lets the plane go.
+pub(crate) fn stop(call: &MediaCall) {
+    *lock(&VIDEO_RENDITION) = None;
+    *lock(&VIDEO_LAST_FRAME_AT) = None;
+    lock(&call.video.info).last_frame_at = None;
+    if let Some(watch) = lock(&call.video.watch).take() {
+        watch.store(true, Ordering::Relaxed);
     }
 }
 
@@ -246,26 +290,41 @@ impl CallbackRender {
     }
 }
 
-async fn video_loop(ticket: BroadcastTicket, render: CallbackRender, stop: Arc<AtomicBool>) {
-    // The call session's node: the audio leg's subscription already holds a
-    // session to this peer, so the video subscription rides it.
-    let session = match crate::media::session_handle().await {
+async fn video_loop(
+    call: Arc<MediaCall>,
+    ticket: BroadcastTicket,
+    render: CallbackRender,
+    stop: Arc<AtomicBool>,
+) {
+    // The shared media plane's node: the audio leg's subscription already
+    // holds a session to this peer, so the video subscription rides it. The
+    // loop holds the plane until it ends.
+    let session = match crate::media::plane().await {
         Ok(session) => session,
         Err(error) => {
-            video_error(format!("live init failed: {error:#}"));
+            call.video.set_error(format!("live init failed: {error:#}"));
             return;
         }
     };
-    let subscription = match session
+    // A subscribe to a broadcast that is not there (yet, or any more) waits
+    // for it indefinitely: poll the stop flag so a stop still ends the loop
+    // and lets the plane go.
+    let subscribe = session
         .node
-        .subscribe(ticket.path().clone(), Reach::Direct(ticket.peer()))
-        .await
-    {
-        Ok(subscription) => subscription,
-        Err(error) => {
-            video_error(format!("video subscribe failed: {error}"));
-            return;
-        }
+        .subscribe(ticket.path().clone(), Reach::Direct(ticket.peer()));
+    let subscription = tokio::select! {
+        subscription = subscribe => match subscription {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                call.video.set_error(format!("video subscribe failed: {error}"));
+                return;
+            }
+        },
+        _ = async {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(STOP_POLL).await;
+            }
+        } => return,
     };
     let remote = subscription.remote_broadcast();
     // The publisher registers its video rendition only once the first camera
@@ -293,7 +352,7 @@ async fn video_loop(ticket: BroadcastTicket, render: CallbackRender, stop: Arc<A
     let player = match remote.play(PlayerConfig::default().with_latency(IMMEDIATE_LATENCY)) {
         Ok(player) => player,
         Err(error) => {
-            video_error(format!("video player failed: {error}"));
+            call.video.set_error(format!("video player failed: {error}"));
             return;
         }
     };
@@ -302,6 +361,7 @@ async fn video_loop(ticket: BroadcastTicket, render: CallbackRender, stop: Arc<A
     // goodput; attach this subscription after the audio leg so it is sampled.
     if let Some(peer_session) = subscription.session() {
         crate::health::attach_video(
+            call.id,
             &session.endpoint,
             peer_session.connection(),
             crate::health::signals_of(&subscription),
@@ -330,13 +390,9 @@ async fn video_loop(ticket: BroadcastTicket, render: CallbackRender, stop: Arc<A
             let status = status.borrow();
             (status.rendition.clone(), status.decoder.clone())
         };
-        *VIDEO_RENDITION
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = rendition.clone();
+        *lock(&VIDEO_RENDITION) = rendition.clone();
         {
-            let mut info = VIDEO_INFO
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut info = lock(&call.video.info);
             if info.rendition != rendition {
                 info.bitrate = rendition.as_ref().and_then(|name| {
                     remote
@@ -354,15 +410,15 @@ async fn video_loop(ticket: BroadcastTicket, render: CallbackRender, stop: Arc<A
         let pts_us = frame.timestamp.as_micros().unwrap_or(0) as u64;
         // Present against the audio playout clock: wait out an early frame,
         // drop one too late to show (av.rs). No audio leg = present on arrival.
-        match crate::av::decide(pts_us) {
+        match call.av.decide(pts_us) {
             crate::av::Decision::Present => {
                 render.present(&frame);
-                record_presented_frame(size);
+                record_presented_frame(&call.video, size);
             }
             crate::av::Decision::Wait(due) => {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
                 render.present(&frame);
-                record_presented_frame(size);
+                record_presented_frame(&call.video, size);
             }
             crate::av::Decision::Drop => {}
         }
@@ -379,8 +435,8 @@ mod tests {
 
     unsafe extern "C" fn ignore_frame(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
 
-    fn last_error() -> String {
-        media_video_last_error().to_str().to_owned()
+    fn last_error(call: u64) -> String {
+        media_video_last_error(call).to_str().to_owned()
     }
 
     /// No renderer, no watch: the empty string says it did not start and the
@@ -390,14 +446,22 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        media_video_clear_render_cb();
-        assert_eq!(media_video_start(c"not-a-ticket".into()).to_str(), "");
-        assert!(last_error().contains("media_video_set_render_cb"), "{}", last_error());
+        let call = crate::media::media_call_open(c"video".into());
+        assert_eq!(media_video_start(call, c"not-a-ticket".into()).to_str(), "");
+        assert!(last_error(call).contains("media_video_set_render_cb"), "{}", last_error(call));
 
-        media_video_set_render_cb(std::ptr::null(), ignore_frame);
-        assert_eq!(media_video_start(c"not-a-ticket".into()).to_str(), "");
-        assert!(last_error().starts_with("ticket parse failed"), "{}", last_error());
-        media_video_clear_render_cb();
-        assert!(VIDEO.lock().unwrap().is_none(), "a refused start leaves no session");
+        assert_eq!(media_video_set_render_cb(call, std::ptr::null(), ignore_frame), 0);
+        assert_eq!(media_video_start(call, c"not-a-ticket".into()).to_str(), "");
+        assert!(last_error(call).starts_with("ticket parse failed"), "{}", last_error(call));
+        media_video_clear_render_cb(call);
+        let watch = lookup(call).expect("open call").video.watch.lock().unwrap().is_none();
+        assert!(watch, "a refused start leaves no watch");
+        crate::media::media_call_close(call);
+        // Closed: the handle is stale, and every video entry says so harmlessly.
+        assert_eq!(media_video_set_render_cb(call, std::ptr::null(), ignore_frame), 1);
+        assert_eq!(media_video_start(call, c"not-a-ticket".into()).to_str(), "");
+        assert_eq!(last_error(call), STALE_HANDLE);
+        media_video_stop(call);
+        media_video_clear_render_cb(call);
     }
 }
