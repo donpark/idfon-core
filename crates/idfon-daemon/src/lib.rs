@@ -1852,10 +1852,34 @@ fn live_dial_dispatch(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     last.expect("dial targets is non-empty")
 }
 
+/// A card's dial address (`relay-gate` builds): the relay URL only, so a
+/// card doesn't hand out IP addresses (security review H10), unless `direct`
+/// asks for ours (Nearby exchange, test tools). Another person's stored IPs
+/// are never passed on: [`peer_card`] always strips them.
+fn card_address(endpoint_addr: String, direct: bool) -> String {
+    #[cfg(feature = "relay-gate")]
+    {
+        if !direct {
+            if let Ok(mut addr) = serde_json::from_str::<iroh::EndpointAddr>(&endpoint_addr) {
+                addr.addrs.retain(|addr| addr.is_relay());
+                return serde_json::to_string(&addr).expect("endpoint address serializes");
+            }
+        }
+    }
+    let _ = direct;
+    endpoint_addr
+}
+
+/// The request's `direct` flag: include our IP addresses in the card.
+fn request_direct(request: &Request) -> bool {
+    request.params.get("direct").and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 fn contact_ticket_value(
     state: &Store,
     transport: Option<&Arc<TransportMode>>,
     identity_id: &str,
+    direct: bool,
 ) -> Option<idfon_protocol::ContactTicket> {
     let identity = state
         .identities
@@ -1863,6 +1887,7 @@ fn contact_ticket_value(
         .find(|identity| identity.id == identity_id)?;
     let endpoint_id = identity.endpoint_id.clone()?;
     let endpoint_addr = String::from_utf8(transport?.endpoint_ticket_for(identity_id)?).ok()?;
+    let endpoint_addr = card_address(endpoint_addr, direct);
     Some(idfon_protocol::ContactTicket {
         version: 1,
         account_id: identity.public_key.clone()?,
@@ -1877,13 +1902,15 @@ fn contact_ticket_value(
 
 /// A saved peer's bare card (what `contact.export {ref}` and
 /// `contact.introduce` share): id, address, name and the peer's sharing
-/// preference; never capabilities. `None` without a dial address.
+/// preference; never capabilities. `None` without a dial address. With
+/// `relay-gate`, the address keeps the relay URL only: their IPs are theirs
+/// to share.
 fn peer_card(peer: &idfon_protocol::Peer) -> Option<idfon_protocol::ContactTicket> {
     Some(idfon_protocol::ContactTicket {
         version: 1,
         account_id: peer.id.clone(),
         endpoint_id: peer.endpoint_id.clone()?,
-        endpoint_addr: peer.endpoint_addr.clone()?,
+        endpoint_addr: card_address(peer.endpoint_addr.clone()?, false),
         label: Some(peer.name.clone()),
         device_class: None,
         capabilities: vec![],
@@ -1907,7 +1934,9 @@ fn contact_export(
             // (like `status`), defaulting to `default`.
             let bound = state
                 .find_identity(&request_identity(request))
-                .and_then(|identity| contact_ticket_value(&state, transport, &identity.id));
+                .and_then(|identity| {
+                    contact_ticket_value(&state, transport, &identity.id, request_direct(request))
+                });
             match bound {
                 Some(ticket) => ticket,
                 None => {
@@ -2014,7 +2043,7 @@ fn contact_ticket(
     };
     let state = store.lock().expect("store mutex poisoned");
     let identity = request_identity(request);
-    match contact_ticket_value(&state, Some(transport), &identity) {
+    match contact_ticket_value(&state, Some(transport), &identity, request_direct(request)) {
         Some(ticket) => success(
             request,
             serde_json::to_value(ticket).expect("contact ticket serializes"),
@@ -2948,7 +2977,7 @@ fn dispatch_with_transport(
                         "ticket": transport
                             .and_then(|transport| transport.endpoint_ticket_for(identity_id))
                             .unwrap_or_default(),
-                        "contact_ticket": contact_ticket_value(&state, transport, identity_id),
+                        "contact_ticket": contact_ticket_value(&state, transport, identity_id, false),
                     });
                     if let (Some(status), serde_json::Value::Object(build)) =
                         (status.as_object_mut(), build_info::status_fields())
@@ -12386,6 +12415,49 @@ mod tests {
         }
     }
 
+
+    /// Security review H10 (`relay-gate`): cards carry the relay URL only.
+    /// Our own card keeps our IPs only when asked (`direct`, for Nearby), and
+    /// a contact's card (export, introduction) never passes on their IPs.
+    #[cfg(feature = "relay-gate")]
+    #[test]
+    fn cards_carry_the_relay_url_only() {
+        let relay: iroh::RelayUrl = "https://relay.example.test".parse().unwrap();
+        let full = |endpoint: &str| {
+            let id: iroh::EndpointId = endpoint.parse().unwrap();
+            EndpointAddr::new(id)
+                .with_relay_url(relay.clone())
+                .with_ip_addr("203.0.113.7:4433".parse().unwrap())
+                .with_ip_addr("192.168.1.20:4433".parse().unwrap())
+        };
+        let relay_only = |addr: &str| {
+            let addr: EndpointAddr = serde_json::from_str(addr).unwrap();
+            assert_eq!(addr.relay_urls().collect::<Vec<_>>(), [&relay], "relay URL kept");
+            let ips = addr.ip_addrs().count();
+            ips == 0
+        };
+        let alice = IntroNode::new("cards-alice");
+        let bob = IntroNode::new("cards-bob");
+        alice.fake.set_endpoint_ticket("default", serde_json::to_vec(&full(&alice.endpoint)).unwrap());
+        alice.know(&bob, "bob");
+        alice.store.lock().unwrap().peers[0].endpoint_addr =
+            Some(serde_json::to_string(&full(&bob.endpoint)).unwrap());
+
+        let ticket = alice.rpc("contact.ticket", serde_json::json!({}));
+        assert!(relay_only(ticket["endpoint_addr"].as_str().unwrap()), "own card leaked IPs");
+        let direct = alice.rpc("contact.ticket", serde_json::json!({"direct": true}));
+        assert!(!relay_only(direct["endpoint_addr"].as_str().unwrap()), "direct card lost our IPs");
+
+        let card = |result: serde_json::Value| {
+            idfon_protocol::vcf::add_link_from_str(result["link"].as_str().unwrap()).unwrap().contact
+        };
+        let own = card(alice.rpc("contact.export", serde_json::json!({})));
+        assert!(relay_only(&own.endpoint_addr), "exported own card leaked IPs");
+        let theirs = card(alice.rpc("contact.export", serde_json::json!({"ref": "bob", "direct": true})));
+        assert!(relay_only(&theirs.endpoint_addr), "exported contact card leaked their IPs");
+        let intro = card(alice.rpc("contact.introduce", serde_json::json!({"ref": "bob"})));
+        assert!(relay_only(&intro.endpoint_addr), "introduction leaked their IPs");
+    }
 
     /// One daemon for the introduction tests: its own store, identity key
     /// and fake transport (sends are routed by hand between stores).

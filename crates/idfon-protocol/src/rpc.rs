@@ -273,7 +273,21 @@ methods! {
     }
 
     // Contact cards
-    "contact.ticket" => ContactTicket {}
+    "contact.ticket" => ContactTicket {
+        /// Keep our IP addresses in the card, which `relay-gate` builds
+        /// strip: for someone in front of you (Nearby) or test tools.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub direct: bool,
+    }
+    "contact.export" => ContactExport {
+        /// Export this saved peer's card instead of our own (their IP
+        /// addresses are never included).
+        #[serde(rename = "ref", alias = "peer", default, skip_serializing_if = "Option::is_none")]
+        pub peer: Option<String>,
+        /// As for `contact.ticket`; applies to our own card only.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub direct: bool,
+    }
     // Introductions (docs/protocol.md "Introductions").
     "contact.introduce" => ContactIntroduce {
         /// The contact whose card is shared.

@@ -181,11 +181,12 @@ card carries the ticket twice: `X-IDFON-TICKET` (ticket token) and
 round-trip through the Contacts app, which strips unknown X- properties but
 keeps standard `URL` fields. `peer.add` also accepts a `contact_ticket`
 (ContactTicket JSON or JSON string) and names the peer from its `label` when
-`name` is omitted. See [contact-exchange.md](contact-exchange.md).
+`name` is omitted. See [contact-exchange.md](contact-exchange.md). `contact.ticket { identity?,
+direct? }` returns the bare ticket, with the same address rule.
 
 | method | params | result |
 |---|---|---|
-| `contact.export` | `{ ref?, identity? }` | `{ vcard, link }`; `ref` exports that saved peer, omitted exports an identity's own card (`identity` names the line by id or name, default `default`); `link` is the `idfon://add/<base64url>` deep link |
+| `contact.export` | `{ ref?, identity?, direct? }` | `{ vcard, link }`; `ref` exports that saved peer, omitted exports an identity's own card (`identity` names the line by id or name, default `default`); `link` is the `idfon://add/<base64url>` deep link. `relay-gate` builds put only the relay URL in the card's address: `direct: true` keeps our own IP addresses (Nearby, test tools), and a saved peer's IPs are never included |
 | `contact.import` | `{ text, identity? }` | `{ peers: [Peer] }`; upserts each idfon card (aborts on a card that fails validation; idempotent); a card whose `URL` add link carries an `intro` is added with it |
 
 A card (`ContactTicket`) carries `share: "ask"` when its owner set Ask Before
