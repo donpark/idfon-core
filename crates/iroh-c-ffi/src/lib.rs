@@ -1,6 +1,6 @@
 mod audio_rendition;
 pub mod abr;
-pub mod av;
+mod av;
 pub mod health;
 #[cfg(unix)]
 pub mod client;

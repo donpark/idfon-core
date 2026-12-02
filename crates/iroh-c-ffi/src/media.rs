@@ -3,13 +3,34 @@
 //! The old iroh-live media backend was intentionally removed. The apps push
 //! frames/samples into the current source model; capture and decode ownership
 //! stays in moq-audio/moq-video.
+//!
+//! ## Calls
+//!
+//! A process holds any number of calls at once. Each is a [`MediaCall`] named
+//! by a `u64` handle from `media_call_open` (0 is never a call); every entry
+//! that acts on one call takes the handle first, and a stale handle is a
+//! harmless error. State splits three ways:
+//!
+//! - **Device** (process-wide): the capture input (the shell's PCM and camera
+//!   pushes, which fan out to the calls), the shell playback callback and the
+//!   one [`crate::mixer::Mixer`] it feeds, volume, bitrate, the redundancy
+//!   ladder, the path-change clock, the liquid codec registration.
+//! - **Media plane** (process-wide, shared by every call): the endpoint, node
+//!   and accept side ([`MediaPlane`]). Each publication, listen leg and video
+//!   watch holds it, and it shuts down when the last of them ends. It has to
+//!   be shared: on iOS a call rides the in-process daemon's identity endpoint
+//!   through side channels, one mount per ALPN.
+//! - **Per call**: its publication (random broadcast name, members-only
+//!   audience), its listen legs, subscribe state, last error, live config,
+//!   send switches and focus, capture queues and media clock, group members,
+//!   audio preference, A/V clock and incoming video (crate::video).
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ffi::c_void,
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-    sync::{Arc, Mutex},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
 use iroh::{protocol::Router, Endpoint, EndpointAddr, EndpointId};
@@ -32,53 +53,44 @@ use idfon_media::seam::{
 use crate::util::tokio_executor;
 
 const AUDIO_CAPACITY: usize = 48_000 * 2;
-static AUDIO_QUEUE: Mutex<Option<Arc<Mutex<VecDeque<f32>>>>> = Mutex::new(None);
-static AUDIO_QUEUE_RATE: AtomicUsize = AtomicUsize::new(48_000);
-/// Interleaved channel count the live publisher was started with. Shell pushes
-/// must match it: the encoder's PCM layout is fixed when the track is created.
-static AUDIO_PUSH_CHANNELS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(1);
-static AUDIO_SAMPLES_PUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static AUDIO_SAMPLES_NONZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static AUDIO_FRAMES_ENCODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static AUDIO_FRAMES_DECODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static AUDIO_QUEUE_UNDERRUN_SAMPLES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static AUDIO_QUEUE_OVERFLOW_SAMPLES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-/// Shared monotonic origin for the live audio and video track timestamps.
-static LIVE_MEDIA_EPOCH: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-static VIDEO_PTS_CLOCK: Mutex<VideoPtsClock> = Mutex::new(VideoPtsClock {
-    capture_origin_ms: None,
-    last_capture_ms: None,
-    media_origin_us: 0,
-});
-static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-/// The running publisher's settings, kept for the summary and track rebuilds:
-/// (audio, video, push audio, audio file, codec, sample rate, channels).
-type LiveConfig = (bool, bool, bool, Option<PathBuf>, AudioCodec, u32, u32);
-static LIVE_CONFIG: Mutex<Option<LiveConfig>> = Mutex::new(None);
-static AUDIO_ENABLED: AtomicBool = AtomicBool::new(true);
-static VIDEO_ENABLED: AtomicBool = AtomicBool::new(false);
+static AUDIO_SAMPLES_PUSHED: AtomicU64 = AtomicU64::new(0);
+static AUDIO_FRAMES_ENCODED: AtomicU64 = AtomicU64::new(0);
+static AUDIO_FRAMES_DECODED: AtomicU64 = AtomicU64::new(0);
+/// Samples a send pump had to pad because capture fell behind, every call
+/// since launch. Health reads deltas of it.
+static AUDIO_UNDERRUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static VIDEO_FRAMES_PUSHED: AtomicU64 = AtomicU64::new(0);
+static VIDEO_FRAMES_CONSUMED: AtomicU64 = AtomicU64::new(0);
 
-/// Audio samples the playout could not deliver in time, for health checks.
-pub(crate) fn underruns() -> u64 {
-    AUDIO_QUEUE_UNDERRUN_SAMPLES.load(Ordering::Relaxed)
+/// The running publisher's settings, kept for the summary and track rebuilds.
+#[derive(Clone)]
+struct LiveConfig {
+    audio: bool,
+    video: bool,
+    push_audio: bool,
+    file_audio: Option<PathBuf>,
+    codec: AudioCodec,
+    sample_rate: u32,
+    channels: u32,
 }
 
-/// Whether the live session carries video, for health-check tips.
+/// Audio samples the send pumps could not fill in time, for health checks.
+pub(crate) fn underruns() -> u64 {
+    AUDIO_UNDERRUN_SAMPLES.load(Ordering::Relaxed)
+}
+
+/// Whether any call sends video, for health-check tips.
 pub(crate) fn video_enabled() -> bool {
-    VIDEO_ENABLED.load(Ordering::Relaxed)
+    calls()
+        .values()
+        .any(|call| call.capture.video_enabled.load(Ordering::Relaxed))
 }
 /// The newest pushed camera frame: (width, height, RGBA pixels, pts in µs).
 type PushedFrame = (u32, u32, Vec<u8>, u64);
-static VIDEO_QUEUE: Mutex<Option<PushedFrame>> = Mutex::new(None);
-static VIDEO_FRAMES_PUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static VIDEO_FRAMES_CONSUMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PLAYBACK_CONTROL: Mutex<Option<moq_audio::playback::Control>> = Mutex::new(None);
 static PLAYBACK_ENGINE: Mutex<Option<moq_audio::playback::Engine>> = Mutex::new(None);
 static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
-static BITRATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(36_000);
+static BITRATE: AtomicU64 = AtomicU64::new(36_000);
 
 /// The deep redundancy (DRED) cover, matching the decode `conceal` bound: a
 /// burst this long recovers instead of concealing.
@@ -173,19 +185,17 @@ fn call_options(
     Ok(options)
 }
 
-/// The codec the call's invite names (`audio_codec=`): the rendition a subscriber prefers when the
-/// publisher offers several. Set by the shell before subscribing; cleared on unsubscribe.
-static AUDIO_PREFERENCE: Mutex<Option<String>> = Mutex::new(None);
-
-/// Prefer `codec` (`liquid`, `opus`, ...; empty clears) among a publisher's audio renditions for the
-/// next and current subscription. Returns 0.
+/// Prefer `codec` (`liquid`, `opus`, ...; empty clears) among a publisher's
+/// audio renditions for the call's next and current subscription: the codec
+/// the call's invite names (`audio_codec=`). Set before subscribing; cleared
+/// by `media_live_unsubscribe`. Returns 0, or 1 for an unknown call.
 #[ffi_export]
-pub fn media_live_set_audio_preference(codec: char_p::Ref<'_>) -> u8 {
+pub fn media_live_set_audio_preference(call: u64, codec: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
     let codec = codec.to_str().trim();
-    *AUDIO_PREFERENCE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) =
-        (!codec.is_empty()).then(|| codec.to_string());
+    *lock(&call.audio_preference) = (!codec.is_empty()).then(|| codec.to_string());
     0
 }
 
@@ -205,16 +215,19 @@ fn audio_renditions(catalog: &iroh_live::media::Catalog) -> Vec<crate::audio_ren
     )
 }
 
-/// The codec of the audio track being decoded, for the call's status line.
-static INCOMING_AUDIO_CODEC: Mutex<Option<String>> = Mutex::new(None);
-
-/// A human status for the live call, for checking the adaptive heuristics rather than reading IDs: one line
+/// A human status for one call, for checking the adaptive heuristics rather than reading IDs: one line
 /// for the incoming video (rendition, resolution, frame rate, hardware or software decode, the rendition's
 /// bitrate) and one for the call (audio codecs each way, direct or relay, round trip, loss, the delivery-rate
-/// estimate adaptation acts on). Empty when nothing is live. E.g.
+/// estimate adaptation acts on). Empty when nothing is live or the call is unknown. E.g.
 /// `high 720p · 30 fps · HW decode · 1.5 Mbps` / `LiquidCodec · direct · 10 ms · 0% loss · 4.8 Mbps avail`.
+///
+/// The video line and the codecs are the call's own; the path and its
+/// signals are the process-wide health attachment's (the newest call's leg).
 #[ffi_export]
-pub fn media_live_summary() -> char_p::Box {
+pub fn media_live_summary(call: u64) -> char_p::Box {
+    let Some(call) = lookup(call) else {
+        return char_p::new("");
+    };
     fn rate(bps: u64) -> String {
         if bps >= 1_000_000 {
             format!("{:.1} Mbps", bps as f64 / 1e6)
@@ -224,7 +237,7 @@ pub fn media_live_summary() -> char_p::Box {
     }
     // Line 1: the incoming video — what the adaptive ladder picked and how it is arriving.
     let mut video: Vec<String> = Vec::new();
-    if let Some(v) = crate::video::incoming_video() {
+    if let Some(v) = crate::video::incoming_video(&call.video) {
         let p = format!("{}p", v.width.min(v.height));
         video.push(match v.rendition {
             Some(name) => format!("{name} {p}"),
@@ -243,44 +256,37 @@ pub fn media_live_summary() -> char_p::Box {
         }
     }
     // Line 2: audio codecs each way, then the path and the signals adaptation acts on.
-    let mut call: Vec<String> = Vec::new();
+    let mut line: Vec<String> = Vec::new();
     let codec_name = |codec: &str| match codec {
         "liquid" => "LiquidCodec".to_string(),
         "opus" => "Opus".to_string(),
         "pcm" => "PCM".to_string(),
         other => other.to_string(),
     };
-    let incoming = INCOMING_AUDIO_CODEC
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
-    let outgoing = LIVE_CONFIG
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_ref()
-        .map(|c| c.4.to_string());
+    let incoming = lock(&call.incoming_codec).clone();
+    let outgoing = lock(&call.live_config).as_ref().map(|c| c.codec.to_string());
     match (incoming, outgoing) {
-        (Some(i), Some(o)) if i == o => call.push(codec_name(&i)),
-        (Some(i), Some(o)) => call.push(format!("{} ↓ {} ↑", codec_name(&i), codec_name(&o))),
-        (Some(i), None) => call.push(codec_name(&i)),
-        (None, Some(o)) => call.push(codec_name(&o)),
+        (Some(i), Some(o)) if i == o => line.push(codec_name(&i)),
+        (Some(i), Some(o)) => line.push(format!("{} ↓ {} ↑", codec_name(&i), codec_name(&o))),
+        (Some(i), None) => line.push(codec_name(&i)),
+        (None, Some(o)) => line.push(codec_name(&o)),
         (None, None) => {}
     }
     if let Some(net) = crate::health::network_summary() {
-        call.push(if net.relay {
+        line.push(if net.relay {
             "relay".into()
         } else {
             "direct".into()
         });
         if let Some(rtt) = net.rtt_ms {
-            call.push(format!("{rtt} ms"));
+            line.push(format!("{rtt} ms"));
         }
-        call.push(format!("{:.0}% loss", net.loss_pct));
+        line.push(format!("{:.0}% loss", net.loss_pct));
         if let Some(bps) = net.delivery_bps {
-            call.push(format!("{} avail", rate(bps)));
+            line.push(format!("{} avail", rate(bps)));
         }
     }
-    [video.join(" · "), call.join(" · ")]
+    [video.join(" · "), line.join(" · ")]
         .into_iter()
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
@@ -369,6 +375,7 @@ type AudioPlaybackFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u32
 static AUDIO_PLAYBACK_CB: Mutex<Option<(usize, AudioPlaybackFn)>> = Mutex::new(None);
 
 /// Register a shell audio renderer before `media_live_subscribe_with_addrs`.
+/// One per process: every call's legs play through it, mixed.
 ///
 /// The callback runs on the seam's pacing thread and is handed a borrowed
 /// interleaved f32 PCM buffer valid only for the duration of the call; copy
@@ -385,28 +392,23 @@ pub fn media_audio_set_playback_cb(
     0
 }
 
-/// Sums the listen legs for the shell callback (crate::mixer). Started by the
-/// first leg, dropped once no leg feeds it.
+/// Sums the listen legs of every call for the shell callback (crate::mixer).
+/// Started by the first leg, dropped once no leg feeds it.
 static MIXER: Mutex<Option<crate::mixer::Mixer>> = Mutex::new(None);
-
-/// Members added with `media_live_add_member` (group call, G0). Their legs skip
-/// the A/V anchor (group video is later work, and one anchor serves one
-/// picture).
-static GROUP_PEERS: Mutex<Option<HashSet<EndpointId>>> = Mutex::new(None);
 
 /// Remote members a call holds at most: 12 people including this one.
 pub(crate) const MAX_REMOTE_MEMBERS: usize = 11;
 
-fn is_group_peer(peer: &EndpointId) -> bool {
-    GROUP_PEERS
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_ref()
-        .is_some_and(|peers| peers.contains(peer))
-}
-
-/// A mixer input for one leg, starting the mixer on the shell callback if none runs.
-fn mixer_member(ctx: usize, cb: AudioPlaybackFn, label: String, channels: u32) -> crate::mixer::MemberInput {
+/// A mixer input for one leg of call `group`, starting the mixer on the shell
+/// callback if none runs. The leg is heard only while `audible` (its call's focus).
+fn mixer_member(
+    ctx: usize,
+    cb: AudioPlaybackFn,
+    group: u64,
+    label: String,
+    channels: u32,
+    audible: Arc<AtomicBool>,
+) -> crate::mixer::MemberInput {
     let mut slot = MIXER.lock().unwrap_or_else(|poison| poison.into_inner());
     let mixer = slot.get_or_insert_with(|| {
         crate::mixer::Mixer::start(Box::new(move |pcm: &[f32], channels: u32| {
@@ -424,7 +426,7 @@ fn mixer_member(ctx: usize, cb: AudioPlaybackFn, label: String, channels: u32) -
             }
         }))
     });
-    mixer.add(label, channels)
+    mixer.add(group, label, channels, audible)
 }
 
 /// Drop the mixer once no leg feeds it.
@@ -435,83 +437,374 @@ fn release_mixer_if_idle() {
     }
 }
 
-/// One call's media plane: one endpoint and node, shared by the published leg
-/// and every subscription, so a peer's publish and subscribe ride one session.
-///
-/// The publication is the call's one broadcast; `subscribers` holds a listen
-/// leg per remote member, keyed by endpoint id. The 1:1 FFI drives a session
-/// with one remote member; a group call (docs/group-live-chat.md, G0) adds
-/// members to the same map. Created by whichever leg starts first, shut down
-/// when the last leg ends.
-struct CallSession {
-    endpoint: Endpoint,
-    node: Node,
-    accept: SessionAccept,
+/// Lock `mutex`, taking the value over from a thread that panicked holding it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+// --- Calls ------------------------------------------------------------------
+
+/// What every per-call entry reports for a handle that names no call.
+pub(crate) const STALE_HANDLE: &str = "unknown media call handle (never opened, or closed)";
+
+/// One call's media (see the module docs): what `media_call_open` registers.
+pub(crate) struct MediaCall {
+    /// The handle the C ABI names it by.
+    pub(crate) id: u64,
+    /// The app's call id, for tracing only.
+    call_id: String,
+    /// Set by `media_call_close` before it stops anything: an entry racing it
+    /// that installs a publication, leg or video watch afterwards undoes it.
+    closed: AtomicBool,
+    state: Mutex<CallState>,
+    capture: Arc<Capture>,
+    /// The broadcast name, random per call so a path cannot be guessed;
+    /// stable for the call so a restart (device switch) republishes at the
+    /// same path.
+    broadcast_name: String,
+    /// What the call's listen legs are doing (`SUB_*`, `media_live_state`).
+    sub_state: AtomicU8,
+    /// Set by the shell (foreground return) to shorten the stall window and
+    /// skip the retry backoff; cleared as soon as a frame arrives again.
+    sub_kick: AtomicBool,
+    last_error: Mutex<Option<String>>,
+    live_config: Mutex<Option<LiveConfig>>,
+    /// The codec the call's invite names (`audio_codec=`): the rendition a
+    /// subscriber prefers when the publisher offers several.
+    audio_preference: Mutex<Option<String>>,
+    /// The codec of the audio track being decoded, for the call's status line.
+    incoming_codec: Mutex<Option<String>>,
+    /// Members added with `media_live_add_member` (group call, G0). Their legs
+    /// skip the A/V anchor (group video is later work, and one anchor serves
+    /// one picture).
+    group_peers: Mutex<HashSet<EndpointId>>,
+    /// The audio playout clock the call's video presents against (crate::av).
+    pub(crate) av: crate::av::Clock,
+    /// The call's incoming video (crate::video).
+    pub(crate) video: crate::video::CallVideo,
+    /// Tests read a call from an in-process listener node that the call never
+    /// subscribes back to, so they admit it here (`tests::remote_listener`).
+    #[cfg(test)]
+    test_listeners: Mutex<BTreeSet<EndpointId>>,
+}
+
+/// What a call runs on the media plane, under one lock.
+struct CallState {
     publication: Option<Publication>,
+    /// A listen leg per remote member, keyed by endpoint id: one in a 1:1
+    /// call, one per member in a group call (docs/group-live-chat.md, G0).
     subscribers: HashMap<EndpointId, Subscriber>,
-    /// Who may see the publication: the members this session listens to.
+    /// Who may see the publication: the members this call listens to.
     /// Each member publishes and subscribes from one endpoint, so the peers
     /// we subscribe to are the peers that subscribe to us. The node admits
     /// every peer (and, on iOS, rides the identity endpoint whose id is on
     /// every contact card), so without this anyone could read the call
     /// (security review 2026-11-26, C2). A member's subscribe waits until
-    /// the set includes it; a removed member loses the path at once.
+    /// the set includes it; a removed member loses the path at once. Each
+    /// call has its own set, so a member of one call cannot read another.
     audience: n0_watcher::Watchable<BTreeSet<EndpointId>>,
-    /// The broadcast name, random per session so a path cannot be guessed;
-    /// stable within the session so a restart (device switch) republishes
-    /// at the same path.
-    broadcast_name: String,
 }
 
-impl CallSession {
-    /// Sets the audience to the members this session listens to.
-    fn sync_audience(&self) {
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut members: BTreeSet<EndpointId> = self.subscribers.keys().copied().collect();
-        #[cfg(test)]
-        members.extend(TEST_LISTENERS.lock().unwrap_or_else(|poison| poison.into_inner()).iter());
-        let _ = self.audience.set(members);
+/// What a call's send pumps share with the capture pushes: the send switches,
+/// the queues and the media clock. Apart from [`MediaCall`] so the encoders'
+/// sources, which the call's publication holds, do not hold the call.
+struct Capture {
+    /// The call has focus (mic and speaker). Unfocused is hold: the call sends
+    /// silence and no video, and its legs are silent in the mix. Shared with
+    /// the mixer, which reads it per push.
+    focused: Arc<AtomicBool>,
+    /// The mic send switch (`media_live_set_audio_enabled`).
+    audio_enabled: AtomicBool,
+    /// The camera send switch (`media_live_set_video_enabled`).
+    video_enabled: AtomicBool,
+    /// Interleaved channel count the publisher was started with. Shell pushes
+    /// must match it: the encoder's PCM layout is fixed when the track is created.
+    push_channels: AtomicU32,
+    queue_rate: AtomicUsize,
+    /// Largest single capture push seen, so the trim target fits the device.
+    max_burst: AtomicUsize,
+    audio_queue: Mutex<Option<Arc<Mutex<VecDeque<f32>>>>>,
+    /// The newest pushed camera frame, waiting for the encoder.
+    video_queue: Mutex<Option<PushedFrame>>,
+    /// Shared monotonic origin for the call's audio and video track timestamps.
+    epoch: Mutex<Option<std::time::Instant>>,
+    video_pts: Mutex<VideoPtsClock>,
+    /// Samples the send pump padded (capture behind) or the push trimmed
+    /// (capture ahead) since the publish.
+    underruns: AtomicU64,
+    overflows: AtomicU64,
+}
+
+impl Capture {
+    fn new() -> Self {
+        Self {
+            focused: Arc::new(AtomicBool::new(true)),
+            audio_enabled: AtomicBool::new(true),
+            video_enabled: AtomicBool::new(false),
+            push_channels: AtomicU32::new(1),
+            queue_rate: AtomicUsize::new(48_000),
+            max_burst: AtomicUsize::new(0),
+            audio_queue: Mutex::new(None),
+            video_queue: Mutex::new(None),
+            epoch: Mutex::new(None),
+            video_pts: Mutex::new(VideoPtsClock::default()),
+            underruns: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
+        }
+    }
+
+    /// The mic reaches the wire: focused, and not muted.
+    fn sending_audio(&self) -> bool {
+        self.focused.load(Ordering::Relaxed) && self.audio_enabled.load(Ordering::Relaxed)
+    }
+
+    /// The camera reaches the wire: focused, and on.
+    fn sending_video(&self) -> bool {
+        self.focused.load(Ordering::Relaxed) && self.video_enabled.load(Ordering::Relaxed)
+    }
+
+    fn audio_queue(&self) -> Arc<Mutex<VecDeque<f32>>> {
+        lock(&self.audio_queue)
+            .get_or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_CAPACITY))))
+            .clone()
+    }
+
+    fn epoch(&self) -> Option<std::time::Instant> {
+        *lock(&self.epoch)
+    }
+
+    /// Drop the frame parked while the camera was sending: sending again would
+    /// otherwise encode it with a timestamp behind everything already sent.
+    fn discard_parked_frame(&self) {
+        *lock(&self.video_queue) = None;
+    }
+
+    /// Queue one capture push (interleaved, already checked against the
+    /// publisher's channel count).
+    fn push_audio(&self, input: &[f32]) {
+        let samples = input.len();
+        let rate = self.queue_rate.load(Ordering::Relaxed);
+        let queue = self.audio_queue();
+        let Ok(mut q) = queue.lock() else {
+            return;
+        };
+        q.extend(input.iter().copied());
+        // Trim here, on the capture callback: this runs in real time even when
+        // the encoder pump is starved by network backpressure, so backlog
+        // cannot ratchet up to the queue capacity while the pump is blocked.
+        // (Queue depth IS latency: capture pushes at the selected sample rate.)
+        let burst = self
+            .max_burst
+            .fetch_max(samples, Ordering::Relaxed)
+            .max(samples);
+        let target = (burst * 2).max(rate * 40 / 1_000);
+        let excess = q.len().saturating_sub(target);
+        // Trim whole frames only: one stray sample dropped from an interleaved
+        // stream swaps the channels of every later sample on stereo.
+        let channels = self.push_channels.load(Ordering::Relaxed).max(1) as usize;
+        let excess = excess - excess % channels;
+        if excess > 0 {
+            self.overflows.fetch_add(excess as u64, Ordering::Relaxed);
+            q.drain(..excess);
+        }
+    }
+
+    /// Park one camera frame for the encoder, its capture pts mapped onto the
+    /// call's media timeline.
+    fn park_frame(&self, width: u32, height: u32, pixels: Vec<u8>, pts_ms: u64, now: std::time::Instant) {
+        // Camera PTS uses CoreMedia's clock; calibrate its origin to the call's
+        // monotonic audio timeline, then preserve the camera's capture spacing.
+        let pts_us = self.epoch().map_or_else(
+            || pts_ms.saturating_mul(1_000),
+            |epoch| lock(&self.video_pts).map(pts_ms, epoch, now),
+        );
+        *lock(&self.video_queue) = Some((width, height, pixels, pts_us));
     }
 }
 
-/// Tests read the call from an in-process listener node that the session
-/// never subscribes back to, so they admit it here (`tests::remote_listener`).
-#[cfg(test)]
-static TEST_LISTENERS: Mutex<BTreeSet<EndpointId>> = Mutex::new(BTreeSet::new());
+impl MediaCall {
+    fn new(id: u64, call_id: &str) -> Self {
+        Self {
+            id,
+            call_id: call_id.to_string(),
+            closed: AtomicBool::new(false),
+            state: Mutex::new(CallState {
+                publication: None,
+                subscribers: HashMap::new(),
+                audience: n0_watcher::Watchable::new(BTreeSet::new()),
+            }),
+            capture: Arc::new(Capture::new()),
+            broadcast_name: format!("idfon-live-{:016x}", rand::random::<u64>()),
+            sub_state: AtomicU8::new(SUB_IDLE),
+            sub_kick: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            live_config: Mutex::new(None),
+            audio_preference: Mutex::new(None),
+            incoming_codec: Mutex::new(None),
+            group_peers: Mutex::new(HashSet::new()),
+            av: crate::av::Clock::new(),
+            video: crate::video::CallVideo::new(),
+            #[cfg(test)]
+            test_listeners: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, CallState> {
+        lock(&self.state)
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn focused(&self) -> bool {
+        self.capture.focused.load(Ordering::Relaxed)
+    }
+
+    /// Sets the audience to the members this call listens to.
+    fn sync_audience(&self, state: &CallState) {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut members: BTreeSet<EndpointId> = state.subscribers.keys().copied().collect();
+        #[cfg(test)]
+        members.extend(lock(&self.test_listeners).iter());
+        let _ = state.audience.set(members);
+    }
+
+    fn set_error(&self, error: Option<String>) {
+        *lock(&self.last_error) = error;
+    }
+
+    fn set_sub_state(&self, state: u8) {
+        let previous = self.sub_state.swap(state, Ordering::Relaxed);
+        if previous != state {
+            tracing::info!(target: "quality", call = self.id, from = previous, to = state, "subscribe state");
+            eprintln!("[media] call {} subscribe state {previous} -> {state}", self.id);
+        }
+    }
+
+    fn is_group_peer(&self, peer: &EndpointId) -> bool {
+        lock(&self.group_peers).contains(peer)
+    }
+}
 
 #[cfg(test)]
-fn admit_test_listener(id: EndpointId, admit: bool) {
-    let mut listeners = TEST_LISTENERS.lock().unwrap_or_else(|poison| poison.into_inner());
+fn admit_test_listener(call: &MediaCall, id: EndpointId, admit: bool) {
+    let mut listeners = lock(&call.test_listeners);
     if admit {
         listeners.insert(id);
     } else {
         listeners.remove(&id);
     }
     drop(listeners);
-    if let Some(session) = SESSION.lock().unwrap_or_else(|poison| poison.into_inner()).as_ref() {
-        session.sync_audience();
+    call.sync_audience(&call.state());
+}
+
+/// Every open call by handle; handles grow, so the last is the newest.
+static CALLS: Mutex<BTreeMap<u64, Arc<MediaCall>>> = Mutex::new(BTreeMap::new());
+static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+
+fn calls() -> MutexGuard<'static, BTreeMap<u64, Arc<MediaCall>>> {
+    lock(&CALLS)
+}
+
+/// The open call `handle` names.
+pub(crate) fn lookup(handle: u64) -> Option<Arc<MediaCall>> {
+    calls().get(&handle).cloned()
+}
+
+fn every_call() -> Vec<Arc<MediaCall>> {
+    calls().values().cloned().collect()
+}
+
+/// Open a call's media handle: an empty call (no network yet), focused.
+/// `call_id` (the app's call id) is for tracing only. Returns the handle every
+/// per-call entry takes; never 0. Close it with `media_call_close`.
+#[ffi_export]
+pub fn media_call_open(call_id: char_p::Ref<'_>) -> u64 {
+    let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+    let call = Arc::new(MediaCall::new(id, call_id.to_str()));
+    tracing::info!(target: "idfon.media", call = id, call_id = %call.call_id, "media call opened");
+    calls().insert(id, call);
+    id
+}
+
+/// Close a call: stop its publication, listen legs and incoming video, and
+/// drop the handle. The media plane shuts down once no call uses it.
+/// Idempotent; a stale handle is a no-op.
+#[ffi_export]
+pub fn media_call_close(call: u64) {
+    let Some(call) = calls().remove(&call) else {
+        return;
+    };
+    call.closed.store(true, Ordering::Relaxed);
+    crate::video::stop(&call);
+    stop_live(&call);
+    unsubscribe(&call);
+    tracing::info!(target: "idfon.media", call = call.id, call_id = %call.call_id, "media call closed");
+}
+
+/// Give a call focus (1) or take it away (0). An unfocused call is on hold:
+/// it keeps its publication and its listen legs, sends silence and no video
+/// (as a mute and camera-off do, so the far side sees what it sees for a
+/// mute), and its legs are silent in the mix. The mic and camera pushes reach
+/// only focused calls. Several calls may be focused; at most one is the
+/// app's policy. Returns 0, or 1 for an unknown call.
+#[ffi_export]
+pub fn media_call_set_focus(call: u64, focused: u8) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    let focused = focused != 0;
+    if call.capture.focused.swap(focused, Ordering::Relaxed) != focused {
+        if !focused {
+            call.capture.discard_parked_frame();
+        }
+        tracing::info!(target: "idfon.media", call = call.id, focused, "media call focus");
+    }
+    0
+}
+
+// --- The media plane --------------------------------------------------------
+
+/// The media plane every call shares: one endpoint and node, so a peer's
+/// publish and subscribe ride one session, and on iOS one set of side-channel
+/// mounts on the identity endpoint. Held by each publication, listen leg and
+/// video watch (`Arc`); the last one to end shuts it down.
+pub(crate) struct MediaPlane {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) node: Node,
+    /// `None` for a test listener, which accepts nothing.
+    accept: Option<SessionAccept>,
+}
+
+impl Drop for MediaPlane {
+    fn drop(&mut self) {
+        match self.accept.take() {
+            Some(SessionAccept::Owned(router)) => {
+                tracing::info!(target: "idfon.media", "media plane shut down");
+                // Shutting the router down closes the endpoint; it is async,
+                // and the last holder may be on a runtime thread.
+                crate::util::TOKIO_EXECUTOR.spawn(async move {
+                    let _ = router.shutdown().await;
+                });
+            }
+            Some(SessionAccept::Shared(guards)) => {
+                tracing::info!(target: "idfon.media", "media plane unmounted");
+                drop(guards);
+            }
+            None => {}
+        }
     }
 }
 
-/// How a call session receives connections.
+/// How the media plane receives connections.
 enum SessionAccept {
     /// Its own endpoint and router (no daemon in this process). Shutting the
     /// router down closes that endpoint.
     Owned(Router),
     /// Side channels on the in-process daemon's identity endpoint. Dropping
-    /// the guards unmounts the call; the endpoint stays the daemon's.
+    /// the guards unmounts the plane; the endpoint stays the daemon's.
     Shared(Vec<idfon_core::transport::SideChannelGuard>),
-}
-
-impl SessionAccept {
-    async fn shutdown(self) {
-        match self {
-            Self::Owned(router) => {
-                let _ = router.shutdown().await;
-            }
-            Self::Shared(guards) => drop(guards),
-        }
-    }
 }
 
 /// Mounts `node` and the health protocol on `transport`'s endpoint as side
@@ -549,105 +842,91 @@ fn mount_on_identity(
 
 /// The call's published broadcast and the ticket that names it.
 struct Publication {
-    broadcast: LocalBroadcast,
+    /// Taken only by `drop`, which closes it inside the runtime.
+    broadcast: Option<LocalBroadcast>,
     ticket: String,
+    /// The plane it is published on, kept up while the call publishes.
+    plane: Arc<MediaPlane>,
 }
 
-/// The live call's node and published broadcast, cloned out of the lock, for
-/// crate::abr. `None` without a call or before it publishes.
-pub(crate) fn call_publication() -> Option<(Node, LocalBroadcast)> {
-    let session = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-    let session = session.as_ref()?;
-    let publication = session.publication.as_ref()?;
-    Some((session.node.clone(), publication.broadcast.clone()))
+impl Publication {
+    fn broadcast(&self) -> &LocalBroadcast {
+        self.broadcast.as_ref().expect("taken only on drop")
+    }
 }
 
-/// Whether a call session exists, published or not.
-pub(crate) fn call_live() -> bool {
-    SESSION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .is_some()
+impl Drop for Publication {
+    fn drop(&mut self) {
+        if let Some(broadcast) = self.broadcast.take() {
+            // Closing (and dropping) a broadcast spawns its teardown, which
+            // needs a Tokio context; the shells call in from bare threads.
+            let _runtime = crate::util::TOKIO_EXECUTOR.enter();
+            broadcast.close();
+            drop(broadcast);
+        }
+    }
 }
 
-/// What a listen leg needs from the session, cloned out of the lock.
-#[derive(Clone)]
-pub(crate) struct SessionHandle {
-    pub(crate) endpoint: Endpoint,
-    pub(crate) node: Node,
+/// Call `call`'s node, published broadcast and members, cloned out of the
+/// lock, for crate::abr. `None` without that call or before it publishes.
+pub(crate) fn call_publication(call: u64) -> Option<(Node, LocalBroadcast, BTreeSet<EndpointId>)> {
+    let call = lookup(call)?;
+    let state = call.state();
+    let publication = state.publication.as_ref()?;
+    Some((
+        publication.plane.node.clone(),
+        publication.broadcast().clone(),
+        state.audience.get(),
+    ))
 }
 
-static SESSION: Mutex<Option<CallSession>> = Mutex::new(None);
+/// The plane every call shares, alive while anything holds it.
+static PLANE: Mutex<Weak<MediaPlane>> = Mutex::new(Weak::new());
+/// Serializes building the plane: two would mount the same ALPNs twice on the
+/// identity endpoint.
+static PLANE_INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The call session's endpoint and node, creating the session if no leg runs yet.
-/// Runs on the shared executor's runtime (the node's tasks live there).
-pub(crate) async fn session_handle() -> anyhow::Result<SessionHandle> {
-    if let Some(session) = SESSION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_ref()
-    {
-        return Ok(SessionHandle {
-            endpoint: session.endpoint.clone(),
-            node: session.node.clone(),
-        });
+/// Whether the media plane is up.
+#[cfg(test)]
+fn plane_live() -> bool {
+    lock(&PLANE).upgrade().is_some()
+}
+
+/// The media plane, building it if nothing holds one. Runs on the shared
+/// executor's runtime (the node's tasks live there).
+pub(crate) async fn plane() -> anyhow::Result<Arc<MediaPlane>> {
+    if let Some(plane) = lock(&PLANE).upgrade() {
+        return Ok(plane);
+    }
+    let _building = PLANE_INIT.lock().await;
+    if let Some(plane) = lock(&PLANE).upgrade() {
+        return Ok(plane);
     }
     apply_media_paths();
-    // One endpoint per device: with the daemon in this process (iOS), the call
-    // rides the active identity's endpoint, which the relay admits; otherwise
-    // (the mac app, whose daemon is a child process) it binds its own.
-    let (endpoint, node, accept) = match idfon_daemon::in_process_transport() {
+    // One endpoint per device: with the daemon in this process (iOS), calls
+    // ride the active identity's endpoint, which the relay admits; otherwise
+    // (the mac app, whose daemon is a child process) the plane binds its own.
+    let plane = match idfon_daemon::in_process_transport() {
         Some(transport) => {
             let endpoint = transport.endpoint().clone();
             let node = Node::new(endpoint.clone(), LiveLayout::default().config());
             let guards = mount_on_identity(&transport, &node);
-            (endpoint, node, SessionAccept::Shared(guards))
+            MediaPlane { endpoint, node, accept: Some(SessionAccept::Shared(guards)) }
         }
         None => {
             let endpoint = bind_call_endpoint().await?;
             let node = Node::new(endpoint.clone(), LiveLayout::default().config());
-            // Accept side: MoQ for the peer's subscriptions plus the health
-            // ALPN (docs/media-adaptation.md §B2.2), on the session's own endpoint.
+            // Accept side: MoQ for the peers' subscriptions plus the health
+            // ALPN (docs/media-adaptation.md §B2.2), on the plane's own endpoint.
             let router =
                 crate::health::serve(node.mount(Router::builder(endpoint.clone()))).spawn();
-            (endpoint, node, SessionAccept::Owned(router))
+            MediaPlane { endpoint, node, accept: Some(SessionAccept::Owned(router)) }
         }
     };
-    // Check and install under one lock; a leg that lost the race shuts its
-    // own accept side down after the lock is released.
-    let lost = {
-        let mut slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-        match slot.as_ref() {
-            // Another leg won the race: keep its session, drop ours.
-            Some(session) => Some((
-                SessionHandle {
-                    endpoint: session.endpoint.clone(),
-                    node: session.node.clone(),
-                },
-                accept,
-            )),
-            None => {
-                tracing::info!(target: "idfon.media", id = %endpoint.id().fmt_short(), "call session started");
-                let session = CallSession {
-                    endpoint: endpoint.clone(),
-                    node: node.clone(),
-                    accept,
-                    publication: None,
-                    subscribers: HashMap::new(),
-                    audience: n0_watcher::Watchable::new(BTreeSet::new()),
-                    broadcast_name: format!("idfon-live-{:016x}", rand::random::<u64>()),
-                };
-                session.sync_audience();
-                *slot = Some(session);
-                None
-            }
-        }
-    };
-    if let Some((handle, accept)) = lost {
-        accept.shutdown().await;
-        return Ok(handle);
-    }
-    Ok(SessionHandle { endpoint, node })
+    tracing::info!(target: "idfon.media", id = %plane.endpoint.id().fmt_short(), "media plane started");
+    let plane = Arc::new(plane);
+    *lock(&PLANE) = Arc::downgrade(&plane);
+    Ok(plane)
 }
 
 /// Applies the call-media path policy (`relay.media`, idfon-home
@@ -671,50 +950,16 @@ async fn bind_call_endpoint() -> anyhow::Result<Endpoint> {
         .await?)
 }
 
-/// Shut the session down once no leg uses it. Call outside the session lock.
-fn release_session_if_idle() {
-    let idle = {
-        let mut slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-        match slot.as_ref() {
-            Some(session) if session.publication.is_none() && session.subscribers.is_empty() => {
-                slot.take()
-            }
-            _ => None,
-        }
-    };
-    if let Some(session) = idle {
-        tracing::info!(target: "idfon.media", "call session shut down");
-        tokio_executor(async move {
-            session.accept.shutdown().await;
-        });
-    }
-}
-
 /// One listen leg: the thread that subscribes, decodes and plays one remote member.
 struct Subscriber {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-fn audio_queue() -> Arc<Mutex<VecDeque<f32>>> {
-    let mut slot = AUDIO_QUEUE.lock().expect("audio queue poisoned");
-    slot.get_or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(AUDIO_CAPACITY))))
-        .clone()
-}
-
-/// Largest single capture push seen, so the trim target fits the device.
-static AUDIO_MAX_BURST: AtomicUsize = AtomicUsize::new(0);
-
 fn media_pts_us(epoch: std::time::Instant, now: std::time::Instant) -> u64 {
     now.saturating_duration_since(epoch)
         .as_micros()
         .min(u128::from(u64::MAX)) as u64
-}
-
-fn live_media_epoch() -> Option<std::time::Instant> {
-    *LIVE_MEDIA_EPOCH
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
 }
 
 #[derive(Default)]
@@ -749,24 +994,28 @@ impl VideoPtsClock {
     }
 }
 
+/// The call's send pump: one 20 ms frame per tick from the capture queue.
+/// While the call is muted or on hold it sends silence, and that silence is
+/// not an underrun.
 fn audio_stream(
+    capture: Arc<Capture>,
     queue: Arc<Mutex<VecDeque<f32>>>,
     sample_rate: u32,
     channels: u32,
 ) -> BoxStream<AudioFrame> {
     let frame_samples = sample_rate as usize / 50 * channels as usize;
-    let epoch = live_media_epoch().unwrap_or_else(std::time::Instant::now);
+    let epoch = capture.epoch().unwrap_or_else(std::time::Instant::now);
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + std::time::Duration::from_millis(20),
         std::time::Duration::from_millis(20),
     );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    Box::pin(unfold((queue, ticker), move |(queue, mut ticker)| async move {
+    Box::pin(unfold((capture, queue, ticker), move |(capture, queue, mut ticker)| async move {
         ticker.tick().await;
         let now = std::time::Instant::now();
         // The frame's one allocation: the bytes move into the frame.
         let mut bytes = Vec::with_capacity(frame_samples * 4);
-        let missing = if AUDIO_ENABLED.load(Ordering::Relaxed) {
+        let missing = if capture.sending_audio() {
             let mut q = queue.lock().ok()?;
             let available = q.len().min(frame_samples);
             for _ in 0..frame_samples {
@@ -781,52 +1030,56 @@ fn audio_stream(
             0
         };
         if missing > 0 {
-            AUDIO_QUEUE_UNDERRUN_SAMPLES.fetch_add(missing as u64, Ordering::Relaxed);
+            capture.underruns.fetch_add(missing as u64, Ordering::Relaxed);
+            AUDIO_UNDERRUN_SAMPLES.fetch_add(missing as u64, Ordering::Relaxed);
         }
         AUDIO_FRAMES_ENCODED.fetch_add(1, Ordering::Relaxed);
         let pts = media_pts_us(epoch, now);
         let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
         Some((
             AudioFrame::new(bytes::Bytes::from(bytes), timestamp),
-            (queue, ticker),
+            (capture, queue, ticker),
         ))
     }))
 }
 
-fn video_stream() -> BoxStream<VideoFrame> {
-    Box::pin(unfold((), |_| async move {
+/// The call's camera pump: the newest parked frame, while the call sends video.
+fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
+    Box::pin(unfold(capture, |capture| async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            if !VIDEO_ENABLED.load(Ordering::Relaxed) {
+            if !capture.sending_video() {
                 continue;
             }
-            let Some((width, height, pixels, pts)) = VIDEO_QUEUE.lock().ok()?.take() else {
+            let Some((width, height, pixels, pts)) = capture.video_queue.lock().ok()?.take() else {
                 continue;
             };
             VIDEO_FRAMES_CONSUMED.fetch_add(1, Ordering::Relaxed);
             let size = Size { width, height };
             let surface = Surface::rgba(&pixels, size).ok()?;
             let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
-            return Some((VideoFrame::new(surface, timestamp), ()));
+            return Some((VideoFrame::new(surface, timestamp), capture));
         }
     }))
 }
 
 /// Platform capture adapter: PCM pushed by the shell via `media_audio_push_samples`.
 struct ShellAudioCapture {
+    capture: Arc<Capture>,
     sample_rate: u32,
     channels: u32,
 }
 
 impl AudioCapture for ShellAudioCapture {
     fn into_source(self: Box<Self>) -> AudioSource {
+        let queue = self.capture.audio_queue();
         audio_frames(
             AudioInput {
                 format: Format::F32,
                 sample_rate: self.sample_rate,
                 channels: self.channels,
             },
-            audio_stream(audio_queue(), self.sample_rate, self.channels),
+            audio_stream(self.capture, queue, self.sample_rate, self.channels),
         )
     }
 }
@@ -834,12 +1087,12 @@ impl AudioCapture for ShellAudioCapture {
 /// Platform capture adapter: BGRA frames pushed by the shell via `media_video_push_frame`
 /// (`Idfon-Bridging.h`; CoreVideo's native capture order). The declared format
 /// is the top rung's portrait size at 30 fps; frames of another size are scaled.
-fn shell_video_source() -> VideoSource {
+fn shell_video_source(capture: Arc<Capture>) -> VideoSource {
     let format = VideoFormat {
         size: Size::new(720, 1_280),
         rate: moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate"),
     };
-    video_frames(format, video_stream())
+    video_frames(format, video_stream(capture))
 }
 
 /// Bundled fallback: decoded audio to the platform output device via moq.
@@ -927,15 +1180,11 @@ fn live_video_rungs() -> Vec<VideoRendition> {
     ]
 }
 
-fn start_live(
-    audio: bool,
-    video: bool,
-    push_audio: bool,
-    file_audio: Option<PathBuf>,
-    codec: AudioCodec,
-    sample_rate: u32,
-    channels: u32,
-) -> anyhow::Result<String> {
+/// Publish `call`'s media with `config` (or republish it at the same path:
+/// a device switch). Stores the config and clears the call's last error on
+/// success; records the error otherwise.
+fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<String> {
+    let LiveConfig { audio, video, push_audio, codec, sample_rate, channels, .. } = config;
     anyhow::ensure!(
         (8_000..=48_000).contains(&sample_rate) && sample_rate.is_multiple_of(50),
         "unsupported live audio sample rate: {sample_rate}"
@@ -944,55 +1193,46 @@ fn start_live(
         (1..=2).contains(&channels),
         "unsupported live audio channel count: {channels}"
     );
-    AUDIO_PUSH_CHANNELS.store(channels, Ordering::Relaxed);
-    AUDIO_ENABLED.store(true, Ordering::Relaxed);
-    AUDIO_QUEUE_RATE.store(sample_rate as usize, Ordering::Relaxed);
-    AUDIO_QUEUE_UNDERRUN_SAMPLES.store(0, Ordering::Relaxed);
-    AUDIO_QUEUE_OVERFLOW_SAMPLES.store(0, Ordering::Relaxed);
-    AUDIO_SAMPLES_PUSHED.store(0, Ordering::Relaxed);
-    AUDIO_SAMPLES_NONZERO.store(0, Ordering::Relaxed);
-    AUDIO_FRAMES_ENCODED.store(0, Ordering::Relaxed);
+    let capture = &call.capture;
+    capture.push_channels.store(channels, Ordering::Relaxed);
+    capture.audio_enabled.store(true, Ordering::Relaxed);
+    capture.queue_rate.store(sample_rate as usize, Ordering::Relaxed);
+    capture.underruns.store(0, Ordering::Relaxed);
+    capture.overflows.store(0, Ordering::Relaxed);
     if push_audio {
         // Capture starts before the publisher so permission/device setup can
         // overlap network startup. Discard that startup backlog rather than
         // making the peer hear up to two seconds of stale audio.
-        if let Ok(mut queue) = AUDIO_QUEUE.lock() {
-            *queue = None;
-        }
+        *lock(&capture.audio_queue) = None;
     }
     if !audio && !video {
         anyhow::bail!("at least one media track is required");
     }
-    tracing::info!(target: "idfon.media", audio, video, "live publisher start entered");
-    let result = tokio_executor(async move {
+    tracing::info!(target: "idfon.media", call = call.id, audio, video, "live publisher start entered");
+    let file_audio = config.file_audio.clone();
+    let result = tokio_executor(async {
         let setup_started = std::time::Instant::now();
         tracing::info!(target: "idfon.media", "live endpoint setup begin");
-        let session = session_handle().await?;
+        let plane = plane().await?;
         tracing::info!(target: "idfon.media", elapsed_ms = setup_started.elapsed().as_millis() as u64, "live endpoint setup returned");
         // Start a shared near-zero media timeline only after endpoint setup;
         // MoQ consumers expect track PTS to begin near the start of publish.
-        *LIVE_MEDIA_EPOCH
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(std::time::Instant::now());
-        *VIDEO_PTS_CLOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = VideoPtsClock::default();
+        *lock(&capture.epoch) = Some(std::time::Instant::now());
+        *lock(&capture.video_pts) = VideoPtsClock::default();
         let layout = LiveLayout::default();
         // A restart (device switch) replaces the publication at the same path:
         // drop the old broadcast first so the path is free.
-        let (replaced, name, audience) = {
-            let mut slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-            let Some(call) = slot.as_mut() else {
-                anyhow::bail!("call session ended during publish setup");
-            };
-            (call.publication.take(), call.broadcast_name.clone(), call.audience.clone())
+        let (replaced, audience) = {
+            let mut state = call.state();
+            anyhow::ensure!(!call.closed(), "call closed during publish setup");
+            (state.publication.take(), state.audience.clone())
         };
         drop(replaced);
         tracing::info!(target: "idfon.media", "live broadcast creation begin");
-        // Members only (see `CallSession::audience`), not `layout.publish`'s
+        // Members only (see `CallState::audience`), not `layout.publish`'s
         // `Audience::Granted`, which the layout's policy grants to every peer.
-        let (_publication, broadcast) = session.node.publish_with(
-            layout.path(session.node.id(), &name)?,
+        let (_publication, broadcast) = plane.node.publish_with(
+            layout.path(plane.node.id(), &call.broadcast_name)?,
             iroh_live::Audience::Peers(audience),
             |producer| LocalBroadcast::try_from(producer.clone()),
         )?;
@@ -1004,8 +1244,9 @@ fn start_live(
             let abr = opus_abr_target(&renditions);
             // Capture device is the default live source; shell-pushed PCM
             // remains available through `media_audio_push_samples`.
-            let capture: Box<dyn AudioCapture> = if push_audio {
+            let source: Box<dyn AudioCapture> = if push_audio {
                 Box::new(ShellAudioCapture {
+                    capture: capture.clone(),
                     sample_rate,
                     channels,
                 })
@@ -1014,70 +1255,39 @@ fn start_live(
             } else {
                 Box::new(DeviceAudioCapture::new(None))
             };
-            broadcast.set_audio_renditions(capture.into_source(), audio_renditions_of(renditions))?;
+            broadcast.set_audio_renditions(source.into_source(), audio_renditions_of(renditions))?;
             if let Some((rendition, total, channels)) = abr {
-                crate::abr::start(rendition, total, channels);
+                crate::abr::start(call.id, rendition, total, channels);
             }
         }
         if video {
-            VIDEO_ENABLED.store(true, Ordering::Relaxed);
-            broadcast.set_video(shell_video_source(), live_video_renditions())?;
+            capture.video_enabled.store(true, Ordering::Relaxed);
+            broadcast.set_video(shell_video_source(capture.clone()), live_video_renditions())?;
         }
         tracing::info!(target: "idfon.media", "live track setup complete; creating ticket");
-        let ticket = layout.ticket(session.node.id(), &name)?.to_string();
-        let mut slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(call) = slot.as_mut() else {
-            anyhow::bail!("call session ended during publish setup");
-        };
-        call.publication = Some(Publication {
-            broadcast,
+        let ticket = layout.ticket(plane.node.id(), &call.broadcast_name)?.to_string();
+        let mut state = call.state();
+        anyhow::ensure!(!call.closed(), "call closed during publish setup");
+        state.publication = Some(Publication {
+            broadcast: Some(broadcast),
             ticket: ticket.clone(),
+            plane,
         });
         anyhow::Ok(ticket)
     });
-    tracing::info!(target: "idfon.media", success = result.is_ok(), "live publisher start returned");
+    tracing::info!(target: "idfon.media", call = call.id, success = result.is_ok(), "live publisher start returned");
     match result {
         Ok(ticket) => {
-            *LAST_ERROR.lock().expect("error poisoned") = None;
+            call.set_error(None);
+            *lock(&call.live_config) = Some(config);
             Ok(ticket)
         }
         Err(err) => {
-            *LIVE_MEDIA_EPOCH
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = None;
-            *VIDEO_PTS_CLOCK
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = VideoPtsClock::default();
-            *LAST_ERROR.lock().expect("error poisoned") = Some(format!("{err:#}"));
+            *lock(&capture.epoch) = None;
+            *lock(&capture.video_pts) = VideoPtsClock::default();
+            call.set_error(Some(format!("{err:#}")));
             Err(err)
         }
-    }
-}
-
-fn media_live_start_inner(
-    audio: bool,
-    video: bool,
-    push_audio: bool,
-    file_audio: Option<PathBuf>,
-    codec: AudioCodec,
-    sample_rate: u32,
-    channels: u32,
-) -> char_p::Box {
-    match start_live(
-        audio,
-        video,
-        push_audio,
-        file_audio.clone(),
-        codec,
-        sample_rate,
-        channels,
-    ) {
-        Ok(ticket) => {
-            *LIVE_CONFIG.lock().unwrap() =
-                Some((audio, video, push_audio, file_audio, codec, sample_rate, channels));
-            ticket.try_into().unwrap()
-        }
-        Err(_) => String::new().try_into().unwrap(),
     }
 }
 
@@ -1091,8 +1301,13 @@ fn supported_audio_profile(codec: AudioCodec, sample_rate: u32) -> bool {
     )
 }
 
+/// Publish the call's media and return its ticket (empty on failure;
+/// `media_live_last_error(call)` says why). `source` is `push` (the shell's
+/// PCM, `media_audio_push_frames`), `mic` (the default input device) or
+/// `file:<path>`. A second start republishes at the same path.
 #[ffi_export]
 pub fn media_live_start_with_profile(
+    call: u64,
     audio: u8,
     video: u8,
     source: char_p::Ref<'_>,
@@ -1100,39 +1315,36 @@ pub fn media_live_start_with_profile(
     sample_rate: u32,
     channels: u32,
 ) -> char_p::Box {
+    let refused = || -> char_p::Box { String::new().try_into().unwrap() };
+    let Some(call) = lookup(call) else {
+        return refused();
+    };
+    let fail = |message: String| -> char_p::Box {
+        call.set_error(Some(message));
+        refused()
+    };
     let codec = match codec.to_str() {
         "opus" => AudioCodec::Opus,
         "pcm" => AudioCodec::Pcm,
         "liquid" => AudioCodec::Liquid,
-        other => {
-            *LAST_ERROR.lock().unwrap() = Some(format!("unknown live audio codec: {other}"));
-            return String::new().try_into().unwrap();
-        }
+        other => return fail(format!("unknown live audio codec: {other}")),
     };
     if !supported_audio_profile(codec, sample_rate) {
-        *LAST_ERROR.lock().unwrap() = Some(format!(
-            "unsupported live audio profile: {codec} at {sample_rate} Hz"
-        ));
-        return String::new().try_into().unwrap();
+        return fail(format!("unsupported live audio profile: {codec} at {sample_rate} Hz"));
     }
     if channels != 1 && channels != 2 {
-        *LAST_ERROR.lock().unwrap() =
-            Some(format!("unsupported live audio channel count: {channels}"));
-        return String::new().try_into().unwrap();
+        return fail(format!("unsupported live audio channel count: {channels}"));
     }
     if codec == AudioCodec::Pcm && channels != 1 {
-        *LAST_ERROR.lock().unwrap() = Some("pcm24k voice-agent calls are mono".into());
-        return String::new().try_into().unwrap();
+        return fail("pcm24k voice-agent calls are mono".into());
     }
     if codec == AudioCodec::Liquid && channels != 1 {
-        *LAST_ERROR.lock().unwrap() = Some("liquid calls are mono".into());
-        return String::new().try_into().unwrap();
+        return fail("liquid calls are mono".into());
     }
     if codec == AudioCodec::Liquid && !moq_audio::external::liquid_available() {
-        *LAST_ERROR.lock().unwrap() = Some(
+        return fail(
             "liquid codec unavailable: no implementation registered (media_liquid_register)".into(),
         );
-        return String::new().try_into().unwrap();
     }
     let source = source.to_str();
     let file = source
@@ -1140,18 +1352,21 @@ pub fn media_live_start_with_profile(
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     if source != "mic" && source != "push" && file.is_none() {
-        *LAST_ERROR.lock().unwrap() = Some(format!("unknown live source: {source}"));
-        return String::new().try_into().unwrap();
+        return fail(format!("unknown live source: {source}"));
     }
-    media_live_start_inner(
-        audio != 0,
-        video != 0,
-        source == "push",
-        file,
+    let config = LiveConfig {
+        audio: audio != 0,
+        video: video != 0,
+        push_audio: source == "push",
+        file_audio: file,
         codec,
         sample_rate,
         channels,
-    )
+    };
+    match start_live(&call, config) {
+        Ok(ticket) => ticket.try_into().unwrap(),
+        Err(err) => fail(format!("{err:#}")),
+    }
 }
 
 /// Mono push: `samples` f32 samples.
@@ -1165,8 +1380,9 @@ pub unsafe fn media_audio_push_samples(pcm: *const f32, samples: usize) {
 }
 
 /// Stereo-aware push: `frames` frames of `channels` interleaved f32 samples.
-/// The channel count must match the live publisher's
-/// (`media_live_start_with_profile`); mismatched pushes are dropped so a mono
+/// The mic is one device: the push reaches every focused call whose mic is on
+/// (`media_live_set_audio_enabled`). Each call takes it only when the channel
+/// count matches its publisher's (`media_live_start_with_profile`), so a mono
 /// meter cannot corrupt a stereo call's channel alignment.
 ///
 /// # Safety
@@ -1177,97 +1393,88 @@ pub unsafe fn media_audio_push_frames(pcm: *const f32, frames: usize, channels: 
     if pcm.is_null() || frames == 0 {
         return;
     }
-    let expected = AUDIO_PUSH_CHANNELS.load(Ordering::Relaxed);
-    if channels != expected {
-        tracing::debug!(
-            target: "idfon.media",
-            channels,
-            expected,
-            "audio push dropped: channel count differs from the publisher's"
-        );
-        return;
-    }
     let samples = frames * channels as usize;
-    let rate = AUDIO_QUEUE_RATE.load(Ordering::Relaxed) as u64;
     AUDIO_SAMPLES_PUSHED.fetch_add(samples as u64, Ordering::Relaxed);
     let input = unsafe { std::slice::from_raw_parts(pcm, samples) };
-    let nonzero = input.iter().filter(|sample| sample.abs() > 0.0001).count() as u64;
-    AUDIO_SAMPLES_NONZERO.fetch_add(nonzero, Ordering::Relaxed);
-    let queue = audio_queue();
-    let result = queue.lock();
-    if let Ok(mut q) = result {
-        q.extend(input.iter().copied());
-        // Trim here, on the capture callback: this runs in real time even when
-        // the encoder pump is starved by network backpressure, so backlog
-        // cannot ratchet up to the queue capacity while the pump is blocked.
-        // (Queue depth IS latency: capture pushes at the selected sample rate.)
-        let burst = AUDIO_MAX_BURST
-            .fetch_max(samples, Ordering::Relaxed)
-            .max(samples);
-        let target = (burst * 2).max(rate as usize * 40 / 1_000);
-        let excess = q.len().saturating_sub(target);
-        // Trim whole frames only: one stray sample dropped from an interleaved
-        // stream swaps the channels of every later sample on stereo.
-        let channels = AUDIO_PUSH_CHANNELS.load(Ordering::Relaxed).max(1) as usize;
-        let excess = excess - excess % channels;
-        if excess > 0 {
-            AUDIO_QUEUE_OVERFLOW_SAMPLES.fetch_add(excess as u64, Ordering::Relaxed);
-            for _ in 0..excess {
-                q.pop_front();
-            }
+    for call in calls().values() {
+        let capture = &call.capture;
+        if !capture.sending_audio() {
+            continue;
         }
+        let expected = capture.push_channels.load(Ordering::Relaxed);
+        if channels != expected {
+            tracing::debug!(
+                target: "idfon.media",
+                call = call.id,
+                channels,
+                expected,
+                "audio push dropped: channel count differs from the publisher's"
+            );
+            continue;
+        }
+        capture.push_audio(input);
     }
 }
 
+/// The call's mic send switch: off sends silence (a mute). Returns 0, or 1
+/// for an unknown call.
 #[ffi_export]
-pub fn media_live_set_audio_enabled(enabled: u8) -> u8 {
-    AUDIO_ENABLED.store(enabled != 0, Ordering::Relaxed);
+pub fn media_live_set_audio_enabled(call: u64, enabled: u8) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    call.capture.audio_enabled.store(enabled != 0, Ordering::Relaxed);
     0
 }
+
+/// The call's camera send switch: off sends no video (the encoder idles).
+/// Returns 0, or 1 for an unknown call.
 #[ffi_export]
-pub fn media_live_set_video_enabled(enabled: u8) -> u8 {
-    VIDEO_ENABLED.store(enabled != 0, Ordering::Relaxed);
-    // Drop the frame parked while the camera was on: re-enabling would
-    // otherwise encode it with a timestamp behind everything already sent.
+pub fn media_live_set_video_enabled(call: u64, enabled: u8) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    call.capture.video_enabled.store(enabled != 0, Ordering::Relaxed);
     if enabled == 0 {
-        if let Ok(mut slot) = VIDEO_QUEUE.lock() {
-            *slot = None;
-        }
+        call.capture.discard_parked_frame();
     }
     eprintln!(
-        "[media] video enabled={} pushed={} consumed={}",
+        "[media] call {} video enabled={} pushed={} consumed={}",
+        call.id,
         enabled,
         VIDEO_FRAMES_PUSHED.load(Ordering::Relaxed),
         VIDEO_FRAMES_CONSUMED.load(Ordering::Relaxed)
     );
     0
 }
+
+/// Why the call's last publish or subscribe failed; empty when it did not.
+/// For a stale handle, says so.
 #[ffi_export]
-pub fn media_live_last_error() -> char_p::Box {
-    LAST_ERROR
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_default()
-        .try_into()
-        .unwrap()
+pub fn media_live_last_error(call: u64) -> char_p::Box {
+    let error = match lookup(call) {
+        Some(call) => lock(&call.last_error).clone().unwrap_or_default(),
+        None => STALE_HANDLE.to_string(),
+    };
+    error.try_into().unwrap()
 }
 
-/// The live session's own dial address as `EndpointAddr` JSON — what the far
+/// The call's own dial address as `EndpointAddr` JSON — what the far
 /// side merges into the ticket (`media_live_subscribe_with_addrs`) via the
 /// envelope's `addr` line (C20). A live ticket is endpoint-id-only and a fresh
 /// endpoint's pkarr record is not resolvable yet at call-setup time, so
 /// id-only dials race discovery and time out; `Endpoint::addr()` carries the
 /// relay and current direct addresses, which dial without any lookup. Empty
-/// when no live session is running.
+/// when the call does not publish (or is unknown). Every call shares the
+/// plane's endpoint, so every publishing call returns the same address.
 #[ffi_export]
-pub fn media_live_endpoint_addr() -> char_p::Box {
-    let endpoint = SESSION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_ref()
-        .filter(|session| session.publication.is_some())
-        .map(|session| session.endpoint.clone());
+pub fn media_live_endpoint_addr(call: u64) -> char_p::Box {
+    let endpoint = lookup(call).and_then(|call| {
+        call.state()
+            .publication
+            .as_ref()
+            .map(|publication| publication.plane.endpoint.clone())
+    });
     let json = endpoint
         .map(|endpoint| serde_json::to_string(&addr_with_relay(&endpoint)).unwrap_or_default())
         .unwrap_or_default();
@@ -1303,52 +1510,46 @@ fn addr_with_relay(endpoint: &Endpoint) -> EndpointAddr {
     }
 }
 
+/// Stop the call's publication (its listen legs keep running). Folds the
+/// health record when the call is the one health follows. No-op for an
+/// unknown call.
 #[ffi_export]
-pub fn media_live_stop() {
+pub fn media_live_stop(call: u64) {
+    if let Some(call) = lookup(call) {
+        stop_live(&call);
+    }
+}
+
+fn stop_live(call: &MediaCall) {
     // Fold the per-call report before the counters reset (health §B2.2).
-    crate::health::finish_call_sampling();
-    crate::abr::stop();
-    VIDEO_ENABLED.store(false, Ordering::Relaxed);
-    let underruns = AUDIO_QUEUE_UNDERRUN_SAMPLES.swap(0, Ordering::Relaxed);
-    let overflows = AUDIO_QUEUE_OVERFLOW_SAMPLES.swap(0, Ordering::Relaxed);
+    crate::health::finish_call_sampling(call.id);
+    crate::abr::stop(call.id);
+    let capture = &call.capture;
+    capture.video_enabled.store(false, Ordering::Relaxed);
+    let underruns = capture.underruns.swap(0, Ordering::Relaxed);
+    let overflows = capture.overflows.swap(0, Ordering::Relaxed);
     if underruns > 0 || overflows > 0 {
         eprintln!(
-            "[media] audio queue gaps: underrun_samples={} overflow_samples={}",
-            underruns, overflows
+            "[media] call {} audio queue gaps: underrun_samples={} overflow_samples={}",
+            call.id, underruns, overflows
         );
     }
-    let publication = SESSION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_mut()
-        .and_then(|session| session.publication.take());
+    let publication = call.state().publication.take();
     if let Some(publication) = publication {
-        // Closing (and dropping) a broadcast spawns its teardown, which needs a
-        // Tokio context; the shells call this from bare threads.
-        let _runtime = crate::util::TOKIO_EXECUTOR.enter();
-        publication.broadcast.close();
-        tracing::info!(target: "idfon.media", ticket = %publication.ticket, "live publication stopped");
+        tracing::info!(target: "idfon.media", call = call.id, ticket = %publication.ticket, "live publication stopped");
+        // Its drop closes the broadcast; the plane goes once nothing holds it.
         drop(publication);
     }
-    release_session_if_idle();
-    *LIVE_CONFIG.lock().unwrap() = None;
-    if let Ok(mut frame) = VIDEO_QUEUE.lock() {
-        *frame = None;
-    }
-    if let Ok(mut queue) = AUDIO_QUEUE.lock() {
-        *queue = None;
-    }
-    *LIVE_MEDIA_EPOCH
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = None;
-    *VIDEO_PTS_CLOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = VideoPtsClock::default();
+    *lock(&call.live_config) = None;
+    capture.discard_parked_frame();
+    *lock(&capture.audio_queue) = None;
+    *lock(&capture.epoch) = None;
+    *lock(&capture.video_pts) = VideoPtsClock::default();
 }
 // --- Listen-leg state (docs/media-adaptation.md §C2) ----------------------
 
-/// What the listening leg is doing, for the shell's call UI. The media plane
-/// heals itself; this is how the UI stops claiming "playing" while it is
+/// What a call's listening legs are doing, for the shell's call UI. The media
+/// plane heals itself; this is how the UI stops claiming "playing" while it is
 /// silent (the 2026-11-04 Wi-Fi→cellular run: a 6 s hole with the bar still
 /// animating). States are the wire values of [`media_live_state`].
 const SUB_IDLE: u8 = 0;
@@ -1359,36 +1560,28 @@ const SUB_RECONNECTING: u8 = 3;
 /// The call can still be up with dead air until the shell rebuilds the leg.
 const SUB_FAILED: u8 = 4;
 
-static SUB_STATE: AtomicU8 = AtomicU8::new(SUB_IDLE);
-/// Set by the shell (foreground return) to shorten the stall window and skip
-/// the retry backoff; cleared as soon as a frame arrives again.
-static SUB_KICK: AtomicBool = AtomicBool::new(false);
 /// When the OS last reported an interface change (NWPathMonitor). For a short
 /// grace window the stall watchdog waits 500 ms instead of 2 s, so a path
 /// switch is caught as it happens rather than after the old path has been
 /// silent for 2 s.
 static PATH_CHANGED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-fn set_sub_state(state: u8) {
-    let previous = SUB_STATE.swap(state, Ordering::Relaxed);
-    if previous != state {
-        tracing::info!(target: "quality", from = previous, to = state, "subscribe state");
-        eprintln!("[media] subscribe state {previous} -> {state}");
-    }
-}
-
-/// What the listening leg is doing: 0 idle, 1 connecting, 2 playing,
-/// 3 reconnecting, 4 failed. Cheap; safe to poll from the call UI.
+/// What the call's listening legs are doing: 0 idle, 1 connecting, 2 playing,
+/// 3 reconnecting, 4 failed. 0 for an unknown call. Cheap; safe to poll from
+/// the call UI.
 #[ffi_export]
-pub fn media_live_state() -> u8 {
-    SUB_STATE.load(Ordering::Relaxed)
+pub fn media_live_state(call: u64) -> u8 {
+    lookup(call).map_or(SUB_IDLE, |call| call.sub_state.load(Ordering::Relaxed))
 }
 
-/// The shell returned to the foreground: answer a stalled subscription now
-/// instead of at the end of its backoff. No-op when nothing is subscribed.
+/// The shell returned to the foreground: answer every call's stalled
+/// subscriptions now instead of at the end of their backoff. No-op when
+/// nothing is subscribed.
 #[ffi_export]
 pub fn media_live_reconnect() {
-    SUB_KICK.store(true, Ordering::Relaxed);
+    for call in calls().values() {
+        call.sub_kick.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The OS reports a network interface change. Shorten the stall watchdog for
@@ -1421,18 +1614,16 @@ fn normal_stall_window(relay: bool) -> std::time::Duration {
     }
 }
 
-fn stall_window(relay: bool) -> std::time::Duration {
+fn stall_window(call: &MediaCall, relay: bool) -> std::time::Duration {
     let recent_path = PATH_CHANGED_AT
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .map(|at| at.elapsed() < std::time::Duration::from_secs(15))
         .unwrap_or(false);
-    if recent_path || SUB_KICK.load(Ordering::Relaxed) {
+    if recent_path || call.sub_kick.load(Ordering::Relaxed) {
         std::time::Duration::from_millis(1_500)
-    } else if relay {
-        std::time::Duration::from_secs(2)
     } else {
-        std::time::Duration::from_secs(4)
+        normal_stall_window(relay)
     }
 }
 
@@ -1444,7 +1635,10 @@ fn known_addr(ticket: &BroadcastTicket, addrs_json: &str) -> Option<EndpointAddr
     (addr.id == ticket.peer() && !addr.addrs.is_empty()).then_some(addr)
 }
 
-/// Subscribe with the peer's known addresses merged in (#157).
+/// Listen to `ticket`'s publisher in this call, with the peer's known
+/// addresses merged in (#157). The 1:1 entry: the leg replaces the call's
+/// legs (other calls keep theirs). Returns 0, or 1 for an unknown call, a bad
+/// ticket, or no media plane (`media_live_last_error(call)`).
 ///
 /// A serialized live ticket carries the endpoint id only — `LiveTicket`'s
 /// wire form is `iroh-live:<base64 id>/<name>` — so every dial resolves the
@@ -1454,41 +1648,53 @@ fn known_addr(ticket: &BroadcastTicket, addrs_json: &str) -> Option<EndpointAddr
 /// `endpoint_addr` from pairing, so it passes it here; when the ids match and
 /// the ticket has no addresses of its own, they are used directly.
 #[ffi_export]
-pub fn media_live_subscribe_with_addrs(ticket: char_p::Ref<'_>, addrs: char_p::Ref<'_>) -> u8 {
-    media_live_unsubscribe();
-    SUB_KICK.store(false, Ordering::Relaxed);
-    set_sub_state(SUB_CONNECTING);
-    let Ok(ticket) = ticket.to_str().parse::<BroadcastTicket>() else {
+pub fn media_live_subscribe_with_addrs(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
         return 1;
     };
+    let Ok(ticket) = ticket.to_str().parse::<BroadcastTicket>() else {
+        call.set_error(Some("live ticket does not parse".into()));
+        return 1;
+    };
+    drain_legs(&call);
+    call.sub_kick.store(false, Ordering::Relaxed);
+    call.set_sub_state(SUB_CONNECTING);
     // A ticket names the publisher's id only. The shell holds the contact's
     // dial address (the invite's `addr=`), which dials without discovery.
     let addrs = addrs.to_str();
     let addr = (!addrs.is_empty())
         .then(|| known_addr(&ticket, addrs))
         .flatten();
-    let session = match tokio_executor(session_handle()) {
-        Ok(session) => session,
+    let plane = match tokio_executor(plane()) {
+        Ok(plane) => plane,
         Err(err) => {
-            set_sub_state(SUB_FAILED);
-            *LAST_ERROR.lock().expect("error poisoned") = Some(format!("{err:#}"));
+            call.set_sub_state(SUB_FAILED);
+            call.set_error(Some(format!("{err:#}")));
             return 1;
         }
     };
-    start_listen_leg(session, ticket, addr)
+    start_listen_leg(&call, plane, ticket, addr)
 }
 
 /// Start a listen leg for `ticket`'s publisher on `session`'s node and add it
-/// to the call session's member map. Returns 0, or 1 when no session holds it.
-fn start_listen_leg(session: SessionHandle, ticket: BroadcastTicket, addr: Option<EndpointAddr>) -> u8 {
+/// to `call`'s member map (replacing a leg to the same peer). Returns 0, or 1
+/// when the call closed meanwhile.
+fn start_listen_leg(
+    call: &Arc<MediaCall>,
+    session: Arc<MediaPlane>,
+    ticket: BroadcastTicket,
+    addr: Option<EndpointAddr>,
+) -> u8 {
     let peer = ticket.peer();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
+    let leg_call = call.clone();
     // A dedicated thread drives the leg on the shared executor's runtime, so
-    // the session's node and this subscription share one reactor.
+    // the plane's node and this subscription share one reactor.
     let runtime = crate::util::TOKIO_EXECUTOR.handle().clone();
     let handle = std::thread::spawn(move || {
-        let result = runtime.block_on(async move {
+        let call = leg_call;
+        let result = runtime.block_on(async {
             // Attempt loop: the subscriber sometimes sees the remote track end
             // mid-call (observed on iOS ~20s in: mux consumer returned Ok(None)
             // while the holder kept publishing — suspected relay/route boundary).
@@ -1510,9 +1716,10 @@ fn start_listen_leg(session: SessionHandle, ticket: BroadcastTicket, addr: Optio
                 }
                 attempt += 1;
                 if attempt > 1 {
-                    set_sub_state(SUB_RECONNECTING);
+                    call.set_sub_state(SUB_RECONNECTING);
                 }
                 let res = subscribe_decode_once(
+                    &call,
                     session.clone(),
                     ticket.clone(),
                     addr.clone(),
@@ -1554,7 +1761,7 @@ fn start_listen_leg(session: SessionHandle, ticket: BroadcastTicket, addr: Optio
                         // poll instead of one long sleep.
                         let deadline = tokio::time::Instant::now() + backoff;
                         while tokio::time::Instant::now() < deadline {
-                            if SUB_KICK.load(Ordering::Relaxed) {
+                            if call.sub_kick.load(Ordering::Relaxed) {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1562,14 +1769,14 @@ fn start_listen_leg(session: SessionHandle, ticket: BroadcastTicket, addr: Optio
                     }
                 }
             }
-            // The endpoint is the call session's: it outlives this leg and
-            // shuts down with the session (`release_session_if_idle`).
+            // The leg holds the plane (`session`) until here; the plane
+            // shuts down once nothing else holds it.
             PLAYBACK_CONTROL.lock().unwrap().take();
             release_mixer_if_idle();
             result
         });
         if let Err(err) = result {
-            set_sub_state(SUB_FAILED);
+            call.set_sub_state(SUB_FAILED);
             tracing::error!("live subscribe failed: {err:#}");
             eprintln!("live subscribe failed: {err:#}");
         }
@@ -1578,19 +1785,21 @@ fn start_listen_leg(session: SessionHandle, ticket: BroadcastTicket, addr: Optio
         stop,
         handle: Some(handle),
     };
-    let mut slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-    match slot.as_mut() {
-        Some(call) => {
-            call.subscribers.insert(peer, subscriber);
-            call.sync_audience();
-        }
-        None => {
-            // The session ended under us (a concurrent stop): end the leg.
-            drop(slot);
+    let replaced = {
+        let mut state = call.state();
+        if call.closed() {
+            // Closed under us (a concurrent `media_call_close`): end the leg.
+            drop(state);
             stop_subscriber(subscriber);
-            set_sub_state(SUB_IDLE);
+            call.set_sub_state(SUB_IDLE);
             return 1;
         }
+        let replaced = state.subscribers.insert(peer, subscriber);
+        call.sync_audience(&state);
+        replaced
+    };
+    if let Some(replaced) = replaced {
+        stop_subscriber(replaced);
     }
     0
 }
@@ -1658,8 +1867,12 @@ fn playback_gain() -> f32 {
 }
 
 /// Apply [`playback_gain`] to interleaved f32 PCM bytes, soft-clipping with
-/// `tanh`. Returns the input unchanged at unity gain.
-fn apply_playback_gain(data: &[u8]) -> Vec<u8> {
+/// `tanh`. Returns the input unchanged at unity gain, and silence while the
+/// call is not `audible` (on hold), so the sink keeps its pacing.
+fn apply_playback_gain(data: &[u8], audible: bool) -> Vec<u8> {
+    if !audible {
+        return vec![0; data.len()];
+    }
     let gain = playback_gain();
     if gain == 1.0 {
         return data.to_vec();
@@ -1672,8 +1885,10 @@ fn apply_playback_gain(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// One subscribe-and-decode attempt: connect, wait for the audio catalog,
-/// decode until the track ends or `stop` is set. `samples` and `timing`, when
+/// One subscribe-and-decode attempt of a leg of `call`: connect, wait for the
+/// audio catalog, decode until the track ends or `stop` is set. The attempt
+/// reads and reports through the call (audio preference, incoming codec,
+/// subscribe state, kick, A/V clock, focus). `samples` and `timing`, when
 /// given, collect the decoded PCM and a per-frame timing row for tests; a call
 /// passes `None` and keeps no audio.
 /// Returns Ok(true) when the stop flag ended it, Ok(false) on an early track
@@ -1683,7 +1898,8 @@ fn apply_playback_gain(data: &[u8]) -> Vec<u8> {
     reason = "one attempt's inputs plus the counters it carries across retries; a struct would only rename them at every call site"
 )]
 async fn subscribe_decode_once(
-    session: SessionHandle,
+    call: &MediaCall,
+    session: Arc<MediaPlane>,
     ticket: BroadcastTicket,
     addr: Option<EndpointAddr>,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1792,7 +2008,7 @@ async fn subscribe_decode_once(
         let signals = crate::health::signals_of(&subscription);
         // Health checks sample this session's downlink (docs/media-adaptation.md §B2.2).
         if let Some(conn) = peer_conn.as_ref() {
-            crate::health::attach(&session.endpoint, conn, signals.clone());
+            crate::health::attach(call.id, &session.endpoint, conn, signals.clone());
         }
         // The publisher writes an empty catalog first and adds the audio
         // rendition once its encoder is probed, so the first snapshot a
@@ -1818,10 +2034,7 @@ async fn subscribe_decode_once(
         };
         // A publisher may offer the same audio in several codecs (LiquidCodec + Opus); the subscriber
         // picks, and can switch mid-call (crate::audio_rendition).
-        let preferred = AUDIO_PREFERENCE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let preferred = lock(&call.audio_preference).clone();
         let mut policy = crate::audio_rendition::Policy::new();
         let renditions = audio_renditions(&catalog);
         let Some((chosen, reason)) = policy
@@ -1852,9 +2065,7 @@ async fn subscribe_decode_once(
         let name = chosen.name.clone();
         let mut current = chosen;
         let liquid_track = current.codec == "liquid";
-        *INCOMING_AUDIO_CODEC
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(current.codec.clone());
+        *lock(&call.incoming_codec) = Some(current.codec.clone());
         let mut output = moq_audio::decode::Output::default();
         output.format = Format::F32;
         output.sample_rate = Some(48_000);
@@ -1904,7 +2115,15 @@ async fn subscribe_decode_once(
             Some((ctx, cb)) => {
                 // Every leg feeds the mixer, which hands the shell one stream
                 // (a 1:1 call is a mix of one).
-                let member = mixer_member(ctx, cb, ticket.to_string(), input.channels);
+                // A held call's legs stay in the mixer, silent (`audible` is its focus).
+                let member = mixer_member(
+                    ctx,
+                    cb,
+                    call.id,
+                    ticket.to_string(),
+                    input.channels,
+                    call.capture.focused.clone(),
+                );
                 let channels = input.channels;
                 // Reused per 10 ms chunk; only the pacing thread takes it.
                 let scratch = Mutex::new(Vec::<f32>::new());
@@ -1942,9 +2161,9 @@ async fn subscribe_decode_once(
         };
         // A/V sync: video presents against the audio playout clock (av.rs).
         // Only the 1:1 leg drives it; group members skip it.
-        let anchors_video = !is_group_peer(&ticket.peer());
+        let anchors_video = !call.is_group_peer(&ticket.peer());
         if anchors_video {
-            crate::av::reset();
+            call.av.reset();
         }
         // Match PacedPlayback's target so startup buffering is one hold, not
         // a second delay before the jitter buffer can start draining.
@@ -1986,7 +2205,7 @@ async fn subscribe_decode_once(
         loop {
             if stop.load(Ordering::Relaxed) {
                 if !started && !startup.is_empty() {
-                    let _ = playback.write(&apply_playback_gain(&startup), 0);
+                    let _ = playback.write(&apply_playback_gain(&startup, call.focused()), 0);
                 }
                 return Ok(true);
             }
@@ -2003,9 +2222,9 @@ async fn subscribe_decode_once(
                     || peer_conn.as_ref().is_some_and(|conn| conn.close_reason().is_some());
                 if link_dead { std::time::Duration::ZERO } else { PAUSE_BACKSTOP }
             } else if first_frame_seen {
-                stall_window(relay)
+                stall_window(call, relay)
             } else {
-                stall_window(relay).max(normal_stall_window(relay))
+                stall_window(call, relay).max(normal_stall_window(relay))
             };
             if last_frame.elapsed() >= window {
                 *stalls_in_row += 1;
@@ -2023,7 +2242,7 @@ async fn subscribe_decode_once(
                     redial,
                     "subscribe stalled: no frames within the window; treating as early track end"
                 );
-                set_sub_state(SUB_RECONNECTING);
+                call.set_sub_state(SUB_RECONNECTING);
                 return Err(anyhow::anyhow!(SubscribeEndError::Transient));
             }
             // Rendition choice: re-checked every 500 ms against the catalog, what this side can
@@ -2096,8 +2315,7 @@ async fn subscribe_decode_once(
                                             std::time::Duration::ZERO
                                         });
                                     }
-                                    *INCOMING_AUDIO_CODEC.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                                        Some(want.codec.clone());
+                                    *lock(&call.incoming_codec) = Some(want.codec.clone());
                                     consumer = next;
                                     losses_seen = moq_audio::decode::Losses::default();
                                     current = want;
@@ -2161,7 +2379,7 @@ async fn subscribe_decode_once(
                 );
             }
             // Frames flow again: the foreground kick has done its job.
-            SUB_KICK.store(false, Ordering::Relaxed);
+            call.sub_kick.store(false, Ordering::Relaxed);
             let decoded = AUDIO_FRAMES_DECODED.fetch_add(1, Ordering::Relaxed) + 1;
             *decoded_total = decoded as usize;
             let arrived = std::time::Instant::now();
@@ -2196,10 +2414,10 @@ async fn subscribe_decode_once(
                 let batch_us = (startup.len() as u128 / 4 / input.channels.max(1) as u128)
                     * 1_000_000
                     / input.sample_rate.max(1) as u128;
-                playback.write(&apply_playback_gain(&startup), pts_us as u64)?;
+                playback.write(&apply_playback_gain(&startup, call.focused()), pts_us as u64)?;
                 // The batch plays as one block starting at pts_us - batch_us.
                 if anchors_video {
-                    crate::av::anchor_audio(
+                    call.av.anchor_audio(
                         pts_us.saturating_sub(batch_us) as u64,
                         playback.buffered(),
                     );
@@ -2233,13 +2451,13 @@ async fn subscribe_decode_once(
                 let written_pts_us = pts_us
                     + (trim_samples as u128 / input.channels.max(1) as u128) * 1_000_000
                         / input.sample_rate.max(1) as u128;
-                playback.write(&apply_playback_gain(data), pts_us as u64)?;
+                playback.write(&apply_playback_gain(data, call.focused()), pts_us as u64)?;
                 if anchors_video {
-                    crate::av::anchor_audio(written_pts_us as u64, playback.buffered());
+                    call.av.anchor_audio(written_pts_us as u64, playback.buffered());
                 }
             }
             // Audio has reached the sink: the call is audible again.
-            set_sub_state(SUB_PLAYING);
+            call.set_sub_state(SUB_PLAYING);
             if let Some(samples) = samples.as_deref_mut() {
                 for chunk in frame.data.as_chunks::<4>().0 {
                     samples.push(f32::from_le_bytes(*chunk));
@@ -2318,90 +2536,107 @@ fn frame_pts_gap_us(data: &[u8], channels: u32) -> u128 {
     (data.len() / 4) as u128 * 1_000_000 / (48_000 * channels as u128)
 }
 
+
+/// Stop the call's listen legs (its publication keeps running) and forget its
+/// audio preference. No-op for an unknown call.
 #[ffi_export]
-pub fn media_live_unsubscribe() {
-    PLAYBACK_CONTROL.lock().unwrap().take();
-    PLAYBACK_ENGINE.lock().unwrap().take();
-    *INCOMING_AUDIO_CODEC
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = None;
-    *AUDIO_PREFERENCE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = None;
-    // Every listen leg: the 1:1 shell has one; a group call holds one per member.
-    let subscribers: Vec<Subscriber> = SESSION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_mut()
-        .map(|session| {
-            let legs = session.subscribers.drain().map(|(_, sub)| sub).collect();
-            session.sync_audience();
-            legs
-        })
-        .unwrap_or_default();
-    for subscriber in subscribers {
-        stop_subscriber(subscriber);
+pub fn media_live_unsubscribe(call: u64) {
+    if let Some(call) = lookup(call) {
+        unsubscribe(&call);
     }
-    GROUP_PEERS.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+}
+
+fn unsubscribe(call: &MediaCall) {
+    drain_legs(call);
+    *lock(&call.incoming_codec) = None;
+    *lock(&call.audio_preference) = None;
+    release_playback_if_idle();
+    call.sub_kick.store(false, Ordering::Relaxed);
+    call.set_sub_state(SUB_IDLE);
+}
+
+/// Stop every listen leg of `call` (one in a 1:1 call, one per member in a
+/// group call) and forget its group members.
+fn drain_legs(call: &MediaCall) {
+    let legs: Vec<Subscriber> = {
+        let mut state = call.state();
+        let legs = state.subscribers.drain().map(|(_, leg)| leg).collect();
+        call.sync_audience(&state);
+        legs
+    };
+    for leg in legs {
+        stop_subscriber(leg);
+    }
+    lock(&call.group_peers).clear();
+}
+
+/// Drop the mixer and the bundled playback engine once no call listens.
+fn release_playback_if_idle() {
     release_mixer_if_idle();
-    release_session_if_idle();
-    SUB_KICK.store(false, Ordering::Relaxed);
-    set_sub_state(SUB_IDLE);
+    let listening = calls()
+        .values()
+        .any(|call| !call.state().subscribers.is_empty());
+    if !listening {
+        PLAYBACK_CONTROL.lock().unwrap().take();
+        PLAYBACK_ENGINE.lock().unwrap().take();
+    }
 }
 
 /// Add one remote member to the call (group call, docs/group-live-chat.md G0):
-/// subscribe to `ticket`'s publisher without ending the other legs. `addrs` is
-/// the member's dial address JSON, as for `media_live_subscribe_with_addrs`
-/// (empty when unknown). Every member's audio plays through one mix.
+/// subscribe to `ticket`'s publisher without ending the call's other legs.
+/// `addrs` is the member's dial address JSON, as for
+/// `media_live_subscribe_with_addrs` (empty when unknown). Every member's
+/// audio plays through one mix.
 ///
-/// Returns 0 on success, 1 for a bad ticket or no session, 2 when the member is
-/// already in the call, 3 when the call is full (12 people).
+/// Returns 0 on success, 1 for an unknown call, a bad ticket or no media
+/// plane, 2 when the member is already in the call, 3 when the call is full
+/// (12 people).
 #[ffi_export]
-pub fn media_live_add_member(ticket: char_p::Ref<'_>, addrs: char_p::Ref<'_>) -> u8 {
+pub fn media_live_add_member(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
     let Ok(ticket) = ticket.to_str().parse::<BroadcastTicket>() else {
         return 1;
     };
     let peer = ticket.peer();
     {
-        let slot = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(session) = slot.as_ref() {
-            if session.subscribers.contains_key(&peer) {
-                return 2;
-            }
-            if session.subscribers.len() >= MAX_REMOTE_MEMBERS {
-                return 3;
-            }
+        let state = call.state();
+        if state.subscribers.contains_key(&peer) {
+            return 2;
+        }
+        if state.subscribers.len() >= MAX_REMOTE_MEMBERS {
+            return 3;
         }
     }
     let addrs = addrs.to_str();
     let addr = (!addrs.is_empty())
         .then(|| known_addr(&ticket, addrs))
         .flatten();
-    let session = match tokio_executor(session_handle()) {
-        Ok(session) => session,
+    let plane = match tokio_executor(plane()) {
+        Ok(plane) => plane,
         Err(err) => {
-            *LAST_ERROR.lock().expect("error poisoned") = Some(format!("{err:#}"));
+            call.set_error(Some(format!("{err:#}")));
             return 1;
         }
     };
-    GROUP_PEERS
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get_or_insert_with(HashSet::new)
-        .insert(peer);
-    tracing::info!(target: "idfon.media", peer = %peer.fmt_short(), "group member added");
-    if SUB_STATE.load(Ordering::Relaxed) == SUB_IDLE {
-        set_sub_state(SUB_CONNECTING);
+    lock(&call.group_peers).insert(peer);
+    tracing::info!(target: "idfon.media", call = call.id, peer = %peer.fmt_short(), "group member added");
+    if call.sub_state.load(Ordering::Relaxed) == SUB_IDLE {
+        call.set_sub_state(SUB_CONNECTING);
     }
-    start_listen_leg(session, ticket, addr)
+    start_listen_leg(&call, plane, ticket, addr)
 }
 
 /// Remove one remote member from the call: stop its leg and drop it from the
 /// mix. The others keep playing. `peer` is the member's broadcast ticket (as
-/// the room roster carries it) or its endpoint id (hex). Returns 0, or 1 when
-/// no such member is in the call.
+/// the room roster carries it) or its endpoint id (hex). Returns 0, or 1 for
+/// an unknown call or when no such member is in it.
 #[ffi_export]
-pub fn media_live_remove_member(peer: char_p::Ref<'_>) -> u8 {
+pub fn media_live_remove_member(call: u64, peer: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
     let text = peer.to_str();
     let Some(peer) = text
         .parse::<BroadcastTicket>()
@@ -2411,51 +2646,44 @@ pub fn media_live_remove_member(peer: char_p::Ref<'_>) -> u8 {
     else {
         return 1;
     };
-    let subscriber = SESSION
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_mut()
-        .and_then(|session| {
-            let leg = session.subscribers.remove(&peer);
-            session.sync_audience();
-            leg
-        });
-    let Some(subscriber) = subscriber else {
+    let leg = {
+        let mut state = call.state();
+        let leg = state.subscribers.remove(&peer);
+        call.sync_audience(&state);
+        leg
+    };
+    let Some(leg) = leg else {
         return 1;
     };
-    stop_subscriber(subscriber);
-    if let Some(peers) = GROUP_PEERS
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_mut()
-    {
-        peers.remove(&peer);
-    }
-    tracing::info!(target: "idfon.media", peer = %peer.fmt_short(), "group member removed");
+    stop_subscriber(leg);
+    lock(&call.group_peers).remove(&peer);
+    tracing::info!(target: "idfon.media", call = call.id, peer = %peer.fmt_short(), "group member removed");
     release_mixer_if_idle();
-    release_session_if_idle();
     0
 }
 
-/// Each remote member's audio level, for speaking indicators: JSON
-/// `{"<broadcast ticket>": level}` (the ticket the room roster carries), level
-/// a smoothed RMS in 0..1 (speech is
-/// roughly 0.02 and up). Empty `{}` without a group mix (the device fallback
-/// keeps no levels). Cheap; poll it from the call UI.
+/// Each remote member's audio level in this call, for speaking indicators:
+/// JSON `{"<broadcast ticket>": level}` (the ticket the room roster carries),
+/// level a smoothed RMS in 0..1 (speech is roughly 0.02 and up; 0 while the
+/// call is on hold). Empty `{}` without a shell mix (the device fallback keeps
+/// no levels) or for an unknown call. Cheap; poll it from the call UI.
 #[ffi_export]
-pub fn media_live_member_levels() -> char_p::Box {
-    let levels: serde_json::Map<String, serde_json::Value> = MIXER
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_ref()
-        .map(|mixer| {
-            mixer
-                .levels()
-                .into_iter()
-                .map(|(label, level)| (label, serde_json::json!((level * 1000.0).round() / 1000.0)))
-                .collect()
-        })
-        .unwrap_or_default();
+pub fn media_live_member_levels(call: u64) -> char_p::Box {
+    let levels: serde_json::Map<String, serde_json::Value> = match lookup(call) {
+        Some(call) => MIXER
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map(|mixer| {
+                mixer
+                    .levels(call.id)
+                    .into_iter()
+                    .map(|(label, level)| (label, serde_json::json!((level * 1000.0).round() / 1000.0)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => serde_json::Map::new(),
+    };
     serde_json::Value::Object(levels)
         .to_string()
         .try_into()
@@ -2469,7 +2697,9 @@ fn bgra_to_rgba(pixels: &mut [u8]) {
     }
 }
 
-/// One camera frame: `width` x `height` BGRA pixels.
+/// One camera frame: `width` x `height` BGRA pixels. The camera is one
+/// device: the frame reaches every focused call whose camera is on
+/// (`media_live_set_video_enabled`).
 ///
 /// # Safety
 ///
@@ -2479,33 +2709,38 @@ pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, he
     if data.is_null() || width == 0 || height == 0 || len < width as usize * height as usize * 4 {
         return;
     }
-    // Camera PTS uses CoreMedia's clock; calibrate its origin to the call's
-    // monotonic audio timeline, then preserve the camera's capture spacing.
+    VIDEO_FRAMES_PUSHED.fetch_add(1, Ordering::Relaxed);
+    let targets: Vec<Arc<Capture>> = calls()
+        .values()
+        .filter(|call| call.capture.sending_video())
+        .map(|call| call.capture.clone())
+        .collect();
+    let Some((last, rest)) = targets.split_last() else {
+        return;
+    };
     let now = std::time::Instant::now();
-    let pts_us = live_media_epoch().map_or_else(
-        || pts_ms.saturating_mul(1_000),
-        |epoch| {
-            VIDEO_PTS_CLOCK
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .map(pts_ms, epoch, now)
-        },
-    );
     let mut pixels =
         unsafe { std::slice::from_raw_parts(data, width as usize * height as usize * 4) }.to_vec();
     bgra_to_rgba(&mut pixels);
-    VIDEO_FRAMES_PUSHED.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut slot) = VIDEO_QUEUE.lock() {
-        *slot = Some((width, height, pixels, pts_us));
+    for capture in rest {
+        capture.park_frame(width, height, pixels.clone(), pts_ms, now);
     }
+    last.park_frame(width, height, pixels, pts_ms, now);
 }
 
+/// Nonzero samples waiting in the calls' capture queues (a capture probe).
 #[ffi_export]
 pub fn media_audio_probe(_duration_ms: u64) -> usize {
-    audio_queue()
-        .lock()
-        .map(|queue| queue.iter().filter(|sample| sample.abs() > 0.001).count())
-        .unwrap_or(0)
+    calls()
+        .values()
+        .map(|call| {
+            call.capture
+                .audio_queue()
+                .lock()
+                .map(|queue| queue.iter().filter(|sample| sample.abs() > 0.001).count())
+                .unwrap_or(0)
+        })
+        .sum()
 }
 #[ffi_export]
 pub fn media_audio_input_count() -> usize {
@@ -2543,14 +2778,14 @@ pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
     0
 }
 
-/// Flip in-band FEC on the live audio track (docs/media-adaptation.md §B2.4).
+/// Flip in-band FEC on every call's live audio track (docs/media-adaptation.md §B2.4).
 ///
 /// The degradation ladder's stereo step calls this: stereo on is quality
 /// mode (FEC off, the LBRR copy would couple the channels), auto stereo-off
 /// is resilience mode (FEC on, the measured recovery win is mono speech).
 /// `fec` on selects the `inband` redundancy mode; off returns to the
-/// automatic split ([`redundancy_for`]). Returns 0 on success, 1 without a
-/// live audio track.
+/// automatic split ([`redundancy_for`]). Returns 0 on success, 1 when no call
+/// has a live audio track.
 #[ffi_export]
 pub fn media_audio_set_fec(fec: u8) -> u8 {
     REDUNDANCY.store(
@@ -2561,74 +2796,84 @@ pub fn media_audio_set_fec(fec: u8) -> u8 {
         },
         Ordering::Relaxed,
     );
-    rebuild_audio_track()
+    let mut rebuilt = false;
+    for call in every_call() {
+        rebuilt |= rebuild_audio_track(&call);
+    }
+    u8::from(!rebuilt)
 }
 
-/// Replace the live audio track with one built from the current
+/// Replace the call's live audio track with one built from the current
 /// [`call_options`]. Replacing restarts the encoder, which the ladder's
 /// channel change costs anyway. Runs inside the shared executor: the shells
 /// call the FFI entries from bare threads (Swift `Task.detached`), where tokio
 /// timers panic with "there is no reactor running" — `into_source` builds a
-/// time-based stream. Returns 0 on success, 1 without a live audio track.
-fn rebuild_audio_track() -> u8 {
+/// time-based stream. Returns whether the call had a live audio track.
+fn rebuild_audio_track(call: &MediaCall) -> bool {
     tokio_executor(async move {
-        let setup = LIVE_CONFIG.lock().unwrap().clone();
-        let Some((audio, video, push_audio, file_audio, codec, sample_rate, channels)) = setup else {
-            return 1;
+        let setup = lock(&call.live_config).clone();
+        let Some(LiveConfig { audio: true, video, push_audio, file_audio, codec, sample_rate, channels }) = setup
+        else {
+            return false;
         };
-        if !audio {
-            return 1;
-        }
         let Ok(renditions) = call_renditions(codec, sample_rate, channels, video) else {
-            return 1;
+            return false;
         };
         // The shell queue is shared across replaces, so a push source keeps
         // whatever it holds; a device source re-opens.
         let capture: Box<dyn AudioCapture> = if push_audio {
             Box::new(ShellAudioCapture {
+                capture: call.capture.clone(),
                 sample_rate,
                 channels,
             })
         } else if let Some(path) = file_audio {
             match FileAudioCapture::open(&path, false).await {
                 Ok(capture) => Box::new(capture),
-                Err(_) => return 1,
+                Err(_) => return false,
             }
         } else {
             Box::new(DeviceAudioCapture::new(None))
         };
         let source = capture.into_source();
         let abr = opus_abr_target(&renditions);
-        let session = SESSION.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(publication) = session.as_ref().and_then(|session| session.publication.as_ref())
-        else {
-            return 1;
+        let state = call.state();
+        let Some(publication) = state.publication.as_ref() else {
+            return false;
         };
         if publication
-            .broadcast
+            .broadcast()
             .set_audio_renditions(source, audio_renditions_of(renditions))
             .is_err()
         {
-            return 1;
+            return false;
         }
-        drop(session);
+        drop(state);
         // The replaced encoders start at their configured rates: restart ABR from there.
         match abr {
             Some((rendition, total, channels)) => {
-                crate::abr::start(rendition, total, channels);
+                crate::abr::start(call.id, rendition, total, channels);
             }
-            None => crate::abr::stop(),
+            None => crate::abr::stop(call.id),
         }
-        0
+        true
     })
 }
+
+/// Stop every call's media: publications, listen legs and incoming video.
+/// The handles stay valid (and empty); close them as usual.
 #[ffi_export]
 pub fn media_emergency_stop() {
-    media_live_stop();
+    for call in every_call() {
+        crate::video::stop(&call);
+        stop_live(&call);
+        unsubscribe(&call);
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::AudioCodec;
+    use std::sync::Arc;
 
     /// Drop the shell playback callback (and the mixer that calls it).
     fn clear_playback_cb() {
@@ -2636,83 +2881,133 @@ mod tests {
         super::MIXER.lock().unwrap_or_else(|poison| poison.into_inner()).take();
     }
 
-    /// How many remote members the call holds (listen legs).
-    fn member_count() -> usize {
-        super::SESSION
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .map_or(0, |session| session.subscribers.len())
+    /// A call opened for one test; closed when dropped.
+    struct TestCall {
+        handle: u64,
+        call: Arc<super::MediaCall>,
+    }
+
+    impl TestCall {
+        fn open() -> Self {
+            let handle = super::media_call_open(c"test".into());
+            let call = super::lookup(handle).expect("just opened");
+            Self { handle, call }
+        }
+
+        /// Publish the call's audio (`push`: the shell's PCM, else the
+        /// default input device); its ticket.
+        fn publish(&self, push: bool, codec: AudioCodec, sample_rate: u32, channels: u32) -> String {
+            let config = super::LiveConfig {
+                audio: true,
+                video: false,
+                push_audio: push,
+                file_audio: None,
+                codec,
+                sample_rate,
+                channels,
+            };
+            super::start_live(&self.call, config).expect("publish")
+        }
+
+        /// How many remote members the call holds (listen legs).
+        fn members(&self) -> usize {
+            self.call.state().subscribers.len()
+        }
+    }
+
+    impl Drop for TestCall {
+        fn drop(&mut self) {
+            super::media_call_close(self.handle);
+        }
     }
 
     /// A listener on its own endpoint and node, as the far phone would be. The
-    /// call session is per process, so an in-process listener on the session's
+    /// media plane is per process, so an in-process listener on the plane's
     /// node would read the publication locally, not over the network.
-    fn remote_listener() -> super::SessionHandle {
+    fn remote_listener(call: &TestCall) -> Arc<super::MediaPlane> {
         let listener = unadmitted_listener();
         // A real far phone is in the audience because the call listens to it;
         // this one is never listened to, so admit it.
-        super::admit_test_listener(listener.endpoint.id(), true);
+        super::admit_test_listener(&call.call, listener.endpoint.id(), true);
         listener
     }
 
-    fn unadmitted_listener() -> super::SessionHandle {
+    fn unadmitted_listener() -> Arc<super::MediaPlane> {
         super::tokio_executor(async {
             let endpoint = super::bind_call_endpoint().await.expect("listener endpoint");
             // The layout grant, as a real session: each peer may publish under its own id.
             let node = super::Node::new(endpoint.clone(), super::LiveLayout::default().config());
-            super::SessionHandle { endpoint, node }
+            Arc::new(super::MediaPlane { endpoint, node, accept: None })
         })
     }
 
-    /// Security review 2026-11-26 C2: the node admits every peer, so the call's
+    /// Subscribe `listener` to `ticket`'s broadcast at `addr`, waiting at most `wait` seconds.
+    fn subscribe_within(
+        listener: &super::MediaPlane,
+        addr: &iroh::EndpointAddr,
+        ticket: &super::BroadcastTicket,
+        wait: u64,
+    ) -> Result<anyhow::Result<iroh_live::Subscription>, tokio::time::error::Elapsed> {
+        let node = listener.node.clone();
+        let addr = addr.clone();
+        let path = ticket.path().clone();
+        let peer = ticket.peer();
+        super::tokio_executor(async move {
+            let _session = node.connect(addr).await.expect("dial the publisher");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(wait),
+                node.subscribe(path, super::Reach::Direct(peer)),
+            )
+            .await
+            .map(|subscription| subscription.map_err(anyhow::Error::from))
+        })
+    }
+
+    /// Security review 2026-11-26 C2: the node admits every peer, so a call's
     /// publication must be visible only to its members. A peer outside the
     /// audience waits on the path; admitted, it gets it; dropped, it loses it.
+    /// Multi-call: two calls share one plane, and a member of call A cannot
+    /// subscribe to call B.
     #[test]
     fn only_call_members_can_subscribe_to_the_call() {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let ticket_text =
-            super::start_live(true, false, true, None, AudioCodec::Opus, 48_000, 1)
-                .expect("publish");
-        let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
-        assert!(
-            ticket.path().to_string().contains("idfon-live-")
-                && !ticket.path().to_string().ends_with(&std::process::id().to_string()),
-            "the broadcast name is random, not the pid: {}",
-            ticket.path()
-        );
+        let (a, b) = (TestCall::open(), TestCall::open());
+        let ticket_a: super::BroadcastTicket =
+            a.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket_b: super::BroadcastTicket =
+            b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        for ticket in [&ticket_a, &ticket_b] {
+            assert!(
+                ticket.path().to_string().contains("idfon-live-")
+                    && !ticket.path().to_string().ends_with(&std::process::id().to_string()),
+                "the broadcast name is random, not the pid: {}",
+                ticket.path()
+            );
+        }
+        assert_eq!(ticket_a.peer(), ticket_b.peer(), "the calls share one media plane");
+        assert_ne!(ticket_a.path(), ticket_b.path(), "each call has its own broadcast");
         let stranger = unadmitted_listener();
-        let addr = publisher_addr();
-        let subscribe = |listener: &super::SessionHandle, wait: u64| {
-            let node = listener.node.clone();
-            let addr = addr.clone();
-            let path = ticket.path().clone();
-            let peer = ticket.peer();
-            super::tokio_executor(async move {
-                let _session = node.connect(addr).await.expect("dial the publisher");
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(wait),
-                    node.subscribe(path, super::Reach::Direct(peer)),
-                )
-                .await
-            })
-        };
+        let addr = publisher_addr(a.handle);
         assert!(
-            subscribe(&stranger, 3).is_err(),
+            subscribe_within(&stranger, &addr, &ticket_a, 3).is_err(),
             "a peer outside the call must not see the broadcast"
         );
-        super::admit_test_listener(stranger.endpoint.id(), true);
-        let subscription = subscribe(&stranger, 15)
+        super::admit_test_listener(&a.call, stranger.endpoint.id(), true);
+        let subscription = subscribe_within(&stranger, &addr, &ticket_a, 15)
             .expect("an admitted member sees the broadcast")
             .expect("subscribe");
-        super::admit_test_listener(stranger.endpoint.id(), false);
+        assert!(
+            subscribe_within(&stranger, &addr, &ticket_b, 3).is_err(),
+            "a member of call A must not see call B's broadcast"
+        );
+        super::admit_test_listener(&a.call, stranger.endpoint.id(), false);
         let dropped = super::tokio_executor(async move {
             tokio::time::timeout(std::time::Duration::from_secs(10), subscription.closed()).await
         });
         assert!(dropped.is_ok(), "a removed member loses the broadcast");
-        super::media_live_stop();
+        drop((a, b));
         super::tokio_executor(async move { stranger.node.shutdown().await });
     }
 
@@ -2720,8 +3015,8 @@ mod tests {
     /// loopback on the same ports. A freshly built test binary may lack macOS
     /// local-network permission, which blocks the LAN addresses and sends every call
     /// through a public relay (slow and rate-limited); loopback is exempt.
-    fn publisher_addr() -> iroh::EndpointAddr {
-        let json = super::media_live_endpoint_addr().to_str().to_string();
+    fn publisher_addr(call: u64) -> iroh::EndpointAddr {
+        let json = super::media_live_endpoint_addr(call).to_str().to_string();
         let mut value: serde_json::Value = serde_json::from_str(&json).expect("publisher addr");
         if let Some(addrs) = value.get_mut("addrs").and_then(|addrs| addrs.as_array_mut()) {
             let loopback: Vec<serde_json::Value> = addrs
@@ -2746,9 +3041,10 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         moq_audio::external::register_liquid(None);
         let refused =
-            super::media_live_start_with_profile(1, 0, c"push".into(), c"liquid".into(), 24_000, 1);
+            super::media_live_start_with_profile(call.handle, 1, 0, c"push".into(), c"liquid".into(), 24_000, 1);
         assert!(refused.to_str().is_empty(), "liquid must be refused");
         assert_eq!(crate::liquid::media_liquid_available(), 0);
     }
@@ -2803,27 +3099,28 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         *super::PATH_CHANGED_AT.lock().unwrap() = None;
-        super::SUB_KICK.store(false, std::sync::atomic::Ordering::Relaxed);
+        call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
         // A direct path going quiet is usually a cell handover that resumes
         // on its own; a relay path has no such behavior.
-        assert_eq!(super::stall_window(false), std::time::Duration::from_secs(4));
-        assert_eq!(super::stall_window(true), std::time::Duration::from_secs(2));
+        assert_eq!(super::stall_window(&call.call, false), std::time::Duration::from_secs(4));
+        assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_secs(2));
 
         super::media_live_reconnect();
-        assert_eq!(super::stall_window(false), std::time::Duration::from_millis(1_500));
-        assert_eq!(super::stall_window(true), std::time::Duration::from_millis(1_500));
-        super::SUB_KICK.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::stall_window(&call.call, false), std::time::Duration::from_millis(1_500));
+        assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_millis(1_500));
+        call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
 
         super::media_live_path_changed();
-        assert_eq!(super::stall_window(false), std::time::Duration::from_millis(1_500));
-        assert_eq!(super::stall_window(true), std::time::Duration::from_millis(1_500));
+        assert_eq!(super::stall_window(&call.call, false), std::time::Duration::from_millis(1_500));
+        assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_millis(1_500));
 
         // The state the shell polls maps to the documented wire values.
-        super::set_sub_state(super::SUB_RECONNECTING);
-        assert_eq!(super::media_live_state(), 3);
-        super::set_sub_state(super::SUB_IDLE);
-        assert_eq!(super::media_live_state(), 0);
+        call.call.set_sub_state(super::SUB_RECONNECTING);
+        assert_eq!(super::media_live_state(call.handle), 3);
+        call.call.set_sub_state(super::SUB_IDLE);
+        assert_eq!(super::media_live_state(call.handle), 0);
         *super::PATH_CHANGED_AT.lock().unwrap() = None;
     }
 
@@ -2861,15 +3158,23 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let ticket =
-            super::media_live_start_inner(true, false, true, None, AudioCodec::Opus, 48_000, 1);
+        let call = TestCall::open();
+        let ticket = super::media_live_start_with_profile(
+            call.handle,
+            1,
+            0,
+            c"push".into(),
+            c"opus".into(),
+            48_000,
+            1,
+        );
         assert!(!ticket.to_str().is_empty(), "publish");
         // This test thread has no tokio runtime, exactly like the call site.
         assert_eq!(super::media_audio_set_fec(0), 0);
         assert_eq!(super::media_audio_set_fec(1), 0);
         // Leaves the mode on auto for the other tests.
         assert_eq!(super::media_audio_set_fec(0), 0);
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
     }
 
     /// The §D7.1 automatic split: DRED for stereo and for the audio of any
@@ -2896,6 +3201,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
 
         unsafe extern "C" fn discard(
             _: *const std::ffi::c_void,
@@ -2912,13 +3218,12 @@ mod tests {
         );
 
         let ticket_text =
-            super::start_live(true, false, false, None, AudioCodec::Opus, 48_000, 1)
-                .expect("publish");
+            call.publish(false, AudioCodec::Opus, 48_000, 1);
         // An id-only ticket resolves through discovery; talk to the publisher
         // directly, the way the invite's `addr=` does, from a separate node.
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         assert_eq!(
-            super::start_listen_leg(remote_listener(), ticket, Some(publisher_addr())),
+            super::start_listen_leg(&call.call, remote_listener(&call), ticket, Some(publisher_addr(call.handle))),
             0,
             "subscribe"
         );
@@ -2945,13 +3250,13 @@ mod tests {
         // Playback starts once the decoder has frames; the record has something
         // to fold from that point (deadlock guard, not a latency budget).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while super::media_live_state() != super::SUB_PLAYING
+        while super::media_live_state(call.handle) != super::SUB_PLAYING
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(
-            super::media_live_state(),
+            super::media_live_state(call.handle),
             super::SUB_PLAYING,
             "subscriber never started playing"
         );
@@ -2969,7 +3274,7 @@ mod tests {
             "the path the call started on: {live_json}"
         );
 
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         let ended_json = crate::health::media_health_last_report().to_str().to_string();
         let ended: idfon_media::health::CallRecord =
             serde_json::from_str(&ended_json).expect("hangup record JSON");
@@ -2987,7 +3292,7 @@ mod tests {
             "the record ships exactly once"
         );
 
-        super::media_live_unsubscribe();
+        super::media_live_unsubscribe(call.handle);
         clear_playback_cb();
     }
 
@@ -2999,6 +3304,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         unsafe extern "C" fn discard(
             _: *const std::ffi::c_void,
             _: *const u8,
@@ -3010,29 +3316,28 @@ mod tests {
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         let ticket_text =
-            super::start_live(true, false, false, None, AudioCodec::Opus, 48_000, 1)
-                .expect("publish");
+            call.publish(false, AudioCodec::Opus, 48_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         assert_eq!(
-            super::start_listen_leg(remote_listener(), ticket, Some(publisher_addr())),
+            super::start_listen_leg(&call.call, remote_listener(&call), ticket, Some(publisher_addr(call.handle))),
             0,
             "subscribe"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while super::media_live_state() != super::SUB_PLAYING
+        while super::media_live_state(call.handle) != super::SUB_PLAYING
             && std::time::Instant::now() < deadline
         {
             unsafe { super::media_audio_push_frames(vec![0.05f32; 960].as_ptr(), 960, 1) };
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(super::media_live_state(), super::SUB_PLAYING, "subscriber never played");
+        assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING, "subscriber never played");
 
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         // Past the first backoff (200 ms): the leg is back in `subscribe`.
         std::thread::sleep(std::time::Duration::from_millis(1_500));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            super::media_live_unsubscribe();
+            super::media_live_unsubscribe(call.handle);
             let _ = done_tx.send(());
         });
         assert!(
@@ -3051,6 +3356,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         let dir = std::env::temp_dir().join(format!("idfon-inproc-call-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("data dir");
@@ -3082,12 +3388,11 @@ mod tests {
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         let ticket_text =
-            super::start_live(true, false, false, None, AudioCodec::Opus, 48_000, 1)
-                .expect("publish");
+            call.publish(false, AudioCodec::Opus, 48_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         assert_eq!(ticket.peer(), transport.endpoint().id(), "call is on the identity endpoint");
         assert_eq!(
-            super::start_listen_leg(remote_listener(), ticket, Some(publisher_addr())),
+            super::start_listen_leg(&call.call, remote_listener(&call), ticket, Some(publisher_addr(call.handle))),
             0,
             "subscribe"
         );
@@ -3099,17 +3404,17 @@ mod tests {
             }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while super::media_live_state() != super::SUB_PLAYING
+        while super::media_live_state(call.handle) != super::SUB_PLAYING
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        assert_eq!(super::media_live_state(), super::SUB_PLAYING, "subscriber never played");
+        assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING, "subscriber never played");
 
-        super::media_live_stop();
-        super::media_live_unsubscribe();
+        super::media_live_stop(call.handle);
+        super::media_live_unsubscribe(call.handle);
         clear_playback_cb();
-        assert!(!super::call_live(), "the session is gone after hangup");
+        assert!(!super::plane_live(), "the media plane is gone after hangup");
         assert!(!transport.endpoint().is_closed(), "hangup left the daemon's endpoint open");
 
         let mut client = idfon_client::Client::connect(&socket.to_string_lossy()).expect("connect");
@@ -3136,6 +3441,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
 
         // No speaker in CI: the shell render callback is a no-op sink.
         unsafe extern "C" fn discard(
@@ -3152,11 +3458,11 @@ mod tests {
             0
         );
         let ticket_text =
-            super::start_live(true, false, true, None, AudioCodec::Opus, 48_000, 2).expect("publish");
+            call.publish(true, AudioCodec::Opus, 48_000, 2);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         // Talk to the in-process publisher's address directly, from a separate node.
-        let addr = publisher_addr();
-        let listener = remote_listener();
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
 
         let pusher = std::thread::spawn(move || {
             for frame_index in 0..120u32 {
@@ -3193,6 +3499,7 @@ mod tests {
         let mut channels = 0u32;
         let ended = super::tokio_executor(async {
             super::subscribe_decode_once(
+                &call.call,
                 listener.clone(),
                 ticket,
                 Some(addr),
@@ -3210,7 +3517,7 @@ mod tests {
         pusher.join().unwrap();
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         clear_playback_cb();
         super::tokio_executor(async move {
             listener.node.shutdown().await;
@@ -3263,10 +3570,11 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
 
         moq_audio::external::register_liquid(None);
         let refused =
-            super::media_live_start_with_profile(1, 0, c"push".into(), c"liquid".into(), 24_000, 1);
+            super::media_live_start_with_profile(call.handle, 1, 0, c"push".into(), c"liquid".into(), 24_000, 1);
         assert!(
             refused.to_str().is_empty(),
             "liquid must be refused with no codec registered"
@@ -3347,11 +3655,10 @@ mod tests {
             0
         );
 
-        let ticket_text = super::start_live(true, false, true, None, AudioCodec::Liquid, 24_000, 1)
-            .expect("publish liquid");
+        let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
-        let addr = publisher_addr();
-        let listener = remote_listener();
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
 
         // 0.25 for the whole push, in 20 ms chunks as the shell does, a little faster than real time so the
         // 20 ms pump never pads a chunk with silence (the capture-side trim bounds the backlog).
@@ -3392,6 +3699,7 @@ mod tests {
         let mut channels = 0u32;
         let ended = super::tokio_executor(async {
             super::subscribe_decode_once(
+                &call.call,
                 listener.clone(),
                 ticket,
                 Some(addr),
@@ -3409,7 +3717,7 @@ mod tests {
         pusher.join().unwrap();
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         clear_playback_cb();
         moq_audio::external::register_liquid(None);
         super::tokio_executor(async move {
@@ -3435,8 +3743,8 @@ mod tests {
             tail.iter().filter(|s| (**s - 0.25).abs() < 0.01).count() as f32 / tail.len() as f32;
         eprintln!(
             "DIAG at_level={at_level:.3} underrun_samples={} overflow_samples={}",
-            super::AUDIO_QUEUE_UNDERRUN_SAMPLES.load(Ordering::Relaxed),
-            super::AUDIO_QUEUE_OVERFLOW_SAMPLES.load(Ordering::Relaxed)
+            call.call.capture.underruns.load(Ordering::Relaxed),
+            call.call.capture.overflows.load(Ordering::Relaxed)
         );
         let nonzero = samples.iter().filter(|s| s.abs() > 1e-4).count();
         eprintln!(
@@ -3466,6 +3774,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
 
         unsafe extern "C" fn new(_: *const c_void) -> *const c_void {
             Box::into_raw(Box::new(0f32)) as *const c_void
@@ -3537,23 +3846,13 @@ mod tests {
             super::media_audio_set_playback_cb(std::ptr::null(), discard),
             0
         );
-        super::media_live_set_audio_preference(c"liquid".into());
+        super::media_live_set_audio_preference(call.handle, c"liquid".into());
 
-        let ticket_text = super::start_live(true, false, true, None, AudioCodec::Liquid, 24_000, 1)
-            .expect("publish");
+        let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
-        let addr = publisher_addr();
-        let listener = remote_listener();
-        let status = super::SESSION
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .publication
-            .as_ref()
-            .unwrap()
-            .broadcast
-            .status();
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
+        let status = call.call.state().publication.as_ref().unwrap().broadcast().status();
         let published: Vec<String> = status.borrow().renditions.keys().cloned().collect();
         assert_eq!(
             published,
@@ -3616,6 +3915,7 @@ mod tests {
         let ended = super::tokio_executor(async {
             let mut stalls = 0u32;
             let decode = super::subscribe_decode_once(
+                &call.call,
                 listener.clone(),
                 ticket,
                 Some(addr),
@@ -3633,7 +3933,7 @@ mod tests {
                 tokio::select! {
                     ended = &mut decode => break ended,
                     _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
-                        let codec = super::INCOMING_AUDIO_CODEC.lock().unwrap().clone();
+                        let codec = call.call.incoming_codec.lock().unwrap().clone();
                         if codec_seen.last() != Some(&codec) { codec_seen.push(codec); }
                     }
                 }
@@ -3643,9 +3943,9 @@ mod tests {
         unregister.join().unwrap();
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         clear_playback_cb();
-        super::media_live_set_audio_preference(c"".into());
+        super::media_live_set_audio_preference(call.handle, c"".into());
         super::tokio_executor(async move {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
@@ -3751,6 +4051,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         unsafe extern "C" fn discard(
             _: *const std::ffi::c_void,
             _: *const u8,
@@ -3762,23 +4063,13 @@ mod tests {
         }
         register_stand_in_liquid();
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        super::media_live_set_audio_preference(c"".into());
+        super::media_live_set_audio_preference(call.handle, c"".into());
 
-        let ticket_text = super::start_live(true, false, true, None, AudioCodec::Opus, 24_000, 1)
-            .expect("publish");
+        let ticket_text = call.publish(true, AudioCodec::Opus, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
-        let addr = publisher_addr();
-        let listener = remote_listener();
-        let published: Vec<String> = super::SESSION
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .publication
-            .as_ref()
-            .unwrap()
-            .broadcast
-            .status()
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
+        let published: Vec<String> = call.call.state().publication.as_ref().unwrap().broadcast().status()
             .borrow()
             .renditions
             .keys()
@@ -3808,6 +4099,7 @@ mod tests {
         let (mut samples, mut timing, mut decoded_total, mut channels) =
             (Vec::new(), String::new(), 0, 0u32);
         let ended = super::tokio_executor(super::subscribe_decode_once(
+            &call.call,
             listener.clone(),
             ticket,
             Some(addr),
@@ -3820,10 +4112,10 @@ mod tests {
             &mut channels,
             &mut 0u32,
         ));
-        let codec = super::INCOMING_AUDIO_CODEC.lock().unwrap().clone();
+        let codec = call.call.incoming_codec.lock().unwrap().clone();
         pusher.join().unwrap();
         watchdog.join().unwrap();
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         clear_playback_cb();
         moq_audio::external::register_liquid(None);
         super::tokio_executor(async move {
@@ -3848,6 +4140,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         unsafe extern "C" fn discard(
             _: *const std::ffi::c_void,
             _: *const u8,
@@ -3858,14 +4151,13 @@ mod tests {
         ) {
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        super::media_live_set_audio_preference(c"".into());
-        let ticket_text = super::start_live(true, false, true, None, AudioCodec::Opus, 24_000, 1)
-            .expect("publish");
+        super::media_live_set_audio_preference(call.handle, c"".into());
+        let ticket_text = call.publish(true, AudioCodec::Opus, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
-        let addr = publisher_addr();
-        let listener = remote_listener();
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
         let listener_id = listener.endpoint.id();
-        let publisher_node = super::SESSION.lock().unwrap().as_ref().unwrap().node.clone();
+        let publisher_node = call.call.state().publication.as_ref().unwrap().plane.node.clone();
 
         let decoded = || super::AUDIO_FRAMES_DECODED.load(Ordering::Relaxed);
         let start = decoded();
@@ -3908,6 +4200,7 @@ mod tests {
         let attempts = super::tokio_executor({
             let stop = stop.clone();
             let listener = listener.clone();
+            let leg_call = call.call.clone();
             async move {
                 let (mut samples, mut timing, mut decoded_total, mut channels) =
                     (Vec::new(), String::new(), 0, 0u32);
@@ -3915,6 +4208,7 @@ mod tests {
                 loop {
                     attempt += 1;
                     match super::subscribe_decode_once(
+                        &leg_call,
                         listener.clone(),
                         ticket.clone(),
                         Some(addr.clone()),
@@ -3940,7 +4234,7 @@ mod tests {
         });
         pusher.join().unwrap();
         killer.join().unwrap();
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         clear_playback_cb();
         super::tokio_executor(async move {
             listener.node.shutdown().await;
@@ -4017,6 +4311,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         unsafe extern "C" fn collect(
             _: *const std::ffi::c_void,
             pcm: *const u8,
@@ -4032,7 +4327,7 @@ mod tests {
             );
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), collect), 0);
-        super::media_live_set_audio_preference(c"".into());
+        super::media_live_set_audio_preference(call.handle, c"".into());
         GROUP_MIX.lock().unwrap().clear();
 
         let tones = [440.0f32, 660.0, 990.0];
@@ -4040,12 +4335,12 @@ mod tests {
         for member in &members {
             let ticket = std::ffi::CString::new(member.ticket.clone()).unwrap();
             let addr = std::ffi::CString::new(member.addr.clone()).unwrap();
-            assert_eq!(super::media_live_add_member(ticket.as_c_str().into(), addr.as_c_str().into()), 0);
+            assert_eq!(super::media_live_add_member(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()), 0);
         }
         // Adding a member twice is refused.
         let again = std::ffi::CString::new(members[0].ticket.clone()).unwrap();
-        assert_eq!(super::media_live_add_member(again.as_c_str().into(), c"".into()), 2);
-        assert_eq!(member_count(), 3);
+        assert_eq!(super::media_live_add_member(call.handle, again.as_c_str().into(), c"".into()), 2);
+        assert_eq!(call.members(), 3);
 
         // Wait for every member's tone, then judge a fresh 1.5 s window.
         let heard = |window: &[f32], hz: f32| tone_power(window, hz) > 1e-4;
@@ -4068,7 +4363,7 @@ mod tests {
         assert!(tones.iter().all(|&hz| heard(&all, hz)), "every member in the mix: {powers:?}");
         // Every member reports a level, named by its ticket as the roster carries it.
         let levels: serde_json::Value =
-            serde_json::from_str(super::media_live_member_levels().to_str()).expect("levels json");
+            serde_json::from_str(super::media_live_member_levels(call.handle).to_str()).expect("levels json");
         for member in &members {
             let level = levels[member.ticket.as_str()].as_f64().unwrap_or(0.0);
             assert!(level > 0.02, "a speaking member's level: {levels}");
@@ -4077,8 +4372,8 @@ mod tests {
         // The 660 Hz member leaves, named by its ticket as the room roster carries it.
         let leaving = members[1].ticket.clone();
         let leaving = std::ffi::CString::new(leaving).unwrap();
-        assert_eq!(super::media_live_remove_member(leaving.as_c_str().into()), 0);
-        assert_eq!(member_count(), 2);
+        assert_eq!(super::media_live_remove_member(call.handle, leaving.as_c_str().into()), 0);
+        assert_eq!(call.members(), 2);
         std::thread::sleep(std::time::Duration::from_millis(300));
         GROUP_MIX.lock().unwrap().clear();
         std::thread::sleep(std::time::Duration::from_millis(1_500));
@@ -4088,8 +4383,8 @@ mod tests {
         assert!(heard(&rest, 440.0) && heard(&rest, 990.0), "the others keep playing: {powers:?}");
         assert!(!heard(&rest, 660.0), "the removed member left the mix: {powers:?}");
 
-        super::media_live_unsubscribe();
-        assert_eq!(member_count(), 0);
+        super::media_live_unsubscribe(call.handle);
+        assert_eq!(call.members(), 0);
         assert!(super::MIXER.lock().unwrap().is_none(), "the mixer stops with the last leg");
         clear_playback_cb();
         for member in members {
@@ -4122,17 +4417,17 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        super::media_live_set_audio_preference(c"".into());
+        super::media_live_set_audio_preference(call.handle, c"".into());
         if codec == AudioCodec::Liquid {
             register_stand_in_liquid();
         }
-        let ticket_text = super::start_live(true, false, true, None, codec, 24_000, 1)
-            .expect("publish");
+        let ticket_text = call.publish(true, codec, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
-        let addr = publisher_addr();
-        let listener = remote_listener();
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
 
         let decoded = || super::AUDIO_FRAMES_DECODED.load(Ordering::Relaxed);
         let start = decoded();
@@ -4179,6 +4474,7 @@ mod tests {
         let (mut samples, mut timing, mut decoded_total, mut channels, mut stalls) =
             (Vec::new(), String::new(), 0, 0u32, 0u32);
         let ended = super::tokio_executor(super::subscribe_decode_once(
+            &call.call,
             listener.clone(),
             ticket,
             Some(addr),
@@ -4194,7 +4490,7 @@ mod tests {
         pusher.join().unwrap();
         let resumed = decoded() - after_silence.load(Ordering::Relaxed);
         let during = after_silence.load(Ordering::Relaxed) - mid_silence.load(Ordering::Relaxed);
-        super::media_live_stop();
+        super::media_live_stop(call.handle);
         clear_playback_cb();
         if codec == AudioCodec::Liquid {
             moq_audio::external::register_liquid(None);
@@ -4226,19 +4522,25 @@ mod tests {
             );
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), collect), 0);
-        super::media_live_set_audio_preference(c"".into());
         GROUP_MIX.lock().unwrap().clear();
     }
 
-    fn add(member: &TonePublisher) -> u8 {
+    fn add(call: &TestCall, member: &TonePublisher) -> u8 {
         let ticket = std::ffi::CString::new(member.ticket.clone()).unwrap();
         let addr = std::ffi::CString::new(member.addr.clone()).unwrap();
-        super::media_live_add_member(ticket.as_c_str().into(), addr.as_c_str().into())
+        super::media_live_add_member(call.handle, ticket.as_c_str().into(), addr.as_c_str().into())
     }
 
-    fn remove(member: &TonePublisher) -> u8 {
+    /// The 1:1 entry: `call` listens to `member` alone.
+    fn subscribe(call: &TestCall, member: &TonePublisher) -> u8 {
         let ticket = std::ffi::CString::new(member.ticket.clone()).unwrap();
-        super::media_live_remove_member(ticket.as_c_str().into())
+        let addr = std::ffi::CString::new(member.addr.clone()).unwrap();
+        super::media_live_subscribe_with_addrs(call.handle, ticket.as_c_str().into(), addr.as_c_str().into())
+    }
+
+    fn remove(call: &TestCall, member: &TonePublisher) -> u8 {
+        let ticket = std::ffi::CString::new(member.ticket.clone()).unwrap();
+        super::media_live_remove_member(call.handle, ticket.as_c_str().into())
     }
 
     /// Wait until every tone in `hz` is in the last 0.5 s of the mix (and none of `absent`).
@@ -4275,48 +4577,49 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         start_group_collect();
         let tones = [440.0f32, 660.0, 990.0];
         let mut members: Vec<TonePublisher> = tones.iter().map(|&hz| tone_publisher(hz)).collect();
         for member in &members {
-            assert_eq!(add(member), 0);
+            assert_eq!(add(&call, member), 0);
         }
         assert!(wait_for_mix(&tones, &[], std::time::Duration::from_secs(15)), "all three heard");
 
         // 1. Churn: drop and re-add one member five times.
         for round in 0..5 {
-            assert_eq!(remove(&members[1]), 0, "remove round {round}");
-            assert_eq!(remove(&members[1]), 1, "a second remove finds nobody");
+            assert_eq!(remove(&call, &members[1]), 0, "remove round {round}");
+            assert_eq!(remove(&call, &members[1]), 1, "a second remove finds nobody");
             assert!(wait_for_mix(&[440.0, 990.0], &[660.0], std::time::Duration::from_secs(5)), "gone, round {round}");
-            assert_eq!(add(&members[1]), 0, "re-add round {round}");
+            assert_eq!(add(&call, &members[1]), 0, "re-add round {round}");
         }
         assert!(wait_for_mix(&tones, &[], std::time::Duration::from_secs(15)), "all three after churn");
-        assert_eq!(member_count(), 3);
+        assert_eq!(call.members(), 3);
 
         // 2. A member whose publisher dies: the others keep playing; removing it works.
         let dead = members.remove(2);
         shutdown_publishers(vec![dead]);
         assert!(wait_for_mix(&[440.0, 660.0], &[990.0], std::time::Duration::from_secs(10)), "the others play on");
-        assert_eq!(member_count(), 3, "its leg still retries until removed");
+        assert_eq!(call.members(), 3, "its leg still retries until removed");
 
         // 3. Hand-over: down to one member (straight through), then two again (mixed).
-        assert_eq!(remove(&members[1]), 0);
+        assert_eq!(remove(&call, &members[1]), 0);
         assert!(wait_for_mix(&[440.0], &[660.0], std::time::Duration::from_secs(5)), "one member, passed through");
-        assert_eq!(add(&members[1]), 0);
+        assert_eq!(add(&call, &members[1]), 0);
         assert!(wait_for_mix(&[440.0, 660.0], &[], std::time::Duration::from_secs(10)), "two again, mixed");
 
         // 4. The cap: 11 remote members at most (12 people with this one).
         // Two live members and the dead leg are 3; 8 more make 11.
         let fillers: Vec<TonePublisher> = (0..8).map(|i| tone_publisher(1_200.0 + 100.0 * i as f32)).collect();
         for filler in &fillers {
-            assert_eq!(add(filler), 0);
+            assert_eq!(add(&call, filler), 0);
         }
-        assert_eq!(member_count(), super::MAX_REMOTE_MEMBERS);
+        assert_eq!(call.members(), super::MAX_REMOTE_MEMBERS);
         let extra = tone_publisher(3_000.0);
-        assert_eq!(add(&extra), 3, "the 12th remote member is refused");
+        assert_eq!(add(&call, &extra), 3, "the 12th remote member is refused");
 
-        super::media_live_unsubscribe();
-        assert_eq!(member_count(), 0);
+        super::media_live_unsubscribe(call.handle);
+        assert_eq!(call.members(), 0);
         clear_playback_cb();
         shutdown_publishers(members);
         shutdown_publishers(fillers);
@@ -4330,12 +4633,13 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
         start_group_collect();
         // Spread so no tone sits on another's harmonic.
         let tones: Vec<f32> = (0..11).map(|i| 410.0 + 137.0 * i as f32).collect();
         let members: Vec<TonePublisher> = tones.iter().map(|&hz| tone_publisher(hz)).collect();
         for member in &members {
-            assert_eq!(add(member), 0);
+            assert_eq!(add(&call, member), 0);
         }
         let heard = wait_for_mix(&tones, &[], std::time::Duration::from_secs(25));
         let mix = GROUP_MIX.lock().unwrap().clone();
@@ -4345,9 +4649,174 @@ mod tests {
         eprintln!("DIAG eleven: peak={peak:.2} {powers:?}");
         assert!(heard, "every member in the mix: {powers:?}");
         assert!(peak <= 0.901, "the limiter holds the mix under its ceiling: {peak}");
-        super::media_live_unsubscribe();
+        super::media_live_unsubscribe(call.handle);
         clear_playback_cb();
         shutdown_publishers(members);
     }
 
+    /// The mix since `GROUP_MIX` was last cleared carries none of `hz`
+    /// (nothing at all reaching the shell counts as silent).
+    fn mix_lacks(hz: f32) -> bool {
+        let mix = GROUP_MIX.lock().unwrap();
+        mix.is_empty() || tone_power(&mix, hz) < 1e-5
+    }
+
+    /// Multi-call: two calls on the shared plane, each publishing with a leg.
+    /// Closing one leaves the other's publication and leg running and heard.
+    #[test]
+    fn stopping_one_call_leaves_the_other() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        start_group_collect();
+        let members = vec![tone_publisher(440.0), tone_publisher(660.0)];
+        let (a, b) = (TestCall::open(), TestCall::open());
+        a.publish(true, AudioCodec::Opus, 48_000, 1);
+        let ticket_b: super::BroadcastTicket =
+            b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        assert_eq!(subscribe(&a, &members[0]), 0);
+        assert_eq!(subscribe(&b, &members[1]), 0);
+        assert!(
+            wait_for_mix(&[440.0, 660.0], &[], std::time::Duration::from_secs(15)),
+            "both calls heard"
+        );
+        assert_eq!((a.members(), b.members()), (1, 1));
+
+        let closed = a.handle;
+        drop(a);
+        assert!(super::lookup(closed).is_none(), "the closed handle is gone");
+        assert!(
+            wait_for_mix(&[660.0], &[440.0], std::time::Duration::from_secs(5)),
+            "the other call plays on, alone"
+        );
+        assert_eq!(b.members(), 1, "its leg runs");
+        assert_eq!(super::media_live_state(b.handle), super::SUB_PLAYING);
+        assert!(b.call.state().publication.is_some(), "its publication stands");
+        assert!(super::plane_live(), "the plane stays while a call uses it");
+        // Still readable by its members.
+        let listener = remote_listener(&b);
+        let addr = publisher_addr(b.handle);
+        let subscription = subscribe_within(&listener, &addr, &ticket_b, 15)
+            .expect("a member still reaches the call")
+            .expect("subscribe");
+        drop(subscription);
+        drop(b);
+        assert!(!super::plane_live(), "the plane goes with the last call");
+        clear_playback_cb();
+        shutdown_publishers(members);
+        super::tokio_executor(async move {
+            listener.node.shutdown().await;
+            listener.endpoint.close().await;
+        });
+    }
+
+    /// Hold: an unfocused call keeps its publication and its legs, is silent
+    /// in the mix, gets no capture (and its silence is no underrun), and
+    /// refocusing brings it back.
+    #[test]
+    fn an_unfocused_call_keeps_its_legs() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        start_group_collect();
+        let member = tone_publisher(440.0);
+        let call = TestCall::open();
+        let ticket: super::BroadcastTicket =
+            call.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        assert_eq!(subscribe(&call, &member), 0);
+        assert!(
+            wait_for_mix(&[440.0], &[], std::time::Duration::from_secs(15)),
+            "heard while focused"
+        );
+
+        assert_eq!(super::media_call_set_focus(call.handle, 0), 0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        GROUP_MIX.lock().unwrap().clear();
+        let underruns = call.call.capture.underruns.load(Ordering::Relaxed);
+        // Longer than the 4 s stall window: the leg must not read hold as a stall.
+        for _ in 0..25 {
+            let frame = vec![0.05f32; 960];
+            unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 1) };
+            assert!(
+                call.call.capture.audio_queue().lock().unwrap().is_empty(),
+                "capture reaches only focused calls"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(mix_lacks(440.0), "a held call is silent in the mix");
+        assert_eq!(
+            call.call.capture.underruns.load(Ordering::Relaxed),
+            underruns,
+            "the silence a held call sends is not an underrun"
+        );
+        assert_eq!(call.members(), 1, "the leg stays");
+        assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING, "and keeps playing");
+        assert!(call.call.state().publication.is_some(), "the publication stays");
+        let listener = remote_listener(&call);
+        let addr = publisher_addr(call.handle);
+        let subscription = subscribe_within(&listener, &addr, &ticket, 15)
+            .expect("a member reaches the held call")
+            .expect("subscribe");
+        drop(subscription);
+
+        assert_eq!(super::media_call_set_focus(call.handle, 1), 0);
+        GROUP_MIX.lock().unwrap().clear();
+        assert!(
+            wait_for_mix(&[440.0], &[], std::time::Duration::from_secs(5)),
+            "refocused, it is heard again"
+        );
+        let frame = vec![0.05f32; 4_800];
+        unsafe { super::media_audio_push_frames(frame.as_ptr(), 4_800, 1) };
+        assert!(
+            !call.call.capture.audio_queue().lock().unwrap().is_empty(),
+            "capture reaches it again"
+        );
+        drop(call);
+        clear_playback_cb();
+        shutdown_publishers(vec![member]);
+        super::tokio_executor(async move {
+            listener.node.shutdown().await;
+            listener.endpoint.close().await;
+        });
+    }
+
+    /// A handle that names no call (never opened, closed, 0) is a harmless
+    /// error on every per-call entry: no panic, no effect.
+    #[test]
+    fn a_stale_handle_is_a_harmless_error() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unsafe extern "C" fn ignore(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        let closed = super::media_call_open(c"stale".into());
+        assert_ne!(closed, 0, "0 is never a call");
+        super::media_call_close(closed);
+        super::media_call_close(closed);
+        for handle in [0, closed, u64::MAX] {
+            assert_eq!(super::media_call_set_focus(handle, 1), 1);
+            let ticket =
+                super::media_live_start_with_profile(handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 1);
+            assert!(ticket.to_str().is_empty());
+            assert_eq!(super::media_live_last_error(handle).to_str(), super::STALE_HANDLE);
+            super::media_live_stop(handle);
+            assert_eq!(super::media_live_state(handle), super::SUB_IDLE);
+            assert!(super::media_live_endpoint_addr(handle).to_str().is_empty());
+            assert_eq!(super::media_live_subscribe_with_addrs(handle, c"x".into(), c"".into()), 1);
+            super::media_live_unsubscribe(handle);
+            assert_eq!(super::media_live_add_member(handle, c"x".into(), c"".into()), 1);
+            assert_eq!(super::media_live_remove_member(handle, c"x".into()), 1);
+            assert_eq!(super::media_live_member_levels(handle).to_str(), "{}");
+            assert_eq!(super::media_live_set_audio_enabled(handle, 1), 1);
+            assert_eq!(super::media_live_set_video_enabled(handle, 1), 1);
+            assert!(super::media_live_summary(handle).to_str().is_empty());
+            assert_eq!(super::media_live_set_audio_preference(handle, c"opus".into()), 1);
+            assert!(crate::video::media_video_start(handle, c"x".into()).to_str().is_empty());
+            assert_eq!(crate::video::media_video_last_error(handle).to_str(), super::STALE_HANDLE);
+            assert_eq!(crate::video::media_video_set_render_cb(handle, std::ptr::null(), ignore), 1);
+            crate::video::media_video_clear_render_cb(handle);
+            crate::video::media_video_stop(handle);
+            super::media_call_close(handle);
+        }
+    }
 }

@@ -7,3 +7,102 @@ The C ABI over the idfon core that the Apple apps link
 
 There is no generated header. Each app declares the functions it calls in its
 own C header, so a changed or removed export must change there too.
+
+## Calls (`src/media.rs`, `src/video.rs`)
+
+One process holds any number of calls at once (multi-call plan, step 2). A
+call's media is a handle:
+
+```c
+uint64_t media_call_open(char const *call_id); // never 0
+void     media_call_close(uint64_t call);       // idempotent
+uint8_t  media_call_set_focus(uint64_t call, uint8_t focused);
+```
+
+A handle is a `uint64_t` looked up in a registry, not a pointer (the plan's
+`*MediaCall`): a stale handle (closed, or never opened; 0 is never a call) is
+a harmless error on every entry, never a use-after-free. `call_id` is the
+app's call id, used only in traces.
+
+**Lifecycle.** Open a handle per call (ringing or dialing), pass it to every
+per-call entry, close it when the call ends. Closing stops the call's
+publication, listen legs and incoming video. A new handle starts focused, mic
+on, camera off, with no network. The media plane (endpoint, node, accept side;
+on iOS the side-channel mounts on the in-process daemon's identity endpoint)
+is shared by every call: the first publication, leg or video watch builds it
+and the last one to end shuts it down, so every publishing call returns the
+same `media_live_endpoint_addr`.
+
+**Focus (hold).** `media_call_set_focus(call, 0)` holds the call: it keeps its
+publication and its legs, sends silence and no video (as a mute and
+camera-off do, so the far side's stall watchdog sees a mute), and its legs
+are silent in the mix (`media_live_member_levels` reports 0 for them). The
+mic and camera pushes reach only focused calls whose send switch is on, and a
+held or muted call's silence is not counted as a capture underrun. Hold
+silences the `push` source; the `mic` and `file:` sources (tests, tools) are
+not gated. Several calls may be focused at once; at most one is the apps'
+policy. A held call's incoming video keeps running until the app stops it.
+
+**Per call** (`call` first):
+
+```c
+char *  media_live_start_with_profile(uint64_t call, uint8_t audio, uint8_t video,
+                                      char const *source, char const *codec,
+                                      uint32_t sample_rate, uint32_t channels);
+void    media_live_stop(uint64_t call);
+uint8_t media_live_state(uint64_t call);
+char *  media_live_last_error(uint64_t call);
+char *  media_live_endpoint_addr(uint64_t call);
+uint8_t media_live_subscribe_with_addrs(uint64_t call, char const *ticket, char const *addrs);
+void    media_live_unsubscribe(uint64_t call);
+uint8_t media_live_add_member(uint64_t call, char const *ticket, char const *addrs);
+uint8_t media_live_remove_member(uint64_t call, char const *peer);
+char *  media_live_member_levels(uint64_t call);
+uint8_t media_live_set_audio_enabled(uint64_t call, uint8_t enabled);
+uint8_t media_live_set_video_enabled(uint64_t call, uint8_t enabled);
+char *  media_live_summary(uint64_t call);
+uint8_t media_live_set_audio_preference(uint64_t call, char const *codec);
+char *  media_video_start(uint64_t call, char const *ticket);
+void    media_video_stop(uint64_t call);
+char *  media_video_last_error(uint64_t call);
+uint8_t media_video_set_render_cb(uint64_t call, void const *ctx,
+                                  void (*cb)(void const *, uint8_t const *, size_t,
+                                             uint32_t, uint32_t, uint64_t));
+void    media_video_clear_render_cb(uint64_t call);
+```
+
+- `media_live_subscribe_with_addrs` is the 1:1 entry: its leg replaces this
+  call's legs. Other calls keep theirs.
+- `media_live_unsubscribe` stops this call's legs and clears its audio
+  preference. Set the preference again before a new subscribe.
+- For a stale handle: a returned string is empty, a returned `uint8_t` is 1
+  (`media_live_state` is 0, idle; `media_live_member_levels` is `{}`), and
+  `media_live_last_error` / `media_video_last_error` say "unknown media call
+  handle".
+
+**Process-wide** (no handle): `media_audio_push_samples`,
+`media_audio_push_frames` and `media_video_push_frame` (the devices: they fan
+out to every focused call whose send switch is on and, for audio, whose
+publisher's channel count matches), `media_audio_set_playback_cb` (one shell
+output; every call's legs mix into it), `media_audio_set_volume`,
+`media_audio_set_bitrate`, `media_audio_set_fec` (rebuilds every call's audio
+track), `media_audio_probe`, `media_audio_input_count`,
+`media_audio_output_count`, `media_live_path_changed`, `media_live_reconnect`
+(kicks every call's legs), `media_emergency_stop` (stops every call's media;
+the handles stay valid and empty), `media_liquid_*`, and the `media_health_*`
+functions.
+
+**Audience.** Each call's publication has a random broadcast name and is
+visible only to the call's own members: its audience is the set of peers its
+legs listen to (`Audience::Peers`, kept in sync as legs come and go), never an
+app-set list. So a member of call A cannot subscribe to call B (test
+`only_call_members_can_subscribe_to_the_call`).
+
+**Health and ABR stay process-wide** for now. One health attachment and
+record follow the newest call (the highest handle) whose leg attached: an
+older call's leg cannot take them back, and only that call's
+`media_live_stop` (or close) folds the record. One audio ABR driver follows
+the call that last published (or rebuilt its audio), over the sessions of
+that call's members only. `media_live_summary(call)` reports the call's own
+codecs and incoming video and the shared health attachment's path. Per-call
+health is a follow-up.

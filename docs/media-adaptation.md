@@ -407,7 +407,8 @@ Measure first — everything below needs the same instrumentation to prove out.
    direct/relay), selected-path switches, and a decode-side arrival fold
    (frames, startup, arrival jitter, max gap, stalls > 100 ms, missing
    frames, capture underruns) plus a video-seen flag. It accumulates across
-   re-subscribes, folds at `media_live_stop()`, is read-and-clear as JSON via
+   re-subscribes, folds at `media_live_stop(call)` (for the call health
+   follows: the newest one; per-call health is a follow-up), is read-and-clear as JSON via
    `media_health_last_report`, and both shells ship it to `Diag` ("call"
    event) at hangup. Not built yet: the capture controls below and video
    freeze/rendition-switch events.
@@ -449,9 +450,9 @@ Measure first — everything below needs the same instrumentation to prove out.
      direct path going quiet is usually a cell handover that resumes by itself,
      and rebuilding on top of it costs another second. Trade: a genuinely dead
      direct path takes ~5 s instead of ~3 s unless its close event lands first.
-   - the shell sees it: `media_live_state()` (idle/connecting/playing/
+   - the shell sees it: `media_live_state(call)` (idle/connecting/playing/
      reconnecting/failed) drives the call bar's status line,
-     `media_live_summary()` says direct or relay, and `PathSwitch` records the
+     `media_live_summary(call)` says direct or relay, and `PathSwitch` records the
      selected path's local + remote address so a record tells Wi-Fi from
      cellular after the fact.
    Still open: live tickets carry no addresses (`iroh-live` serializes the
@@ -524,9 +525,9 @@ Measure first — everything below needs the same instrumentation to prove out.
    `NSApplication.didBecomeActive` plays the foreground kick's role (no
    background suspension, but sleep/wake freezes the retry), and its call bar
    carries the same state/path line. The listen leg
-   also reports `media_live_state()` (idle/connecting/playing/reconnecting/
+   also reports `media_live_state(call)` (idle/connecting/playing/reconnecting/
    failed) for the call bar, and `media_live_reconnect()` lets a foreground
-   return cut the retry backoff. Path-close events drive the rebuild and the
+   return cut every call's retry backoff. Path-close events drive the rebuild and the
    watchdog is path-aware (see item 2's 2026-11-04 block). Pre-grow/pre-step
    stay open (profile layer).
 10. **Media profile + policy layer** (change, per B2 — mostly wiring). Thin
