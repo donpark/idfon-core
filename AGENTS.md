@@ -77,6 +77,19 @@ reach, design the authorization first and add a negative test.
   check on the authenticated QUIC remote id (not a field in the payload), and
   ships with a test that a non-authorized peer is refused.
 
+## Regression zones
+
+Code that broke before in ways tests did not catch carries a
+`WARNING: Regression Zone` comment saying what broke and how to check it.
+Before changing code near one, read the comment, `grep -rn "Regression Zone"`
+the crate, and run the check it names before and after the change. When a fix
+lands for a regression that tests could not have caught, mark the spot the
+same way.
+
+- Incoming video (`iroh-c-ffi/src/video.rs`, `video_abr.rs`, `av.rs`): frame
+  rate, rung choice, and the camera-off clear. Check: `scripts/video-pair.sh`
+  (direct, `--cap`, `--burst`).
+
 ## Checks
 
 - **Verify before retrying.** For network, device, or model checks, keep the returned operation ID and inspect that operation and its events before sending again. Reusing an idempotency key returns the existing operation; it does not re-run it. A new key creates a new request and may create another model turn.
