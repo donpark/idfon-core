@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use idfon_protocol::{
-    decode_frame, encode_frame, AckStatus, MessageAck, MessageEnvelope, MAX_FRAME_BYTES,
+    decode_frame, encode_frame, AckStatus, ApiError, MessageAck, MessageEnvelope, MAX_FRAME_BYTES,
 };
 use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
@@ -47,6 +47,9 @@ where
     for attempt in 0..attempts.max(1) {
         match tokio::time::timeout(per_try, try_once()).await {
             Ok(Ok(value)) => return Ok(value),
+            // The receiver answered and refused: a fresh connection would
+            // get the same answer.
+            Ok(Err(rejected @ TransportError::Rejected(_))) => return Err(rejected),
             Ok(Err(failure)) => error = failure,
             Err(_) => {
                 error = TransportError::Timeout(per_try);
@@ -145,6 +148,11 @@ pub enum TransportError {
     Timeout(Duration),
     #[error("encoded message is too large")]
     MessageTooLarge,
+    /// The receiver read the message and refused it ([`AckStatus::Rejected`]).
+    /// Never retried on a fresh connection; resend later only when the
+    /// error is `retryable`.
+    #[error("rejected by the receiver ({:?}): {}", .0.code, .0.message)]
+    Rejected(ApiError),
     /// Anything else, with the underlying error's text.
     #[error("transport failed: {0}")]
     Failed(String),
@@ -487,6 +495,9 @@ impl IrohTransport {
                         TransportError::Failed(format!("invalid message: {error}"))
                     })?;
                     let ack = handler(message, remote_id).await?;
+                    if let AckStatus::Rejected(error) = &ack.status {
+                        tracing::info!(target: "idfon.core", remote = %remote_id, code = ?error.code, reason = %error.message, "message rejected");
+                    }
                     let ack_frame =
                         encode_frame(&ack).map_err(|_| TransportError::MessageTooLarge)?;
                     send.write_all(&ack_frame)
@@ -839,6 +850,10 @@ impl MessageTransport for IrohTransport {
                         "acknowledgment message ID mismatch".into(),
                     ));
                 }
+                if let AckStatus::Rejected(error) = ack.status {
+                    connection.close(0u8.into(), b"message rejected");
+                    return Err(TransportError::Rejected(error));
+                }
                 let total_ms = started.elapsed().as_millis() as u64;
                 tracing::debug!(
                     target: "idfon.core",
@@ -959,6 +974,71 @@ mod tests {
                 .unwrap();
             assert_eq!(ack.message_id, message.message_id);
             assert_eq!(ack.status, AckStatus::Accepted);
+            task.abort();
+            let _ = task.await;
+            sender.endpoint().close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// A refused message reaches the sender as the receiver's reason, after
+    /// one exchange: no fresh redial, no "invalid acknowledgment".
+    #[test]
+    fn iroh_transport_returns_a_rejection_without_redialing() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let receiver = std::sync::Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let sender = IrohTransport::builder().bind().await.unwrap();
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let task_receiver = std::sync::Arc::clone(&receiver);
+            let task_calls = std::sync::Arc::clone(&calls);
+            let task = tokio::spawn(async move {
+                task_receiver
+                    .serve(move |message| {
+                        task_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async move {
+                            Ok(MessageAck {
+                                message_id: message.message_id,
+                                status: AckStatus::Rejected(ApiError {
+                                    code: idfon_protocol::ErrorCode::CapabilityDenied,
+                                    message: "sender lacks message.receive capability".into(),
+                                    retryable: false,
+                                    retry_after_ms: None,
+                                    next: Vec::new(),
+                                }),
+                            })
+                        }
+                    })
+                    .await
+            });
+            let message = MessageEnvelope {
+                message_id: "msg-rejected".into(),
+                sender: PeerAuth {
+                    peer_id: "peer".into(),
+                    endpoint_id: "endpoint".into(),
+                    signature: "sig".into(),
+                },
+                content: MessageContent::Text {
+                    text: "hello".into(),
+                },
+                idempotency_key: "key-rejected".into(),
+                capability_ticket: None,
+                conversation: None,
+                trace: None,
+                telemetry: None,
+                context: None,
+                introduction: None,
+            };
+            let error = sender
+                .send(&receiver.endpoint().addr(), &message)
+                .await
+                .unwrap_err();
+            let TransportError::Rejected(error) = error else {
+                panic!("expected a rejection, got {error}");
+            };
+            assert_eq!(error.code, idfon_protocol::ErrorCode::CapabilityDenied);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             task.abort();
             let _ = task.await;
             sender.endpoint().close().await;
