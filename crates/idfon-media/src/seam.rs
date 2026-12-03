@@ -128,6 +128,9 @@ struct PacedState {
     pause_epoch: std::sync::atomic::AtomicU64,
     /// Starvations and late emits not yet taken.
     trouble: std::sync::Mutex<PlayoutTrouble>,
+    /// Bumped the moment playout runs dry outside a declared pause
+    /// ([`PacedPlayback::count_dry_into`]).
+    dry_counter: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     emit: PcmSink,
 }
 
@@ -215,6 +218,7 @@ impl PacedPlayback {
             paused: std::sync::atomic::AtomicBool::new(false),
             pause_epoch: std::sync::atomic::AtomicU64::new(0),
             trouble: std::sync::Mutex::new(PlayoutTrouble::default()),
+            dry_counter: std::sync::OnceLock::new(),
             emit,
         });
         let thread_shared = shared.clone();
@@ -237,6 +241,14 @@ impl PacedPlayback {
         self.shared
             .target_us
             .fetch_max(floor_us, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bump `counter` the moment playout runs dry outside a declared pause, on
+    /// the pacing thread. A starvation is only known once it ends, and no
+    /// frame arrives while it lasts; this tells a watcher (the call's video
+    /// rung choice) while the listener is still hearing nothing. Set once.
+    pub fn count_dry_into(&self, counter: Arc<std::sync::atomic::AtomicU64>) {
+        let _ = self.shared.dry_counter.set(counter);
     }
 
     /// A handle that changes the floor later (a mid-call codec switch), after the
@@ -299,6 +311,9 @@ impl PacedPlayback {
                 let plays = Duration::from_micros((take * 1_000 / bytes_per_ms.max(1)) as u64);
                 let epoch = shared.pause_epoch.load(std::sync::atomic::Ordering::Relaxed);
                 dry = Some((now + plays, epoch));
+                if let Some(counter) = shared.dry_counter.get() {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             if take == 0 {
                 // Underrun: re-prebuffer instead of burst-catching-up.
@@ -352,9 +367,16 @@ impl PlayoutFloor {
 
 impl Drop for PacedPlayback {
     fn drop(&mut self) {
-        self.shared
-            .done
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Set under the queue lock: the pacing thread checks `done` and then
+        // waits holding it, so a flag set (and notified) between the two was
+        // a lost wakeup, and this drop then blocked on `join` for good (seen
+        // as a hung test, 2026-12-03).
+        {
+            let _queue = self.shared.queue.lock().unwrap_or_else(|poison| poison.into_inner());
+            self.shared
+                .done
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.shared.wake.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -651,16 +673,20 @@ mod tests {
     #[test]
     fn paced_playback_reports_a_stall_as_a_starvation() {
         let sink = PacedPlayback::new(f32_mono(), Box::new(|_| {}));
+        let dry = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        sink.count_dry_into(dry.clone());
         let mut sink: Box<dyn AudioPlayback> = Box::new(sink);
         sink.write(&vec![0u8; PCM_100MS], 0).unwrap();
         // Plays out by ~100 ms; nothing arrives for another ~300 ms.
         std::thread::sleep(Duration::from_millis(400));
-        sink.write(&vec![0u8; PCM_100MS], 100_000).unwrap();
+        // 200 ms, so it still plays when the counts are read.
+        sink.write(&vec![0u8; 2 * PCM_100MS], 100_000).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let trouble = sink.take_trouble();
         assert_eq!(trouble.starvations.len(), 1, "{trouble:?}");
         let quiet = trouble.starvations[0].1;
         assert!(quiet >= Duration::from_millis(250) && quiet <= Duration::from_millis(400), "{quiet:?}");
+        assert_eq!(dry.load(std::sync::atomic::Ordering::Relaxed), 1, "told as it ran dry");
         // Taken: the next call starts empty.
         assert_eq!(sink.take_trouble(), PlayoutTrouble::default());
     }
@@ -668,13 +694,18 @@ mod tests {
     #[test]
     fn paced_playback_does_not_count_a_declared_pause() {
         let sink = PacedPlayback::new(f32_mono(), Box::new(|_| {}));
+        let dry = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        sink.count_dry_into(dry.clone());
         let mut sink: Box<dyn AudioPlayback> = Box::new(sink);
         sink.write(&vec![0u8; PCM_100MS], 0).unwrap();
         sink.set_paused(true);
         std::thread::sleep(Duration::from_millis(400));
         sink.set_paused(false);
-        sink.write(&vec![0u8; PCM_100MS], 500_000).unwrap();
+        sink.write(&vec![0u8; 2 * PCM_100MS], 500_000).unwrap();
         std::thread::sleep(Duration::from_millis(100));
+        // Read while the second burst still plays: once it runs out with no
+        // pause declared, that is a dropout starting.
+        assert_eq!(dry.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(sink.take_trouble().starvations.is_empty());
     }
 

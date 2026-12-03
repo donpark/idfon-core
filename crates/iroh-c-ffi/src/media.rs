@@ -480,6 +480,10 @@ pub(crate) struct MediaCall {
     group_peers: Mutex<HashSet<EndpointId>>,
     /// The audio playout clock the call's video presents against (crate::av).
     pub(crate) av: crate::av::Clock,
+    /// Times the call's audio playout ran dry outside a declared pause, bumped
+    /// by the pacing thread as it happens: the video rung choice drops a climb
+    /// on trial when this moves (voice first).
+    pub(crate) audio_dry: Arc<AtomicU64>,
     /// The call's incoming video (crate::video).
     pub(crate) video: crate::video::CallVideo,
     /// Tests read a call from an in-process listener node that the call never
@@ -643,6 +647,7 @@ impl MediaCall {
             incoming_codec: Mutex::new(None),
             group_peers: Mutex::new(HashSet::new()),
             av: crate::av::Clock::new(),
+            audio_dry: Arc::new(AtomicU64::new(0)),
             video: crate::video::CallVideo::new(),
             #[cfg(test)]
             test_listeners: Mutex::new(BTreeSet::new()),
@@ -2146,6 +2151,7 @@ async fn subscribe_decode_once(
                 if let Some(floor) = playout_floor {
                     paced.set_target_floor(floor);
                 }
+                paced.count_dry_into(call.audio_dry.clone());
                 floor_handle = Some(paced.floor_handle());
                 Box::new(paced)
             }
