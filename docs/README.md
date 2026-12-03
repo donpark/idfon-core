@@ -43,7 +43,7 @@ kept because it records decisions; **design** = not all implemented.
 | Doc | Covers |
 | --- | --- |
 | `media-adapter-seam.md` | media seams: shell capture push, the in-memory video render callback, bundled playback / shell playback callback |
-| `media-adaptation.md` | live-call robustness: VoIP field knowledge (jitter buffers, Opus FEC/DTX/ABR, GCC/SCREAM, Wi-Fi↔cellular handover, burst/gap loss metrics), our MoQ/iroh stack reviewed against it (what `adaptive.rs`/`NetworkSignals`/moq knobs cover vs gaps), dynamic demand-based media configuration, current 60 ms initial / 60–200 ms adaptive playout target, the iOS rendition ladder and why the photo-first gate was removed (#208), prioritized test/change list |
+| `media-adaptation.md` | live-call robustness: VoIP field knowledge (jitter buffers, Opus FEC/DTX/ABR, GCC/SCREAM, Wi-Fi↔cellular handover, burst/gap loss metrics), our MoQ/iroh stack reviewed against it (what `adaptive.rs`/`NetworkSignals`/moq knobs cover vs gaps), dynamic demand-based media configuration, current 60 ms initial / 60–200 ms adaptive playout target, the video rendition ladder and slide-up rung choice, why the photo-first gate was removed (#208), prioritized test/change list |
 | `moq-fork.md` | the `donpark/moq` and `donpark/iroh-live` forks: pins, what each carries (libopus 1.6.1, loss recovery, FEC knob, LiquidCodec; audio renditions, bitrate retune), moving a pin, and the one-source-per-family rule | when touching the moq/media transport stack, updating the fork or the iroh-live pin, or debugging split `moq_net` types |
 
 ## Artifacts and agents

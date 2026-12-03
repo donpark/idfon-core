@@ -5,10 +5,11 @@
 //! (`media_video_set_render_cb`). Health reads the process-wide counters
 //! below: frames presented and the newest frame any call presented.
 
-use iroh_live::media::{PlayerConfig, SubscriptionExt as _, IMMEDIATE_LATENCY};
+use iroh_live::media::{Catalog, Player, PlayerConfig, RenditionMode, SubscriptionExt as _, IMMEDIATE_LATENCY};
 use iroh_live::{BroadcastTicket, Reach};
 use safer_ffi::prelude::*;
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -20,6 +21,7 @@ use std::{
 use moq_video::Frame as VideoFrame;
 
 use crate::media::{lookup, MediaCall, STALE_HANDLE};
+use crate::video_abr::{Rung, SlideUp, Step};
 
 static VIDEO_FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
 /// The newest frame any call presented, and its rendition, for health.
@@ -139,6 +141,11 @@ pub(crate) fn last_frame_age_ms() -> Option<u64> {
         .map(|last| last.elapsed().as_millis() as u64)
 }
 
+fn present(render: &CallbackRender, video: &CallVideo, frame: &VideoFrame) {
+    render.present(frame);
+    record_presented_frame(video, (frame.surface.width(), frame.surface.height()));
+}
+
 fn record_presented_frame(video: &CallVideo, size: (u32, u32)) {
     lock(&video.info).frame(size);
     VIDEO_FRAMES_PRESENTED.fetch_add(1, Ordering::Relaxed);
@@ -183,6 +190,10 @@ pub fn media_video_clear_render_cb(call: u64) {
 const FRAME_IDLE: Duration = Duration::from_secs(2);
 /// How often the loop re-checks the stop flag while waiting on the peer.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// Early frames held for the audio clock, at most. The wait is capped at
+/// 250 ms (av.rs), about 8 frames at 30 fps; each held frame keeps a decoder
+/// buffer.
+const EARLY_MAX: usize = 16;
 
 /// Watch the peer video in `ticket` for the call, handing decoded frames to
 /// the renderer registered with `media_video_set_render_cb(call, ..)`. Replaces
@@ -345,11 +356,15 @@ async fn video_loop(
         }
         let _ = tokio::time::timeout(STOP_POLL, catalog.changed()).await;
     }
-    // The player picks and adapts the rendition from the serving link (upstream
-    // `moq-ext-adaptive`, which replaces the hand-picked middle rung). Audio
-    // stays with the audio leg; video presents on arrival here and against the
-    // audio playout clock below (av.rs).
-    let player = match remote.play(PlayerConfig::default().with_latency(IMMEDIATE_LATENCY)) {
+    // The rung starts at the bottom and climbs on proof (video_abr.rs); the
+    // player holds whichever rung it is pinned to. Audio stays with the audio
+    // leg; video presents on arrival here and against the audio playout clock
+    // below (av.rs).
+    let mut abr = SlideUp::new(ladder(&catalog.borrow_and_update()), Instant::now());
+    let config = PlayerConfig::default()
+        .with_latency(IMMEDIATE_LATENCY)
+        .with_rendition(RenditionMode::Pinned(abr.target_name().to_owned()));
+    let player = match remote.play(config) {
         Ok(player) => player,
         Err(error) => {
             call.video.set_error(format!("video player failed: {error}"));
@@ -369,28 +384,63 @@ async fn video_loop(
     }
     let mut frames = player.video_frames();
     let mut stop_poll = tokio::time::interval(STOP_POLL);
+    // Early frames wait here for the audio clock while the loop keeps
+    // reading. `VideoFrames::next` is a latest-frame slot: a loop that slept
+    // on one frame lost the ones behind it (10-15 fps instead of 30).
+    let mut early: VecDeque<(Arc<VideoFrame>, Instant)> = VecDeque::new();
+    let mut last_frame_at = Instant::now();
+    let mut cleared = false;
     while !stop.load(Ordering::Relaxed) {
-        // `VideoFrames::next` is a cancel-safe latest-frame slot, so bounding it
-        // keeps hangup prompt and lets an idle track clear the picture.
+        let next_due = early.front().map(|(_, due)| tokio::time::Instant::from_std(*due));
         let frame = tokio::select! {
             _ = stop_poll.tick() => {
                 if stop.load(Ordering::Relaxed) { break; }
+                let now = Instant::now();
+                if !cleared && now.duration_since(last_frame_at) >= FRAME_IDLE {
+                    early.clear();
+                    render.clear();
+                    cleared = true;
+                }
+                if catalog.has_changed().unwrap_or(false) {
+                    let next = SlideUp::new(ladder(&catalog.borrow_and_update()), now);
+                    if !next.rungs().is_empty() && next.rungs() != abr.rungs() {
+                        // A new ladder: start low on it again.
+                        abr = next;
+                        player.set_rendition(RenditionMode::Pinned(abr.target_name().to_owned()));
+                    }
+                }
+                abr.set_playing(status.borrow().rendition.as_deref(), now);
+                if let Some(step) = abr.tick(now, player.stats().network.as_ref()) {
+                    pin(&player, &abr, step, call.id);
+                }
                 continue;
             }
-            frame = tokio::time::timeout(FRAME_IDLE, frames.next()) => match frame {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break,
-                Err(_) => {
-                    render.clear();
-                    continue;
+            _ = tokio::time::sleep_until(next_due.unwrap_or_else(tokio::time::Instant::now)), if next_due.is_some() => {
+                // Show the newest frame now due; older due ones would flash by unseen.
+                let now = Instant::now();
+                let mut due = None;
+                while early.front().is_some_and(|(_, at)| *at <= now) {
+                    due = early.pop_front();
                 }
+                if let Some((frame, _)) = due {
+                    present(&render, &call.video, &frame);
+                }
+                continue;
+            }
+            // Cancel-safe, so the other branches can win without losing a frame.
+            frame = frames.next() => match frame {
+                Some(frame) => frame,
+                None => break,
             }
         };
+        last_frame_at = Instant::now();
+        cleared = false;
         let (rendition, decoder) = {
             let status = status.borrow();
             (status.rendition.clone(), status.decoder.clone())
         };
         *lock(&VIDEO_RENDITION) = rendition.clone();
+        abr.set_playing(rendition.as_deref(), last_frame_at);
         {
             let mut info = lock(&call.video.info);
             if info.rendition != rendition {
@@ -406,19 +456,23 @@ async fn video_loop(
             }
             info.decoder = decoder;
         }
-        let size = (frame.surface.width(), frame.surface.height());
         let pts_us = frame.timestamp.as_micros().unwrap_or(0) as u64;
-        // Present against the audio playout clock: wait out an early frame,
-        // drop one too late to show (av.rs). No audio leg = present on arrival.
+        if let Some(step) = abr.frame(last_frame_at, pts_us) {
+            pin(&player, &abr, step, call.id);
+        }
+        // Present against the audio playout clock: hold an early frame, drop
+        // one too late to show (av.rs). No audio leg = present on arrival.
         match call.av.decide(pts_us) {
             crate::av::Decision::Present => {
-                render.present(&frame);
-                record_presented_frame(&call.video, size);
+                // Anything still held is older than this frame.
+                early.clear();
+                present(&render, &call.video, &frame);
             }
             crate::av::Decision::Wait(due) => {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
-                render.present(&frame);
-                record_presented_frame(&call.video, size);
+                early.push_back((frame, due));
+                if early.len() > EARLY_MAX {
+                    early.pop_front();
+                }
             }
             crate::av::Decision::Drop => {}
         }
@@ -427,6 +481,31 @@ async fn video_loop(
     render.clear();
     drop(player);
     drop(subscription);
+}
+
+/// The catalog's video rungs, for [`SlideUp`] (which orders them).
+fn ladder(catalog: &Option<Arc<Catalog>>) -> Vec<Rung> {
+    catalog.as_ref().map_or_else(Vec::new, |catalog| {
+        catalog
+            .video
+            .renditions
+            .iter()
+            .map(|(name, config)| Rung { name: name.clone(), bitrate: config.bitrate })
+            .collect()
+    })
+}
+
+/// Pins the player to the step's rung.
+fn pin(player: &Player, abr: &SlideUp, step: Step, call: u64) {
+    tracing::info!(
+        target: "quality",
+        call,
+        from = abr.name(step.from),
+        to = abr.name(step.to),
+        reason = step.reason,
+        "video rung"
+    );
+    player.set_rendition(RenditionMode::Pinned(abr.name(step.to).to_owned()));
 }
 
 #[cfg(test)]

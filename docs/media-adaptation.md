@@ -279,15 +279,31 @@ network-side rung mechanism, C7 (auto video-off) is one policy rule over the
 profile, C8 (jitter target) is a profile field, C9 (NWPathMonitor) is just
 another trigger.
 
+**2026-12-02 — slide-up rung choice (`iroh-c-ffi/src/video_abr.rs`).** The
+publisher offers low (240×426, 250 kbps), medium (480×854, 800 kbps), and high
+(720×1280, 2 Mbps) renditions. The upstream player's automatic choice
+(`moq-ext-adaptive`) starts at the best rung the delivery estimate covers and
+steps down only on the estimate or loss. On a weak Wi-Fi call the estimate
+read ~5 Mbps while ~650 kbps got through: the player held high, every group
+arrived late and was skipped, and the picture ran at 2–9 fps. The receiver now
+pins the player and moves the rung from what the frames show: it starts at
+low, climbs one rung after 3 s of clean playback (frames on time, no skips,
+loss < 2 %, estimate ≥ 1.25× the next rung when known), drops one rung on
+lateness > 400 ms for 500 ms, a skipped group or loss ≥ 10 %, and drops to low
+on lateness > 1.5 s or two skips in 6 s. A rung left within 12 s of entering
+it waits 4× longer next time (up to 120 s). A good link reaches high in about
+8 s; a link that cannot carry a rung pays a ~3 s rough patch per probe.
+`scripts/video-pair.sh --cap <bytes/s> [--burst <bytes>]` reproduces
+constrained and bursty links on a local relay.
+
+The same change fixed the frame rate: the video loop slept on early frames for
+the A/V clock while the player's latest-frame slot dropped the frames behind
+them, so calls rendered 10–15 fps instead of 30 (since the 2026-11-18 iroh-live
+port).
+
 **2026-11-15 — iOS video admission: photo-first ladder tried and removed.**
-The publisher offers low (240×426, 250 kbps), medium (480×854, 800 kbps), and
-high (720×1280, 2 Mbps) renditions. The receiver starts at the **middle** rung
-and steps from there — up when the estimate covers the next rung with 1.5×
-headroom, down when the current rung does not fit (500 ms hold per step).
-Neither end is assumed: the top strands a constrained path while it walks down,
-the bottom shows a poor picture while it climbs. The starting rung is a
-calibration value; it is set from what the reference client opens at, which is
-not yet measured (see #208).
+At the time the receiver started at the **middle** rung and stepped from
+there (since replaced by slide-up, above).
 
 A photo-first admission gate was built on top of that and removed the same day
 (commit `1f0bf9ba`, reverted): a 160×284 still rung, 1.5–10 s update cadence,
