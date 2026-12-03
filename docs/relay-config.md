@@ -54,6 +54,15 @@ patchbay lab) needs `IDFON_RELAY_CA_FILE=<pem>` — a PEM bundle trusted
 also be set as `relay.ca_file` in `config.toml`. Peer connections are unaffected — they authenticate with raw
 public keys, not PKI.
 
+**Relay protocol v3 required.** Every endpoint requires relay protocol v3
+(`idfon_core::tls::n0_builder`), which binds the client's handshake signature
+to the relay URL it dialed. Without it, a relay we connect to can replay the
+signature to another relay and take over our slot there. A relay must run
+iroh-relay 1.6 or later with `relay_urls` set to the URLs clients dial
+(defaults from `tls.hostname`; a manual cert or `--dev` relay needs it set
+explicitly). Any other relay is refused, both as our home relay and as a
+peer's home relay. The n0 relays and `relay.idfon.net` offer v3.
+
 **Path policy** (`bulk`, `media`; idfon-home `docs/stream-affinity.md`).
 Which network paths a stream's data may use, applied with iroh's stream
 affinity (`idfon_core::affinity`). It resolves with the same precedence:

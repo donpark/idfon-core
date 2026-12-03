@@ -2476,6 +2476,7 @@ dependencies = [
  "idfon-protocol",
  "iroh",
  "iroh-gossip",
+ "iroh-relay",
  "noq-proto",
  "rand_core 0.10.1",
  "rcan",

@@ -4,12 +4,19 @@
 //! `tls-ring` feature is on, and `ring` has no ML-KEM: calls, messages and
 //! files would get X25519 only, which a future quantum computer can decrypt
 //! from a recording. Every endpoint therefore starts from [`n0_builder`].
+//!
+//! The builder also requires relay protocol v3 (iroh-relay 1.6), which binds
+//! the relay handshake signature to the relay's URL. With v2 or older, a
+//! relay this endpoint connects to can replay the signature to another relay
+//! and take over the endpoint's slot there. The cost: relays that don't offer
+//! v3 (older than iroh-relay 1.6, or no `relay_urls` configured) are
+//! unusable, both as our home relay and as a peer's home relay.
 
 use std::sync::Arc;
 
 use iroh::{
     endpoint::{presets, Builder},
-    Endpoint,
+    Endpoint, RelayProtocolVersion,
 };
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
 
@@ -25,9 +32,12 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
     })
 }
 
-/// The N0 preset with [`crypto_provider`] in place of the preset's own.
+/// The N0 preset with [`crypto_provider`] in place of the preset's own, and
+/// relay protocol v3 or later.
 pub fn n0_builder() -> Builder {
-    Endpoint::builder(presets::N0).crypto_provider(crypto_provider())
+    Endpoint::builder(presets::N0)
+        .crypto_provider(crypto_provider())
+        .min_relay_protocol_version(RelayProtocolVersion::V3)
 }
 
 #[cfg(test)]

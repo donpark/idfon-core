@@ -58,6 +58,11 @@ reach, design the authorization first and add a negative test.
   X25519 half keeps the session safe if ML-KEM breaks. Tests:
   `idfon_endpoints_agree_on_hybrid_post_quantum`,
   `prefers_hybrid_and_never_offers_standalone_ml_kem`.
+- **Every endpoint requires relay protocol v3.** `tls::n0_builder()` sets
+  `min_relay_protocol_version(V3)`. With v2 or older, a relay we connect to
+  can replay our handshake signature to another relay and disconnect us
+  there. Don't lower it to reach an old relay; upgrade the relay to
+  iroh-relay 1.6 and set its `relay_urls`. Test: `a_relay_without_v3_is_refused`.
 - **Strangers never get a direct path (`relay-gate` builds).** iroh hands a
   device's IP addresses to anyone who connects (security review H10). With the
   feature, each identity endpoint carries a `direct_gate::DirectGate`, and
