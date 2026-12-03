@@ -13,11 +13,18 @@
 //!
 //! - It starts one rung above the lowest on a measured direct path whose
 //!   delivery estimate (when known) covers that rung, and on the lowest rung
-//!   otherwise (a relay path, or no path measured yet). A start above the
-//!   lowest rung is on trial like a climb. Starting on the lowest rung made
-//!   every call open on a soft 360x640 picture for 6-9 s, even on a home LAN
-//!   with an 8 ms round trip (2026-12-02); the person on the other end
-//!   noticed at once.
+//!   otherwise (a relay path, or no path measured yet). On a direct path the
+//!   app can name the rung the last call with this contact on this network
+//!   settled on ([`SlideUp::settled_name`]), and it starts there instead. A
+//!   start above the lowest rung is on trial like a climb. Starting on the
+//!   lowest rung made every call open on a soft 360x640 picture for 6-9 s,
+//!   even on a home LAN with an 8 ms round trip (2026-12-02); the person on
+//!   the other end noticed at once.
+//! - A start that fails its trial drops one rung, and the start rung keeps
+//!   the base hold: the first seconds of a call run late for reasons of
+//!   their own (connection warm-up, the first keyframes). With the failed
+//!   hold, one late start kept a LAN call (2026-12-03) on the lowest rung for
+//!   its first 30 s, and that first look is the one people remember.
 //! - It climbs one rung once the current one has played cleanly for
 //!   [`BASE_HOLD`] (frames on time, no skips, low loss, and, when known, a
 //!   delivery estimate that covers the next rung with headroom) and the next
@@ -110,6 +117,9 @@ const FIT: f64 = 1.25;
 const SETTLE: Duration = Duration::from_millis(2_500);
 /// A climb needs a frame this recent: no video, no evidence.
 const FRESH: Duration = Duration::from_millis(500);
+/// A rung played this long without a drop is where the call settled: the
+/// start the app names for the next call ([`SlideUp::settled_name`]).
+const SETTLED: Duration = Duration::from_secs(10);
 
 /// One rung of the ladder, as the catalog names it.
 #[derive(Debug, Clone, PartialEq)]
@@ -160,14 +170,24 @@ pub(crate) struct SlideUp {
     skips: VecDeque<Instant>,
     settle_until: Option<Instant>,
     path_generation: Option<u64>,
+    /// The rung it started on, until it first leaves it.
+    start_rung: Option<usize>,
+    /// The last rung that played [`SETTLED`] without a drop.
+    settled: Option<usize>,
 }
 
 impl SlideUp {
     /// A policy for `rungs`, starting from what `link` (the serving link's
-    /// latest sample, if any) says about the path.
-    pub(crate) fn new(mut rungs: Vec<Rung>, now: Instant, link: Option<&NetworkSample>) -> Self {
+    /// latest sample, if any) says about the path, and from `hint`: the rung
+    /// the last call with this contact on this network settled on.
+    pub(crate) fn new(
+        mut rungs: Vec<Rung>,
+        now: Instant,
+        link: Option<&NetworkSample>,
+        hint: Option<&str>,
+    ) -> Self {
         rungs.sort_by(|a, b| (a.bitrate, &a.name).cmp(&(b.bitrate, &b.name)));
-        let (target, start_reason) = start(&rungs, link);
+        let (target, start_reason) = start(&rungs, link, hint);
         Self {
             holds: vec![BASE_HOLD; rungs.len()],
             left_at: vec![None; rungs.len()],
@@ -189,7 +209,15 @@ impl SlideUp {
             skips: VecDeque::new(),
             settle_until: None,
             path_generation: None,
+            start_rung: Some(target),
+            settled: None,
         }
+    }
+
+    /// The rung the call settled on (played [`SETTLED`] without a drop), if
+    /// any: what the app remembers for the next call's start.
+    pub(crate) fn settled_name(&self) -> Option<&str> {
+        self.settled.map(|rung| self.name(rung))
     }
 
     pub(crate) fn rungs(&self) -> &[Rung] {
@@ -330,6 +358,11 @@ impl SlideUp {
                 _ => self.lossy_since = None,
             }
         }
+        if self.landed_at.is_some_and(|at| now.saturating_duration_since(at) >= SETTLED)
+            && self.playing == Some(self.target)
+        {
+            self.settled = Some(self.target);
+        }
         self.climb(now, network.and_then(|network| network.delivery))
     }
 
@@ -382,7 +415,8 @@ impl SlideUp {
             return None;
         }
         let rung = self.target;
-        if now.duration_since(self.entered_at) < FAILED_WITHIN {
+        // A failed start keeps the base hold (module docs).
+        if now.duration_since(self.entered_at) < FAILED_WITHIN && self.start_rung != Some(rung) {
             self.holds[rung] = (self.holds[rung] * HOLD_FACTOR).clamp(FAILED_HOLD, MAX_HOLD);
         }
         self.left_at[rung] = Some(now);
@@ -394,6 +428,7 @@ impl SlideUp {
         self.target = to;
         self.entered_at = now;
         self.climbed_at = None;
+        self.start_rung = None;
         // Back on the rung it shows (a cancelled climb): the hold starts over.
         self.landed_at = (self.playing == Some(to)).then_some(now);
         Step { from, to, reason, late: None }
@@ -408,25 +443,33 @@ impl Step {
 
 /// The first rung for `rungs` (lowest bitrate first) on `link`, and why.
 ///
-/// One above the lowest on a measured direct path, unless the delivery
-/// estimate is known and does not cover that rung with headroom. The lowest
-/// otherwise: a relay path is shared and paid for, and an unmeasured one may
-/// be anything. `NetworkSample::default()` reads as direct (`relayed` is
-/// false), so a path counts as measured only once it has a round trip.
-fn start(rungs: &[Rung], link: Option<&NetworkSample>) -> (usize, &'static str) {
+/// On a measured direct path: the `hint` rung (where the last call settled),
+/// else one above the lowest, either unless the delivery estimate is known
+/// and does not cover it with headroom. The lowest otherwise: a relay path
+/// is shared and paid for, and an unmeasured one may be anything.
+/// `NetworkSample::default()` reads as direct (`relayed` is false), so a path
+/// counts as measured only once it has a round trip.
+fn start(rungs: &[Rung], link: Option<&NetworkSample>, hint: Option<&str>) -> (usize, &'static str) {
     let Some(link) = link.filter(|link| link.min_rtt.or(link.rtt).is_some()) else {
         return (0, "no path yet");
     };
     if link.relayed {
         return (0, "relay");
     }
+    let fits = |rung: &Rung| match (link.delivery, rung.bitrate) {
+        (Some(delivery), Some(bitrate)) => delivery as f64 >= FIT * bitrate as f64,
+        _ => true,
+    };
+    if let Some(hinted) = hint.and_then(|hint| rungs.iter().position(|rung| rung.name == hint)) {
+        if fits(&rungs[hinted]) {
+            return (hinted, "last call");
+        }
+    }
     let Some(rung) = rungs.get(1) else {
         return (0, "one rung");
     };
-    if let (Some(delivery), Some(bitrate)) = (link.delivery, rung.bitrate) {
-        if (delivery as f64) < FIT * bitrate as f64 {
-            return (0, "estimate short");
-        }
+    if !fits(rung) {
+        return (0, "estimate short");
     }
     (1, "direct")
 }
@@ -478,7 +521,7 @@ mod tests {
         /// A player that starts on whatever `link` earns and shows it at once.
         fn start(link: Option<NetworkSample>) -> Self {
             let now = Instant::now();
-            let mut abr = SlideUp::new(ladder(), now, link.as_ref());
+            let mut abr = SlideUp::new(ladder(), now, link.as_ref(), None);
             let name = abr.target_name().to_owned();
             abr.set_playing(Some(&name), now);
             Self { abr, now, pts: Duration::ZERO, steps: Vec::new() }
@@ -533,7 +576,7 @@ mod tests {
     #[test]
     fn no_climb_without_frames() {
         let now = Instant::now();
-        let mut abr = SlideUp::new(ladder(), now, None);
+        let mut abr = SlideUp::new(ladder(), now, None, None);
         abr.set_playing(Some("low"), now);
         assert_eq!(abr.tick(now + Duration::from_secs(10), Some(&link(10_000_000))), None);
     }
@@ -674,7 +717,7 @@ mod tests {
     #[test]
     fn trouble_while_switching_up_cancels_the_switch() {
         let now = Instant::now();
-        let mut abr = SlideUp::new(ladder(), now, None);
+        let mut abr = SlideUp::new(ladder(), now, None, None);
         abr.set_playing(Some("low"), now);
         let mut at = now;
         let mut pts = 0u64;
@@ -695,7 +738,7 @@ mod tests {
     #[test]
     fn the_start_rung_follows_the_path() {
         let start = |link: Option<NetworkSample>| {
-            let abr = SlideUp::new(ladder(), Instant::now(), link.as_ref());
+            let abr = SlideUp::new(ladder(), Instant::now(), link.as_ref(), None);
             (abr.target_name().to_owned(), abr.start_reason())
         };
         let start = |link| {
@@ -730,11 +773,60 @@ mod tests {
         let step = sim.steps.last().unwrap();
         assert_eq!(step.reason, "climb late");
         assert!(step.late.is_some_and(|late| late > TRIAL_LATE), "{step:?}");
-        // Medium now waits the failed hold.
+        // A failed start keeps the base hold: medium is tried again soon.
+        sim.run(Duration::from_millis(2_500), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
+        sim.run(Duration::from_millis(1_000), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
+        sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "high", "{:?}", sim.steps);
+    }
+
+    /// The retry after a failed start is an ordinary climb: if it fails too,
+    /// medium waits the failed hold.
+    #[test]
+    fn a_failed_retry_after_a_failed_start_waits_the_failed_hold() {
+        let mut sim = Sim::start(Some(path(false, Some(10_000_000))));
+        sim.run(Duration::from_millis(200), Duration::ZERO, Some(link(10_000_000)));
+        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
+        sim.run(Duration::from_millis(3_500), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
+        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
         sim.run(Duration::from_secs(25), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
-        sim.run(Duration::from_secs(10), Duration::ZERO, Some(link(10_000_000)));
-        assert_eq!(sim.playing(), "high", "{:?}", sim.steps);
+    }
+
+    /// The app names where the last call settled; a direct path starts there
+    /// when the estimate allows, a relay path still starts lowest.
+    #[test]
+    fn a_direct_start_follows_the_last_call() {
+        let start = |link: NetworkSample, hint: &str| {
+            let abr = SlideUp::new(ladder(), Instant::now(), Some(&link), Some(hint));
+            format!("{} ({})", abr.target_name(), abr.start_reason())
+        };
+        assert_eq!(start(path(false, Some(10_000_000)), "high"), "high (last call)");
+        assert_eq!(start(path(false, None), "high"), "high (last call)");
+        assert_eq!(start(path(false, Some(10_000_000)), "low"), "low (last call)");
+        assert_eq!(start(path(true, Some(10_000_000)), "high"), "low (relay)");
+        // 1 Mbps covers medium, not high: the usual start.
+        assert_eq!(start(path(false, Some(1_000_000)), "high"), "medium (direct)");
+        assert_eq!(start(path(false, Some(10_000_000)), "ultra"), "medium (direct)");
+    }
+
+    #[test]
+    fn the_settled_rung_is_the_last_one_held_without_a_drop() {
+        let mut sim = Sim::new();
+        sim.run(Duration::from_secs(5), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.abr.settled_name(), None, "{:?}", sim.steps);
+        sim.run(Duration::from_secs(12), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "high");
+        assert_eq!(sim.abr.settled_name(), Some("high"));
+        // Trouble later moves it down, but only once the lower rung has held.
+        sim.run(Duration::from_millis(700), Duration::from_millis(300), Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
+        assert_eq!(sim.abr.settled_name(), Some("high"));
     }
 
     /// The 2026-12-02 Wi-Fi call: one failed climb, then a link that blips

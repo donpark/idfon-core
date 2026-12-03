@@ -1815,18 +1815,27 @@ fn start_listen_leg(
                         let backoff = std::time::Duration::from_millis(
                             (100u64 << attempt.min(4)).min(1_000),
                         );
+                        // At call start our subscribe can beat the
+                        // publisher admitting us to its audience; it is
+                        // refused as `unauthorized` and the retry gets in.
                         if e.downcast_ref::<SubscribeEndError>().is_none() {
-                            tracing::warn!(attempt, "subscribe attempt failed: {e:#}; retrying");
+                            if format!("{e:#}").contains("unauthorized") {
+                                tracing::info!(attempt, "subscribe refused before the publisher admitted us; retrying");
+                            } else {
+                                tracing::warn!(attempt, "subscribe attempt failed: {e:#}; retrying");
+                            }
                         }
                         eprintln!(
                             "[media] subscribe attempt={attempt} failed decoded={decoded_total} frames; resubscribing in {}ms: {e:#}",
                             backoff.as_millis()
                         );
-                        // The shell can cut the wait short (foreground return):
-                        // poll instead of one long sleep.
+                        // The shell can cut the wait short (foreground return),
+                        // and a hang-up ends it: poll instead of one long sleep.
                         let deadline = tokio::time::Instant::now() + backoff;
                         while tokio::time::Instant::now() < deadline {
-                            if call.sub_kick.load(Ordering::Relaxed) {
+                            if call.sub_kick.load(Ordering::Relaxed)
+                                || thread_stop.load(Ordering::Relaxed)
+                            {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
