@@ -7,8 +7,9 @@
 # Without --cap the pair talks over loopback (direct). With --cap, both sides
 # are relay-only and the relay limits what each side uploads; --burst sets the
 # token bucket (default cap/4; a large burst hides the cap from the sender's
-# delivery estimate, like a bursty Wi-Fi link). Prints audio gaps first (voice
-# comes first: gaps over 100 ms and the longest), then frames per second in
+# delivery estimate, like a bursty Wi-Fi link). Prints audio first (voice
+# comes first: gaps over 100 ms, the longest, and how deep audio is buffered
+# before it plays), then frames per second in
 # 5 s windows, goodput, the path, and each video rung change.
 #
 # Needs `iroh-relay` on PATH (`cargo install iroh-relay`) and port 3340 free.
@@ -61,6 +62,7 @@ for name in "ab":
     record = next((l for l in open(f"{out}/{name}.log") if "per-call record" in l), None)
     audio = json.loads(record[record.index("{"):])["audio"] if record else {}
     print(f"{name}: audio gaps>100ms={audio.get('stalls_over_100ms')} longest={audio.get('max_gap_ms')}ms "
+          f"depth p50/p90/max={audio.get('playout_p50_ms')}/{audio.get('playout_p90_ms')}/{audio.get('playout_max_ms')}ms "
           f"frames={result['frames']} rendition={result['rendition']} fps_5s={fps}")
     print("   goodput_kbps_2s", result["goodput_kbps_2s"])
     print("   path_2s", "".join("R" if r else "d" for r in result["relay_2s"] or []), "(R relay, d direct)")

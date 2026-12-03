@@ -2419,6 +2419,7 @@ async fn subscribe_decode_once(
                     continue;
                 }
                 playback.write(&apply_playback_gain(&startup, call.focused()), pts_us as u64)?;
+                crate::health::note_playout(playback.buffered());
                 // What is buffered ends with this frame: its end plays once
                 // the buffer drains.
                 if anchors_video {
@@ -2447,6 +2448,7 @@ async fn subscribe_decode_once(
                     data = &data[excess_samples * 4..];
                 }
                 playback.write(&apply_playback_gain(data, call.focused()), pts_us as u64)?;
+                crate::health::note_playout(playback.buffered());
                 // Anchored at the end of what was written (a trim only cut
                 // its front): that end plays once the buffer drains. The
                 // start of the write would be one frame early, since the

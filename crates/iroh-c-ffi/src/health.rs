@@ -373,6 +373,19 @@ pub(crate) fn note_frame(pts_us: u64, pts_gap_us: u64) {
     }
 }
 
+/// One playback write left `depth` of audio buffered ahead of the speaker:
+/// folded into the running call's playout depth. No-op when no call is
+/// sampling.
+pub(crate) fn note_playout(depth: std::time::Duration) {
+    let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(call) = call.as_ref() {
+        call.audio
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .record_playout(depth.as_micros() as u64);
+    }
+}
+
 /// Lost packets the decoder rebuilt or concealed since the last call, folded into the
 /// call's record.
 pub(crate) fn note_losses(recovered: u64, concealed: u64) {
