@@ -1167,7 +1167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1642,9 +1642,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2445,7 +2445,7 @@ checksum = "dfdd7caa900436d8f13b2346fe10257e0c05c1f1f9e351f4f5d57c03bd5f45da"
 
 [[package]]
 name = "idfon-client"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "idfon-config",
  "idfon-protocol",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-config"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "toml",
  "toml_edit",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-daemon"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-director"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-gateway"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "axum",
  "blake3",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-h3"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "axum",
  "http",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-mcp"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-media"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-protocol"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-telemetry"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2643,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-voice"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "idfond"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "clap",
  "idfon-config",
@@ -2808,8 +2808,8 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iroh"
-version = "1.5.0"
-source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
+version = "1.6.0"
+source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
 dependencies = [
  "axum",
  "backon",
@@ -2859,8 +2859,8 @@ dependencies = [
 
 [[package]]
 name = "iroh-base"
-version = "1.5.0"
-source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
+version = "1.6.0"
+source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2951,8 +2951,8 @@ dependencies = [
 
 [[package]]
 name = "iroh-dns"
-version = "1.5.0"
-source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
+version = "1.6.0"
+source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3175,8 +3175,8 @@ dependencies = [
 
 [[package]]
 name = "iroh-relay"
-version = "1.5.0"
-source = "git+https://github.com/donpark/iroh?rev=573dd69a8d565deadc99c6f3e19fd2d453b2bf58#573dd69a8d565deadc99c6f3e19fd2d453b2bf58"
+version = "1.6.0"
+source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
 dependencies = [
  "blake3",
  "bytes",
@@ -4466,9 +4466,9 @@ dependencies = [
 
 [[package]]
 name = "netdev"
-version = "0.47.0"
+version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98a4d13f8061600697d721c5fd45262aba533a7d4a7670e7c64fd02d68e4a9fb"
+checksum = "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8"
 dependencies = [
  "block2",
  "dispatch2",
@@ -4537,9 +4537,9 @@ dependencies = [
 
 [[package]]
 name = "netwatch"
-version = "0.20.2"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acf7a1ca9205d7c1fc9a1595193a8cbaa7537b4a07dca93c6ae3de7c8d0e597"
+checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4593,8 +4593,8 @@ dependencies = [
 
 [[package]]
 name = "noq"
-version = "1.5.0"
-source = "git+https://github.com/donpark/noq?rev=c92bb93c50d9fc08d4116eee52b31652544d97aa#c92bb93c50d9fc08d4116eee52b31652544d97aa"
+version = "1.6.0"
+source = "git+https://github.com/donpark/noq?rev=b7833c6234ed18150f6f82db5943bd233257594d#b7833c6234ed18150f6f82db5943bd233257594d"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4614,8 +4614,8 @@ dependencies = [
 
 [[package]]
 name = "noq-proto"
-version = "1.5.0"
-source = "git+https://github.com/donpark/noq?rev=c92bb93c50d9fc08d4116eee52b31652544d97aa#c92bb93c50d9fc08d4116eee52b31652544d97aa"
+version = "1.6.0"
+source = "git+https://github.com/donpark/noq?rev=b7833c6234ed18150f6f82db5943bd233257594d#b7833c6234ed18150f6f82db5943bd233257594d"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -4634,7 +4634,6 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "slab",
- "sorted-index-buffer",
  "thiserror 2.0.21",
  "tinyvec",
  "tracing",
@@ -4643,8 +4642,8 @@ dependencies = [
 
 [[package]]
 name = "noq-udp"
-version = "1.5.0"
-source = "git+https://github.com/donpark/noq?rev=c92bb93c50d9fc08d4116eee52b31652544d97aa#c92bb93c50d9fc08d4116eee52b31652544d97aa"
+version = "1.6.0"
+source = "git+https://github.com/donpark/noq?rev=b7833c6234ed18150f6f82db5943bd233257594d#b7833c6234ed18150f6f82db5943bd233257594d"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -6912,12 +6911,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sorted-index-buffer"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
-
-[[package]]
 name = "spez"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7257,6 +7250,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "termtree"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7398,27 +7403,30 @@ dependencies = [
 
 [[package]]
 name = "tokio-rustls-acme"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14303ebe76ff697adc251341c800c56e7a6a15c53dcd6e45986dbc291e2ae9a4"
+checksum = "e2e2a210c9601ec39aded15a23beba9b2a7be8a41b6615798a20892cac3562e8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "futures",
- "log",
+ "futures-core",
+ "n0-future",
  "num-bigint",
  "pem",
- "proc-macro2",
  "rcgen",
  "reqwest",
  "ring",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "url",
  "webpki-roots",
  "x509-parser",
 ]
@@ -7775,9 +7783,9 @@ checksum = "0976c77def3f1f75c4ef892a292c31c0bbe9e3d0702c63044d7c76db298171a3"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
