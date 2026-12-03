@@ -356,8 +356,11 @@ async fn video_loop(
         }
         let _ = tokio::time::timeout(STOP_POLL, catalog.changed()).await;
     }
-    // The rung starts at the bottom and climbs on proof (video_abr.rs); the
-    // player holds whichever rung it is pinned to. Audio stays with the audio
+    // WARNING: Regression Zone. The player stays pinned (never
+    // `RenditionMode::Auto`): upstream's automatic choice trusts the delivery
+    // estimate, which read ~5 Mbps on a link carrying ~650 kbps, and it held
+    // 720p at 2-9 fps (2026-12-02). The rung starts at the bottom and climbs
+    // on proof (video_abr.rs); the player holds whichever rung it is pinned to. Audio stays with the audio
     // leg; video presents on arrival here and against the audio playout clock
     // below (av.rs).
     let mut abr = SlideUp::new(ladder(&catalog.borrow_and_update()), Instant::now());
@@ -384,9 +387,12 @@ async fn video_loop(
     }
     let mut frames = player.video_frames();
     let mut stop_poll = tokio::time::interval(STOP_POLL);
-    // Early frames wait here for the audio clock while the loop keeps
-    // reading. `VideoFrames::next` is a latest-frame slot: a loop that slept
-    // on one frame lost the ones behind it (10-15 fps instead of 30).
+    // WARNING: Regression Zone. Never await anything in this loop except
+    // through the select below. `VideoFrames::next` is a latest-frame slot: a
+    // loop that slept on one frame (the A/V wait) lost the frames behind it,
+    // and calls rendered 10-15 fps instead of 30 for two weeks (fixed
+    // 2026-12-02). Early frames wait in `early` while the loop keeps reading.
+    // Check with `scripts/video-pair.sh`: 30 fps on both sides.
     let mut early: VecDeque<(Arc<VideoFrame>, Instant)> = VecDeque::new();
     let mut last_frame_at = Instant::now();
     let mut cleared = false;
@@ -396,6 +402,10 @@ async fn video_loop(
             _ = stop_poll.tick() => {
                 if stop.load(Ordering::Relaxed) { break; }
                 let now = Instant::now();
+                // WARNING: Regression Zone. Idle is measured from the last
+                // frame, never with a timeout built per pass: this branch runs
+                // every 100 ms, so a per-pass timeout restarts before it fires
+                // and a silent track never cleared the picture.
                 if !cleared && now.duration_since(last_frame_at) >= FRAME_IDLE {
                     early.clear();
                     render.clear();

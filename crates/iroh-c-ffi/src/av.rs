@@ -57,6 +57,11 @@ impl Clock {
     }
 
     /// Decide when a video frame stamped `pts_us` should present.
+    ///
+    /// WARNING: Regression Zone. A caller must not sleep on a
+    /// [`Decision::Wait`] while frames keep arriving: the player hands frames
+    /// over through a latest-frame slot, so the frames behind a sleeping
+    /// caller are lost (video.rs holds early frames in a queue instead).
     pub(crate) fn decide(&self, pts_us: u64) -> Decision {
         let now = Instant::now();
         let Some(anchor) = *self.slot() else {

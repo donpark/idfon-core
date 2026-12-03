@@ -24,6 +24,13 @@
 //! Lateness is each frame's receive time minus its timestamp, less the
 //! smallest such difference seen: the clock offset between the two devices
 //! cancels out.
+//!
+//! WARNING: Regression Zone. The thresholds below set what every call looks
+//! like on a weak link. Before and after changing one, run
+//! `scripts/video-pair.sh` direct, with `--cap 150000` (settles on medium) and
+//! `--cap 81250 --burst 400000` (a bursty link: ends on low at 30 fps), and
+//! compare the fps windows and rung changes. The unit tests check the policy,
+//! not how it looks.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
