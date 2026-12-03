@@ -168,11 +168,11 @@ async fn serve(key: [u8; 32], mcp_command: String, contact_account: Option<Strin
         }
     });
 
-    // Give the endpoint a moment to publish relay/direct addresses so the
+    // Give the endpoint a moment to learn its relay/direct addresses so the
     // printed ticket is dialable; offline runs proceed with direct addrs.
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        transport.endpoint().online(),
+        idfon_core::relay::dialable(transport.endpoint()),
     )
     .await;
     let address = transport.endpoint().addr();
@@ -306,7 +306,7 @@ async fn expose(key: [u8; 32], root: std::path::PathBuf, account: String) -> Res
     });
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        transport.endpoint().online(),
+        idfon_core::relay::dialable(transport.endpoint()),
     )
     .await;
     println!(

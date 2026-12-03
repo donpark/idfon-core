@@ -50,12 +50,36 @@ fn rms_of_wav(path: &Path) -> f64 {
     (samples.iter().map(|s| s * s).sum::<f64>() / samples.len() as f64).sqrt()
 }
 
+/// A relay on loopback over plain HTTP (no certificate to trust) that offers
+/// relay protocol v3, which every idfon endpoint requires. The test's relay
+/// selection points at it: a live ticket carries only the publisher's id, and
+/// the relay lookup resolves that to this relay, as in production.
+fn local_relay(runtime: &tokio::runtime::Runtime) -> iroh_relay::server::Server {
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+    runtime.block_on(async {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut relay = RelayConfig::from_http_listener(listener).unwrap();
+        relay.relay_urls = Some(iroh_relay::server::RelayUrls::new([url.parse().unwrap()]).unwrap());
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        let server = Server::spawn(config).await.unwrap();
+        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig {
+            urls: Some(url),
+            ..Default::default()
+        });
+        server
+    })
+}
+
 #[test]
 fn file_publisher_reaches_ticket_subscriber_over_loopback() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_default())
         .with_test_writer()
         .try_init();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _relay = local_relay(&runtime);
     let dir = std::env::temp_dir().join(format!("idfon-loopback-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let tone = dir.join("tone.wav");

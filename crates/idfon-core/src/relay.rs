@@ -10,7 +10,12 @@
 //! 2. **configuration** — the persisted setting: `~/.idfon/relay.conf`.
 //!    The apps hold their persisted setting in their own store and pass it
 //!    down as a parameter.
-//! 3. **default** — the N0 public relays (the `iroh` preset).
+//!
+//! There is no default: with no relay set, binding fails ([`RelayError`]).
+//! n0's public relays are never used, and neither is n0's DNS: instead of
+//! publishing and looking up addresses there, every endpoint id resolves to
+//! the configured relays ([`RelayLookup`]). `none` disables relays (loopback
+//! tests, direct-only processes).
 //!
 //! A relay-only peer (no IP transports) is for enterprise NAT / tests; it is
 //! orthogonal to the map and merges sticky-true across sources.
@@ -21,12 +26,18 @@
 
 use std::{fmt, path::PathBuf, str::FromStr, sync::RwLock};
 
-use iroh::{endpoint::Builder, RelayMap, RelayMode};
+use futures_util::{stream, StreamExt};
+use iroh::{
+    address_lookup::{self, AddressLookup, EndpointData, EndpointInfo, Item},
+    endpoint::Builder,
+    EndpointId, RelayMap, RelayMode, RelayUrl, TransportAddr,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayConfig {
-    /// Comma-separated `https://…` relay URLs. `None` when the source does
-    /// not set it (an empty string also counts as unset).
+    /// Comma-separated `https://…` relay URLs, or `none` for no relay.
+    /// `None` when the source does not set it (an empty string also counts
+    /// as unset).
     pub urls: Option<String>,
     /// Shared bearer token (`shared_token` relays only). `None` = unset.
     pub token: Option<String>,
@@ -41,7 +52,8 @@ pub struct RelayConfig {
 /// Which paths file-transfer data may use (`relay.bulk`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BulkPolicy {
-    /// Direct paths, or any relay except the public n0 relays.
+    /// Direct paths, or any relay except the shared free ones (ours, n0's):
+    /// [`crate::affinity::shared_relays`].
     #[default]
     Auto,
     /// Direct paths only.
@@ -173,13 +185,32 @@ impl RelayConfig {
         (!config.is_unset()).then_some(config)
     }
 
-    /// The effective relay map: `Some(Custom)` when URLs are configured,
-    /// `None` for the default N0 map. An unparseable URL list falls back to
-    /// the default (the same behavior the env knob always had).
-    fn relay_mode(&self) -> Option<RelayMode> {
-        let urls = self.urls.as_deref()?;
+    /// The effective relay map: `Custom` for a URL list, `Disabled` for
+    /// `none`. Unset or unparseable is an error, never a fallback.
+    pub fn relay_mode(&self) -> Result<RelayMode, RelayError> {
+        let urls = self.urls.as_deref().ok_or(RelayError::Unset)?;
         relay_mode_from(urls, self.token.as_deref())
     }
+
+    /// No relay: direct paths only (`urls = "none"`).
+    pub fn disabled() -> RelayConfig {
+        RelayConfig { urls: Some(NONE.into()), ..RelayConfig::default() }
+    }
+}
+
+/// The `urls` value that disables relays.
+pub const NONE: &str = "none";
+
+/// Why an endpoint can't be built: relay selection has no default.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    #[error(
+        "no relay configured: set IDFON_RELAY_URLS, --relay-urls, or relay.urls in \
+         ~/.idfon/config.toml (\"none\" for no relay)"
+    )]
+    Unset,
+    #[error("invalid relay URLs {0:?}: expected comma-separated relay URLs or \"none\"")]
+    Invalid(String),
 }
 
 /// Per-run parameter override of the relay selection (`urls`, `token`,
@@ -231,18 +262,21 @@ fn resolve_from(
     config
 }
 
-/// The endpoint builder every bind site uses: N0 preset, hybrid post-quantum
-/// TLS ([`crate::tls`]), resolved relay selection.
-pub fn endpoint_builder() -> Builder {
-    apply(crate::tls::n0_builder(), &resolve())
+/// The endpoint builder every bind site uses: hybrid post-quantum TLS
+/// ([`crate::tls`]) and the resolved relay selection. Fails when no relay is
+/// configured.
+pub fn endpoint_builder() -> Result<Builder, RelayError> {
+    apply(crate::tls::builder(), &resolve())
 }
 
-/// Applies a resolved config to a builder: custom relay map when URLs are
-/// configured, no IP transports when relay-only.
-pub fn apply(builder: Builder, config: &RelayConfig) -> Builder {
-    let mut builder = match config.relay_mode() {
-        Some(mode) => builder.relay_mode(mode),
-        None => builder,
+/// Applies a config to a builder: its relay map and [`RelayLookup`], or no
+/// relay for `none`; no IP transports when relay-only.
+pub fn apply(builder: Builder, config: &RelayConfig) -> Result<Builder, RelayError> {
+    let mut builder = match config.relay_mode()? {
+        RelayMode::Custom(map) => builder
+            .address_lookup(RelayLookup::new(&map))
+            .relay_mode(RelayMode::Custom(map)),
+        mode => builder.relay_mode(mode),
     };
     if config.only {
         builder = builder.clear_ip_transports();
@@ -250,7 +284,56 @@ pub fn apply(builder: Builder, config: &RelayConfig) -> Builder {
     if let Some(ca) = ca_override() {
         builder = builder.ca_tls_config(ca);
     }
-    builder
+    Ok(builder)
+}
+
+/// Waits until `endpoint` has an address a peer can dial: its home relay
+/// ([`iroh::Endpoint::online`]), or with relays off (`none`), a direct
+/// address (`online` alone would wait forever). No timeout: callers bound it.
+pub async fn dialable(endpoint: &iroh::Endpoint) {
+    use iroh::Watcher as _;
+    if !matches!(resolve().relay_mode(), Ok(RelayMode::Disabled)) {
+        endpoint.online().await;
+        return;
+    }
+    let mut addr = endpoint.watch_addr();
+    while addr.get().ip_addrs().next().is_none() {
+        if addr.updated().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Address lookup that answers every endpoint id with our relays.
+///
+/// It replaces n0's DNS (pkarr): nothing is published anywhere, and a peer
+/// known only by its id (a live ticket, a card whose relay is someone
+/// else's) is reached through the relay we use, where it is homed too.
+/// iroh asks it whenever a connection has no working path yet, so a stored
+/// address naming another relay still gets our relay as a path.
+#[derive(Debug, Clone)]
+pub struct RelayLookup {
+    urls: Vec<RelayUrl>,
+}
+
+impl RelayLookup {
+    pub fn new(map: &RelayMap) -> Self {
+        Self { urls: map.urls::<Vec<_>>() }
+    }
+}
+
+impl AddressLookup for RelayLookup {
+    fn resolve(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Option<stream::BoxStream<'static, Result<Item, address_lookup::Error>>> {
+        if self.urls.is_empty() {
+            return None;
+        }
+        let data = EndpointData::new(self.urls.iter().cloned().map(TransportAddr::Relay).collect());
+        let item = Item::new(EndpointInfo::from_parts(endpoint_id, data), "idfon-relay", None);
+        Some(stream::iter([Ok(item)]).boxed())
+    }
 }
 
 /// Trust anchors for a relay with a private CA (`IDFON_RELAY_CA_FILE`, a PEM
@@ -288,21 +371,38 @@ fn is_truthy(value: &str) -> bool {
     )
 }
 
-fn relay_mode_from(urls: &str, token: Option<&str>) -> Option<RelayMode> {
+fn relay_mode_from(urls: &str, token: Option<&str>) -> Result<RelayMode, RelayError> {
+    if urls.trim().eq_ignore_ascii_case(NONE) {
+        return Ok(RelayMode::Disabled);
+    }
+    let invalid = || RelayError::Invalid(urls.to_string());
     let list: Vec<&str> = urls
         .split(',')
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .collect();
     if list.is_empty() {
-        return None;
+        return Err(invalid());
     }
-    let map = RelayMap::try_from_iter(list).ok()?;
+    let configs = list
+        .into_iter()
+        .map(|url| {
+            let url: RelayUrl = url.parse().map_err(|_| invalid())?;
+            // A plain-http relay is a loopback dev relay (`iroh-relay --dev`):
+            // no TLS, so no QUIC address discovery. Probing for it would hold
+            // the first net report (and homing) for its 3 s timeout.
+            Ok(match url.scheme() {
+                "http" => iroh::RelayConfig::new(url, None),
+                _ => iroh::RelayConfig::from(url),
+            })
+        })
+        .collect::<Result<Vec<_>, RelayError>>()?;
+    let map = RelayMap::from_iter(configs);
     let map = match token {
         Some(token) if !token.is_empty() => map.with_auth_token(token),
         _ => map,
     };
-    Some(RelayMode::Custom(map))
+    Ok(RelayMode::Custom(map))
 }
 
 #[cfg(test)]
@@ -317,8 +417,10 @@ mod tests {
 
     #[test]
     fn relay_mode_from_parses_urls_and_token() {
-        assert!(relay_mode_from("", None).is_none());
-        assert!(relay_mode_from("  ,  ", None).is_none());
+        assert_eq!(relay_mode_from("", None).err(), Some(RelayError::Invalid("".into())));
+        assert!(relay_mode_from("  ,  ", None).is_err());
+        assert!(relay_mode_from("not a url", None).is_err());
+        assert!(matches!(relay_mode_from(" None ", None), Ok(RelayMode::Disabled)));
         let mode = relay_mode_from(
             "https://relay.example.com, https://relay2.example.com:8443",
             Some("tok"),
@@ -328,6 +430,18 @@ mod tests {
             RelayMode::Custom(map) => assert_eq!(map.len(), 2),
             _ => panic!("expected RelayMode::Custom"),
         }
+    }
+
+    #[test]
+    fn plain_http_relays_skip_quic_address_discovery() {
+        let Ok(RelayMode::Custom(map)) =
+            relay_mode_from("http://127.0.0.1:3340, https://relay.example.com", None)
+        else {
+            panic!("expected RelayMode::Custom");
+        };
+        let quic = |url: &str| map.get(&url.parse().unwrap()).unwrap().quic.is_some();
+        assert!(!quic("http://127.0.0.1:3340"));
+        assert!(quic("https://relay.example.com"));
     }
 
     #[test]
@@ -384,10 +498,28 @@ mod tests {
     }
 
     #[test]
-    fn unset_sources_fall_through_to_the_default() {
+    fn no_relay_configured_is_an_error_not_a_default() {
         let config = resolve_from(None, None, None);
         assert!(config.is_unset());
-        assert!(config.relay_mode().is_none());
+        assert_eq!(config.relay_mode().err(), Some(RelayError::Unset));
+        assert!(apply(crate::tls::builder(), &config).is_err());
+        assert!(matches!(RelayConfig::disabled().relay_mode(), Ok(RelayMode::Disabled)));
+    }
+
+    #[tokio::test]
+    async fn every_id_resolves_to_our_relays() {
+        let RelayMode::Custom(map) = relay_mode_from("https://relay.example:8443", None).unwrap()
+        else {
+            panic!("expected a custom map");
+        };
+        let lookup = RelayLookup::new(&map);
+        let id = iroh::SecretKey::generate().public();
+        let items: Vec<_> = lookup.resolve(id).expect("a result").collect().await;
+        let [Ok(item)] = items.as_slice() else { panic!("one item: {items:?}") };
+        assert_eq!(item.endpoint_id(), id);
+        let relays: Vec<_> = item.relay_urls().cloned().collect();
+        assert_eq!(relays, map.urls::<Vec<_>>());
+        assert!(item.ip_addrs().next().is_none());
     }
 
 }

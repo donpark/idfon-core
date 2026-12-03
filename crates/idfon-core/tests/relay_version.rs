@@ -1,10 +1,10 @@
-//! Every endpoint requires relay protocol v3 (`tls::n0_builder`): a relay that
+//! Every endpoint requires relay protocol v3 (`tls::builder`): a relay that
 //! doesn't offer it (iroh-relay older than 1.6, or no `relay_urls`) is refused,
 //! and one that does is used.
 
 use std::{net::Ipv4Addr, time::Duration};
 
-use idfon_core::tls::n0_builder;
+use idfon_core::tls::builder;
 use iroh::{tls::CaTlsConfig, Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher};
 use iroh_relay::server::{
     testing::self_signed_tls_certs_and_config, CertConfig, RelayConfig as RelayServerConfig,
@@ -27,7 +27,7 @@ async fn relay_without_v3() -> (RelayMap, Server) {
 }
 
 async fn bind(map: RelayMap) -> Endpoint {
-    n0_builder()
+    builder()
         .relay_mode(RelayMode::Custom(map))
         .ca_tls_config(CaTlsConfig::insecure_skip_verify())
         .clear_address_lookup()

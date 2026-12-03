@@ -12,13 +12,15 @@ set -eu
 #   - vercel CLI authenticated; the snapshot must contain the built
 #     stream-recorder binary at /tmp/src/target/release/examples/
 #   - a local publisher started separately (relays ON, so cloud listeners
-#     can rendezvous through n0's public relays and hole-punch)
+#     can rendezvous through our relay and hole-punch), with the same
+#     IDFON_RELAY_URLS the listeners get (below)
 #
 # Usage:
 #   scripts/geo-fanout.sh TICKET [N]     # N listeners, default 3, region iad1
 #   REGIONS="iad1,sfo1,fra1" scripts/geo-fanout.sh TICKET 3   # geo spread (space or comma separated)
 #
-# Environment: SNAPSHOT_ID (built sandbox snapshot), LISTEN_SECONDS (15),
+# Environment: SNAPSHOT_ID (built sandbox snapshot), IDFON_RELAY_URLS (the
+#   listeners' relay, default ours; never n0's public relays), LISTEN_SECONDS (15),
 #   WAVES (concurrent-launch batch size; launches proceed in waves of this
 #   many sandboxes, default 8), EXEC_TIMEOUT (per-exec cap, default 180s).
 # A wedged exec is killed at EXEC_TIMEOUT and its listener counted as
@@ -28,11 +30,12 @@ SNAPSHOT_ID="${SNAPSHOT_ID:?set SNAPSHOT_ID to a sandbox snapshot with the built
 LISTEN_SECONDS="${LISTEN_SECONDS:-15}"
 WAVES="${WAVES:-8}"
 EXEC_TIMEOUT="${EXEC_TIMEOUT:-180}"
+RELAY_URLS="${IDFON_RELAY_URLS:-https://relay.idfon.net:8443}"
 
 run_exec() { # name ticket — exec listener with a hard local timeout
   local name=$1 ticket=$2
   perl -e 'alarm shift; exec @ARGV' "$EXEC_TIMEOUT" \
-    vercel sandbox exec "$name" -- sh -c "cd /tmp/src && ./target/release/examples/stream-recorder '$ticket' --seconds $LISTEN_SECONDS --out /tmp/geo-rec"
+    vercel sandbox exec "$name" -- sh -c "cd /tmp/src && IDFON_RELAY_URLS='$RELAY_URLS' ./target/release/examples/stream-recorder '$ticket' --seconds $LISTEN_SECONDS --out /tmp/geo-rec"
 }
 
 TICKET=$1

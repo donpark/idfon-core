@@ -22,6 +22,8 @@ impl AccountResolver for OnePeer {
 
 #[tokio::test]
 async fn fetches_a_resource_from_a_peer_over_h3() {
+    // Direct on loopback: tests never use a public relay.
+    idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
     let server = Arc::new(
         IrohTransport::builder().secret_key([11; 32]).bind()
             .await
@@ -30,8 +32,7 @@ async fn fetches_a_resource_from_a_peer_over_h3() {
     let transport = IrohTransport::builder().secret_key([12; 32]).bind()
         .await
         .expect("client binds");
-    let _ = tokio::time::timeout(Duration::from_secs(5), server.endpoint().online()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), transport.endpoint().online()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), idfon_core::relay::dialable(server.endpoint())).await;
 
     let app = Router::new().route(
         "/readme",

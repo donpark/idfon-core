@@ -945,11 +945,10 @@ fn apply_media_paths() {
     moq_transport_iroh::set_default_stream_paths(paths);
 }
 
-/// The call endpoint: idfon's relay selection (docs/relay-config.md, so a
-/// self-hosted relay replaces n0's rate-limited public ones — media-adaptation
-/// D6) with iroh-live's media congestion control (BBR3).
+/// The call endpoint: idfon's relay selection (docs/relay-config.md) with
+/// iroh-live's media congestion control (BBR3).
 async fn bind_call_endpoint() -> anyhow::Result<Endpoint> {
-    Ok(idfon_core::relay::endpoint_builder()
+    Ok(idfon_core::relay::endpoint_builder()?
         .transport_config(iroh_live::Congestion::default().transport_config())
         .bind()
         .await?)
@@ -2957,6 +2956,12 @@ mod tests {
     use super::{AudioCodec, VideoCodec};
     use std::sync::Arc;
 
+    /// Direct on loopback: tests never use a public relay. The relay
+    /// selection is per process, and every test here wants the same.
+    fn no_relay() {
+        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+    }
+
     /// Drop the shell playback callback (and the mixer that calls it).
     fn clear_playback_cb() {
         *super::AUDIO_PLAYBACK_CB.lock().unwrap() = None;
@@ -2971,6 +2976,7 @@ mod tests {
 
     impl TestCall {
         fn open() -> Self {
+            no_relay();
             let handle = super::media_call_open(c"test".into());
             let call = super::lookup(handle).expect("just opened");
             Self { handle, call }
@@ -3015,6 +3021,7 @@ mod tests {
     }
 
     fn unadmitted_listener() -> Arc<super::MediaPlane> {
+        no_relay();
         super::tokio_executor(async {
             let endpoint = super::bind_call_endpoint().await.expect("listener endpoint");
             // The layout grant, as a real session: each peer may publish under its own id.
@@ -3259,6 +3266,7 @@ mod tests {
     /// there ("there is no reactor running"), killing every call at publish.
     #[test]
     fn media_audio_set_fec_works_on_a_bare_thread() {
+        no_relay();
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -3536,7 +3544,7 @@ mod tests {
     /// The stereo E2E without hardware (docs/stereo-calls.md): a shell-pushed
     /// L=440 / R=880 Hz tone through the real MoQ publish → decode path must
     /// arrive with channel separation intact. Direct addressing keeps it
-    /// deterministic — a LiveTicket is id-only and resolves via pkarr/mDNS.
+    /// deterministic — a LiveTicket is id-only and resolves via the relay lookup.
     #[test]
     fn stereo_tone_roundtrip_keeps_channel_separation() {
         use std::f32::consts::PI;
@@ -4378,6 +4386,7 @@ mod tests {
     }
 
     fn tone_publisher(hz: f32) -> TonePublisher {
+        no_relay();
         super::tokio_executor(async move {
             let endpoint = super::bind_call_endpoint().await.expect("publisher endpoint");
             let layout = super::LiveLayout::default();

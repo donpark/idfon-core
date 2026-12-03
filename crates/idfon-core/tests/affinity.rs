@@ -78,10 +78,11 @@ async fn relay_paths_follow_the_excluded_list() {
 }
 
 #[test]
-fn public_relays_are_the_n0_defaults() {
-    let public = affinity::public_relays();
-    assert!(public.len() >= 4, "{public:?}");
-    assert!(public.iter().all(|url| url.as_str().contains(".n0.iroh.link")), "{public:?}");
+fn shared_relays_are_ours_and_the_n0_defaults() {
+    let shared = affinity::shared_relays();
+    assert_eq!(shared[0].as_str(), "https://relay.idfon.net:8443/");
+    assert!(shared.len() >= 5, "{shared:?}");
+    assert!(shared[1..].iter().all(|url| url.as_str().contains(".n0.iroh.link")), "{shared:?}");
 }
 
 /// A stream attached with no allowed path is refused, untouched; the

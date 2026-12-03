@@ -272,10 +272,10 @@ impl IrohTransport {
         port: Option<u16>,
         configure: &(dyn Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder + Send + Sync),
     ) -> Result<Self, TransportError> {
-        // A self-hosted/enterprise relay overrides N0 (relay selection:
-        // parameter > configuration > default, docs/relay-config.md). A relay
-        // is the fallback when direct UDP is impossible (enterprise NAT); its
-        // WebSocket transport uses TCP 443, which such networks allow.
+        // Relay selection: parameter > configuration, no default
+        // (docs/relay-config.md). A relay is the fallback when direct UDP is
+        // impossible (enterprise NAT); its WebSocket transport uses TCP 443,
+        // which such networks allow.
         let relay = crate::relay::resolve();
         // BBR3, as iroh-live's MoQ preset sets: call media rides this endpoint
         // (one endpoint per device), and messages and blobs do fine on it.
@@ -285,11 +285,12 @@ impl IrohTransport {
             ))
             .build();
         let mut builder = crate::relay::apply(
-            crate::tls::n0_builder()
+            crate::tls::builder()
                 .alpns(vec![MESSAGE_ALPN.to_vec()])
                 .transport_config(transport_config),
             &relay,
-        );
+        )
+        .map_err(|error| TransportError::Failed(error.to_string()))?;
         if let Some(key) = key {
             builder = builder.secret_key(SecretKey::from_bytes(&key));
         }
@@ -895,8 +896,14 @@ mod tests {
         });
     }
 
+    /// Direct on loopback: tests never use a public relay.
+    fn no_relay() {
+        crate::relay::set_parameter_override(crate::relay::RelayConfig::disabled());
+    }
+
     #[test]
     fn transport_manager_rebinds_to_a_new_endpoint() {
+        no_relay();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let manager = TransportManager::bind(Some([1; 32]), None)
@@ -911,13 +918,12 @@ mod tests {
 
     #[test]
     fn iroh_transport_round_trips_a_message_ack() {
+        no_relay();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let receiver = IrohTransport::builder().bind().await.unwrap();
             let sender = IrohTransport::builder().bind().await.unwrap();
             let receiver = std::sync::Arc::new(receiver);
-            receiver.endpoint().online().await;
-            sender.endpoint().online().await;
             let task_receiver = std::sync::Arc::clone(&receiver);
             let task = tokio::spawn(async move {
                 task_receiver

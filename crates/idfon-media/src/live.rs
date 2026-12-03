@@ -89,7 +89,7 @@ impl LivePublisher {
     /// Publishes `path` (WAV/MP3/FLAC) as a live broadcast. `loop_playback`
     /// repeats the file indefinitely; otherwise the broadcast ends when the
     /// file does (the publisher stays reachable until stopped). With
-    /// `relay` set, the endpoint uses n0's public relays as a fallback
+    /// `relay` set, the endpoint uses the configured relays as a fallback
     /// transport; without it, subscribers must reach the endpoint directly
     /// (loopback/LAN) and no relay traffic is generated at all.
     pub fn start(
@@ -211,26 +211,33 @@ fn apply_media_paths() {
 
 pub(crate) async fn build_endpoint(relay: bool) -> anyhow::Result<Endpoint> {
     apply_media_paths();
-    // N0 preset: n0 public relays as fallback transport + DNS discovery.
-    // N0DisableRelay: no relay transport at all — direct connections only
-    // (loopback/LAN tests, and keeps traffic off the rate-limited public
-    // relays); DNS address lookup still resolves direct addresses.
-    // With relay on, the map follows the resolved relay selection — a
-    // self-hosted relay replaces the N0 fallback (docs/relay-config.md).
+    // With relay on: the resolved relay selection (docs/relay-config.md).
+    // Off: no relay at all, direct connections only (loopback/LAN tests),
+    // with mDNS to resolve a ticket's bare endpoint id on the LAN. Never
+    // iroh-live's `MoqPreset`: it adds n0's relays and DNS, and `ring` TLS
+    // (no post-quantum key exchange).
     let builder = if relay {
-        // BBR3 for media publishers, as iroh-live's `MoqPreset` sets.
-        idfon_core::relay::endpoint_builder()
-            .transport_config(iroh_live::Congestion::default().transport_config())
+        idfon_core::relay::endpoint_builder()?
     } else {
-        // iroh-live's preset (BBR3, DNS lookup) plus mDNS, which is what
-        // resolves a ticket's bare endpoint id on loopback/LAN with no relay;
-        // the relay transport itself stays off.
-        iroh_live::EndpointConfig::default()
-            .apply(iroh::endpoint::Builder::empty())
-            .await
-            .relay_mode(iroh::RelayMode::Disabled)
+        let key = iroh::SecretKey::generate();
+        let builder = idfon_core::relay::apply(
+            idfon_core::tls::builder(),
+            &idfon_core::relay::RelayConfig::disabled(),
+        )?
+        .secret_key(key.clone());
+        match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(key.public()) {
+            Ok(mdns) => builder.address_lookup(mdns),
+            Err(error) => {
+                eprintln!("[idfon-media] no mDNS ({error}): a bare live ticket resolves only with a relay");
+                builder
+            }
+        }
     };
-    Ok(builder.bind().await?)
+    // BBR3 for media, as iroh-live's `MoqPreset` sets.
+    Ok(builder
+        .transport_config(iroh_live::Congestion::default().transport_config())
+        .bind()
+        .await?)
 }
 
 /// Subscribes to a live ticket and records up to `seconds` of audio to a
