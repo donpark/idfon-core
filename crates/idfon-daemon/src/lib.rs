@@ -17,6 +17,7 @@ mod diag_views;
 mod introductions;
 mod live;
 mod mcp;
+mod peer_path;
 mod relay_auth;
 mod room_calls;
 
@@ -227,6 +228,24 @@ impl TransportMode {
 /// first. The daemon runtime is multi-thread (`run_blocking`).
 fn block_on_runtime<F: std::future::Future>(future: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+}
+
+/// How `identity`'s endpoint reaches a peer at `endpoints` right now
+/// (`peer_path`): `Unknown` without a bound iroh transport (the fake one, or
+/// still starting), never a guess.
+fn peer_path_for(
+    transport: Option<&Arc<TransportMode>>,
+    identity: &str,
+    endpoints: &[String],
+) -> peer_path::PeerPath {
+    let Some(transport) = transport.and_then(|transport| transport.current_transport(identity)) else {
+        return peer_path::PeerPath::Unknown;
+    };
+    if endpoints.is_empty() {
+        return peer_path::PeerPath::Unknown;
+    }
+    let endpoint = transport.endpoint().clone();
+    block_on_runtime(peer_path::lookup(&endpoint, endpoints))
 }
 
 /// The device-delivery loop (`docs/multi-device.md`): no policy or `One`
@@ -3042,6 +3061,17 @@ fn dispatch_with_transport(
             });
             match peer {
                 Some(peer) => {
+                    // `peer.status` also says how we reach them now (direct,
+                    // relay or unknown), looked up after the store lock goes.
+                    let path_query = (request.method == "peer.status").then(|| {
+                        let endpoints: Vec<String> = peer
+                            .endpoint_id
+                            .iter()
+                            .cloned()
+                            .chain(peer.devices.iter().map(|device| device.endpoint_id.clone()))
+                            .collect();
+                        (peer.identity.clone(), endpoints)
+                    });
                     let discovery = state
                         .mcp_discovery
                         .iter()
@@ -3055,15 +3085,17 @@ fn dispatch_with_transport(
                         &peer.id,
                         &idfon_protocol::Capability::McpTransport,
                     );
-                    success(
-                        &request,
-                        serde_json::json!({
-                            "peer": peer,
-                            "status": "known",
-                            "mcp_discovery": discovery,
-                            "mcp_transport_granted": mcp_transport,
-                        }),
-                    )
+                    let mut answer = serde_json::json!({
+                        "peer": peer,
+                        "status": "known",
+                        "mcp_discovery": discovery,
+                        "mcp_transport_granted": mcp_transport,
+                    });
+                    drop(state);
+                    if let Some((identity, endpoints)) = path_query {
+                        answer["path"] = peer_path_for(transport, &identity, &endpoints).as_str().into();
+                    }
+                    success(&request, answer)
                 }
                 None => error_response(
                     request.id,
@@ -10723,6 +10755,30 @@ mod tests {
         assert!(state.peers[0].aliases.iter().any(|alias| alias == "alice@work"));
         assert!(state.peers[0].aliases.contains(&idfon_core::account_alias("peer-1")));
         assert_eq!(state.peers[0].tags, vec!["Work".to_string()]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `peer.status` says how we reach the peer (`path`); without a bound
+    /// iroh transport (the fake one here) that is "unknown", never a guess.
+    /// `peer.show` stays the plain record.
+    #[test]
+    fn peer_status_reports_the_path_and_unknown_without_a_transport() {
+        let dir = temp_dir("peer-path");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let call = |id: &str, method: &str, params: serde_json::Value| {
+            dispatch(
+                Request { version: PROTOCOL_VERSION, id: id.into(), method: method.into(), params },
+                &store,
+            )
+        };
+        let add = call("add", "peer.add", serde_json::json!({"id": "peer-1", "name": "Alice"}));
+        assert!(add.ok, "{add:?}");
+        let status = call("status", "peer.status", serde_json::json!({"ref": "peer-1"}));
+        let ResponseBody::Success { result, .. } = &status.body else { panic!("{status:?}") };
+        assert_eq!(result["path"], "unknown");
+        let show = call("show", "peer.show", serde_json::json!({"ref": "peer-1"}));
+        let ResponseBody::Success { result, .. } = &show.body else { panic!("{show:?}") };
+        assert!(result.get("path").is_none(), "{result}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
