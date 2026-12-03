@@ -384,7 +384,20 @@ fn relay_mode_from(urls: &str, token: Option<&str>) -> Result<RelayMode, RelayEr
     if list.is_empty() {
         return Err(invalid());
     }
-    let map = RelayMap::try_from_iter(list).map_err(|_| invalid())?;
+    let configs = list
+        .into_iter()
+        .map(|url| {
+            let url: RelayUrl = url.parse().map_err(|_| invalid())?;
+            // A plain-http relay is a loopback dev relay (`iroh-relay --dev`):
+            // no TLS, so no QUIC address discovery. Probing for it would hold
+            // the first net report (and homing) for its 3 s timeout.
+            Ok(match url.scheme() {
+                "http" => iroh::RelayConfig::new(url, None),
+                _ => iroh::RelayConfig::from(url),
+            })
+        })
+        .collect::<Result<Vec<_>, RelayError>>()?;
+    let map = RelayMap::from_iter(configs);
     let map = match token {
         Some(token) if !token.is_empty() => map.with_auth_token(token),
         _ => map,
@@ -417,6 +430,18 @@ mod tests {
             RelayMode::Custom(map) => assert_eq!(map.len(), 2),
             _ => panic!("expected RelayMode::Custom"),
         }
+    }
+
+    #[test]
+    fn plain_http_relays_skip_quic_address_discovery() {
+        let Ok(RelayMode::Custom(map)) =
+            relay_mode_from("http://127.0.0.1:3340, https://relay.example.com", None)
+        else {
+            panic!("expected RelayMode::Custom");
+        };
+        let quic = |url: &str| map.get(&url.parse().unwrap()).unwrap().quic.is_some();
+        assert!(!quic("http://127.0.0.1:3340"));
+        assert!(quic("https://relay.example.com"));
     }
 
     #[test]

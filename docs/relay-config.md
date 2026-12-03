@@ -47,7 +47,9 @@ tests set `none` (direct on loopback) or run a local relay.
 
 Field semantics: `urls` is a comma-separated relay URL list, or `none` (no
 relay: direct paths only). Unset, empty or unparseable is an error, never a
-fallback.
+fallback. A plain-`http://` URL is taken as a loopback dev relay
+(`iroh-relay --dev`): no QUIC address discovery is probed for it, since
+it has no TLS and the probe would hold homing for its 3 s timeout.
 
 **Our relays only.** Three things keep an endpoint off every relay but the
 configured ones (`idfon_core::tls::builder`, `idfon_core::relay::apply`):
