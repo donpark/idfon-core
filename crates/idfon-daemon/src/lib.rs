@@ -1462,17 +1462,34 @@ fn merge_state_events(
     Ok(added)
 }
 
-/// How a send ends: delivered, or — when every attempt failed — back in the
-/// outbox (`Queued`, "not sent yet") for a durable send, `Failed` otherwise.
-fn final_send_status(delivered: bool, durable: bool) -> idfon_protocol::OperationStatus {
-    match (delivered, durable) {
-        (true, _) => idfon_protocol::OperationStatus::Delivered,
-        (false, true) => idfon_protocol::OperationStatus::Queued,
-        (false, false) => idfon_protocol::OperationStatus::Failed,
+/// Where a send ends: delivered; back in the outbox (`Queued`, "not sent
+/// yet") for a durable send that failed, unless the receiver refused it for
+/// good; or failed.
+fn final_send_status(delivery: &io::Result<idfon_protocol::MessageAck>, durable: bool) -> idfon_protocol::OperationStatus {
+    match delivery {
+        Ok(_) => idfon_protocol::OperationStatus::Delivered,
+        Err(error) if durable && !refused(error) => idfon_protocol::OperationStatus::Queued,
+        Err(_) => idfon_protocol::OperationStatus::Failed,
     }
 }
 
-/// Startup: retry everything a previous process left queued or mid-send.
+/// The receiver's refusal behind a failed send (`AckStatus::Rejected`).
+fn rejection(error: &io::Error) -> Option<&idfon_protocol::ApiError> {
+    match error.get_ref()?.downcast_ref::<idfon_core::transport::TransportError>()? {
+        idfon_core::transport::TransportError::Rejected(error) => Some(error),
+        _ => None,
+    }
+}
+
+/// Refused for good: resending the same message gets the same answer.
+fn refused(error: &io::Error) -> bool {
+    rejection(error).is_some_and(|error| !error.retryable)
+}
+
+/// Startup: retry the outbox a previous process left queued or mid-send.
+/// Time-bound sends (call signals; not `durable`) it left behind are failed
+/// instead: delivered now, an invite or hang-up from a call long over would
+/// act on the call the peer is in now.
 fn resume_pending_operations(store: Arc<Mutex<Store>>, transport: Arc<TransportMode>) {
     resume_queued(&store, &transport, None, true, 4);
 }
@@ -1491,7 +1508,7 @@ fn resume_queued(
 ) -> usize {
     let claimed = {
         let mut state = store.lock().expect("store mutex poisoned");
-        let ids: Vec<(String, String)> = state
+        let waiting: Vec<(String, String, bool)> = state
             .operations
             .iter()
             .filter(|operation| {
@@ -1501,8 +1518,24 @@ fn resume_queued(
                     && operation.outbound.is_some()
                     && target.is_none_or(|target| operation.target.as_deref() == Some(target))
             })
-            .map(|operation| (operation.operation_id.clone(), operation.identity.clone()))
+            .map(|operation| (operation.operation_id.clone(), operation.identity.clone(), operation.durable))
             .collect();
+        let mut ids = Vec::new();
+        let mut expired = 0;
+        for (operation_id, identity, durable) in waiting {
+            if stale && !durable {
+                // Left mid-send by a previous process: too late to deliver
+                // (`resume_pending_operations`).
+                set_operation_status(&mut state, &operation_id, &identity, idfon_protocol::OperationStatus::Failed);
+                expired += 1;
+            } else {
+                ids.push((operation_id, identity));
+            }
+        }
+        if expired > 0 {
+            tracing::info!(target: "idfon.daemon", expired, "failed time-bound sends left by a previous process");
+            state.save_or_warn();
+        }
         let mut claimed = Vec::new();
         for (operation_id, identity) in ids {
             set_operation_status(
@@ -1570,14 +1603,19 @@ fn resume_queued(
                 })
                 .await
                 .unwrap_or_else(|error| Err(io::Error::other(error)));
-                if result.is_ok() {
+                if let Err(error) = &result {
+                    if refused(error) {
+                        tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
+                    }
+                }
+                if result.as_ref().map_or_else(refused, |_| true) {
                     break;
                 }
                 if attempt + 1 < attempts {
                     tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(3))).await;
                 }
             }
-            let status = final_send_status(result.is_ok(), operation.durable);
+            let status = final_send_status(&result, operation.durable);
             tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, status = ?status, "outbox resume finished");
             let _ = update_operation(&store, &operation.operation_id, &operation.identity, status);
         });
@@ -1627,6 +1665,7 @@ fn spawn_receiver(
                     // A message from a peer proves it is reachable: retry
                     // whatever is waiting for it in the outbox.
                     let sender = message.sender.peer_id.clone();
+                    let message_id = message.message_id.clone();
                     // The connection's view of the sender's address, kept
                     // with a contact request so accepting can dial back. Only
                     // when the authenticated remote is the claimed endpoint.
@@ -1658,9 +1697,12 @@ fn spawn_receiver(
                             message_id: result["message_id"].as_str().unwrap_or_default().into(),
                             status: idfon_protocol::AckStatus::Accepted,
                         }),
-                        ResponseBody::Failure { error, .. } => {
-                            Err(idfon_core::transport::TransportError::Failed(error.message))
-                        }
+                        // Refused: tell the sender why, so it stops resending
+                        // what would be refused again.
+                        ResponseBody::Failure { error, .. } => Ok(idfon_protocol::MessageAck {
+                            message_id,
+                            status: idfon_protocol::AckStatus::Rejected(error),
+                        }),
                     }
                 }
             })
@@ -4417,11 +4459,14 @@ fn send_message(
                 Ok(ack) => {
                     tracing::info!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, status = ?ack.status, "message send delivered")
                 }
+                Err(error) if refused(error) => {
+                    tracing::warn!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, error = %error, "message send refused by the receiver")
+                }
                 Err(error) => {
                     tracing::error!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, error = %error, "message send attempt failed")
                 }
             }
-            if delivery.is_ok() {
+            if delivery.as_ref().map_or_else(refused, |_| true) {
                 break;
             }
             if attempt < retries {
@@ -4429,7 +4474,7 @@ fn send_message(
                 tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(3))).await;
             }
         }
-        let status = final_send_status(delivery.is_ok(), durable);
+        let status = final_send_status(&delivery, durable);
         tracing::info!(
             target: "idfon.daemon",
             identity = %worker_identity,
@@ -12362,6 +12407,74 @@ mod tests {
         });
         assert_eq!(resume_queued(&store, &transport, None, true, 1), 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Startup: a time-bound send (call signal) a previous process left
+    /// mid-send is failed, never replayed into a later call; a durable one
+    /// (chat message) is resumed.
+    #[test]
+    fn startup_fails_time_bound_sends_and_resumes_durable_ones() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("outbox-startup");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
+        let key = idfon_core::IdentityKey::generate();
+        for (id, durable) in [("signal", false), ("chat", true)] {
+            let envelope = idfon_core::sign_message(
+                &key, "endpoint-a", id,
+                idfon_protocol::MessageContent::Text { text: id.into() }, id, None,
+            ).unwrap();
+            store.lock().unwrap().operations.push(idfon_protocol::Operation {
+                identity: "default".into(),
+                operation_id: id.into(),
+                method: "message.send".into(),
+                status: idfon_protocol::OperationStatus::Transmitting,
+                target: Some("bob".into()),
+                request_fingerprint: None,
+                created_at: now(),
+                updated_at: now(),
+                idempotency_key: Some(id.into()),
+                message_id: Some(id.into()),
+                outbound: Some(envelope),
+                delivery: None,
+                durable,
+            });
+        }
+        assert_eq!(resume_queued(&store, &transport, None, true, 1), 1, "only the chat message is resumed");
+        let state = store.lock().unwrap();
+        let status = |id: &str| state.operations.iter().find(|op| op.operation_id == id).unwrap().status.clone();
+        assert_eq!(status("signal"), idfon_protocol::OperationStatus::Failed);
+        drop(state);
+        // The resumed send may still be saving into it.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A send the receiver refused for good ends Failed even when durable:
+    /// the outbox would resend what is refused again. A retryable refusal or
+    /// an unreachable peer keeps it in the outbox.
+    #[test]
+    fn refused_sends_leave_the_outbox() {
+        let rejected = |retryable| -> io::Result<idfon_protocol::MessageAck> {
+            Err(io::Error::other(idfon_core::transport::TransportError::Rejected(
+                idfon_protocol::ApiError {
+                    code: ErrorCode::CapabilityDenied,
+                    message: "sender lacks message.receive capability".into(),
+                    retryable,
+                    retry_after_ms: None,
+                    next: Vec::new(),
+                },
+            )))
+        };
+        let unreachable: io::Result<idfon_protocol::MessageAck> = Err(io::Error::other(
+            idfon_core::transport::TransportError::Timeout(std::time::Duration::from_secs(10)),
+        ));
+        assert_eq!(final_send_status(&rejected(false), true), idfon_protocol::OperationStatus::Failed);
+        assert_eq!(final_send_status(&rejected(true), true), idfon_protocol::OperationStatus::Queued);
+        assert_eq!(final_send_status(&unreachable, true), idfon_protocol::OperationStatus::Queued);
+        assert_eq!(final_send_status(&unreachable, false), idfon_protocol::OperationStatus::Failed);
+        assert!(refused(rejected(false).as_ref().unwrap_err()));
+        assert!(!refused(unreachable.as_ref().unwrap_err()));
     }
 
     /// §5.4: a screen capture leaves only for a peer holding `screen.read`

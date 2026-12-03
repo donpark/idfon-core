@@ -294,6 +294,17 @@ count in a receiver's own rules; agents drop notices and preferences) are in
 | `message.send` | `{ to, text, idempotency_key, capability_ticket?, retries?, durable? }` (`capability_ticket` is the holder's rcan token string) | `{ authenticated, message_id, operation_id, status: "queued" }` — returns immediately; delivery proceeds in the daemon (retries per `retries`), confirm via `operation.wait`. Sender needs a `message.send` grant for the peer (own daemon); the receiver needs `message.receive` for the sender. A successful send auto-establishes the local receive side of the reply path. `durable: true` makes it an outbox item: if every attempt fails it goes back to `queued` ("not sent yet") instead of `failed`, and is retried later (see `operation.resume`). Chat messages set it; time-bound sends (call signaling) must not. |
 | `message.receive` | — | receive-side helper used by the transport; not called by shells. A sender who isn't a peer is held as a contact request (see "Contact requests"). |
 
+**Refusals.** A receiver that reads a message and refuses it (bad
+signature, a denied or expired capability ticket, no `message.receive`
+grant, a reused idempotency key) answers with a rejected acknowledgment,
+`{ message_id, status: { rejected: ApiError } }`, instead of closing the
+connection. The sender's transport returns it as an error without dialing
+again, and the send stops retrying: it ends `failed`, durable or not, since
+the same message would be refused again. Only a refusal with
+`retryable: true` (the receiver could not save it) is retried like an
+unreachable peer. The daemon logs `message send refused by the receiver`
+with the code.
+
 Outbound envelopes may carry `introduction` (an introduction token as JSON
 text, unsigned like `trace`): see "Introductions".
 
@@ -336,6 +347,10 @@ peer's message arrives (proof it is reachable: its queued sends go), and on
 (foreground, network change, opening the chat). Each retry claims its sends
 first, so overlapping triggers never send one message twice. Cancelling a
 queued send (`operation.cancel`) withdraws it; nothing left the device.
+At daemon start, a time-bound send (not `durable`: call signaling) that the
+previous process left queued or mid-send ends `failed` instead: replayed
+minutes later, a call invite or hang-up acts on whatever call the peer is in
+then.
 
 | method | params | result |
 |---|---|---|

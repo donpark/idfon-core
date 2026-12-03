@@ -381,7 +381,10 @@ Two independent causes, identical from the phone:
 rejects any message without a holder-signed, subject-bound `message.receive`
 ticket — and a reject is *silent*: `handle_message` returns `Err`, the
 connection closes without an ack, so the caller sees a truncated
-acknowledgment and rings forever. `holder.log` stays empty (no `RUST_LOG`), so
+acknowledgment and rings forever. (Since 2026-12-03 a daemon answers a
+refusal with a rejected acknowledgment, so the caller logs `message send
+refused by the receiver (CapabilityDenied)`; a holder still closes until
+eve-idfon does the same.) `holder.log` stays empty (no `RUST_LOG`), so
 the phone is the only witness.
 
 - Check: pull the app prefs

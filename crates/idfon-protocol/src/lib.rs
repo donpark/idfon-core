@@ -170,6 +170,11 @@ pub enum MediaOperation {
 pub enum AckStatus {
     Accepted,
     Duplicate,
+    /// The receiver read the message and refused it (bad signature, denied
+    /// capability, ...). The sender gets the reason instead of a dropped
+    /// connection, and does not resend unless `retryable` is set: the same
+    /// message would be refused again.
+    Rejected(ApiError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -228,6 +233,8 @@ pub enum ErrorCode {
     CapabilityDenied,
     IdempotencyKeyConflict,
     CursorTooOld,
+    /// Too many messages from this sender for now; retry later.
+    RateLimited,
     Timeout,
     Internal,
 }
