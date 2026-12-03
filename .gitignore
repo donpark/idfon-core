@@ -93,4 +93,4 @@ agents/radio/instances/
 
 open-yap-1k_2026-11-07_flac_372fb0fd/
 
-.env
+.env__pycache__/
