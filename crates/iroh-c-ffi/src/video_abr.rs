@@ -38,7 +38,13 @@
 //! where steady video on a rung that fit caused none. So a climb is on trial:
 //! for [`TRIAL`] after it, frames a little late end it, before the queue
 //! grows enough to stall audio, and a failed climb waits at least
-//! [`FAILED_HOLD`] before the next try.
+//! [`FAILED_HOLD`] before the next try. The audio itself ends a trial too:
+//! when the call's playout runs dry outside a pause, the climb (or a start
+//! above the lowest rung) is undone at once. On a 500 kbps link
+//! (2026-12-03) every audio dropout fell inside a failed climb, and the
+//! lateness check ended those climbs ~2 s in, after the audio had run dry.
+//! Outside a trial a dropout only restarts the climb hold: it may have
+//! nothing to do with video.
 //!
 //! Lateness is each frame's receive time minus its timestamp, less the
 //! smallest such difference seen: the clock offset between the two devices
@@ -49,7 +55,7 @@
 //! `scripts/video-pair.sh` direct, with `--cap 62500`, `--cap 150000` and
 //! `--cap 81250 --burst 400000`, a few times each, and compare audio first:
 //! starvations, the dropouts heard (2026-12-03, per side per 45 s: 0 direct;
-//! 9-10 at 500 kbps; 3-6 on the bursty link, all inside failed climbs), then
+//! 0-7 at 500 kbps; 5-8 on the bursty link, mostly around failed climbs), then
 //! arrival gaps over 100 ms, then the fps windows and rung changes. The
 //! harness talks in spurts since 2026-12-03; gap counts from before then
 //! (continuous tone) do not compare. The unit tests check the policy, not how it
@@ -286,6 +292,15 @@ impl SlideUp {
             self.climbed_at = None;
         }
         on_trial
+    }
+
+    /// The call's audio playout ran dry outside a declared pause at `now`.
+    pub(crate) fn audio_dry(&mut self, now: Instant) -> Option<Step> {
+        self.unclean_at = Some(now);
+        if self.on_trial(now) {
+            return self.drop_rung(now, false, "audio dry");
+        }
+        None
     }
 
     /// Takes the link's state; climbs when the current rung has earned it.
@@ -737,5 +752,42 @@ mod tests {
         }
         assert_ne!(sim.playing(), "low", "{:?}", sim.steps);
         assert!(sim.steps.iter().filter(|step| step.reason != "clean").count() == 1, "{:?}", sim.steps);
+    }
+
+    #[test]
+    fn audio_running_dry_ends_a_climb_on_trial() {
+        let mut sim = Sim::new();
+        sim.run(Duration::from_millis(3_200), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "medium");
+        let step = sim.abr.audio_dry(sim.now).expect("drop");
+        assert_eq!((sim.abr.name(step.from), sim.abr.name(step.to), step.reason), ("medium", "low", "audio dry"));
+        // A failed climb: medium waits the failed hold.
+        sim.run(Duration::from_secs(25), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
+    }
+
+    #[test]
+    fn audio_running_dry_ends_a_direct_start() {
+        let mut sim = Sim::start(Some(path(false, Some(10_000_000))));
+        sim.run(Duration::from_millis(500), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.abr.audio_dry(sim.now).map(|step| step.reason), Some("audio dry"));
+        assert_eq!(sim.playing(), "low");
+    }
+
+    #[test]
+    fn audio_running_dry_off_trial_only_restarts_the_hold() {
+        let mut sim = Sim::new();
+        sim.run(Duration::from_secs(16), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "high");
+        assert_eq!(sim.abr.audio_dry(sim.now), None);
+        assert_eq!(sim.playing(), "high");
+        // On low, a dropout restarts the clean hold before the first climb.
+        let mut sim = Sim::new();
+        sim.run(Duration::from_millis(2_500), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.abr.audio_dry(sim.now), None);
+        sim.run(Duration::from_millis(2_500), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
+        sim.run(Duration::from_millis(700), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
     }
 }

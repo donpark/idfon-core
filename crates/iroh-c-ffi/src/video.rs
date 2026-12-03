@@ -402,6 +402,7 @@ async fn video_loop(
     // 2026-12-02). Early frames wait in `early` while the loop keeps reading.
     // Check with `scripts/video-pair.sh`: 30 fps on both sides.
     let mut early: VecDeque<(Arc<VideoFrame>, Instant)> = VecDeque::new();
+    let mut audio_dry_seen = call.audio_dry.load(Ordering::Relaxed);
     let mut last_frame_at = Instant::now();
     let mut cleared = false;
     while !stop.load(Ordering::Relaxed) {
@@ -429,6 +430,15 @@ async fn video_loop(
                     }
                 }
                 abr.set_playing(status.borrow().rendition.as_deref(), now);
+                // Voice first: audio that ran dry undoes a climb on trial.
+                let audio_dry = call.audio_dry.load(Ordering::Relaxed);
+                if audio_dry != audio_dry_seen {
+                    audio_dry_seen = audio_dry;
+                    if let Some(step) = abr.audio_dry(now) {
+                        pin(&player, &abr, step, call.id);
+                        continue;
+                    }
+                }
                 if let Some(step) = abr.tick(now, player.stats().network.as_ref()) {
                     pin(&player, &abr, step, call.id);
                 }

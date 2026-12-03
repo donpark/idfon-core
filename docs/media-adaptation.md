@@ -416,6 +416,36 @@ climb, between the climb and its `climb late` drop about 2 s later
 (`late_ms` 185–259); none came while the rung fit. The trial is meant to end
 a failed climb within ~1 s. Here the audio ran dry before the trial ended.
 
+**2026-12-03 — dry audio ends a climb.** `PacedPlayback` now bumps a per-call
+counter (`MediaCall::audio_dry`) when playout runs dry outside a pause. It
+does this on the pacing thread, as the dropout starts: no frame arrives while
+it lasts, and a starvation is only known once it ends. Slide-up reads the
+counter every 100 ms. A climb on trial, or a start above the lowest rung, is
+undone at once (`audio dry`) and counts as a failed climb. Outside a trial a
+dropout only restarts the climb hold: it may have nothing to do with video.
+
+Harness, 45 s, starvations per side (main → this change):
+
+| link | main | dry audio ends a climb |
+| --- | --- | --- |
+| direct | 0 | 0 |
+| 500 kbps | 9, 9, 9, 10 (405–661 ms) | 0, 4, 7, 4, 5, 5 (0–380 ms) |
+| 650 kbps / 400 KB burst | 3, 6 (423–957 ms) | 5, 6, 7, 8 (694–1270 ms) |
+
+At 500 kbps a failed climb now ends ~1.1 s in, not ~2.2 s; dropouts halve. On
+the bursty link nothing improved: the burst hides the cap for ~3 s, so by the
+first dropout the relay already queues ~1 s of video ahead of the audio, and
+dropping the rung cannot unsend it. Most dropouts left in either profile come
+just after the drop, while that backlog drains. Ending a climb before the
+audio runs dry needs an earlier signal, such as playout depth falling during
+the trial.
+
+The same tests found a lost wakeup in `PacedPlayback::drop`. It set `done` and
+notified without the queue lock, so a drop that landed between the pacing
+thread's `done` check and its `wait` blocked on `join` for good. That stalled
+whatever dropped the player: a call ending, or a re-subscribe. Now `done` is
+set under the lock.
+
 Open:
 - **A rung that does not fit can stick.** On the bursty link (650 kbps,
   400 KB burst) one side of one run in two sat on medium at ~20 fps with 33
