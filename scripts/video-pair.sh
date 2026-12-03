@@ -12,7 +12,8 @@
 # before it plays), then frames per second in
 # 5 s windows, goodput, the path, and each video rung change.
 #
-# Needs `iroh-relay` on PATH (`cargo install iroh-relay`) and port 3340 free.
+# Needs `iroh-relay` 1.6 or later on PATH (`cargo install iroh-relay`; relay
+# protocol v3) and port 3340 free.
 set -euo pipefail
 
 seconds=30 cap=0 burst= out=
@@ -33,9 +34,10 @@ rm -f "$out"/a.json "$out"/b.json
 cargo build --release -q -p iroh-c-ffi --example video_pair --manifest-path "$root/Cargo.toml"
 bin="${CARGO_TARGET_DIR:-$root/target}/release/examples/video_pair"
 
-: > "$out/relay.toml"
+# relay_urls: relay protocol v3, which every idfon endpoint requires.
+printf 'relay_urls = ["http://127.0.0.1:3340"]\n' > "$out/relay.toml"
 if [ "$cap" != 0 ]; then
-  printf '[limits.client.rx]\nbytes_per_second = %s\nmax_burst_bytes = %s\n' "$cap" "${burst:-$((cap / 4))}" > "$out/relay.toml"
+  printf '[limits.client.rx]\nbytes_per_second = %s\nmax_burst_bytes = %s\n' "$cap" "${burst:-$((cap / 4))}" >> "$out/relay.toml"
 fi
 iroh-relay --dev --config-path "$out/relay.toml" > "$out/relay.log" 2>&1 &
 relay=$!

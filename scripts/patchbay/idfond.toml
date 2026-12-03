@@ -41,6 +41,9 @@ enable_relay = true
 enable_quic_addr_discovery = true
 http_bind_addr = "[::]:3340"
 quic_bind_addr = "[::]:7842"
+# relay protocol v3, which every idfon endpoint requires; must match the
+# URL the daemons dial (--relay-urls below).
+relay_urls = ["https://$NETSIM_IP_relay:4433"]
 
 [tls]
 https_bind_addr = "[::]:4433"
