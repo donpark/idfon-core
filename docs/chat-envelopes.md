@@ -290,6 +290,36 @@ a sharer's app asks "Stella asked to be asked before her card is shared.
 Share anyway?", and nothing enforces it. The daemon does not interpret the
 envelope. Agents drop it.
 
+### Voice message — `IDFON-RECORDING/1`
+
+```
+IDFON-RECORDING/1
+id=<uuid>
+codec=opus
+channels=1
+sample_rate=48000
+duration_ms=4200
+sender_id=<endpoint id>
+ticket=<blob ticket>
+```
+
+The audio is a blob (`blob.put`, then `ticket=`): an **Ogg Opus** file (RFC
+7845), mono, speech at about 24 kbps in 20 ms packets, so about 185 KB a
+minute. The ID header's pre-skip is the encoder's lookahead, and the last
+page's granule is trimmed to the real length. `sample_rate=48000` is the
+rate Ogg Opus decodes at; the header's input rate says what was recorded (the
+apps record 16 kHz). `duration_ms` is what the row shows before the audio
+arrives.
+
+The apps encode with `idfon_voice_message_encode` and decode with
+`idfon_voice_message_decode` (iroh-c-ffi, `idfon_media::voice_message`):
+libopus, a 30-minute cap, and every page's structure and CRC checked, since
+the file comes from the sender. Agents and the CLI read the same files
+(eve-idfon-voice `recordingToPcm24k`). Receivers tell the format from the
+bytes (`OggS`), not from `codec=`; messages sent before 2026-12 are 16 kHz
+16-bit WAV (`codec=pcm`, `RIFF`), which still play. A reference to an artifact
+can follow the envelope (`IDFON-REF/1`).
+
 ## Group links
 
 A group link lets someone who isn't a contact yet ask to join a group. It is

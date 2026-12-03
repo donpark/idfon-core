@@ -11,5 +11,6 @@ mod mixer;
 pub mod util;
 pub mod video;
 mod video_abr;
+pub mod voice_message;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub mod voice;
