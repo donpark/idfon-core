@@ -3085,6 +3085,7 @@ fn dispatch_with_transport(
         "session.stop" => media_session_stop(&request, store),
         "blob.put" => media_resource_put(&request, store, transport),
         "blob.get" => media_resource_fetch(&request, store, transport),
+        "blob.progress" => media_resource_progress(&request, store),
         "session.list" => media_sessions(&request, store),
         "live.publish" => live::live_publish(&request),
         "live.dial" => live_dial_dispatch(&request, store),
@@ -6266,7 +6267,13 @@ fn media_resource_finish(
 }
 
 /// Decodes the `bytes` JSON array into a `Vec<u8>`, rejecting non-byte values.
+/// A chunk's bytes: `bytes_b64` (standard base64, a third of the size of
+/// the JSON array) or `bytes` (an array of numbers).
 fn decode_resource_bytes(request: &Request) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if let Some(encoded) = request.params.get("bytes_b64").and_then(serde_json::Value::as_str) {
+        return STANDARD.decode(encoded).ok();
+    }
     let array = request
         .params
         .get("bytes")
@@ -6316,7 +6323,7 @@ fn media_resource_fetch(
         let state = store.lock().expect("store mutex poisoned");
         state.data_dir.clone()
     };
-    let bytes = if let Some(ticket) = request
+    let path = if let Some(ticket) = request
         .params
         .get("blob_ticket")
         .and_then(serde_json::Value::as_str)
@@ -6328,7 +6335,7 @@ fn media_resource_fetch(
             .and_then(|transport| transport.current_transport(&identity))
             .map(|transport| transport.endpoint().clone());
         match blob::run_fetch(ticket.into(), data_dir.join("blobs-fetched"), endpoint) {
-            Ok(path) => std::fs::read(path),
+            Ok(path) => path,
             Err(error) => {
                 return error_response(
                     request.id.clone(),
@@ -6348,46 +6355,40 @@ fn media_resource_fetch(
             false,
         );
     };
-    match bytes {
-        Ok(bytes) => {
-            let total_size = bytes.len();
-            // Chunked reads: `offset`/`length` slice the payload so responses
-            // stay under the IPC frame limit. `run_fetch` caches the transfer as
-            // a content-verified `{hash}.blob` under blobs-fetched, so the first
-            // chunk downloads and later chunks are local reads.
-            // ponytail: slice-after-full-download; range requests on the
-            // blob protocol would avoid the double transfer for big blobs.
-            let offset = request
-                .params
-                .get("offset")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
-            let length = request
-                .params
-                .get("length")
-                .and_then(serde_json::Value::as_u64)
-                .map(|value| value as usize);
-            let slice = if offset == 0 && length.is_none() {
-                &bytes[..]
-            } else if offset > total_size {
-                return error_response(
-                    request.id.clone(),
-                    &request.method,
-                    ErrorCode::InvalidRequest,
-                    "offset is beyond the resource size".into(),
-                    false,
-                );
+    // Chunked reads: `offset`/`length` slice the payload so responses stay
+    // under the IPC frame limit. `run_fetch` caches the transfer as a
+    // content-verified `{hash}.blob` under blobs-fetched, so the first chunk
+    // downloads and later chunks are local reads of just their range.
+    // ponytail: slice-after-full-download; range requests on the blob
+    // protocol would avoid the double transfer for big blobs.
+    let offset = request
+        .params
+        .get("offset")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let length = request
+        .params
+        .get("length")
+        .and_then(serde_json::Value::as_u64);
+    let base64 = request_text(&request.params, "encoding").as_deref() == Some("base64");
+    match read_range(&path, offset, length) {
+        Ok(Some((slice, total_size))) => {
+            let mut result = serde_json::json!({"resource_id": id, "total_size": total_size});
+            if base64 {
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                result["bytes_b64"] = STANDARD.encode(&slice).into();
             } else {
-                let end = length
-                    .map(|len| (offset + len).min(total_size))
-                    .unwrap_or(total_size);
-                &bytes[offset..end]
-            };
-            success(
-                request,
-                serde_json::json!({"resource_id": id, "bytes": slice, "total_size": total_size}),
-            )
+                result["bytes"] = slice.into();
+            }
+            success(request, result)
         }
+        Ok(None) => error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "offset is beyond the resource size".into(),
+            false,
+        ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => error_response(
             request.id.clone(),
             &request.method,
@@ -6401,6 +6402,55 @@ fn media_resource_fetch(
             ErrorCode::Internal,
             error.to_string(),
             true,
+        ),
+    }
+}
+
+/// `length` bytes of `path` from `offset` (to the end when `length` is
+/// absent), and the file's size; `None` when `offset` is past the end.
+fn read_range(path: &Path, offset: u64, length: Option<u64>) -> io::Result<Option<(Vec<u8>, u64)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let total_size = file.metadata()?.len();
+    if offset > total_size {
+        return Ok(None);
+    }
+    let end = length.map_or(total_size, |len| offset.saturating_add(len).min(total_size));
+    file.seek(SeekFrom::Start(offset))?;
+    let mut slice = Vec::with_capacity((end - offset) as usize);
+    file.take(end - offset).read_to_end(&mut slice)?;
+    Ok(Some((slice, total_size)))
+}
+
+/// `blob.progress { blob_ticket }`: where a fetch of that blob stands, for a
+/// client showing progress while `blob.get`'s first chunk downloads it.
+/// `{ state: "fetching", received }`, `{ state: "cached", total_size }` or
+/// `{ state: "idle" }`.
+fn media_resource_progress(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    let Some(ticket) = request_text(&request.params, "blob_ticket") else {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "blob_ticket is required".into(),
+            false,
+        );
+    };
+    let data_dir = store.lock().expect("store mutex poisoned").data_dir.clone();
+    match blob::fetch_progress(&ticket, &data_dir.join("blobs-fetched")) {
+        Ok(blob::FetchProgress::Fetching(received)) => {
+            success(request, serde_json::json!({"state": "fetching", "received": received}))
+        }
+        Ok(blob::FetchProgress::Cached(total_size)) => {
+            success(request, serde_json::json!({"state": "cached", "total_size": total_size}))
+        }
+        Ok(blob::FetchProgress::Idle) => success(request, serde_json::json!({"state": "idle"})),
+        Err(error) => error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            error.to_string(),
+            false,
         ),
     }
 }
@@ -11637,6 +11687,74 @@ mod tests {
         }
         // The staging accumulator is transient: consumed by the finish above.
         assert!(!dir.join("staging/default/res-c").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Base64 both ways (a third of the JSON-array size, which the apps
+    /// decoded byte by byte), ranged chunk reads, and `blob.progress` once
+    /// the blob is cached.
+    #[test]
+    fn base64_chunks_round_trip_and_progress_reports_the_cached_blob() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = temp_dir("b64");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let call = |id: &str, method: &str, params: serde_json::Value| {
+            let response = dispatch(
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: id.into(),
+                    method: method.into(),
+                    params,
+                },
+                &store,
+            );
+            match response.body {
+                ResponseBody::Success { result, .. } => result,
+                other => panic!("{method} failed: {other:?}"),
+            }
+        };
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for (index, chunk) in payload.chunks(400).enumerate() {
+            call("put", "blob.put", serde_json::json!({
+                "resource_id": "res-b64",
+                "bytes_b64": STANDARD.encode(chunk),
+                "append": index > 0,
+            }));
+        }
+        let finished = call("finish", "blob.put", serde_json::json!({"resource_id": "res-b64", "finish": true}));
+        assert_eq!(finished["size_bytes"], 1000);
+        let ticket = finished["blob_ticket"].as_str().unwrap().to_owned();
+
+        let progress = call("progress", "blob.progress", serde_json::json!({"blob_ticket": ticket}));
+        assert_eq!(progress["state"], "idle", "nothing fetched yet: {progress}");
+
+        let mut fetched = Vec::new();
+        while fetched.len() < payload.len() {
+            let result = call("get", "blob.get", serde_json::json!({
+                "resource_id": "get-b64",
+                "blob_ticket": ticket,
+                "offset": fetched.len(),
+                "length": 300,
+                "encoding": "base64",
+            }));
+            assert_eq!(result["total_size"], 1000);
+            assert!(result.get("bytes").is_none(), "base64 replaces the array");
+            let chunk = STANDARD.decode(result["bytes_b64"].as_str().unwrap()).unwrap();
+            assert!(!chunk.is_empty() && chunk.len() <= 300);
+            fetched.extend(chunk);
+        }
+        assert_eq!(fetched, payload);
+
+        // The default stays the array (the CLI reads it).
+        let plain = call("get", "blob.get", serde_json::json!({
+            "resource_id": "get-plain", "blob_ticket": ticket, "offset": 990, "length": 300,
+        }));
+        let tail: Vec<u8> = serde_json::from_value(plain["bytes"].clone()).unwrap();
+        assert_eq!(tail, payload[990..]);
+
+        let progress = call("progress", "blob.progress", serde_json::json!({"blob_ticket": ticket}));
+        assert_eq!(progress["state"], "cached");
+        assert_eq!(progress["total_size"], 1000);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

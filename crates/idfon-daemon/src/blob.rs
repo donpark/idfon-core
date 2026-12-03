@@ -11,7 +11,14 @@ use crate::blob_serve::PolicedBlobs;
 use idfon_core::transport::{IrohTransport, SideChannelGuard};
 use iroh::protocol::Router;
 use iroh::{address_lookup::memory::MemoryLookup, Endpoint};
-use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, BlobFormat, ALPN as BLOBS_ALPN};
+use futures_util::StreamExt;
+use iroh_blobs::{
+    api::remote::GetProgressItem, store::fs::FsStore, ticket::BlobTicket, BlobFormat,
+    ALPN as BLOBS_ALPN,
+};
+
+/// A fetch that receives nothing for this long fails (`fetch_with`).
+const FETCH_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The daemon's blob store, served on identity endpoints. Blobs ride the
 /// identity endpoint (a side channel on `BLOBS_ALPN`) instead of an endpoint
@@ -39,6 +46,70 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
+}
+
+/// Fetches in flight, by blob hash: how many are running and the payload
+/// bytes received so far. `blob.get`'s first chunk blocks for the whole
+/// transfer, so this is what `blob.progress` reports meanwhile.
+static FETCHING: OnceLock<std::sync::Mutex<HashMap<iroh_blobs::Hash, (usize, u64)>>> =
+    OnceLock::new();
+
+fn fetching() -> std::sync::MutexGuard<'static, HashMap<iroh_blobs::Hash, (usize, u64)>> {
+    FETCHING
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Registers a fetch of `hash` for its lifetime (dial, retries, transfer).
+struct FetchingGuard(iroh_blobs::Hash);
+
+impl FetchingGuard {
+    fn new(hash: iroh_blobs::Hash) -> Self {
+        fetching().entry(hash).or_insert((0, 0)).0 += 1;
+        Self(hash)
+    }
+}
+
+impl Drop for FetchingGuard {
+    fn drop(&mut self) {
+        let mut fetching = fetching();
+        if let Some(entry) = fetching.get_mut(&self.0) {
+            entry.0 -= 1;
+            if entry.0 == 0 {
+                fetching.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn record_received(hash: iroh_blobs::Hash, bytes: u64) {
+    if let Some(entry) = fetching().get_mut(&hash) {
+        entry.1 = entry.1.max(bytes);
+    }
+}
+
+/// Where a fetch of a ticket's blob stands (`blob.progress`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchProgress {
+    /// In flight: payload bytes received so far (0 while dialing).
+    Fetching(u64),
+    /// The verified copy is cached under `root`: its size.
+    Cached(u64),
+    /// Neither: not asked for yet, or the last fetch failed.
+    Idle,
+}
+
+/// `ticket`'s fetch state; `root` is the cache `run_fetch` writes to.
+pub fn fetch_progress(ticket: &str, root: &Path) -> anyhow::Result<FetchProgress> {
+    let ticket: BlobTicket = ticket.parse()?;
+    if let Some((_, bytes)) = fetching().get(&ticket.hash()) {
+        return Ok(FetchProgress::Fetching(*bytes));
+    }
+    Ok(match std::fs::metadata(root.join(format!("{}.blob", ticket.hash()))) {
+        Ok(meta) => FetchProgress::Cached(meta.len()),
+        Err(_) => FetchProgress::Idle,
+    })
 }
 
 /// Forward `BLOBS_ALPN` connections on `transport` to the blob protocol.
@@ -199,6 +270,7 @@ pub async fn fetch(
     // a ticket naming us here is a blob this process doesn't serve (yet):
     // dial from a throwaway endpoint, as for any provider.
     let endpoint = endpoint.filter(|endpoint| endpoint.id() != ticket.addr().id);
+    let _fetching = FetchingGuard::new(ticket.hash());
     let mut last = None;
     for attempt in 0..6 {
         if attempt > 0 {
@@ -307,12 +379,21 @@ async fn fetch_with(
         let direct = wait_for_direct_path(&conn, std::time::Duration::from_secs(2)).await;
         tracing::debug!(target: "idfon.blob", direct, "blob fetch connected");
         // The transfer has no internal timeout; a stuck connection must not
-        // hang the daemon request (and worker) indefinitely.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            store.remote().fetch(conn.clone(), ticket.hash()),
-        )
-        .await??;
+        // hang the daemon request (and worker) indefinitely. The limit is on
+        // silence, not on the whole transfer, so a large file on a slow link
+        // still finishes while its progress moves.
+        let mut transfer = std::pin::pin!(store.remote().fetch(conn.clone(), ticket.hash()).stream());
+        loop {
+            let item = tokio::time::timeout(FETCH_IDLE_LIMIT, transfer.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("blob fetch stalled"))?;
+            match item {
+                Some(GetProgressItem::Progress(bytes)) => record_received(ticket.hash(), bytes),
+                Some(GetProgressItem::Done(_)) => break,
+                Some(GetProgressItem::Error(error)) => return Err(error.into()),
+                None => anyhow::bail!("blob fetch ended without completing"),
+            }
+        }
         // Copy the verified blob out ourselves instead of `export`: write to a
         // unique temp file, fsync, then rename. A reader therefore never sees a
         // half-written cache file, and concurrent fetches cannot interleave.
@@ -391,6 +472,31 @@ mod tests {
         let path = run_fetch(ticket.to_string(), dir.join("fetched"), None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"own bytes");
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `blob.progress` reads: idle before a fetch, bytes received while one
+    /// runs (the larger of two concurrent fetches' counts, kept until the
+    /// last ends), the cached size after.
+    #[test]
+    fn fetch_progress_follows_a_fetch() {
+        let dir = std::env::temp_dir().join(format!("idfon-blob-progress-{}", std::process::id()));
+        let (ticket, _) = run_put(dir.join("blobs"), b"progress bytes".to_vec(), None).unwrap();
+        let root = dir.join("fetched");
+        let text = ticket.to_string();
+        assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Idle);
+        let first = FetchingGuard::new(ticket.hash());
+        assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Fetching(0));
+        let second = FetchingGuard::new(ticket.hash());
+        record_received(ticket.hash(), 9);
+        record_received(ticket.hash(), 4);
+        assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Fetching(9));
+        drop(first);
+        assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Fetching(9));
+        drop(second);
+        assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Idle);
+        run_fetch(text.clone(), root.clone(), None).unwrap();
+        assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Cached(14));
         let _ = std::fs::remove_dir_all(dir);
     }
 

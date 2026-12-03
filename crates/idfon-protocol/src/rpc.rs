@@ -483,6 +483,9 @@ methods! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub length: Option<u64>,
     }
+    "blob.progress" => BlobProgress {
+        pub blob_ticket: String,
+    }
 
     // Live streams
     "live.publish" => LivePublish {

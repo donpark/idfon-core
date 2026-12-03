@@ -462,8 +462,9 @@ fetch).
 
 | method | params | result |
 |---|---|---|
-| `blob.put` | `{ resource_id, bytes: [..], append, finish }` | `{ identity, resource_id, size_bytes, content_hash, blob_ticket }` — chunks stage in `data_dir/staging/`, the ticket is the artifact |
-| `blob.get` | `{ resource_id, blob_ticket, offset?, length? }` | `{ bytes: [..], total_size }` — chunked fetch; the ticket is required |
+| `blob.put` | `{ resource_id, bytes: [..] \| bytes_b64, append, finish }` | `{ identity, resource_id, size_bytes, content_hash, blob_ticket }` — chunks stage in `data_dir/staging/`, the ticket is the artifact; `bytes_b64` (standard base64) is a third of the array's size |
+| `blob.get` | `{ resource_id, blob_ticket, offset?, length?, encoding? }` | `{ bytes: [..], total_size }`, or `{ bytes_b64, total_size }` with `encoding: "base64"` — chunked fetch; the ticket is required. The first chunk downloads the whole blob (cached under `blobs-fetched/`); later chunks read their range. A fetch fails after 30 s without progress, not after 30 s in all |
+| `blob.progress` | `{ blob_ticket }` | `{ state: "fetching", received }` while a `blob.get` downloads it, `{ state: "cached", total_size }` once it is cached, else `{ state: "idle" }` — for a progress bar while the first chunk blocks |
 | `live.publish` | `{ file, loop?, relay?, name? }` | `{ ticket, id }` — broadcast; ticket is a bearer capability |
 | `live.dial` | `{ to, file, relay?, seconds? }` | 1:1 session; blocks until the callee hangs up; no ticket (session-scoped) |
 | `live.answer` | `{ from?, out?, seconds?, wait?, video?, quality? }` | callee side; blocks for a caller. Accepts every contact's endpoints, or with `from` (a contact's id, name, alias or endpoint id) all endpoints of that one contact; an ambiguous `from` is `ambiguous_peer`, and a `from` that is no contact must be an endpoint id |
