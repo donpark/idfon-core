@@ -305,12 +305,36 @@ links (from 16–43, 20–24 and 31–37), with none on a direct link. Each fail
 climb still costs a few gaps; smaller rung steps, smaller keyframes or
 transport pacing would cut that further.
 `scripts/video-pair.sh --cap <bytes/s> [--burst <bytes>]` reproduces
-constrained and bursty links on a local relay.
+constrained and bursty links on a local relay. (The sizes in this paragraph
+are the original ladder; see the sweep below for the current one.)
 
 The same change fixed the frame rate: the video loop slept on early frames for
 the A/V clock while the player's latest-frame slot dropped the frames behind
 them, so calls rendered 10–15 fps instead of 30 (since the 2026-11-18 iroh-live
 port).
+
+**2026-12-02 — ladder sizes from a VMAF sweep (`scripts/video-ladder/`).**
+Three 10 s talking-head clips (two static at a desk, one handheld with hand
+motion), 5 sizes × 3 frame rates × 7 caps, encoded with the app's hardware
+H.264 settings, upscaled to 720×1280 and scored with VMAF (TV model; the
+phone model ranks the same). The encoder spends about 70 % of the cap.
+
+| cap | 240×426 | 360×640 | 480×854 | 720×1280 |
+| --- | --- | --- | --- | --- |
+| 250 kbps | 54/56/51 | 64/63/60 | 68/62/63 | 70/51/63 |
+| 600 kbps | 55/62/54 | 70/76/70 | 78/82/76 | 83/83/81 |
+| 2 Mbps | 55/62/54 | 70/77/70 | 80/85/81 | 92/95/92 |
+
+(desk / handheld / desk, at 30 fps or 24 fps for the handheld clip.) 240×426
+tops out near 55 whatever it is given. Halving the frame rate gained the
+static clips 2–4 points but cost the handheld clip 10–20, so every rung keeps
+the camera's rate. At a picture-in-picture size (360×640 shown), 480×854 at
+600 kbps scores within 3–5 points of 720×1280 at 2 Mbps. The ladder is now
+low 360×640 at 200 kbps, medium 720×1280 at 700 kbps, high 720×1280 at
+2 Mbps. Low is 200, not 250: on a 500 kbps relay cap (`scripts/video-pair.sh
+--cap 62500`, three runs each) 250 left too little headroom (23–30 fps,
+47 audio stalls per 45 s against 34 for the old ladder); 200 gave 26–30 fps
+and 29 stalls.
 
 **2026-11-15 — iOS video admission: photo-first ladder tried and removed.**
 At the time the receiver started at the **middle** rung and stepped from
