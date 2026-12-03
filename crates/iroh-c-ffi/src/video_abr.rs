@@ -21,16 +21,25 @@
 //!   that did not stop the trouble) gets a longer hold, so a link that cannot
 //!   carry it is not probed every few seconds.
 //!
+//! Voice comes first. A climb onto a rung the link cannot carry fills the
+//! bottleneck queue with video, and the call's audio waits behind it: on a
+//! 500 kbps link, failed climbs caused 16-43 audio gaps over 100 ms per 45 s,
+//! where steady video on a rung that fit caused none. So a climb is on trial:
+//! for [`TRIAL`] after it, frames a little late end it, before the queue
+//! grows enough to stall audio, and a failed climb waits at least
+//! [`FAILED_HOLD`] before the next try.
+//!
 //! Lateness is each frame's receive time minus its timestamp, less the
 //! smallest such difference seen: the clock offset between the two devices
 //! cancels out.
 //!
-//! WARNING: Regression Zone. The thresholds below set what every call looks
-//! like on a weak link. Before and after changing one, run
-//! `scripts/video-pair.sh` direct, with `--cap 150000` (settles on medium) and
-//! `--cap 81250 --burst 400000` (a bursty link: ends on low at 30 fps), and
-//! compare the fps windows and rung changes. The unit tests check the policy,
-//! not how it looks.
+//! WARNING: Regression Zone. The thresholds below set what every call sounds
+//! and looks like on a weak link. Before and after changing one, run
+//! `scripts/video-pair.sh` direct, with `--cap 62500`, `--cap 150000` and
+//! `--cap 81250 --burst 400000`, a few times each, and compare audio gaps
+//! first (2026-12-02: 0 direct, 8-16 per 45 s on the capped links), then the
+//! fps windows and rung changes. The unit tests check the policy, not how it
+//! sounds.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -40,13 +49,19 @@ use iroh_live::media::NetworkSample;
 /// How long a rung plays cleanly before the next rung up is tried.
 const BASE_HOLD: Duration = Duration::from_secs(3);
 /// Leaving a rung within [`FAILED_WITHIN`] of entering it multiplies its
-/// hold by this, up to [`MAX_HOLD`].
+/// hold by this, to at least [`FAILED_HOLD`] and at most [`MAX_HOLD`].
 const HOLD_FACTOR: u32 = 4;
-const MAX_HOLD: Duration = Duration::from_secs(120);
+const FAILED_HOLD: Duration = Duration::from_secs(30);
+const MAX_HOLD: Duration = Duration::from_secs(300);
 const FAILED_WITHIN: Duration = Duration::from_secs(12);
 /// Frames later than this for [`LATE_FOR`] drop one rung.
-const LATE: Duration = Duration::from_millis(400);
+const LATE: Duration = Duration::from_millis(250);
 const LATE_FOR: Duration = Duration::from_millis(500);
+/// A climb is on trial while the player switches and for this long after:
+/// frames later than [`TRIAL_LATE`] for [`TRIAL_LATE_FOR`] end it.
+const TRIAL: Duration = Duration::from_secs(6);
+const TRIAL_LATE: Duration = Duration::from_millis(100);
+const TRIAL_LATE_FOR: Duration = Duration::from_millis(200);
 /// A frame later than this is not clean: the hold starts over.
 const CLEAN_LATE: Duration = Duration::from_millis(200);
 /// A frame later than this drops to the lowest rung.
@@ -108,6 +123,9 @@ pub(crate) struct SlideUp {
     /// The last frame's receive time and timestamp (µs).
     last_frame: Option<(Instant, u64)>,
     late_since: Option<Instant>,
+    /// When the target was climbed into, while that climb is on trial.
+    climbed_at: Option<Instant>,
+    trial_late_since: Option<Instant>,
     lossy_since: Option<Instant>,
     skips: VecDeque<Instant>,
     settle_until: Option<Instant>,
@@ -129,6 +147,8 @@ impl SlideUp {
             baseline_us: None,
             last_frame: None,
             late_since: None,
+            climbed_at: None,
+            trial_late_since: None,
             lossy_since: None,
             skips: VecDeque::new(),
             settle_until: None,
@@ -199,6 +219,14 @@ impl SlideUp {
         if late > CLEAN_LATE {
             self.unclean_at = Some(now);
         }
+        if self.on_trial(now) && late > TRIAL_LATE {
+            let since = *self.trial_late_since.get_or_insert(now);
+            if now.duration_since(since) >= TRIAL_LATE_FOR {
+                return self.drop_rung(now, false, "climb late");
+            }
+        } else {
+            self.trial_late_since = None;
+        }
         if late > LATE {
             let since = *self.late_since.get_or_insert(now);
             if now.duration_since(since) >= LATE_FOR {
@@ -208,6 +236,21 @@ impl SlideUp {
             self.late_since = None;
         }
         None
+    }
+
+    /// Whether the last climb is still on trial: switching, or landed less
+    /// than [`TRIAL`] ago.
+    fn on_trial(&mut self, now: Instant) -> bool {
+        let Some(climbed_at) = self.climbed_at else {
+            return false;
+        };
+        let landed_at = self.landed_at.filter(|_| self.playing == Some(self.target));
+        let on_trial = landed_at.is_none_or(|at| now.saturating_duration_since(at) < TRIAL)
+            && now.saturating_duration_since(climbed_at) < TRIAL + FAILED_WITHIN;
+        if !on_trial {
+            self.climbed_at = None;
+        }
+        on_trial
     }
 
     /// Takes the link's state; climbs when the current rung has earned it.
@@ -259,7 +302,9 @@ impl SlideUp {
                 return None;
             }
         }
-        Some(self.move_to(now, next, "clean"))
+        let step = self.move_to(now, next, "clean");
+        self.climbed_at = Some(now);
+        Some(step)
     }
 
     fn drop_rung(&mut self, now: Instant, severe: bool, reason: &'static str) -> Option<Step> {
@@ -268,6 +313,7 @@ impl SlideUp {
         }
         self.settle_until = Some(now + SETTLE);
         self.late_since = None;
+        self.trial_late_since = None;
         self.lossy_since = None;
         let current = self.playing.unwrap_or(self.target);
         let to = if severe {
@@ -283,7 +329,7 @@ impl SlideUp {
         }
         if now.duration_since(self.entered_at) < FAILED_WITHIN {
             let rung = self.target;
-            self.holds[rung] = (self.holds[rung] * HOLD_FACTOR).min(MAX_HOLD);
+            self.holds[rung] = (self.holds[rung] * HOLD_FACTOR).clamp(FAILED_HOLD, MAX_HOLD);
         }
         Some(self.move_to(now, to, reason))
     }
@@ -292,6 +338,7 @@ impl SlideUp {
         let from = self.target;
         self.target = to;
         self.entered_at = now;
+        self.climbed_at = None;
         // Back on the rung it shows (a cancelled climb): the hold starts over.
         self.landed_at = (self.playing == Some(to)).then_some(now);
         Step { from, to, reason }
@@ -391,12 +438,34 @@ mod tests {
     #[test]
     fn sustained_lateness_drops_one_rung() {
         let mut sim = Sim::new();
-        sim.run(Duration::from_secs(8), Duration::ZERO, Some(link(10_000_000)));
+        // Past the climb's trial.
+        sim.run(Duration::from_secs(16), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "high");
-        // Frames fall behind by 600 ms and stay there.
-        sim.run(Duration::from_millis(700), Duration::from_millis(600), Some(link(10_000_000)));
+        // Frames fall behind by 300 ms and stay there.
+        sim.run(Duration::from_millis(700), Duration::from_millis(300), Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium");
         assert_eq!(sim.steps.last().unwrap().reason, "late");
+    }
+
+    #[test]
+    fn a_climb_on_trial_ends_on_slight_lateness() {
+        let mut sim = Sim::new();
+        sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "medium");
+        // 150 ms behind just after the climb: under the steady limit, over the trial's.
+        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
+        assert_eq!(sim.steps.last().unwrap().reason, "climb late");
+    }
+
+    #[test]
+    fn slight_lateness_after_the_trial_keeps_the_rung() {
+        let mut sim = Sim::new();
+        sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(1_200_000)));
+        assert_eq!(sim.playing(), "medium");
+        sim.run(Duration::from_secs(8), Duration::ZERO, Some(link(1_200_000)));
+        sim.run(Duration::from_secs(2), Duration::from_millis(150), Some(link(1_200_000)));
+        assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
     }
 
     #[test]
@@ -452,16 +521,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_climb_lengthens_that_rungs_hold() {
+    fn a_failed_climb_waits_at_least_the_failed_hold() {
         let mut sim = Sim::new();
         sim.run(Duration::from_secs(8), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "high");
         sim.run(Duration::from_millis(700), Duration::from_millis(600), Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium");
-        // Back on time, but high now waits 4 x 3 s, not 3 s.
-        sim.run(Duration::from_secs(10), Duration::ZERO, Some(link(10_000_000)));
+        assert_eq!(sim.steps.last().unwrap().reason, "climb late");
+        // Back on time, but high now waits 30 s, not 3 s.
+        sim.run(Duration::from_secs(28), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
-        sim.run(Duration::from_secs(5), Duration::ZERO, Some(link(10_000_000)));
+        sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "high", "{:?}", sim.steps);
     }
 
@@ -473,10 +543,10 @@ mod tests {
         // Still late after the drop to medium: medium goes too.
         sim.run(Duration::from_millis(3_500), Duration::from_millis(600), Some(link(10_000_000)));
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
-        // Back on time: medium now waits 4 x 3 s, not 3 s.
-        sim.run(Duration::from_secs(10), Duration::ZERO, Some(link(10_000_000)));
+        // Back on time: medium now waits 30 s, not 3 s.
+        sim.run(Duration::from_secs(28), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
-        sim.run(Duration::from_secs(3), Duration::ZERO, Some(link(10_000_000)));
+        sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
     }
 
