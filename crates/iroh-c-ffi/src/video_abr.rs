@@ -54,8 +54,9 @@
 //! and looks like on a weak link. Before and after changing one, run
 //! `scripts/video-pair.sh` direct, with `--cap 62500`, `--cap 150000` and
 //! `--cap 81250 --burst 400000`, a few times each, and compare audio first:
-//! starvations, the dropouts heard (2026-12-03, per side per 45 s: 0 direct;
-//! 0-7 at 500 kbps; 5-8 on the bursty link, mostly around failed climbs), then
+//! starvations, the dropouts heard (2026-12-03 with the HEVC ladder, per side
+//! per 45 s: 0 direct; 2-4 at 500 kbps; 3-7 on the bursty link, mostly around
+//! failed climbs), then
 //! arrival gaps over 100 ms, then the fps windows and rung changes. The
 //! harness talks in spurts since 2026-12-03; gap counts from before then
 //! (continuous tone) do not compare. The unit tests check the policy, not how it
