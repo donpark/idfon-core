@@ -362,8 +362,16 @@ async fn video_loop(
     // 720p at 2-9 fps (2026-12-02). The rung starts at the bottom and climbs
     // on proof (video_abr.rs); the player holds whichever rung it is pinned to. Audio stays with the audio
     // leg; video presents on arrival here and against the audio playout clock
-    // below (av.rs).
-    let mut abr = SlideUp::new(ladder(&catalog.borrow_and_update()), Instant::now());
+    // below (av.rs). A measured direct path starts one rung up.
+    let link = subscription.serving_link().map(|link| link.sample);
+    let mut abr = SlideUp::new(ladder(&catalog.borrow_and_update()), Instant::now(), link.as_ref());
+    tracing::info!(
+        target: "quality",
+        call = call.id,
+        rung = abr.target_name(),
+        reason = abr.start_reason(),
+        "video rung start"
+    );
     let config = PlayerConfig::default()
         .with_latency(IMMEDIATE_LATENCY)
         .with_rendition(RenditionMode::Pinned(abr.target_name().to_owned()));
@@ -412,9 +420,10 @@ async fn video_loop(
                     cleared = true;
                 }
                 if catalog.has_changed().unwrap_or(false) {
-                    let next = SlideUp::new(ladder(&catalog.borrow_and_update()), now);
+                    let link = player.stats().network;
+                    let next = SlideUp::new(ladder(&catalog.borrow_and_update()), now, link.as_ref());
                     if !next.rungs().is_empty() && next.rungs() != abr.rungs() {
-                        // A new ladder: start low on it again.
+                        // A new ladder: start on it again.
                         abr = next;
                         player.set_rendition(RenditionMode::Pinned(abr.target_name().to_owned()));
                     }
@@ -512,6 +521,7 @@ fn pin(player: &Player, abr: &SlideUp, step: Step, call: u64) {
         from = abr.name(step.from),
         to = abr.name(step.to),
         reason = step.reason,
+        late_ms = step.late.map(|late| late.as_millis() as u64),
         "video rung"
     );
     player.set_rendition(RenditionMode::Pinned(abr.name(step.to).to_owned()));
