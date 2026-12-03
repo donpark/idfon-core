@@ -1,6 +1,7 @@
 import json, collections, sys
-rows = [json.loads(l) for l in open("results.jsonl")]
 metric = sys.argv[1] if len(sys.argv) > 1 else "tv"
+codec = sys.argv[2] if len(sys.argv) > 2 else "h264"
+rows = [r for r in map(json.loads, open("results.jsonl")) if r.get("codec", "h264") == codec]
 clips = ["desk-a", "phone", "desk-b"]
 by = collections.defaultdict(list)
 for r in rows:
@@ -9,7 +10,7 @@ def label(r):
     full = {"desk-a": 30, "desk-b": 30, "phone": 24}[r["clip"]]
     div = round(full / r["fps"])
     return f'{r["h"]}p/{["","full","half","third"][div]}'
-print(f"metric={metric}  (best size/fps per cap; then the full-fps scores per size)")
+print(f"metric={metric} codec={codec}  (best size/fps per cap; then the full-fps scores per size)")
 for kbps in sorted({r["kbps"] for r in rows}):
     line = f"{kbps:>5} kbps |"
     for c in clips:

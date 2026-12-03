@@ -41,7 +41,7 @@ use iroh_live::media::{
 use iroh_live::{BroadcastTicket, Node, Reach};
 use moq_audio::encode::{Codec as AudioCodec, Config as AudioOptions};
 use moq_audio::{Format, Frame as AudioFrame};
-use moq_video::{Frame as VideoFrame, Size, Surface};
+use moq_video::{encode::Codec as VideoCodec, Frame as VideoFrame, Size, Surface};
 use n0_future::{boxed::BoxStream, stream::unfold};
 use safer_ffi::prelude::*;
 
@@ -1174,22 +1174,51 @@ fn live_video_renditions() -> VideoEncoding {
 }
 
 fn live_video_rungs() -> Vec<VideoRendition> {
+    live_video_rungs_for(live_video_codec())
+}
+
+fn live_video_rungs_for(codec: VideoCodec) -> Vec<VideoRendition> {
     let rung = |name: &str, width: u32, height: u32, bps: u64| {
         let mut rendition = VideoRendition::new(name).with_size(Size::new(width, height));
         rendition.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(bps));
+        rendition.config.codec = codec;
         rendition
     };
-    vec![
-        // Sizes from a VMAF sweep of talking-head clips through the same
-        // hardware encoder (docs/media-adaptation.md, 2026-12-02): at the same
-        // cap, 360x640 beats 240x426, and 720x1280 beats 480x854 from about
-        // 600 kbps up. Halving the frame rate cost a handheld clip 10-20
-        // points, so every rung stays at the camera's rate. The low rung is
-        // 200 kbps, not 250: at 250 a 500 kbps link lost frames and audio.
-        rung("low", 360, 640, 200_000),
-        rung("medium", 720, 1_280, 700_000),
-        rung("high", 720, 1_280, 2_000_000),
-    ]
+    // Sizes from a VMAF sweep of talking-head clips through the same hardware
+    // encoders (docs/media-adaptation.md, 2026-12-02 and 2026-12-03). H.264:
+    // at the same cap, 360x640 beats 240x426, and 720x1280 beats 480x854 from
+    // about 600 kbps up. HEVC holds detail at larger sizes, so its low rung is
+    // 480x854: 63 VMAF at 200 kbps against H.264's 58 at 360x640. Halving the
+    // frame rate cost a handheld clip 10-20 points, so every rung stays at the
+    // camera's rate. The low rung is 200 kbps, not 250: at 250 a 500 kbps link
+    // lost frames and audio.
+    let low = match codec {
+        VideoCodec::H265 => rung("low", 480, 854, 200_000),
+        _ => rung("low", 360, 640, 200_000),
+    };
+    vec![low, rung("medium", 720, 1_280, 700_000), rung("high", 720, 1_280, 2_000_000)]
+}
+
+/// The codec the ladder encodes with: HEVC when this device can open an HEVC
+/// encoder (VideoToolbox on every Apple device the apps run on), H.264
+/// otherwise. Asked once per process. Every receiver decodes both: the apps
+/// decode with VideoToolbox, and nothing else decodes call video.
+fn live_video_codec() -> VideoCodec {
+    static CODEC: std::sync::OnceLock<VideoCodec> = std::sync::OnceLock::new();
+    *CODEC.get_or_init(|| {
+        let rate = moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate");
+        let mut probe = moq_video::encode::Config::new(480, 854, rate);
+        probe.codec = VideoCodec::H265;
+        let codec = match moq_video::encode::Encoder::new(&probe) {
+            Ok(_) => VideoCodec::H265,
+            Err(err) => {
+                tracing::info!(target: "quality", %err, "no HEVC encoder; video falls back to H.264");
+                VideoCodec::H264
+            }
+        };
+        tracing::info!(target: "quality", codec = codec.as_str(), "video codec");
+        codec
+    })
 }
 
 /// Publish `call`'s media with `config` (or republish it at the same path:
@@ -2900,7 +2929,7 @@ pub fn media_emergency_stop() {
 }
 #[cfg(test)]
 mod tests {
-    use super::AudioCodec;
+    use super::{AudioCodec, VideoCodec};
     use std::sync::Arc;
 
     /// Drop the shell playback callback (and the mixer that calls it).
@@ -3079,13 +3108,28 @@ mod tests {
 
     #[test]
     fn the_video_ladder_keeps_motion_at_every_rung() {
-        let ladder = super::live_video_rungs();
-        assert_eq!(ladder.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-                   ["low", "medium", "high"]);
-        let bps = |i: usize| ladder[i].config.bitrate.map(|rate| rate.as_bps());
-        assert_eq!(bps(0), Some(200_000));
-        assert_eq!(bps(1), Some(700_000));
-        assert_eq!(bps(2), Some(2_000_000));
+        for (codec, low) in [(VideoCodec::H264, (360, 640)), (VideoCodec::H265, (480, 854))] {
+            let ladder = super::live_video_rungs_for(codec);
+            assert_eq!(ladder.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+                       ["low", "medium", "high"]);
+            assert!(ladder.iter().all(|rung| rung.config.codec == codec && rung.rate.is_none()));
+            let size = |i: usize| ladder[i].size.map(|size| (size.width, size.height));
+            assert_eq!(size(0), Some(low));
+            assert_eq!(size(1), Some((720, 1_280)));
+            let bps = |i: usize| ladder[i].config.bitrate.map(|rate| rate.as_bps());
+            assert_eq!(bps(0), Some(200_000));
+            assert_eq!(bps(1), Some(700_000));
+            assert_eq!(bps(2), Some(2_000_000));
+        }
+    }
+
+    /// Every Mac and iPhone the apps run on has an HEVC encoder, and the ladder
+    /// must find it.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_devices_encode_the_ladder_in_hevc() {
+        assert_eq!(super::live_video_codec(), VideoCodec::H265);
+        assert!(super::live_video_rungs().iter().all(|rung| rung.config.codec == VideoCodec::H265));
     }
 
     #[test]

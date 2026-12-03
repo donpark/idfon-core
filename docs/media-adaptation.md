@@ -446,6 +446,46 @@ thread's `done` check and its `wait` blocked on `join` for good. That stalled
 whatever dropped the player: a call ending, or a re-subscribe. Now `done` is
 set under the lock.
 
+**2026-12-03 — HEVC where the device encodes it.** FaceTime sends HEVC.
+moq-video already encodes and decodes H.265 through VideoToolbox (`hev1`, Main
+profile, QP floor 23), and every Mac and iPhone the apps run on has an HEVC
+hardware encoder. The ladder sweep, rerun with `sweep.py --codec hevc` (three
+clips, full frame rate, caps 120 kbps–2 Mbps), mean TV VMAF H.264 → HEVC:
+
+| cap | 360×640 | 480×854 | 540×960 | 720×1280 |
+| --- | --- | --- | --- | --- |
+| 150 kbps | 51 → 54 | 51 → 56 | 49 → 56 | 46 → 49 |
+| 200 kbps | 58 → 61 | 59 → 63 | 58 → 63 | 54 → 62 |
+| 300 kbps | 65 → 66 | 68 → 71 | 68 → 72 | 67 → 73 |
+| 700 kbps | 72 → 72 | 80 → 80 | 81 → 82 | 85 → 87 |
+| 2 Mbps | 72 → 72 | 82 → 82 | 85 → 85 | 93 → 94 |
+
+The gain is largest at low caps on larger frames, where H.264 smears detail.
+At 200 kbps HEVC peaks at 480×854 or 540×960 (63); 480×854 is ahead on the
+handheld clip at 150 kbps and costs fewer pixels. Both codecs spend about
+70 % of the cap below 700 kbps; HEVC spends 5 % less at 2 Mbps.
+
+Now each process asks once whether an HEVC encoder opens
+(`live_video_codec`, ~5 ms). If one does, every rung is HEVC and low is
+480×854 at 200 kbps; if not, the H.264 ladder stays. Bitrates are unchanged,
+so the link carries the same load. Receivers need no change: the apps decode
+with VideoToolbox, every moq-video pin they have shipped with decodes H.265,
+and nothing else decodes call video.
+
+Harness, 45 s, per side (H.264 is the "dry audio ends a climb" run above):
+
+| link | H.264 starvations | HEVC starvations | H.264 gaps > 100 ms | HEVC gaps > 100 ms |
+| --- | --- | --- | --- | --- |
+| direct | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+| 500 kbps | 0–7, median 4.5 | 2–4, median 3 | 2–7, median 5 | 1–5, median 4 |
+| 650 kbps / 400 KB burst | 5–8 (694–1270 ms), 4 sides | 3–7, median 3.5 (384–1037 ms), 10 sides | 15–27 | 1–25, median 14.5 |
+
+Frame rates match (29–30 fps on direct and at 500 kbps), and direct reaches
+high at 3 s with either codec. Two of five bursty HEVC runs had one ~925 ms
+arrival gap, both after a `late` drop from medium to low; earlier H.264 runs
+on that profile showed the same at 840 ms. It is the backlog draining (above),
+not the codec.
+
 Open:
 - **A rung that does not fit can stick.** On the bursty link (650 kbps,
   400 KB burst) one side of one run in two sat on medium at ~20 fps with 33
