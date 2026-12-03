@@ -309,7 +309,7 @@ mod tests {
         vec![
             Rung { name: "high".into(), bitrate: Some(2_000_000) },
             Rung { name: "low".into(), bitrate: Some(250_000) },
-            Rung { name: "medium".into(), bitrate: Some(800_000) },
+            Rung { name: "medium".into(), bitrate: Some(700_000) },
         ]
     }
 
@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn a_short_estimate_holds_the_climb() {
         let mut sim = Sim::new();
-        // 1.2 Mbps covers medium (800 kbps x 1.25) but not high (2 Mbps x 1.25).
+        // 1.2 Mbps covers medium (700 kbps x 1.25) but not high (2 Mbps x 1.25).
         sim.run(Duration::from_secs(20), Duration::ZERO, Some(link(1_200_000)));
         assert_eq!(sim.playing(), "medium");
     }

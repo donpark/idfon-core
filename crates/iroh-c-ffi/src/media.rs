@@ -1162,7 +1162,8 @@ impl AudioPlayback for DevicePlayback {
 }
 
 /// Every rung keeps motion: a still rung reads as a frozen call, so capacity
-/// pressure removes pixels (down a rung) or the picture, never the cadence.
+/// pressure removes pixels or bits (down a rung) or the picture, never the
+/// cadence.
 fn live_video_renditions() -> VideoEncoding {
     VideoEncoding::ladder(live_video_rungs())
 }
@@ -1174,8 +1175,14 @@ fn live_video_rungs() -> Vec<VideoRendition> {
         rendition
     };
     vec![
-        rung("low", 240, 426, 250_000),
-        rung("medium", 480, 854, 800_000),
+        // Sizes from a VMAF sweep of talking-head clips through the same
+        // hardware encoder (docs/media-adaptation.md, 2026-12-02): at the same
+        // cap, 360x640 beats 240x426, and 720x1280 beats 480x854 from about
+        // 600 kbps up. Halving the frame rate cost a handheld clip 10-20
+        // points, so every rung stays at the camera's rate. The low rung is
+        // 200 kbps, not 250: at 250 a 500 kbps link lost frames and audio.
+        rung("low", 360, 640, 200_000),
+        rung("medium", 720, 1_280, 700_000),
         rung("high", 720, 1_280, 2_000_000),
     ]
 }
@@ -3055,8 +3062,8 @@ mod tests {
         assert_eq!(ladder.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
                    ["low", "medium", "high"]);
         let bps = |i: usize| ladder[i].config.bitrate.map(|rate| rate.as_bps());
-        assert_eq!(bps(0), Some(250_000));
-        assert_eq!(bps(1), Some(800_000));
+        assert_eq!(bps(0), Some(200_000));
+        assert_eq!(bps(1), Some(700_000));
         assert_eq!(bps(2), Some(2_000_000));
     }
 

@@ -1,0 +1,78 @@
+"""Encode each (clip, size, fps, bitrate) with the hardware H.264 encoder the
+apps use, upscale to the 720x1280 reference, and score with VMAF (TV and phone
+models). Writes one JSON line per run to results.jsonl; skips runs already there.
+
+Run from a work directory holding ref/<clip>.y4m (720x1280, 10 s):
+
+    python3 sweep.py desk-a,phone,desk-b   # then: python3 best.py [tv|phone]
+
+The 2026-12-02 references came from freely licensed Mixkit clips (videos
+4834 and 4833 at 2160p, 39812 at 1080p; assets.mixkit.co/videos/<id>/<id>-<q>.mp4):
+
+    ffmpeg -ss 2 -t 10 -i 4834-2160.mp4 -vf "crop=1215:2160:1312:0,scale=720:1280:flags=lanczos,fps=30" -pix_fmt yuv420p ref/desk-a.y4m
+    ffmpeg -ss 2 -t 10 -i 4833-2160.mp4 -vf "crop=1215:2160:1312:0,scale=720:1280:flags=lanczos,fps=30" -pix_fmt yuv420p ref/desk-b.y4m
+    ffmpeg -ss 1 -t 10 -i 39812-1080.mp4 -vf "scale=720:1280:flags=lanczos,fps=24" -pix_fmt yuv420p ref/phone.y4m
+
+Needs macOS (h264_videotoolbox) and an ffmpeg with libvmaf. The encoder flags
+match the app's VideoToolbox backend: real-time, High profile, no B-frames,
+2 s keyframe interval, the cap as a 1 s rate limit, QP floor 25."""
+import itertools, json, os, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.getcwd()
+CLIPS = {"desk-a": 30, "phone": 24, "desk-b": 30}
+SIZES = [(240, 426), (360, 640), (480, 854), (540, 960), (720, 1280)]
+DIVS = [1, 2, 3]  # full, half, third of the source frame rate
+KBPS = [150, 250, 400, 600, 900, 1300, 2000]
+
+def run(job):
+    clip, (w, h), div, kbps = job
+    ref_fps = CLIPS[clip]
+    fps = ref_fps / div
+    ref = f"{ROOT}/ref/{clip}.y4m"
+    with tempfile.TemporaryDirectory(dir=f"{ROOT}/tmp") as tmp:
+        out = f"{tmp}/enc.mp4"
+        bps = kbps * 1000
+        enc = ["ffmpeg", "-v", "error", "-y", "-i", ref,
+               "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear",
+               "-c:v", "h264_videotoolbox", "-allow_sw", "0", "-realtime", "1",
+               "-profile:v", "high", "-bf", "0", "-g", str(round(fps * 2)),
+               "-b:v", str(bps), "-maxrate", str(bps), "-bufsize", str(bps), "-qmin", "25",
+               "-an", out]
+        subprocess.run(enc, check=True)
+        size = os.path.getsize(out)
+        actual_kbps = size * 8 / 10 / 1000
+        log = f"{tmp}/vmaf.json"
+        lavfi = (f"[0:v]scale=720:1280:flags=bicubic,fps={ref_fps},setpts=PTS-STARTPTS[d];"
+                 f"[1:v]setpts=PTS-STARTPTS[r];"
+                 f"[d][r]libvmaf=n_threads=4:log_fmt=json:log_path={log}:"
+                 "model=version=vmaf_v0.6.1\\\\:name=tv|version=vmaf_v0.6.1\\\\:name=phone\\\\:enable_transform=true")
+        subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-i", ref, "-lavfi", lavfi, "-f", "null", "-"], check=True)
+        pooled = json.load(open(log))["pooled_metrics"]
+        frames = json.load(open(log))["frames"]
+        tv = [f["metrics"]["tv"] for f in frames]
+        tv_sorted = sorted(tv)
+    return {"clip": clip, "w": w, "h": h, "fps": fps, "kbps": kbps, "actual_kbps": round(actual_kbps, 1),
+            "tv": round(pooled["tv"]["mean"], 2), "phone": round(pooled["phone"]["mean"], 2),
+            "tv_p5": round(tv_sorted[len(tv_sorted) // 20], 2)}
+
+def main():
+    clips = sys.argv[1].split(",") if len(sys.argv) > 1 else ["desk-a", "phone"]
+    os.makedirs(f"{ROOT}/tmp", exist_ok=True)
+    path = f"{ROOT}/results.jsonl"
+    done = set()
+    if os.path.exists(path):
+        for line in open(path):
+            r = json.loads(line)
+            done.add((r["clip"], r["w"], r["h"], round(CLIPS[r["clip"]] / r["fps"]), r["kbps"]))
+    jobs = [j for j in itertools.product(clips, SIZES, DIVS, KBPS)
+            if (j[0], j[1][0], j[1][1], j[2], j[3]) not in done]
+    print(f"{len(jobs)} runs", flush=True)
+    with ThreadPoolExecutor(4) as pool, open(path, "a") as f:
+        for i, r in enumerate(pool.map(run, jobs)):
+            f.write(json.dumps(r) + "\n"); f.flush()
+            if i % 10 == 0:
+                print(i, r, flush=True)
+
+if __name__ == "__main__":
+    main()
