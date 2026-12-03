@@ -386,18 +386,39 @@ pub(crate) fn note_playout(depth: std::time::Duration) {
     }
 }
 
-/// Lost packets the decoder rebuilt or concealed since the last call, folded into the
-/// call's record.
-pub(crate) fn note_losses(recovered: u64, concealed: u64) {
-    if recovered == 0 && concealed == 0 {
+/// Lost packets the decoder rebuilt or concealed, and holes too long to
+/// bridge, since the last call, folded into the call's record.
+pub(crate) fn note_losses(recovered: u64, concealed: u64, unbridged: u64) {
+    if recovered == 0 && concealed == 0 && unbridged == 0 {
         return;
     }
+    with_audio(|audio| audio.record_losses(recovered, concealed, unbridged));
+}
+
+/// The sender declared a pause (a silent talker): the quiet before its next
+/// frame is not a stall.
+pub(crate) fn note_pause() {
+    with_audio(AudioArrival::record_pause);
+}
+
+/// Playout trouble the leg's pacing thread saw, folded into the call's record.
+pub(crate) fn note_playout_trouble(trouble: &idfon_media::seam::PlayoutTrouble) {
+    if trouble.starvations.is_empty() && trouble.late_emits == 0 {
+        return;
+    }
+    with_audio(|audio| {
+        for (_, quiet) in &trouble.starvations {
+            audio.record_starvation(quiet.as_micros() as u64);
+        }
+        audio.record_late_emits(trouble.late_emits);
+    });
+}
+
+/// Runs `f` on the sampling call's audio fold. No-op when no call is sampling.
+fn with_audio(f: impl FnOnce(&mut AudioArrival)) {
     let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(call) = call.as_ref() {
-        call.audio
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .record_losses(recovered, concealed);
+        f(&mut call.audio.lock().unwrap_or_else(|poison| poison.into_inner()));
     }
 }
 

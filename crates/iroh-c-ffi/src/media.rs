@@ -2346,12 +2346,17 @@ async fn subscribe_decode_once(
                     Ok(Ok(Some(Next::Paused))) => {
                         if !paused {
                             tracing::debug!(target: "idfon.media", attempt, "publisher paused (silent talker)");
+                            playback.set_paused(true);
+                            crate::health::note_pause();
                         }
                         paused = true;
                         last_frame = std::time::Instant::now();
                         continue;
                     }
                     Ok(Ok(Some(Next::Frame(frame)))) => {
+                        if paused {
+                            playback.set_paused(false);
+                        }
                         paused = false;
                         Some(frame)
                     }
@@ -2407,8 +2412,24 @@ async fn subscribe_decode_once(
             crate::health::note_losses(
                 losses.recovered.saturating_sub(losses_seen.recovered),
                 losses.concealed.saturating_sub(losses_seen.concealed),
+                losses.gaps.saturating_sub(losses_seen.gaps),
             );
             losses_seen = losses;
+            // Dropouts the listener heard: playout ran dry outside a declared
+            // pause. One line each, so a call's log lines them up against
+            // video rung changes and path events.
+            let trouble = playback.take_trouble();
+            for (_, quiet) in &trouble.starvations {
+                tracing::info!(
+                    target: "quality",
+                    call = call.id,
+                    attempt,
+                    quiet_ms = quiet.as_millis() as u64,
+                    buffered_ms = playback.buffered().as_millis() as u64,
+                    "audio starved"
+                );
+            }
+            crate::health::note_playout_trouble(&trouble);
             media_samples += frame_samples;
             if let Some(timing) = timing.as_deref_mut() {
                 timing.push_str(&format!("{decoded},{arrival_us},{arrival_gap_us},{pts_us},{media_gap_us},{frame_samples},{:.2}\n", playback.buffered().as_secs_f64() * 1_000.0));

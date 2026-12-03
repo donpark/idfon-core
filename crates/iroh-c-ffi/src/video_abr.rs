@@ -47,11 +47,12 @@
 //! WARNING: Regression Zone. The thresholds below set what every call sounds
 //! and looks like on a weak link. Before and after changing one, run
 //! `scripts/video-pair.sh` direct, with `--cap 62500`, `--cap 150000` and
-//! `--cap 81250 --burst 400000`, a few times each, and compare audio gaps
-//! first (2026-12-03, per side per 45 s: 0 direct; 2-19 at 500 kbps, median
-//! 8-10; 11-14 at 1.2 Mbps; 12-60 on the bursty link, whose worst runs are
-//! the stuck rung in docs/media-adaptation.md), then the fps windows and
-//! rung changes. The unit tests check the policy, not how it
+//! `--cap 81250 --burst 400000`, a few times each, and compare audio first:
+//! starvations, the dropouts heard (2026-12-03, per side per 45 s: 0 direct;
+//! 9-10 at 500 kbps; 3-6 on the bursty link, all inside failed climbs), then
+//! arrival gaps over 100 ms, then the fps windows and rung changes. The
+//! harness talks in spurts since 2026-12-03; gap counts from before then
+//! (continuous tone) do not compare. The unit tests check the policy, not how it
 //! sounds.
 
 use std::collections::VecDeque;
