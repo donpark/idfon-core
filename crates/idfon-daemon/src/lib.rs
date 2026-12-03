@@ -6334,8 +6334,23 @@ fn media_resource_fetch(
         let endpoint = transport
             .and_then(|transport| transport.current_transport(&identity))
             .map(|transport| transport.endpoint().clone());
-        match blob::run_fetch(ticket.into(), data_dir.join("blobs-fetched"), endpoint) {
+        // `max_bytes`: an automatic download allows little more than the
+        // envelope's size; a larger blob stops the transfer, not retried.
+        let max_bytes = request
+            .params
+            .get("max_bytes")
+            .and_then(serde_json::Value::as_u64);
+        match blob::run_fetch(ticket.into(), data_dir.join("blobs-fetched"), endpoint, max_bytes) {
             Ok(path) => path,
+            Err(error) if error.is::<blob::BlobTooLarge>() => {
+                return error_response(
+                    request.id.clone(),
+                    &request.method,
+                    ErrorCode::InvalidRequest,
+                    error.to_string(),
+                    false,
+                )
+            }
             Err(error) => {
                 return error_response(
                     request.id.clone(),
