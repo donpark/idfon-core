@@ -289,10 +289,21 @@ arrived late and was skipped, and the picture ran at 2–9 fps. The receiver now
 pins the player and moves the rung from what the frames show: it starts at
 low, climbs one rung after 3 s of clean playback (frames on time, no skips,
 loss < 2 %, estimate ≥ 1.25× the next rung when known), drops one rung on
-lateness > 400 ms for 500 ms, a skipped group or loss ≥ 10 %, and drops to low
-on lateness > 1.5 s or two skips in 6 s. A rung left within 12 s of entering
-it waits 4× longer next time (up to 120 s). A good link reaches high in about
-8 s; a link that cannot carry a rung pays a ~3 s rough patch per probe.
+lateness > 250 ms for 500 ms, a skipped group or loss ≥ 10 %, and drops to low
+on lateness > 1.5 s or two skips in 6 s. A good link reaches high in about
+8 s.
+
+Voice comes first, and video loses every time. A climb onto a rung the link
+cannot carry fills the bottleneck queue with video and the audio waits behind
+it; on a 500 kbps relay cap, steady video on a rung that fit caused 0–8 audio
+gaps over 100 ms per 45 s, and failed climbs raised that to 16–43. So a climb
+is on trial while the player switches and for 6 s after: frames 100 ms late
+for 200 ms end it (about 1 s after the climb), and a failed climb waits at
+least 30 s before the next try (×4 after each further failure, up to 5 min).
+That cut audio gaps to 8–16 per 45 s across the 500 kbps, 1.2 Mbps and bursty
+links (from 16–43, 20–24 and 31–37), with none on a direct link. Each failed
+climb still costs a few gaps; smaller rung steps, smaller keyframes or
+transport pacing would cut that further.
 `scripts/video-pair.sh --cap <bytes/s> [--burst <bytes>]` reproduces
 constrained and bursty links on a local relay. (The sizes in this paragraph
 are the original ladder; see the sweep below for the current one.)
