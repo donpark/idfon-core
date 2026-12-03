@@ -2418,16 +2418,11 @@ async fn subscribe_decode_once(
                 if startup.len() / 4 < startup_prebuffer_frames * input.channels as usize {
                     continue;
                 }
-                let batch_us = (startup.len() as u128 / 4 / input.channels.max(1) as u128)
-                    * 1_000_000
-                    / input.sample_rate.max(1) as u128;
                 playback.write(&apply_playback_gain(&startup, call.focused()), pts_us as u64)?;
-                // The batch plays as one block starting at pts_us - batch_us.
+                // What is buffered ends with this frame: its end plays once
+                // the buffer drains.
                 if anchors_video {
-                    call.av.anchor_audio(
-                        pts_us.saturating_sub(batch_us) as u64,
-                        playback.buffered(),
-                    );
+                    call.av.anchor_audio((pts_us + pts_gap_us) as u64, playback.buffered());
                 }
                 startup.clear();
                 started = true;
@@ -2442,7 +2437,6 @@ async fn subscribe_decode_once(
                 const SINK_TARGET_LATENCY: f64 = 0.40;
                 let buffered = playback.buffered().as_secs_f64();
                 let mut data = frame.data.as_ref();
-                let mut trim_samples = 0usize;
                 if buffered > SINK_TARGET_LATENCY && data.len() >= 4 {
                     // Drop whole frames only: a half frame would swap the
                     // channels of every later sample on a stereo call.
@@ -2450,17 +2444,15 @@ async fn subscribe_decode_once(
                         * 48_000.0) as usize)
                         .min(data.len() / 4);
                     excess_samples -= excess_samples % input.channels as usize;
-                    trim_samples = excess_samples;
                     data = &data[excess_samples * 4..];
                 }
-                // Anchored at the pts of what is actually written: trimmed
-                // front samples moved the playout start later.
-                let written_pts_us = pts_us
-                    + (trim_samples as u128 / input.channels.max(1) as u128) * 1_000_000
-                        / input.sample_rate.max(1) as u128;
                 playback.write(&apply_playback_gain(data, call.focused()), pts_us as u64)?;
+                // Anchored at the end of what was written (a trim only cut
+                // its front): that end plays once the buffer drains. The
+                // start of the write would be one frame early, since the
+                // buffer includes it (video waited ~20 ms too long).
                 if anchors_video {
-                    call.av.anchor_audio(written_pts_us as u64, playback.buffered());
+                    call.av.anchor_audio((pts_us + pts_gap_us) as u64, playback.buffered());
                 }
             }
             // Audio has reached the sink: the call is audible again.

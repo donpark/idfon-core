@@ -336,6 +336,31 @@ low 360×640 at 200 kbps, medium 720×1280 at 700 kbps, high 720×1280 at
 47 audio stalls per 45 s against 34 for the old ladder); 200 gave 26–30 fps
 and 29 stalls.
 
+**2026-12-02 — A/V gate without a cliff.** One side of a capped call sometimes
+sat at 10–15 fps on low (2 of 10 sides at 500 kbps), even with climbs off.
+Every frame arrived and decoded; the A/V gate (`av.rs`) threw most away. On a
+capped link audio buffers ~230–400 ms (the sink trims above 400). The gate
+showed a frame due more than 250 ms out at once and held one due sooner; with
+audio ~245 ms deep, jitter alternated the two, and each frame shown at once
+flushed the older held ones. Now an early frame waits until it is due or for
+250 ms, whichever is sooner, and a late frame shows at once (dropping late
+frames would freeze the picture if video trailed audio by a steady offset).
+The audio anchor now uses the end of each write: it used the start, so video
+waited one audio frame (~20 ms) too long. After: 12 of 12 sides at 30 fps at
+500 kbps.
+
+Open:
+- **A rung that does not fit can stick.** On the bursty link (650 kbps,
+  400 KB burst) one side of one run in two sat on medium at ~20 fps with 33
+  audio gaps. The player skips frames more than 150 ms behind the live edge,
+  so the frames that do arrive are fresh: lateness stays low and pts jumps
+  stay under the 300 ms skip test, and slide-up never drops. A received-rate
+  signal (frames per second of pts against the catalog rate) would catch it,
+  but a camera that slows in low light looks the same.
+- **To try: low at 150 kbps** instead of 200 (Don, 2026-12-02), for more
+  audio headroom on the worst links at the cost of a softer picture there.
+  Compare audio gaps first (`--cap 62500`, and `--cap 81250 --burst 400000`).
+
 **2026-11-15 — iOS video admission: photo-first ladder tried and removed.**
 At the time the receiver started at the **middle** rung and stepped from
 there (since replaced by slide-up, above).
@@ -688,6 +713,8 @@ anchored at every audio `playback.write` (media pts → wall time `now +
 buffered()`, trim-adjusted), and a gate in `video_loop` before
 `render.present`: early frames wait for the audio clock, frames > 250 ms late
 are dropped, a > 250 ms-future anchor (audio stall) presents immediately.
+(Changed 2026-12-02: waits are capped at 250 ms and late frames show; see
+"A/V gate without a cliff".)
 No audio leg = old behavior. 5 unit tests cover the decision table. Skipped:
 the asymmetric BT.1359 bias (aligned is inside both tolerances); periodic
 re-anchor drift correction (anchors update every 20 ms anyway).

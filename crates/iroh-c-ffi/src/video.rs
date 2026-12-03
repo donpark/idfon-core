@@ -470,8 +470,8 @@ async fn video_loop(
         if let Some(step) = abr.frame(last_frame_at, pts_us) {
             pin(&player, &abr, step, call.id);
         }
-        // Present against the audio playout clock: hold an early frame, drop
-        // one too late to show (av.rs). No audio leg = present on arrival.
+        // Present against the audio playout clock: hold an early frame up to
+        // 250 ms, show a late one now (av.rs). No audio leg = present on arrival.
         match call.av.decide(pts_us) {
             crate::av::Decision::Present => {
                 // Anything still held is older than this frame.
@@ -484,7 +484,6 @@ async fn video_loop(
                     early.pop_front();
                 }
             }
-            crate::av::Decision::Drop => {}
         }
     }
     // Track ended or the session stopped: nothing is live any more.
