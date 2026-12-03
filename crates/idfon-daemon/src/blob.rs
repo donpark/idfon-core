@@ -234,12 +234,29 @@ pub async fn put(
     Ok((ticket, data.len()))
 }
 
+/// A fetch stopped because the blob is bigger than the caller allowed
+/// (`max_bytes`): the sender's envelope understated its size. Not retried.
+#[derive(Debug)]
+pub struct BlobTooLarge(pub u64);
+
+impl std::fmt::Display for BlobTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "blob is larger than the {} bytes allowed", self.0)
+    }
+}
+
+impl std::error::Error for BlobTooLarge {}
+
 /// Fetches `ticket` into `root`, dialing from `endpoint` (the requesting
-/// identity's endpoint) or, without one, from a throwaway endpoint.
+/// identity's endpoint) or, without one, from a throwaway endpoint. With
+/// `max_bytes`, the transfer stops once more than that has arrived
+/// (`BlobTooLarge`): an automatic download can't be made to pull a blob far
+/// bigger than its envelope said.
 pub async fn fetch(
     ticket: String,
     root: PathBuf,
     endpoint: Option<Endpoint>,
+    max_bytes: Option<u64>,
 ) -> anyhow::Result<PathBuf> {
     let ticket: BlobTicket = ticket.parse()?;
     // A collection ticket (what `sendme send` prints) names a HashSeq, not a
@@ -277,20 +294,22 @@ pub async fn fetch(
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         let result = match &endpoint {
-            Some(endpoint) => fetch_with(&ticket, endpoint, &root, &output).await,
+            Some(endpoint) => fetch_with(&ticket, endpoint, &root, &output, max_bytes).await,
             None => {
                 let lookup = MemoryLookup::from_endpoint_info([ticket.addr().clone()]);
                 let endpoint = idfon_core::relay::endpoint_builder()
                     .address_lookup(lookup)
                     .bind()
                     .await?;
-                let result = fetch_with(&ticket, &endpoint, &root, &output).await;
+                let result = fetch_with(&ticket, &endpoint, &root, &output, max_bytes).await;
                 endpoint.close().await;
                 result
             }
         };
         match result {
             Ok(path) => return Ok(path),
+            // Another attempt would pull the same too-large blob again.
+            Err(error) if error.is::<BlobTooLarge>() => return Err(error),
             Err(error) => last = Some(error),
         }
     }
@@ -369,6 +388,7 @@ async fn fetch_with(
     endpoint: &Endpoint,
     root: &PathBuf,
     output: &Path,
+    max_bytes: Option<u64>,
 ) -> anyhow::Result<PathBuf> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let store = FsStore::load(root).await?;
@@ -388,7 +408,12 @@ async fn fetch_with(
                 .await
                 .map_err(|_| anyhow::anyhow!("blob fetch stalled"))?;
             match item {
-                Some(GetProgressItem::Progress(bytes)) => record_received(ticket.hash(), bytes),
+                Some(GetProgressItem::Progress(bytes)) => {
+                    record_received(ticket.hash(), bytes);
+                    if let Some(max) = max_bytes.filter(|max| bytes > *max) {
+                        return Err(BlobTooLarge(max).into());
+                    }
+                }
                 Some(GetProgressItem::Done(_)) => break,
                 Some(GetProgressItem::Error(error)) => return Err(error.into()),
                 None => anyhow::bail!("blob fetch ended without completing"),
@@ -434,10 +459,11 @@ pub fn run_fetch(
     ticket: String,
     root: PathBuf,
     endpoint: Option<Endpoint>,
+    max_bytes: Option<u64>,
 ) -> anyhow::Result<PathBuf> {
     // block_on on a fresh thread: the daemon calls this from tokio workers,
     // where blocking panics ("cannot start a runtime from within a runtime").
-    std::thread::spawn(move || runtime().block_on(fetch(ticket, root, endpoint)))
+    std::thread::spawn(move || runtime().block_on(fetch(ticket, root, endpoint, max_bytes)))
         .join()
         .map_err(|_| anyhow::anyhow!("blob worker panicked"))?
 }
@@ -469,7 +495,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("idfon-blob-own-{}", std::process::id()));
         let (ticket, _) = run_put(dir.join("blobs"), b"own bytes".to_vec(), None).unwrap();
         let started = std::time::Instant::now();
-        let path = run_fetch(ticket.to_string(), dir.join("fetched"), None).unwrap();
+        let path = run_fetch(ticket.to_string(), dir.join("fetched"), None, None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"own bytes");
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(dir);
@@ -495,7 +521,7 @@ mod tests {
         assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Fetching(9));
         drop(second);
         assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Idle);
-        run_fetch(text.clone(), root.clone(), None).unwrap();
+        run_fetch(text.clone(), root.clone(), None, None).unwrap();
         assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Cached(14));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -513,6 +539,7 @@ mod tests {
             .block_on(fetch(
                 hashseq.to_string(),
                 std::env::temp_dir().join("idfon-blob-guard-test"),
+                None,
                 None,
             ))
             .unwrap_err();
@@ -542,7 +569,7 @@ mod tests {
             let ticket = BlobTicket::new(provider.addr(), content.hash, content.format);
             let fetch_root = base.join("fetched");
 
-            let first = fetch(ticket.to_string(), fetch_root.clone(), None)
+            let first = fetch(ticket.to_string(), fetch_root.clone(), None, None)
                 .await
                 .unwrap();
             // Keep only the cache file, so the store's local copy cannot be
@@ -559,12 +586,55 @@ mod tests {
 
             let second = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                fetch(ticket.to_string(), fetch_root.clone(), None),
+                fetch(ticket.to_string(), fetch_root.clone(), None, None),
             )
             .await
             .expect("cache miss: the second fetch needed the network")
             .unwrap();
             assert_eq!(second, fetch_root.join(format!("{}.blob", ticket.hash())));
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    /// A blob bigger than the caller allowed stops the transfer with
+    /// `BlobTooLarge`, at once and without the retry loop: an automatic
+    /// download whose envelope understated the size pulls no more than that.
+    #[test]
+    fn fetch_stops_past_max_bytes() {
+        runtime().block_on(async {
+            let base =
+                std::env::temp_dir().join(format!("idfon-blob-max-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let provider = idfon_core::relay::endpoint_builder().bind().await.unwrap();
+            let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
+            let protocol = PolicedBlobs::new(provider_store.as_ref());
+            let router = iroh::protocol::Router::builder(provider.clone())
+                .accept(BLOBS_ALPN, protocol)
+                .spawn();
+            let data = vec![9u8; 2 * 1024 * 1024];
+            let content = provider_store.blobs().add_slice(&data).await.unwrap();
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), provider.online()).await;
+            let ticket = BlobTicket::new(provider.addr(), content.hash, content.format);
+            let fetch_root = base.join("fetched");
+
+            let started = std::time::Instant::now();
+            let error = fetch(ticket.to_string(), fetch_root.clone(), None, Some(256 * 1024))
+                .await
+                .unwrap_err();
+            assert!(error.is::<BlobTooLarge>(), "{error}");
+            // No retries: each would have slept a second first.
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+            assert!(!fetch_root.join(format!("{}.blob", ticket.hash())).exists());
+
+            // Allowed in full, the same blob comes through.
+            let path = fetch(ticket.to_string(), fetch_root.clone(), None, Some(data.len() as u64))
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap().len(), data.len());
+
+            router.shutdown().await.ok();
+            provider.close().await;
             let _ = std::fs::remove_dir_all(&base);
         });
     }
@@ -604,6 +674,7 @@ mod tests {
                 ticket.to_string(),
                 base.join("fetched"),
                 Some(receiver.endpoint().clone()),
+                None,
             )
             .await
             .unwrap();
