@@ -224,7 +224,22 @@ pub struct AudioStats {
     /// Lost packets the decoder concealed: nothing later carried them.
     #[serde(default)]
     pub concealed_packets: u64,
+    /// Playout depth: audio buffered ahead of the speaker right after each
+    /// write, so how long a frame that just arrived waits before it plays
+    /// (the device's own output latency comes on top). Median, 90th
+    /// percentile and largest, in 10 ms steps; `None` when nothing played.
+    #[serde(default)]
+    pub playout_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub playout_p90_ms: Option<u64>,
+    #[serde(default)]
+    pub playout_max_ms: Option<u64>,
 }
+
+/// Playout depths fold into 10 ms buckets up to this many; deeper ones share
+/// the last bucket (the sink trims above 400 ms).
+const PLAYOUT_BUCKETS: usize = 60;
+const PLAYOUT_BUCKET_US: u64 = 10_000;
 
 /// Running fold of the decode path's frame arrivals. Fed per decoded frame
 /// (across re-subscribes too), folded at hangup into [`AudioStats`]. Gaps and
@@ -245,6 +260,8 @@ pub struct AudioArrival {
     last_pts_gap_us: u64,
     recovered_packets: u64,
     concealed_packets: u64,
+    playout: [u32; PLAYOUT_BUCKETS],
+    playout_max_us: u64,
 }
 
 impl AudioArrival {
@@ -264,7 +281,30 @@ impl AudioArrival {
             last_pts_gap_us: 0,
             recovered_packets: 0,
             concealed_packets: 0,
+            playout: [0; PLAYOUT_BUCKETS],
+            playout_max_us: 0,
         }
+    }
+
+    /// One playback write left `depth_us` of audio buffered ahead of the
+    /// speaker.
+    pub fn record_playout(&mut self, depth_us: u64) {
+        let bucket = ((depth_us / PLAYOUT_BUCKET_US) as usize).min(PLAYOUT_BUCKETS - 1);
+        self.playout[bucket] = self.playout[bucket].saturating_add(1);
+        self.playout_max_us = self.playout_max_us.max(depth_us);
+    }
+
+    /// The depth `fraction` of writes stayed within: its bucket's upper edge,
+    /// never above the largest depth seen. `None` before any write.
+    fn playout_ms(&self, fraction: f64) -> Option<u64> {
+        let total: u64 = self.playout.iter().map(|&n| n as u64).sum();
+        let want = ((total as f64 * fraction).ceil() as u64).max(1);
+        let mut seen = 0;
+        self.playout.iter().enumerate().find_map(|(i, &n)| {
+            seen += n as u64;
+            let edge_us = if i == PLAYOUT_BUCKETS - 1 { u64::MAX } else { (i as u64 + 1) * PLAYOUT_BUCKET_US };
+            (seen >= want).then_some(edge_us.min(self.playout_max_us) / 1_000)
+        })
     }
 
     /// Adds lost packets the decoder rebuilt (`recovered`) or concealed.
@@ -329,6 +369,9 @@ impl AudioArrival {
             underrun_samples,
             recovered_packets: self.recovered_packets,
             concealed_packets: self.concealed_packets,
+            playout_p50_ms: self.playout_ms(0.5),
+            playout_p90_ms: self.playout_ms(0.9),
+            playout_max_ms: self.playout.iter().any(|&n| n > 0).then_some(self.playout_max_us / 1_000),
         }
     }
 }
@@ -634,8 +677,8 @@ mod tests {
             keys(&json["audio"]),
             [
                 "arrival_jitter_ms", "concealed_packets", "duration_ms", "frames", "max_gap_ms",
-                "missing_frames", "recovered_packets", "stalls_over_100ms", "startup_ms",
-                "underrun_samples",
+                "missing_frames", "playout_max_ms", "playout_p50_ms", "playout_p90_ms",
+                "recovered_packets", "stalls_over_100ms", "startup_ms", "underrun_samples",
             ]
         );
         assert_eq!(
@@ -706,5 +749,30 @@ mod tests {
         assert_eq!(stats.frames, 0);
         assert_eq!(stats.arrival_jitter_ms, 0.0);
         assert_eq!(stats.underrun_samples, 7);
+        assert_eq!((stats.playout_p50_ms, stats.playout_p90_ms, stats.playout_max_ms), (None, None, None));
+    }
+
+    #[test]
+    fn audio_arrival_folds_playout_depth() {
+        let mut arrival = AudioArrival::new();
+        // 8 writes at ~95 ms, then 2 deep ones after a stall.
+        for _ in 0..8 {
+            arrival.record_playout(95_000);
+        }
+        arrival.record_playout(380_000);
+        arrival.record_playout(1_200_000); // beyond the buckets: the max says how deep
+        let stats = arrival.stats(0);
+        assert_eq!(stats.playout_p50_ms, Some(100));
+        assert_eq!(stats.playout_p90_ms, Some(390));
+        assert_eq!(stats.playout_max_ms, Some(1_200));
+        // A percentile never reads above the deepest write.
+        let mut shallow = AudioArrival::new();
+        shallow.record_playout(93_000);
+        assert_eq!(shallow.stats(0).playout_p50_ms, Some(93));
+        // An old record without the fields still reads.
+        let mut json = serde_json::to_value(stats).unwrap();
+        json.as_object_mut().unwrap().retain(|key, _| !key.starts_with("playout"));
+        let old: AudioStats = serde_json::from_value(json).unwrap();
+        assert_eq!(old.playout_p50_ms, None);
     }
 }

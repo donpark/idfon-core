@@ -357,6 +357,14 @@ Open:
   stay under the 300 ms skip test, and slide-up never drops. A received-rate
   signal (frames per second of pts against the catalog rate) would catch it,
   but a camera that slows in low light looks the same.
+- **How deep audio sits before it plays.** The per-call record now has
+  `audio.playout_p50_ms`, `playout_p90_ms` and `playout_max_ms` (buffered
+  audio after each write; device output latency comes on top), and
+  `video-pair.sh` prints them. Harness: direct 60–100 ms, 1.2 Mbps cap
+  200–300, 500 kbps cap 220–400. The capped relay delivers in bursts, so
+  phones may differ: read the depth from a real call before tuning audio
+  buffering (latency against dropouts) or replacing the per-frame A/V gate
+  with a smoothed video delay.
 - **To try: low at 150 kbps** instead of 200 (Don, 2026-12-02), for more
   audio headroom on the worst links at the cost of a softer picture there.
   Compare audio gaps first (`--cap 62500`, and `--cap 81250 --burst 400000`).
