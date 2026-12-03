@@ -1,0 +1,68 @@
+#!/bin/bash
+# Two-way 1:1 video over the app FFI (examples/video_pair.rs) on this machine,
+# homed on a local `iroh-relay --dev`: no traffic reaches n0's public relays.
+#
+#   scripts/video-pair.sh [--seconds N] [--cap BYTES_PER_SEC] [--burst BYTES] [--out DIR]
+#
+# Without --cap the pair talks over loopback (direct). With --cap, both sides
+# are relay-only and the relay limits what each side uploads; --burst sets the
+# token bucket (default cap/4; a large burst hides the cap from the sender's
+# delivery estimate, like a bursty Wi-Fi link). Prints frames per second in
+# 5 s windows, goodput, the path, and each video rung change.
+#
+# Needs `iroh-relay` on PATH (`cargo install iroh-relay`) and port 3340 free.
+set -euo pipefail
+
+seconds=30 cap=0 burst= out=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --seconds) seconds=$2; shift 2 ;;
+    --cap) cap=$2; shift 2 ;;
+    --burst) burst=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    *) echo "unknown flag $1" >&2; exit 2 ;;
+  esac
+done
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=${out:-$(mktemp -d)}
+mkdir -p "$out"
+rm -f "$out"/a.json "$out"/b.json
+
+cargo build --release -q -p iroh-c-ffi --example video_pair --manifest-path "$root/Cargo.toml"
+bin="${CARGO_TARGET_DIR:-$root/target}/release/examples/video_pair"
+
+: > "$out/relay.toml"
+if [ "$cap" != 0 ]; then
+  printf '[limits.client.rx]\nbytes_per_second = %s\nmax_burst_bytes = %s\n' "$cap" "${burst:-$((cap / 4))}" > "$out/relay.toml"
+fi
+iroh-relay --dev --config-path "$out/relay.toml" > "$out/relay.log" 2>&1 &
+relay=$!
+trap 'kill $relay 2>/dev/null || true' EXIT
+sleep 1
+
+export IDFON_RELAY_URLS=http://127.0.0.1:3340
+path=--loopback
+if [ "$cap" != 0 ]; then
+  export IDFON_RELAY_ONLY=1
+  path=
+fi
+for name in a b; do
+  "$bin" --name $name --dir "$out" --seconds "$seconds" $path > "$out/$name.out" 2> "$out/$name.log" &
+done
+wait %2 %3
+
+python3 - "$out" <<'EOF'
+import json, re, sys
+out = sys.argv[1]
+for name in "ab":
+    result = json.load(open(f"{out}/{name}.out"))
+    fps = [round(x, 1) for x in result["fps_5s"]]
+    print(f"{name}: frames={result['frames']} rendition={result['rendition']} fps_5s={fps}")
+    print("   goodput_kbps_2s", result["goodput_kbps_2s"])
+    print("   path_2s", "".join("R" if r else "d" for r in result["relay_2s"] or []), "(R relay, d direct)")
+    for line in open(f"{out}/{name}.log"):
+        m = re.search(r"T(\d\d:\d\d:\d\d\.\d).*video rung.*from=(\S+) to=(\S+) reason=(\"[^\"]*\"|\S+)", line)
+        if m:
+            print("   ", m.group(1), m.group(2), "->", m.group(3), m.group(4))
+print(f"logs: {out}")
+EOF
