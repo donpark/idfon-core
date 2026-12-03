@@ -149,8 +149,18 @@ fn main() {
         std::thread::spawn(move || {
             let mut n = 0usize;
             while !stop.load(Ordering::Relaxed) {
+                // Talk spurts: 2.5 s of tone, 1.5 s of silence, so the voice
+                // encode withholds silence and declares pauses as it does for
+                // a person (a tone that never stops hid every pause path).
+                let talking = n % (4 * 48_000) < 2 * 48_000 + 24_000;
                 let frame: Vec<f32> = (0..960)
-                    .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (n + i) as f32 / 48_000.0).sin() * 0.2)
+                    .map(|i| {
+                        if talking {
+                            (2.0 * std::f32::consts::PI * 440.0 * (n + i) as f32 / 48_000.0).sin() * 0.2
+                        } else {
+                            0.0
+                        }
+                    })
                     .collect();
                 unsafe { media::media_audio_push_frames(frame.as_ptr(), 960, 1) };
                 n += 960;

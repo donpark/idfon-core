@@ -56,6 +56,29 @@ pub trait AudioPlayback: Send {
     fn set_volume(&mut self, volume: f32) {
         let _ = volume;
     }
+    /// The sender declared a pause (a voice encode withholds silence) or ended
+    /// it: playout running dry during a pause is the silence it stands for,
+    /// not a dropout.
+    fn set_paused(&self, paused: bool) {
+        let _ = paused;
+    }
+    /// Playout trouble since the last call (sinks that do not pace themselves
+    /// see none).
+    fn take_trouble(&self) -> PlayoutTrouble {
+        PlayoutTrouble::default()
+    }
+}
+
+/// What went wrong at the speaker end of [`PacedPlayback`]: the audible
+/// dropouts the arrival counters cannot see.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayoutTrouble {
+    /// Each time playout ran dry outside a declared pause: when it ran dry,
+    /// and how long the listener heard nothing before it resumed.
+    pub starvations: Vec<(std::time::Instant, Duration)>,
+    /// Chunks handed to the sink more than one chunk late: the pacing thread
+    /// woke late, so a sink that keeps one chunk ahead ran dry.
+    pub late_emits: u64,
 }
 
 /// Where [`PacedPlayback`] hands each paced chunk of interleaved PCM: called
@@ -98,6 +121,13 @@ struct PacedState {
     /// packets carry more than one chunk (LiquidCodec: 80 ms) must keep at
     /// least a packet plus slack queued, or playout runs dry between packets.
     floor_us: std::sync::atomic::AtomicU64,
+    /// The sender's declared pause is on ([`AudioPlayback::set_paused`]).
+    paused: std::sync::atomic::AtomicBool,
+    /// Bumped by each declared pause, so a pause that began while playout was
+    /// already dry still excuses it.
+    pause_epoch: std::sync::atomic::AtomicU64,
+    /// Starvations and late emits not yet taken.
+    trouble: std::sync::Mutex<PlayoutTrouble>,
     emit: PcmSink,
 }
 
@@ -182,6 +212,9 @@ impl PacedPlayback {
             jitter: std::sync::Mutex::new(ArrivalJitter::new()),
             target_us: std::sync::atomic::AtomicU64::new(PLAYOUT_TARGET.as_micros() as u64),
             floor_us: std::sync::atomic::AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            pause_epoch: std::sync::atomic::AtomicU64::new(0),
+            trouble: std::sync::Mutex::new(PlayoutTrouble::default()),
             emit,
         });
         let thread_shared = shared.clone();
@@ -222,6 +255,10 @@ impl PacedPlayback {
         let chunk = PLAYOUT_CHUNK.as_millis() as usize * bytes_per_ms;
         let mut started = false;
         let mut next = std::time::Instant::now();
+        // When the queue last ran short outside a declared pause, and the pause
+        // epoch then: a starvation once playout resumes, unless a pause began
+        // in between.
+        let mut dry: Option<(std::time::Instant, u64)> = None;
         // Reused for every chunk.
         let mut data: Vec<u8> = Vec::with_capacity(chunk);
         loop {
@@ -239,6 +276,8 @@ impl PacedPlayback {
                     }
                     queue = shared.wake.wait(queue).unwrap();
                 }
+                // Playout (re)starts now: the old deadline would read as a late emit.
+                next = std::time::Instant::now();
             }
             if shared.done.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
@@ -255,11 +294,30 @@ impl PacedPlayback {
             data.clear();
             data.extend(queue.drain(..take));
             drop(queue);
+            if take < chunk && dry.is_none() && !shared.paused.load(std::sync::atomic::Ordering::Relaxed) {
+                // What is taken still plays; the quiet starts after it.
+                let plays = Duration::from_micros((take * 1_000 / bytes_per_ms.max(1)) as u64);
+                let epoch = shared.pause_epoch.load(std::sync::atomic::Ordering::Relaxed);
+                dry = Some((now + plays, epoch));
+            }
             if take == 0 {
                 // Underrun: re-prebuffer instead of burst-catching-up.
                 started = false;
                 next = std::time::Instant::now();
                 continue;
+            }
+            // A full chunk again: the dry spell is over.
+            if let Some((since, epoch)) = dry.filter(|_| take == chunk) {
+                dry = None;
+                let paused = shared.paused.load(std::sync::atomic::Ordering::Relaxed)
+                    || shared.pause_epoch.load(std::sync::atomic::Ordering::Relaxed) != epoch;
+                let quiet = now.saturating_duration_since(since);
+                if !paused && !quiet.is_zero() {
+                    shared.trouble.lock().unwrap().starvations.push((since, quiet));
+                }
+            }
+            if now.saturating_duration_since(next) > PLAYOUT_CHUNK {
+                shared.trouble.lock().unwrap().late_emits += 1;
             }
             next += PLAYOUT_CHUNK;
             if next < std::time::Instant::now() {
@@ -346,6 +404,19 @@ impl AudioPlayback for PacedPlayback {
         self.shared
             .volume
             .store(volume.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let was = self.shared.paused.swap(paused, std::sync::atomic::Ordering::Relaxed);
+        if paused && !was {
+            self.shared
+                .pause_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn take_trouble(&self) -> PlayoutTrouble {
+        std::mem::take(&mut *self.shared.trouble.lock().unwrap())
     }
 }
 
@@ -572,6 +643,54 @@ mod tests {
         assert_eq!(out.len(), pcm.len());
         let first = f32::from_le_bytes(out[0..4].try_into().unwrap());
         assert_eq!(first, 0.5);
+    }
+
+    /// 100 ms of f32 mono @ 48 kHz.
+    const PCM_100MS: usize = 19_200;
+
+    #[test]
+    fn paced_playback_reports_a_stall_as_a_starvation() {
+        let sink = PacedPlayback::new(f32_mono(), Box::new(|_| {}));
+        let mut sink: Box<dyn AudioPlayback> = Box::new(sink);
+        sink.write(&vec![0u8; PCM_100MS], 0).unwrap();
+        // Plays out by ~100 ms; nothing arrives for another ~300 ms.
+        std::thread::sleep(Duration::from_millis(400));
+        sink.write(&vec![0u8; PCM_100MS], 100_000).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let trouble = sink.take_trouble();
+        assert_eq!(trouble.starvations.len(), 1, "{trouble:?}");
+        let quiet = trouble.starvations[0].1;
+        assert!(quiet >= Duration::from_millis(250) && quiet <= Duration::from_millis(400), "{quiet:?}");
+        // Taken: the next call starts empty.
+        assert_eq!(sink.take_trouble(), PlayoutTrouble::default());
+    }
+
+    #[test]
+    fn paced_playback_does_not_count_a_declared_pause() {
+        let sink = PacedPlayback::new(f32_mono(), Box::new(|_| {}));
+        let mut sink: Box<dyn AudioPlayback> = Box::new(sink);
+        sink.write(&vec![0u8; PCM_100MS], 0).unwrap();
+        sink.set_paused(true);
+        std::thread::sleep(Duration::from_millis(400));
+        sink.set_paused(false);
+        sink.write(&vec![0u8; PCM_100MS], 500_000).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(sink.take_trouble().starvations.is_empty());
+    }
+
+    #[test]
+    fn paced_playback_excuses_a_pause_declared_after_it_ran_dry() {
+        let sink = PacedPlayback::new(f32_mono(), Box::new(|_| {}));
+        let mut sink: Box<dyn AudioPlayback> = Box::new(sink);
+        sink.write(&vec![0u8; PCM_100MS], 0).unwrap();
+        // Dry at ~100 ms; the pause marker lands late.
+        std::thread::sleep(Duration::from_millis(200));
+        sink.set_paused(true);
+        std::thread::sleep(Duration::from_millis(200));
+        sink.set_paused(false);
+        sink.write(&vec![0u8; PCM_100MS], 500_000).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(sink.take_trouble().starvations.is_empty());
     }
 
     /// The prebuffer target tracks recent arrival jitter (docs/media-

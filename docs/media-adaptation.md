@@ -385,6 +385,37 @@ absent from these two runs. The base hold stays 3 s: at 2 s the first climb on
 a capped relay link came 1 s sooner and audio gaps at 500 kbps doubled (9–32,
 median 15.5, 10 sides).
 
+**2026-12-03 — audio counters that hear what the listener hears.** The same
+two phone calls reported 23–36 "stalls over 100 ms" and up to 4.2 s gaps per
+side, and the listener did hear the voice break up now and then. But the
+counters could not say when, or how often:
+- A voice encode withholds silence (DTX). The arrival fold did not know, so
+  every pause between words counted as a stall, `max_gap_ms` was the longest
+  listening pause, and the jitter was mostly pauses.
+- `missing_frames` counted those pauses too, at ~1.5× their length: it divided
+  by the first frame after a pause, which is short (~13.5 ms).
+- Nothing counted the dropouts themselves: `PacedPlayback` refilled silently
+  when it ran dry. (`underrun_samples` is the sender's mic padding.)
+- The harness pushed a tone that never stopped, so no pause ever fired there.
+
+Now the listen loop passes declared pauses (`Read::End`) to the arrival fold,
+which leaves their quiet out of the gap, jitter and missing counts, and to
+`PacedPlayback`, which records each time playout runs dry outside a pause. The
+record gains `audio.pauses`, `unbridged_gaps` (moq's holes too long to
+bridge), `starvations`, `starved_ms`, `longest_starved_ms` and `late_emits`
+(chunks handed to the sink over a chunk late, the sign of a pacing thread
+that woke late). Each starvation also logs `audio starved quiet_ms=…` under
+target `quality`, so a call's log lines dropouts up against `video rung`
+changes. The harness now talks in spurts (2.5 s tone, 1.5 s silence).
+
+First harness read (45 s per side): direct, 0 starvations and 11 pauses. At
+500 kbps, 9–10 starvations (405–661 ms in all) against 10–17 arrival gaps over
+100 ms: the 200–400 ms buffer absorbs many gaps. On the bursty link, 3–6
+starvations (423–957 ms). Every starvation in those runs fell inside a failed
+climb, between the climb and its `climb late` drop about 2 s later
+(`late_ms` 185–259); none came while the rung fit. The trial is meant to end
+a failed climb within ~1 s. Here the audio ran dry before the trial ended.
+
 Open:
 - **A rung that does not fit can stick.** On the bursty link (650 kbps,
   400 KB burst) one side of one run in two sat on medium at ~20 fps with 33

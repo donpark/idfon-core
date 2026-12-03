@@ -7,9 +7,11 @@
 # Without --cap the pair talks over loopback (direct). With --cap, both sides
 # are relay-only and the relay limits what each side uploads; --burst sets the
 # token bucket (default cap/4; a large burst hides the cap from the sender's
-# delivery estimate, like a bursty Wi-Fi link). Prints audio first (voice
-# comes first: gaps over 100 ms, the longest, and how deep audio is buffered
-# before it plays), then frames per second in
+# delivery estimate, like a bursty Wi-Fi link). Each side talks in spurts
+# (2.5 s of tone, 1.5 s of silence), so the voice encode declares pauses as it
+# does for a person. Prints audio first (voice comes first: how often and how
+# long playout ran dry, i.e. dropouts heard; arrival gaps over 100 ms outside
+# pauses; how deep audio is buffered before it plays), then frames per second in
 # 5 s windows, goodput, the path, and each video rung change.
 #
 # Needs `iroh-relay` 1.6 or later on PATH (`cargo install iroh-relay`; relay
@@ -63,9 +65,12 @@ for name in "ab":
     fps = [round(x, 1) for x in result["fps_5s"]]
     record = next((l for l in open(f"{out}/{name}.log") if "per-call record" in l), None)
     audio = json.loads(record[record.index("{"):])["audio"] if record else {}
-    print(f"{name}: audio gaps>100ms={audio.get('stalls_over_100ms')} longest={audio.get('max_gap_ms')}ms "
-          f"depth p50/p90/max={audio.get('playout_p50_ms')}/{audio.get('playout_p90_ms')}/{audio.get('playout_max_ms')}ms "
-          f"frames={result['frames']} rendition={result['rendition']} fps_5s={fps}")
+    print(f"{name}: audio starved={audio.get('starvations')}x/{audio.get('starved_ms')}ms "
+          f"(longest {audio.get('longest_starved_ms')}ms) late_emits={audio.get('late_emits')} "
+          f"gaps>100ms={audio.get('stalls_over_100ms')} longest={audio.get('max_gap_ms')}ms "
+          f"pauses={audio.get('pauses')} "
+          f"depth p50/p90/max={audio.get('playout_p50_ms')}/{audio.get('playout_p90_ms')}/{audio.get('playout_max_ms')}ms")
+    print(f"   frames={result['frames']} rendition={result['rendition']} fps_5s={fps}")
     print("   goodput_kbps_2s", result["goodput_kbps_2s"])
     print("   path_2s", "".join("R" if r else "d" for r in result["relay_2s"] or []), "(R relay, d direct)")
     for line in open(f"{out}/{name}.log"):

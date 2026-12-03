@@ -207,14 +207,21 @@ pub struct AudioStats {
     pub duration_ms: u64,
     /// Subscribe start to the first decoded frame (ms).
     pub startup_ms: u64,
-    /// Standard deviation of frame-arrival intervals (ms).
+    /// Standard deviation of frame-arrival intervals (ms), declared pauses
+    /// left out.
     pub arrival_jitter_ms: f64,
-    /// Largest interval between consecutive frames (ms).
+    /// Largest interval between consecutive frames (ms), declared pauses left
+    /// out.
     pub max_gap_ms: u64,
-    /// Arrival gaps longer than 100 ms (would drain any small play buffer).
+    /// Arrival gaps longer than 100 ms (would drain any small play buffer),
+    /// declared pauses left out.
     pub stalls_over_100ms: u64,
-    /// Frames missing from pts discontinuities.
+    /// Frames missing from pts discontinuities, declared pauses left out.
     pub missing_frames: u64,
+    /// Pauses the sender declared: a voice encode withholds silence, so a
+    /// silent talker sends nothing. The quiet each leaves is not a stall.
+    #[serde(default)]
+    pub pauses: u64,
     /// Capture-side starvation samples: mic samples the encoder had to pad.
     pub underrun_samples: u64,
     /// Lost packets the decoder rebuilt from redundancy a later packet carried
@@ -224,6 +231,22 @@ pub struct AudioStats {
     /// Lost packets the decoder concealed: nothing later carried them.
     #[serde(default)]
     pub concealed_packets: u64,
+    /// Holes in the stream too long for the decoder to bridge.
+    #[serde(default)]
+    pub unbridged_gaps: u64,
+    /// Times playout ran dry outside a declared pause: each one a dropout the
+    /// listener heard, whatever the arrival counters say.
+    #[serde(default)]
+    pub starvations: u64,
+    /// Total and longest silence those dropouts caused (ms).
+    #[serde(default)]
+    pub starved_ms: u64,
+    #[serde(default)]
+    pub longest_starved_ms: u64,
+    /// Chunks the pacing thread handed the sink more than a chunk late (it woke
+    /// late); a sink holding one chunk ahead ran dry for each.
+    #[serde(default)]
+    pub late_emits: u64,
     /// Playout depth: audio buffered ahead of the speaker right after each
     /// write, so how long a frame that just arrived waits before it plays
     /// (the device's own output latency comes on top). Median, 90th
@@ -255,11 +278,21 @@ pub struct AudioArrival {
     max_gap_us: u64,
     stalls_over_100ms: u64,
     missing_frames: u64,
+    /// Arrival gaps folded into the jitter (declared pauses are not).
+    gaps: u64,
+    /// A declared pause is on: the next frame's gap and pts jump are its quiet.
+    paused: bool,
+    pauses: u64,
     last_arrival_us: u64,
     last_pts_us: u64,
     last_pts_gap_us: u64,
     recovered_packets: u64,
     concealed_packets: u64,
+    unbridged_gaps: u64,
+    starvations: u64,
+    starved_us: u64,
+    longest_starved_us: u64,
+    late_emits: u64,
     playout: [u32; PLAYOUT_BUCKETS],
     playout_max_us: u64,
 }
@@ -276,11 +309,19 @@ impl AudioArrival {
             max_gap_us: 0,
             stalls_over_100ms: 0,
             missing_frames: 0,
+            gaps: 0,
+            paused: false,
+            pauses: 0,
             last_arrival_us: 0,
             last_pts_us: 0,
             last_pts_gap_us: 0,
             recovered_packets: 0,
             concealed_packets: 0,
+            unbridged_gaps: 0,
+            starvations: 0,
+            starved_us: 0,
+            longest_starved_us: 0,
+            late_emits: 0,
             playout: [0; PLAYOUT_BUCKETS],
             playout_max_us: 0,
         }
@@ -307,10 +348,33 @@ impl AudioArrival {
         })
     }
 
-    /// Adds lost packets the decoder rebuilt (`recovered`) or concealed.
-    pub fn record_losses(&mut self, recovered: u64, concealed: u64) {
+    /// Adds lost packets the decoder rebuilt (`recovered`) or concealed, and
+    /// holes too long to bridge (`unbridged`).
+    pub fn record_losses(&mut self, recovered: u64, concealed: u64, unbridged: u64) {
         self.recovered_packets += recovered;
         self.concealed_packets += concealed;
+        self.unbridged_gaps += unbridged;
+    }
+
+    /// The sender declared a pause: the gap before the next frame, and its pts
+    /// jump, are the silence it withheld.
+    pub fn record_pause(&mut self) {
+        if !self.paused && self.frames > 0 {
+            self.paused = true;
+            self.pauses += 1;
+        }
+    }
+
+    /// Playout ran dry outside a declared pause for `quiet_us`.
+    pub fn record_starvation(&mut self, quiet_us: u64) {
+        self.starvations += 1;
+        self.starved_us += quiet_us;
+        self.longest_starved_us = self.longest_starved_us.max(quiet_us);
+    }
+
+    /// The pacing thread handed the sink `count` more chunks late.
+    pub fn record_late_emits(&mut self, count: u64) {
+        self.late_emits += count;
     }
 
     /// Counts accrued since a prior snapshot, for a bounded health-check window.
@@ -326,17 +390,25 @@ impl AudioArrival {
     pub fn record(&mut self, arrival_us: u64, pts_us: u64, pts_gap_us: u64) {
         if self.frames == 0 {
             self.startup_us = arrival_us;
+        } else if self.paused {
+            // The quiet of a declared pause: neither a stall nor lost media.
+            self.paused = false;
         } else {
             let gap = arrival_us.saturating_sub(self.last_arrival_us);
+            self.gaps += 1;
             self.gap_sum_us += gap as u128;
             self.gap_sq_sum += (gap as f64) * (gap as f64);
             self.max_gap_us = self.max_gap_us.max(gap);
             if gap > 100_000 {
                 self.stalls_over_100ms += 1;
             }
-            // A pts jump beyond the frame's own duration is lost media.
+            // A pts jump beyond the frame's own duration is lost media,
+            // counted in whole frames. The longer of the two frames divides:
+            // the first frame after a pause is short (~13.5 ms), and dividing
+            // by it counted ~1.5 frames for every one missing.
             let expected = self.last_pts_us + self.last_pts_gap_us;
-            self.missing_frames += pts_us.saturating_sub(expected) / pts_gap_us.max(1);
+            let frame_us = self.last_pts_gap_us.max(pts_gap_us).max(1);
+            self.missing_frames += pts_us.saturating_sub(expected) / frame_us;
         }
         self.frames += 1;
         self.media_us += pts_gap_us;
@@ -347,7 +419,7 @@ impl AudioArrival {
 
     /// The fold, with `underrun_samples` (the capture-side counter) attached.
     pub fn stats(&self, underrun_samples: u64) -> AudioStats {
-        let n = self.frames.saturating_sub(1) as f64;
+        let n = self.gaps as f64;
         let mean = if n > 0.0 {
             self.gap_sum_us as f64 / n
         } else {
@@ -366,9 +438,15 @@ impl AudioArrival {
             max_gap_ms: self.max_gap_us / 1_000,
             stalls_over_100ms: self.stalls_over_100ms,
             missing_frames: self.missing_frames,
+            pauses: self.pauses,
             underrun_samples,
             recovered_packets: self.recovered_packets,
             concealed_packets: self.concealed_packets,
+            unbridged_gaps: self.unbridged_gaps,
+            starvations: self.starvations,
+            starved_ms: self.starved_us / 1_000,
+            longest_starved_ms: self.longest_starved_us / 1_000,
+            late_emits: self.late_emits,
             playout_p50_ms: self.playout_ms(0.5),
             playout_p90_ms: self.playout_ms(0.9),
             playout_max_ms: self.playout.iter().any(|&n| n > 0).then_some(self.playout_max_us / 1_000),
@@ -676,9 +754,10 @@ mod tests {
         assert_eq!(
             keys(&json["audio"]),
             [
-                "arrival_jitter_ms", "concealed_packets", "duration_ms", "frames", "max_gap_ms",
-                "missing_frames", "playout_max_ms", "playout_p50_ms", "playout_p90_ms",
-                "recovered_packets", "stalls_over_100ms", "startup_ms", "underrun_samples",
+                "arrival_jitter_ms", "concealed_packets", "duration_ms", "frames", "late_emits",
+                "longest_starved_ms", "max_gap_ms", "missing_frames", "pauses", "playout_max_ms",
+                "playout_p50_ms", "playout_p90_ms", "recovered_packets", "stalls_over_100ms",
+                "startup_ms", "starvations", "starved_ms", "unbridged_gaps", "underrun_samples",
             ]
         );
         assert_eq!(
@@ -714,6 +793,53 @@ mod tests {
     fn decimate_passes_short_timelines_through() {
         let points: Vec<NetPoint> = (0..3).map(point).collect();
         assert_eq!(decimate(&points, 4), points);
+    }
+
+    /// A silent talker sends nothing (voice DTX): the quiet after a declared
+    /// pause is neither a stall nor lost media. On the 2026-12-02 phone calls
+    /// every pause between words counted as a stall and as ~1.5x its length
+    /// in missing frames.
+    #[test]
+    fn audio_arrival_leaves_declared_pauses_out() {
+        let mut arrival = AudioArrival::new();
+        arrival.record(0, 0, 20_000);
+        arrival.record(20_000, 20_000, 20_000);
+        arrival.record_pause();
+        arrival.record_pause(); // one pause, however often it is said
+        // 2 s later the talker resumes with a short first frame.
+        arrival.record(2_040_000, 2_040_000, 13_500);
+        arrival.record(2_053_500, 2_053_500, 20_000);
+        let stats = arrival.stats(0);
+        assert_eq!(stats.pauses, 1);
+        assert_eq!(stats.stalls_over_100ms, 0);
+        assert_eq!(stats.max_gap_ms, 20);
+        assert_eq!(stats.missing_frames, 0);
+        assert!(stats.arrival_jitter_ms < 5.0, "{}", stats.arrival_jitter_ms);
+        // A real stall after the pause still counts.
+        arrival.record(2_253_500, 2_073_500, 20_000);
+        assert_eq!(arrival.stats(0).stalls_over_100ms, 1);
+    }
+
+    #[test]
+    fn audio_arrival_divides_missing_media_by_the_longer_frame() {
+        let mut arrival = AudioArrival::new();
+        arrival.record(0, 0, 13_500);
+        // 40 ms missing after a short frame: two 20 ms frames, not three.
+        arrival.record(73_500, 53_500, 20_000);
+        assert_eq!(arrival.stats(0).missing_frames, 2);
+    }
+
+    #[test]
+    fn audio_arrival_folds_playout_trouble() {
+        let mut arrival = AudioArrival::new();
+        arrival.record_starvation(80_000);
+        arrival.record_starvation(250_000);
+        arrival.record_late_emits(3);
+        arrival.record_losses(1, 2, 1);
+        let stats = arrival.stats(0);
+        assert_eq!((stats.starvations, stats.starved_ms, stats.longest_starved_ms), (2, 330, 250));
+        assert_eq!(stats.late_emits, 3);
+        assert_eq!((stats.recovered_packets, stats.concealed_packets, stats.unbridged_gaps), (1, 2, 1));
     }
 
     #[test]
