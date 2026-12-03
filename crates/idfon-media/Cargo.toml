@@ -29,6 +29,9 @@ iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd6
 moq-audio = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda", default-features = false, features = ["capture", "playback"] }
 moq-video = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
 n0-future = "0.3.2"
+# Resolves a live ticket's bare endpoint id on the LAN when relays are off
+# (`build_endpoint(false)`); the same version iroh-live-node uses.
+iroh-mdns-address-lookup = "0.6.1"
 # The call-media path policy (`relay.media`, stream affinity): `StreamPaths`.
 moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd65c851afd681423371e93380b3ad65cd" }
 # (A rustix pin once lived here for hick, pulled in by iroh-mdns-peer-lookup.
@@ -53,6 +56,8 @@ opusic-sys = { version = "0.7", features = ["dred"] }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# A local relay for the loopback test (tests/loopback.rs).
+iroh-relay = { version = "1.6", features = ["server"] }
 
 # Hardware H.264 in the Rust pipeline: VideoToolbox (Apple) / VAAPI (Linux).
 # Target-gated because the `vaapi` feature pulls `cros-codecs`

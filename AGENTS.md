@@ -51,18 +51,29 @@ reach, design the authorization first and add a negative test.
   `only_call_members_can_subscribe_to_the_call` (re-run it on every iroh-live
   pin move).
 - **Every endpoint negotiates hybrid post-quantum key exchange.** Build iroh
-  endpoints from `idfon_core::tls::n0_builder()` (or `relay::endpoint_builder()`),
-  never `Endpoint::builder(presets::N0)`: iroh's presets pick `ring`, which is
+  endpoints with `idfon_core::relay::endpoint_builder()` (or `tls::builder()`),
+  never `Endpoint::builder(presets::…)` or iroh-live's `EndpointConfig`/`MoqPreset`: iroh's presets pick `ring`, which is
   X25519 only, so recorded calls and messages become decryptable once quantum
   computers can break X25519. Never offer a standalone ML-KEM group either; the
   X25519 half keeps the session safe if ML-KEM breaks. Tests:
   `idfon_endpoints_agree_on_hybrid_post_quantum`,
   `prefers_hybrid_and_never_offers_standalone_ml_kem`.
-- **Every endpoint requires relay protocol v3.** `tls::n0_builder()` sets
+- **Every endpoint requires relay protocol v3.** `tls::builder()` sets
   `min_relay_protocol_version(V3)`. With v2 or older, a relay we connect to
   can replay our handshake signature to another relay and disconnect us
   there. Don't lower it to reach an old relay; upgrade the relay to
   iroh-relay 1.6 and set its `relay_urls`. Test: `a_relay_without_v3_is_refused`.
+- **No endpoint ever uses n0's relays or DNS.** n0's public relays are for
+  development, and n0's preset also publishes every endpoint's address to
+  n0's DNS. `tls::builder()` starts from no preset and sets
+  `relay_map_only(true)` (our iroh fork), so iroh never contacts a relay
+  outside the configured map, even one a peer's address names;
+  `relay::apply` adds the map and `RelayLookup` (every id → our relays) in
+  place of DNS. There is no default relay: an unset relay is an error, never
+  a fallback; tests set `RelayConfig::disabled()` (`none`) or run a local
+  relay. Tests: `a_peer_on_another_relay_is_never_reached_through_it`,
+  `a_stale_relay_address_connects_through_our_relay`,
+  `no_relay_configured_is_an_error_not_a_default`.
 - **Strangers never get a direct path (`relay-gate` builds).** iroh hands a
   device's IP addresses to anyone who connects (security review H10). With the
   feature, each identity endpoint carries a `direct_gate::DirectGate`, and

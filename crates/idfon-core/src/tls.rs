@@ -3,7 +3,7 @@
 //! iroh's presets pick rustls' `ring` provider whenever iroh's default
 //! `tls-ring` feature is on, and `ring` has no ML-KEM: calls, messages and
 //! files would get X25519 only, which a future quantum computer can decrypt
-//! from a recording. Every endpoint therefore starts from [`n0_builder`].
+//! from a recording. Every endpoint therefore starts from [`builder`].
 //!
 //! The builder also requires relay protocol v3 (iroh-relay 1.6), which binds
 //! the relay handshake signature to the relay's URL. With v2 or older, a
@@ -11,6 +11,13 @@
 //! and take over the endpoint's slot there. The cost: relays that don't offer
 //! v3 (older than iroh-relay 1.6, or no `relay_urls` configured) are
 //! unusable, both as our home relay and as a peer's home relay.
+//!
+//! It starts from no preset: no relays, no address lookup. iroh's N0 preset
+//! would add n0's public relays and publish every endpoint's address to n0's
+//! DNS; [`crate::relay`] sets the relays and the lookup instead. And it sends
+//! only through relays in its own map (`relay_map_only`), so a peer's address
+//! that names another relay (n0's, from an old contact card) never makes it
+//! connect there.
 
 use std::sync::Arc;
 
@@ -32,12 +39,14 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
     })
 }
 
-/// The N0 preset with [`crypto_provider`] in place of the preset's own, and
-/// relay protocol v3 or later.
-pub fn n0_builder() -> Builder {
-    Endpoint::builder(presets::N0)
+/// An empty builder (no relays, no address lookup) with [`crypto_provider`],
+/// relay protocol v3 or later, and sends through relays in its map only.
+/// Bind sites use [`crate::relay::endpoint_builder`], which adds the relays.
+pub fn builder() -> Builder {
+    Endpoint::builder(presets::Empty)
         .crypto_provider(crypto_provider())
         .min_relay_protocol_version(RelayProtocolVersion::V3)
+        .relay_map_only(true)
 }
 
 #[cfg(test)]

@@ -124,7 +124,7 @@ pub fn listen_to_h264(
     ticket: &str,
     out: &Path,
     seconds: u64,
-    _relay: bool,
+    relay: bool,
     quality: Option<Quality>,
 ) -> anyhow::Result<VideoStats> {
     let ticket = ticket.parse::<BroadcastTicket>()?;
@@ -132,7 +132,7 @@ pub fn listen_to_h264(
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new()?;
         runtime.block_on(async move {
-            let endpoint = iroh_live::EndpointConfig::from_env()?.bind().await?;
+            let endpoint = build_endpoint(relay).await?;
             let node = Node::new(endpoint.clone(), NodeConfig::default());
             let subscription = node.subscribe_ticket(&ticket).await?;
             let wanted = quality.map(|quality| match quality {

@@ -1,9 +1,11 @@
 # Relay configuration: selection at runtime, never compiled in
 
 Relay selection — which relays an endpoint uses — is **never hardwired into a
-binary**. Every endpoint bind (message transport, call media, blobs) resolves
-it at runtime. Precedence is **parameter > configuration > default**, merged
-*per field* (the highest source that sets a field wins):
+binary**, and there is **no default**: every endpoint bind (message
+transport, call media, blobs) resolves it at runtime and **fails** when
+nothing sets it (`no relay configured`). Precedence is **parameter >
+configuration**, merged *per field* (the highest source that sets a field
+wins):
 
 1. **parameter** — per-run input:
 
@@ -25,8 +27,8 @@ it at runtime. Precedence is **parameter > configuration > default**, merged
 
      ```toml
      [relay]
-     # comma-separated https://… relay URLs (overrides the N0 set)
-     urls = "https://relay.example:8443"
+     # comma-separated relay URLs, or "none" for no relay (required)
+     urls = "https://relay.idfon.net:8443"
      # shared bearer token; leave unset for allowlist / HTTP-callout relays
      token = "…"
      # relay-only: drop IP transports (enterprise NAT / tests)
@@ -36,11 +38,33 @@ it at runtime. Precedence is **parameter > configuration > default**, merged
      media = "any"
      ```
 
-3. **default** — the N0 public relay set (the iroh preset). Out of the box
-   nothing is configured and every peer runs on N0.
+There is no third tier. n0's public relays are never used: they are for
+development and hobby use, and every endpoint starting from iroh's N0 preset
+would also publish its address to n0's DNS. idfon's own processes set the
+relay where they start: the apps' Relay setting defaults to our relay
+(`https://relay.idfon.net:8443`), as do the edge and agents' deployments;
+tests set `none` (direct on loopback) or run a local relay.
 
-Field semantics: `urls` is a comma-separated `https://…` list; an empty or
-unparseable list falls back to the default map. `token` applies only with a
+Field semantics: `urls` is a comma-separated relay URL list, or `none` (no
+relay: direct paths only). Unset, empty or unparseable is an error, never a
+fallback.
+
+**Our relays only.** Three things keep an endpoint off every relay but the
+configured ones (`idfon_core::tls::builder`, `idfon_core::relay::apply`):
+
+- *No n0 preset*: the builder starts empty, so neither n0's relays nor n0's
+  DNS (pkarr publishing and lookup) are added.
+- *Relay lookup instead of DNS*: `relay::RelayLookup` answers every endpoint
+  id with the configured relays. Nothing is published; a peer known only by
+  its id (a live ticket) or by a stale address (an old card naming n0's
+  relay) is reached through our relay, where it is homed too.
+- *Map only* (`relay_map_only`, our iroh fork): iroh otherwise sends through
+  whatever relay a peer's address names, connecting to it if needed. With
+  it, a relay outside the map is never contacted; a peer homed there is
+  reachable directly or not at all.
+
+Test: `tests/relay_selection.rs` (a stale address connects through our
+relay; a peer on another relay is never reached through it). `token` applies only with a
 custom map (`shared_token` relays; prefer relays that authorize endpoint ids
 or call an auth service — those need no client token, and a token baked into a
 binary is extractable and cannot be revoked per device, so provision it at
@@ -55,13 +79,13 @@ also be set as `relay.ca_file` in `config.toml`. Peer connections are unaffected
 public keys, not PKI.
 
 **Relay protocol v3 required.** Every endpoint requires relay protocol v3
-(`idfon_core::tls::n0_builder`), which binds the client's handshake signature
+(`idfon_core::tls::builder`), which binds the client's handshake signature
 to the relay URL it dialed. Without it, a relay we connect to can replay the
 signature to another relay and take over our slot there. A relay must run
 iroh-relay 1.6 or later with `relay_urls` set to the URLs clients dial
 (defaults from `tls.hostname`; a manual cert or `--dev` relay needs it set
 explicitly). Any other relay is refused, both as our home relay and as a
-peer's home relay. The n0 relays and `relay.idfon.net` offer v3.
+peer's home relay. `relay.idfon.net` offers v3.
 
 **Path policy** (`bulk`, `media`; idfon-home `docs/stream-affinity.md`).
 Which network paths a stream's data may use, applied with iroh's stream
@@ -73,11 +97,12 @@ clears the relay selection and vice versa).
 
 | Key | Values | Default |
 | --- | --- | --- |
-| `bulk` | `auto`: direct paths, or a relay other than n0's public ones · `direct-only` · `any` | `auto` |
+| `bulk` | `auto`: direct paths, or a relay other than the shared free ones (ours, n0's) · `direct-only` · `any` | `auto` |
 | `media` | `any`: the relay is the call's fallback · `direct-only`: media groups only on direct paths | `any` |
 
 Under `auto`, a peer homed on its own relay (enterprise, paid) serves files
-over it; a peer on the n0 default never serves file data through n0, and a
+over it; a peer on our free relay never serves file data through it (relay
+bandwidth is a cost; the free tier relays small traffic only), and a
 transfer with no direct path waits. Blobs of 256 KiB or less are exempt.
 
 Worked examples (per field):
@@ -114,7 +139,8 @@ idfon-home `docs/ip-exposure.md`.
 
 The resolution itself lives in one place, `idfon_core::relay`
 (`crates/idfon-core/src/relay.rs`): `resolve()` (precedence),
-`endpoint_builder()` (the N0 preset + resolved selection). Every bind site
+`endpoint_builder()` (the empty `tls::builder()` + resolved selection +
+relay lookup; an error when no relay is set). Every bind site
 uses it — `idfon-core::transport`, `idfon-media` live endpoints, the
 `iroh-c-ffi` media/blob endpoints, `idfon-daemon`'s blob provider, the
 `eve-idfon` blob endpoints. The FFI `EndpointConfig` enum stays

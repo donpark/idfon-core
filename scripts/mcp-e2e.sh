@@ -28,6 +28,8 @@ cleanup() {
 trap cleanup EXIT
 
 BIN="$root/target/release/idfon-mcp"
+# Direct on loopback: no relay (never a public one).
+export IDFON_RELAY_URLS=none
 # Fixed hex keys: stable identity across runs, and this covers --key-file.
 printf '%064d' 1 > "$work/serve.key"
 printf '%064d' 2 > "$work/connect.key"

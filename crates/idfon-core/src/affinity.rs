@@ -36,10 +36,10 @@ pub enum Paths {
 }
 
 impl Paths {
-    /// Direct paths, plus relay paths through any relay except the public
-    /// n0 relays.
+    /// Direct paths, plus relay paths through any relay except the shared
+    /// free ones ([`shared_relays`]).
     pub fn direct_or_private_relay() -> Self {
-        Self::DirectOrRelayExcept(public_relays())
+        Self::DirectOrRelayExcept(shared_relays())
     }
 
     /// The paths file-transfer data may use under `policy`.
@@ -77,12 +77,19 @@ impl Paths {
     }
 }
 
-/// The public n0 relays (production and staging): the iroh defaults.
-pub fn public_relays() -> Arc<[RelayUrl]> {
-    static PUBLIC: OnceLock<Arc<[RelayUrl]>> = OnceLock::new();
-    PUBLIC
+/// Our free-tier relay. File data never goes through it (`bulk = auto`):
+/// relay bandwidth is a cost, so the free tier relays only small traffic.
+pub const IDFON_RELAY: &str = "https://relay.idfon.net:8443";
+
+/// The shared free relays file data stays off under `bulk = auto`: ours
+/// ([`IDFON_RELAY`]) and n0's public ones (production and staging; idfon
+/// never uses them, but a peer's stale address may still name one).
+pub fn shared_relays() -> Arc<[RelayUrl]> {
+    static SHARED: OnceLock<Arc<[RelayUrl]>> = OnceLock::new();
+    SHARED
         .get_or_init(|| {
-            let mut urls: Vec<RelayUrl> = iroh::defaults::prod::default_relay_map().urls();
+            let mut urls: Vec<RelayUrl> = vec![IDFON_RELAY.parse().expect("valid relay URL")];
+            urls.extend(iroh::defaults::prod::default_relay_map().urls::<Vec<RelayUrl>>());
             urls.extend(iroh::defaults::staging::default_relay_map().urls::<Vec<RelayUrl>>());
             urls.into()
         })

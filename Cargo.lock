@@ -2606,6 +2606,8 @@ dependencies = [
  "idfon-protocol",
  "iroh",
  "iroh-live",
+ "iroh-mdns-address-lookup",
+ "iroh-relay",
  "moq-audio",
  "moq-mux",
  "moq-transport-iroh",
@@ -2810,7 +2812,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "iroh"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
+source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
 dependencies = [
  "axum",
  "backon",
@@ -2861,7 +2863,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
+source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2953,7 +2955,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
+source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3177,7 +3179,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=76b5e4f45c4a8f51c2a4991a99e829f5814a2c92#76b5e4f45c4a8f51c2a4991a99e829f5814a2c92"
+source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
 dependencies = [
  "blake3",
  "bytes",

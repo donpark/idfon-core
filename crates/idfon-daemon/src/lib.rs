@@ -9160,6 +9160,12 @@ mod tests {
         ));
     }
 
+    /// Direct on loopback: tests never use a public relay. The relay
+    /// selection is per process; every test that binds an endpoint sets it.
+    fn no_relay() {
+        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "idfond-{name}-{}",
@@ -9174,6 +9180,7 @@ mod tests {
     /// envelope, and leaves it unset when the caller did not supply one.
     #[tokio::test]
     async fn message_send_stamps_context_on_the_envelope() {
+        no_relay();
         let dir = temp_dir("send-context");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let transport = Arc::new(TransportMode::new("fake", None, None).await.unwrap());
@@ -9300,6 +9307,7 @@ mod tests {
     /// handle through the peer store and fetches the peer's resource over H3.
     #[tokio::test]
     async fn gateway_resolves_account_handle_and_fetches_over_h3() {
+        no_relay();
         let dir = temp_dir("gateway-h3");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let transport = Arc::new(TransportMode::new("iroh", Some([21; 32]), None).await.unwrap());
@@ -9309,7 +9317,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("hello.txt"), "hello from peer").unwrap();
         let server = Arc::new(IrohTransport::builder().secret_key([22; 32]).bind().await.unwrap());
-        let _ = tokio::time::timeout(Duration::from_secs(5), server.endpoint().online()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), idfon_core::relay::dialable(server.endpoint())).await;
         let router = idfon_mcp::fs::router(&root, "acct-1").unwrap();
         let _h3 = idfon_h3::serve_router(&server, router);
         let accept_transport = Arc::clone(&server);
@@ -9456,11 +9464,12 @@ mod tests {
     /// endpoint maps to a peer holding the `resource.read` grant.
     #[tokio::test]
     async fn provider_serves_a_live_shared_root_to_a_granted_peer() {
+        no_relay();
         let dir = temp_dir("provider-grant");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let transport = Arc::new(TransportMode::new("iroh", Some([31; 32]), None).await.unwrap());
         let caller = IrohTransport::builder().secret_key([32; 32]).bind().await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(5), caller.endpoint().online()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), idfon_core::relay::dialable(caller.endpoint())).await;
 
         // The user's live shared directory, served in place (no copy, no record).
         let shared = dir.join("shared");
@@ -9598,6 +9607,7 @@ mod tests {
     /// no registration step anywhere.
     #[tokio::test]
     async fn peer_fetches_a_shared_file_through_the_gateway() {
+        no_relay();
         let producer_dir = temp_dir("artifact-producer");
         let producer_store = Arc::new(Mutex::new(Store::load(&producer_dir).unwrap()));
         let producer_transport =
@@ -9605,7 +9615,7 @@ mod tests {
         let consumer_transport = IrohTransport::builder().secret_key([42; 32]).bind().await.unwrap();
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
-            consumer_transport.endpoint().online(),
+            idfon_core::relay::dialable(consumer_transport.endpoint()),
         )
         .await;
 
@@ -11673,6 +11683,7 @@ mod tests {
 
     #[test]
     fn media_resource_put_publishes_a_ticket() {
+        no_relay();
         let dir = temp_dir("resource");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let put = dispatch(
@@ -11718,6 +11729,7 @@ mod tests {
 
     #[test]
     fn chunked_put_finishes_with_a_ticket() {
+        no_relay();
         let dir = temp_dir("chunked");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         for chunk in [[1u8, 2, 3], [4, 5, 6]] {
@@ -11766,6 +11778,7 @@ mod tests {
     /// the blob is cached.
     #[test]
     fn base64_chunks_round_trip_and_progress_reports_the_cached_blob() {
+        no_relay();
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let dir = temp_dir("b64");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
@@ -12846,6 +12859,7 @@ mod tests {
     /// rides B's messages to C until C's first message reaches B.
     #[test]
     fn an_introduction_rides_the_first_messages_to_the_person_introduced() {
+        no_relay();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let a = IntroNode::new("intro-a");

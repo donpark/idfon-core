@@ -143,6 +143,8 @@ mod tests {
     /// over HTTP/3. This is the end-to-end enabler proof.
     #[tokio::test]
     async fn router_serves_and_client_fetches_over_iroh() {
+        // Direct on loopback: tests never use a public relay.
+        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
         let server = Arc::new(
             IrohTransport::builder().secret_key([7; 32]).bind()
                 .await
@@ -151,12 +153,7 @@ mod tests {
         let client_transport = IrohTransport::builder().secret_key([8; 32]).bind()
             .await
             .expect("client binds");
-        let _ = tokio::time::timeout(Duration::from_secs(5), server.endpoint().online()).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            client_transport.endpoint().online(),
-        )
-        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), idfon_core::relay::dialable(server.endpoint())).await;
 
         let app = Router::new().route("/hello", get(|| async { "hello h3" }));
         let _h3 = serve_router(&server, app);

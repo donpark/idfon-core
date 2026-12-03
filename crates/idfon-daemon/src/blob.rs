@@ -211,7 +211,7 @@ pub async fn put(
         None => match &provider.fallback {
             Some((endpoint, _)) => endpoint.clone(),
             None => {
-                let endpoint = idfon_core::relay::endpoint_builder().bind().await?;
+                let endpoint = idfon_core::relay::endpoint_builder()?.bind().await?;
                 let router = Router::builder(endpoint.clone())
                     .accept(BLOBS_ALPN, provider.protocol.clone())
                     .spawn();
@@ -229,7 +229,11 @@ pub async fn put(
     // The ticket carries the address, so it must be minted after the endpoint
     // knows one (same wait as the other bind sites). A ticket built mid-connect
     // has no route and forces the receiver into the retry loop in `fetch`.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), endpoint.online()).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        idfon_core::relay::dialable(&endpoint),
+    )
+    .await;
     let ticket = BlobTicket::new(endpoint.addr(), content.hash, content.format);
     Ok((ticket, data.len()))
 }
@@ -297,7 +301,7 @@ pub async fn fetch(
             Some(endpoint) => fetch_with(&ticket, endpoint, &root, &output, max_bytes).await,
             None => {
                 let lookup = MemoryLookup::from_endpoint_info([ticket.addr().clone()]);
-                let endpoint = idfon_core::relay::endpoint_builder()
+                let endpoint = idfon_core::relay::endpoint_builder()?
                     .address_lookup(lookup)
                     .bind()
                     .await?;
@@ -488,10 +492,17 @@ pub fn run_put(
 mod tests {
     use super::*;
 
+    /// Direct on loopback: tests never use a public relay. The relay
+    /// selection is per process; every test that binds an endpoint sets it.
+    fn no_relay() {
+        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+    }
+
     /// Our own ticket is read from our store: no dial (which never connected:
     /// that was `idfon get` hanging on a blob the same daemon had stored).
     #[test]
     fn own_ticket_reads_from_the_store() {
+        no_relay();
         let dir = std::env::temp_dir().join(format!("idfon-blob-own-{}", std::process::id()));
         let (ticket, _) = run_put(dir.join("blobs"), b"own bytes".to_vec(), None).unwrap();
         let started = std::time::Instant::now();
@@ -506,6 +517,7 @@ mod tests {
     /// last ends), the cached size after.
     #[test]
     fn fetch_progress_follows_a_fetch() {
+        no_relay();
         let dir = std::env::temp_dir().join(format!("idfon-blob-progress-{}", std::process::id()));
         let (ticket, _) = run_put(dir.join("blobs"), b"progress bytes".to_vec(), None).unwrap();
         let root = dir.join("fetched");
@@ -556,7 +568,8 @@ mod tests {
                 std::env::temp_dir().join(format!("idfon-blob-cache-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             // Provider side, built by hand so we can shut it down.
-            let provider = idfon_core::relay::endpoint_builder().bind().await.unwrap();
+            no_relay();
+            let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
             let protocol = PolicedBlobs::new(provider_store.as_ref());
             let router = iroh::protocol::Router::builder(provider.clone())
@@ -564,8 +577,11 @@ mod tests {
                 .spawn();
             let data = vec![7u8; 512 * 1024];
             let content = provider_store.blobs().add_slice(&data).await.unwrap();
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(5), provider.online()).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                idfon_core::relay::dialable(&provider),
+            )
+            .await;
             let ticket = BlobTicket::new(provider.addr(), content.hash, content.format);
             let fetch_root = base.join("fetched");
 
@@ -605,7 +621,8 @@ mod tests {
             let base =
                 std::env::temp_dir().join(format!("idfon-blob-max-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
-            let provider = idfon_core::relay::endpoint_builder().bind().await.unwrap();
+            no_relay();
+            let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
             let protocol = PolicedBlobs::new(provider_store.as_ref());
             let router = iroh::protocol::Router::builder(provider.clone())
@@ -613,8 +630,11 @@ mod tests {
                 .spawn();
             let data = vec![9u8; 2 * 1024 * 1024];
             let content = provider_store.blobs().add_slice(&data).await.unwrap();
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(5), provider.online()).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                idfon_core::relay::dialable(&provider),
+            )
+            .await;
             let ticket = BlobTicket::new(provider.addr(), content.hash, content.format);
             let fetch_root = base.join("fetched");
 
@@ -644,6 +664,7 @@ mod tests {
     /// endpoint (so a webhook-mode relay that admits identities admits both).
     #[test]
     fn put_and_fetch_ride_identity_endpoints() {
+        no_relay();
         runtime().block_on(async {
             let base = std::env::temp_dir()
                 .join(format!("idfon-blob-identity-test-{}", std::process::id()));

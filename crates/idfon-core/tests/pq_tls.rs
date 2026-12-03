@@ -24,7 +24,7 @@ async fn bind(builder: Builder) -> Endpoint {
 }
 
 fn idfon() -> Builder {
-    idfon_core::tls::n0_builder()
+    idfon_core::tls::builder()
 }
 
 fn ring_only() -> Builder {
