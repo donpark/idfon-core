@@ -4,7 +4,7 @@
 //! prebuffer + sink buffer ≈ 80–130 ms) while video renders on arrival, so
 //! without a gate the picture leads the lips. The audio receive loop anchors
 //! the pair (media pts, wall due) at every playback write; the video loop
-//! delays early frames to the anchor and drops frames too late to show.
+//! delays early frames to the anchor (up to a cap) and shows late ones at once.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -24,11 +24,10 @@ pub(crate) struct Clock {
     anchor: Mutex<Option<Anchor>>,
 }
 
-/// How far ahead of its due time a video frame waits before presenting
-/// anyway (audio stalled or anchor lost).
+/// The longest a video frame waits for the audio clock. Audio buffered deeper
+/// than this (the sink allows 400 ms after stalls) leaves the picture that
+/// much ahead of the lips rather than further behind the wire.
 const WAIT_CAP: Duration = Duration::from_millis(250);
-/// How late a video frame may present; beyond this it is stale and dropped.
-const LATE_DROP: Duration = Duration::from_millis(250);
 
 impl Clock {
     pub(crate) const fn new() -> Self {
@@ -62,6 +61,15 @@ impl Clock {
     /// [`Decision::Wait`] while frames keep arriving: the player hands frames
     /// over through a latest-frame slot, so the frames behind a sleeping
     /// caller are lost (video.rs holds early frames in a queue instead).
+    ///
+    /// WARNING: Regression Zone. The wait is continuous in the frame's due
+    /// time: never switch from waiting to presenting at a threshold. Until
+    /// 2026-12-02 a frame due beyond the cap presented at once and one due
+    /// within it waited; with audio ~245 ms deep, jitter alternated the two,
+    /// and each frame shown at once flushed the older held ones (10-15 fps on
+    /// one side of a capped call). Late frames show too: dropping them freezes
+    /// the picture when video trails audio by a steady offset. Check with
+    /// `scripts/video-pair.sh --cap 62500`, several runs: 30 fps on both sides.
     pub(crate) fn decide(&self, pts_us: u64) -> Decision {
         let now = Instant::now();
         let Some(anchor) = *self.slot() else {
@@ -75,18 +83,12 @@ impl Clock {
                 .checked_sub(Duration::from_micros(anchor.audio_pts_us - pts_us))
             {
                 Some(due) => due,
-                // Frame predates anything the anchor covers: already stale.
-                None => return Decision::Drop,
+                // Before anything the clock can express: as late as it gets.
+                None => return Decision::Present,
             }
         };
-        if now > due + LATE_DROP {
-            Decision::Drop
-        } else if due > now + WAIT_CAP {
-            // The anchor describes audio that is not playing (stall): show what
-            // we have rather than freezing the picture on a dead clock.
-            Decision::Present
-        } else if due > now {
-            Decision::Wait(due)
+        if due > now {
+            Decision::Wait(due.min(now + WAIT_CAP))
         } else {
             Decision::Present
         }
@@ -95,12 +97,10 @@ impl Clock {
 
 /// What to do with a video frame stamped `pts_us`.
 pub(crate) enum Decision {
-    /// On time (or no anchor): present now.
+    /// Due (or late, or no anchor): present now.
     Present,
-    /// Early: present at the given instant.
+    /// Early: present at the given instant, at most [`WAIT_CAP`] away.
     Wait(Instant),
-    /// Too late to show: drop it.
-    Drop,
 }
 
 #[cfg(test)]
@@ -128,19 +128,42 @@ mod tests {
     }
 
     #[test]
-    fn stale_frame_is_dropped() {
+    fn late_frame_shows_at_once() {
         let clock = Clock::new();
         clock.anchor_audio(1_000, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(matches!(clock.decide(1_000), Decision::Drop));
+        assert!(matches!(clock.decide(1_000), Decision::Present));
     }
 
     #[test]
-    fn dead_anchor_does_not_freeze_video() {
+    fn a_far_due_frame_waits_only_the_cap() {
         let clock = Clock::new();
-        // Audio claimed a 10 s future playout: beyond WAIT_CAP, present now.
+        // Audio claimed a 10 s future playout: wait the cap, never freeze.
         clock.anchor_audio(1_000, Duration::from_secs(10));
-        assert!(matches!(clock.decide(1_000), Decision::Present));
+        match clock.decide(1_000) {
+            Decision::Wait(due) => assert!(due <= Instant::now() + WAIT_CAP),
+            Decision::Present => panic!("expected Wait"),
+        }
+    }
+
+    /// Frames due just inside and just outside the cap all wait, in order:
+    /// a switch to presenting at the cap flushed the held ones (2026-12-02).
+    #[test]
+    fn frames_near_the_cap_all_wait_in_order() {
+        let clock = Clock::new();
+        let mut last = Instant::now();
+        for (i, depth_ms) in [245u64, 255, 240, 260, 248, 252].into_iter().enumerate() {
+            let pts_us = 1_000_000 + i as u64 * 33_333;
+            clock.anchor_audio(pts_us, Duration::from_millis(depth_ms));
+            match clock.decide(pts_us) {
+                Decision::Wait(due) => {
+                    assert!(due >= last, "frame {i} would show before the one before it");
+                    last = due;
+                }
+                Decision::Present => panic!("frame {i} at {depth_ms} ms presented at once"),
+            }
+            std::thread::sleep(Duration::from_millis(33));
+        }
     }
 
     #[test]
@@ -154,9 +177,8 @@ mod tests {
     #[test]
     fn each_call_has_its_own_clock() {
         let (held, focused) = (Clock::new(), Clock::new());
-        held.anchor_audio(1_000, Duration::ZERO);
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(matches!(held.decide(1_000), Decision::Drop));
+        held.anchor_audio(1_000, Duration::from_millis(100));
+        assert!(matches!(held.decide(1_000), Decision::Wait(_)));
         assert!(matches!(focused.decide(1_000), Decision::Present), "another call's anchor is not this one's");
     }
 }

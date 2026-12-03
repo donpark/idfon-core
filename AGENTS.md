@@ -87,8 +87,9 @@ lands for a regression that tests could not have caught, mark the spot the
 same way.
 
 - Incoming video (`iroh-c-ffi/src/video.rs`, `video_abr.rs`, `av.rs`): frame
-  rate, rung choice, and the camera-off clear. Check: `scripts/video-pair.sh`
-  (direct, `--cap`, `--burst`).
+  rate, rung choice, the lip-sync gate, and the camera-off clear. Check:
+  `scripts/video-pair.sh` (direct, `--cap`, `--burst`), several runs each:
+  some failures show in one run in three.
 
 ## Checks
 
