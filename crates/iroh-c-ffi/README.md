@@ -69,7 +69,15 @@ uint8_t media_video_set_render_cb(uint64_t call, void const *ctx,
                                   void (*cb)(void const *, uint8_t const *, size_t,
                                              uint32_t, uint32_t, uint64_t));
 void    media_video_clear_render_cb(uint64_t call);
+uint8_t media_video_set_start_rung(uint64_t call, char const *rung);
+char *  media_video_settled_rung(uint64_t call);
 ```
+
+- `media_video_settled_rung` is the rung the call's video settled on (held
+  10 s without a drop; empty if none). Read it before `media_call_close`,
+  keep it per contact and network, and pass it to the next call's
+  `media_video_set_start_rung` before `media_video_start`: a measured direct
+  path starts there (`video_abr.rs`).
 
 - `media_live_subscribe_with_addrs` is the 1:1 entry: its leg replaces this
   call's legs. Other calls keep theirs.
