@@ -486,6 +486,21 @@ arrival gap, both after a `late` drop from medium to low; earlier H.264 runs
 on that profile showed the same at 840 ms. It is the backlog draining (above),
 not the codec.
 
+HEVC is patent-pooled. Pools collect on the device's codec, so an app that
+encodes through the OS's own codec (VideoToolbox) is the usual covered case;
+so HEVC is Apple-only, never a GPU encoder on Linux (which could be a server
+we run: cloud encoding can owe royalties), never a bundled software codec, and
+not for server-side transcoding or stored distribution (LL-HLS channels)
+without checking first. If idfon ever has to stop sending HEVC, builds people
+do not update must stop too. So HEVC is fail-closed behind a remote switch
+(`iroh-c-ffi/src/switches.rs`): a build encodes it only while the TXT record
+`_features.idfon.net` says `hevc=1` and that answer is under a day old. A
+missing record, `hevc=0`, or no answer yet means H.264; a failed lookup keeps
+the last yes for at most a day. Each publish starts a lookup if one is due
+(hourly), alongside endpoint setup; the first call after launch waits up to
+500 ms for it. The `video codec` log line gives the codec and why
+(`switch on`, `switch off`, `no HEVC encoder`).
+
 Open:
 - **A rung that does not fit can stick.** On the bursty link (650 kbps,
   400 KB burst) one side of one run in two sat on medium at ~20 fps with 33

@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod liquid;
 pub mod media;
 mod mixer;
+mod switches;
 pub mod util;
 pub mod video;
 mod video_abr;

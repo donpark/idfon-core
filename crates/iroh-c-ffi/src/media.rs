@@ -1199,25 +1199,45 @@ fn live_video_rungs_for(codec: VideoCodec) -> Vec<VideoRendition> {
     vec![low, rung("medium", 720, 1_280, 700_000), rung("high", 720, 1_280, 2_000_000)]
 }
 
-/// The codec the ladder encodes with: HEVC when this device can open an HEVC
-/// encoder (VideoToolbox on every Apple device the apps run on), H.264
-/// otherwise. Asked once per process. Every receiver decodes both: the apps
-/// decode with VideoToolbox, and nothing else decodes call video.
+/// The codec the ladder encodes with: HEVC while the remote switch allows it
+/// (`crate::switches`: HEVC is patent-pooled, so it must be possible to turn
+/// it off in builds people do not update) and this device can open an HEVC
+/// encoder (VideoToolbox, Apple platforms only); H.264 otherwise. Every receiver decodes both: the apps decode with VideoToolbox,
+/// and nothing else decodes call video.
 fn live_video_codec() -> VideoCodec {
-    static CODEC: std::sync::OnceLock<VideoCodec> = std::sync::OnceLock::new();
-    *CODEC.get_or_init(|| {
+    let (codec, reason) = if !crate::switches::hevc() {
+        (VideoCodec::H264, "switch off")
+    } else if !hevc_encoder() {
+        (VideoCodec::H264, "no HEVC encoder")
+    } else {
+        (VideoCodec::H265, "switch on")
+    };
+    tracing::info!(target: "quality", codec = codec.as_str(), reason, "video codec");
+    codec
+}
+
+/// No HEVC off Apple platforms (see the Apple `hevc_encoder` below).
+#[cfg(not(target_vendor = "apple"))]
+fn hevc_encoder() -> bool {
+    false
+}
+
+/// Whether this device opens an HEVC encoder. Asked once per process (~5 ms).
+///
+/// Apple platforms only: there the encoder is the OS's own VideoToolbox, which
+/// Apple licenses for the device. Elsewhere moq-video would reach for a GPU
+/// encoder (VA-API, NVENC) on a machine that may be a server we run, which
+/// the OS-codec reasoning does not cover. Never bundle a software HEVC codec.
+#[cfg(target_vendor = "apple")]
+fn hevc_encoder() -> bool {
+    static OPENS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OPENS.get_or_init(|| {
         let rate = moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate");
         let mut probe = moq_video::encode::Config::new(480, 854, rate);
         probe.codec = VideoCodec::H265;
-        let codec = match moq_video::encode::Encoder::new(&probe) {
-            Ok(_) => VideoCodec::H265,
-            Err(err) => {
-                tracing::info!(target: "quality", %err, "no HEVC encoder; video falls back to H.264");
-                VideoCodec::H264
-            }
-        };
-        tracing::info!(target: "quality", codec = codec.as_str(), "video codec");
-        codec
+        moq_video::encode::Encoder::new(&probe)
+            .inspect_err(|err| tracing::info!(target: "quality", %err, "no HEVC encoder"))
+            .is_ok()
     })
 }
 
@@ -1252,6 +1272,8 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
     tracing::info!(target: "idfon.media", call = call.id, audio, video, "live publisher start entered");
     let file_audio = config.file_audio.clone();
     let result = tokio_executor(async {
+        // Overlaps the switch lookup with endpoint setup.
+        crate::switches::refresh();
         let setup_started = std::time::Instant::now();
         tracing::info!(target: "idfon.media", "live endpoint setup begin");
         let plane = plane().await?;
@@ -1303,6 +1325,9 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         }
         if video {
             capture.video_enabled.store(true, Ordering::Relaxed);
+            // The codec is fixed for the publication, so the first call after
+            // launch waits briefly for the switch rather than settle for H.264.
+            crate::switches::first_answer(std::time::Duration::from_millis(500)).await;
             broadcast.set_video(shell_video_source(capture.clone()), live_video_renditions())?;
         }
         tracing::info!(target: "idfon.media", "live track setup complete; creating ticket");
@@ -3123,13 +3148,20 @@ mod tests {
         }
     }
 
-    /// Every Mac and iPhone the apps run on has an HEVC encoder, and the ladder
+    /// Every Mac and iPhone the apps run on has an HEVC encoder, and the probe
     /// must find it.
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn apple_devices_encode_the_ladder_in_hevc() {
-        assert_eq!(super::live_video_codec(), VideoCodec::H265);
-        assert!(super::live_video_rungs().iter().all(|rung| rung.config.codec == VideoCodec::H265));
+    fn apple_devices_open_an_hevc_encoder() {
+        assert!(super::hevc_encoder());
+    }
+
+    /// HEVC is fail-closed: with no switch answer (unit tests never look it
+    /// up), the ladder is H.264 even where the encoder opens.
+    #[test]
+    fn the_ladder_is_h264_until_the_switch_allows_hevc() {
+        assert!(!crate::switches::hevc());
+        assert!(super::live_video_rungs().iter().all(|rung| rung.config.codec == VideoCodec::H264));
     }
 
     #[test]
