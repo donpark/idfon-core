@@ -349,6 +349,42 @@ The audio anchor now uses the end of each write: it used the start, so video
 waited one audio frame (~20 ms) too long. After: 12 of 12 sides at 30 fps at
 500 kbps.
 
+**2026-12-03 — start one rung up on a direct path.** Two calls between iPhones
+on the same home Wi-Fi (direct path, 7–16 ms round trip, 4–15 Mbps estimate)
+each opened on low (360×640 at 200 kbps) for 5–6 s, and the person on the other
+end said at once that the picture was blurry until the sender held still. In
+the second call one failed climb to medium ("climb late", 7 s in) kept that
+side on low for the last 48 s: the failed hold needed 30 s of clean playback,
+and that link never went 30 s without a frame over 200 ms late or a 2 % loss
+sample. WebRTC starts from a 300 kbps estimate but probes at 3× and 6× of it
+right away, so a good link reaches good quality within a couple of seconds;
+LiveKit starts at 90 % of the target bitrate. Now:
+- A measured direct path (the sample has a round trip) starts on medium unless
+  its delivery estimate is known and below 1.25× medium. The start is on trial
+  like a climb. Relay and unmeasured paths still start low: a relay is shared
+  and paid for. `NetworkSample::default()` reads as direct, hence the round
+  trip test.
+- A failed rung's hold (30 s, ×4 per further failure, up to 5 min) runs on wall
+  time from when the rung was left, then needs the base hold of clean playback.
+  A link that blips now gets its retry 30 s later instead of never.
+- The `video rung` log line carries `late_ms` for drops caused by lateness, and
+  a `video rung start` line names the start rung and why. The next real call
+  shows whether a "climb late" was 120 ms or 900 ms.
+
+Harness, 45 s runs, same day (audio gaps over 100 ms per side):
+
+| link | main | this change |
+| --- | --- | --- |
+| direct | 0; low → medium at 3 s → high at 8 s | 0; medium from the first frame → high at 3 s |
+| 500 kbps cap | 2–16, median 8 (10 sides) | 6–19, median 10 (8 sides) |
+| 1.2 Mbps cap | 11, 14 | 11, 12 |
+| 650 kbps, 400 KB burst | 12, 12, 60, 21 | 13, 17, 15, 13 |
+
+Main's bad bursty run is the known stuck rung (below); it is not gone, only
+absent from these two runs. The base hold stays 3 s: at 2 s the first climb on
+a capped relay link came 1 s sooner and audio gaps at 500 kbps doubled (9–32,
+median 15.5, 10 sides).
+
 Open:
 - **A rung that does not fit can stick.** On the bursty link (650 kbps,
   400 KB burst) one side of one run in two sat on medium at ~20 fps with 33
