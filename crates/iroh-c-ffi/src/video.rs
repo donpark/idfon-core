@@ -21,6 +21,9 @@ use std::{
 use moq_video::Frame as VideoFrame;
 
 use crate::media::{lookup, MediaCall, STALE_HANDLE};
+use idfon_adapt::slide_down::SlideDown;
+use idfon_adapt::video_rate::RateMemory;
+use serde::{Deserialize, Serialize};
 use idfon_adapt::video_rung::{Rung, SlideUp, Step};
 use idfon_adapt::LinkSample;
 
@@ -42,10 +45,24 @@ pub(crate) struct CallVideo {
     render: Mutex<Option<(usize, RenderFn)>>,
     error: Mutex<String>,
     info: Mutex<VideoInfo>,
-    /// The rung to start on (`media_video_set_start_rung`).
-    start_rung: Mutex<Option<String>>,
-    /// The rung the watch settled on (`media_video_settled_rung`).
+    /// Where to start (`media_video_set_start`).
+    start: Mutex<Start>,
+    /// The rung the watch settled on (`media_video_settled_start`).
     settled_rung: Mutex<Option<String>>,
+    /// The rate our video went out at (`media_video_settled_start`).
+    sent: Mutex<RateMemory>,
+}
+
+/// Where a call's video settled, and where the next call with the same
+/// contact on the same network starts: the rung their video played on and
+/// the rate ours went out at. The shell keeps it as it comes
+/// (`media_video_settled_start`, `media_video_set_start`).
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Start {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rung: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bps: Option<u64>,
 }
 
 impl CallVideo {
@@ -55,9 +72,29 @@ impl CallVideo {
             render: Mutex::new(None),
             error: Mutex::new(String::new()),
             info: Mutex::new(VideoInfo::new()),
-            start_rung: Mutex::new(None),
+            start: Mutex::new(Start { rung: None, bps: None }),
             settled_rung: Mutex::new(None),
+            sent: Mutex::new(RateMemory::new()),
         }
+    }
+
+    /// The rate the last call settled at, to start ours from (crate::video_rate).
+    pub(crate) fn start_bps(&self) -> Option<u64> {
+        lock(&self.start).bps
+    }
+
+    /// Our video goes out at `bps` at `now` (crate::video_rate).
+    pub(crate) fn record_sent(&self, now: Instant, bps: u64) {
+        lock(&self.sent).record(now, bps);
+    }
+
+    /// Where this call's video settled; `None` when nothing did.
+    fn settled_start(&self, now: Instant) -> Option<Start> {
+        let start = Start {
+            rung: lock(&self.settled_rung).clone(),
+            bps: lock(&self.sent).settled(now),
+        };
+        (start != Start::default()).then_some(start)
     }
 
     fn set_error(&self, message: impl Into<String>) {
@@ -246,29 +283,36 @@ pub fn media_video_start(call: u64, ticket: char_p::Ref<'_>) -> char_p::Box {
     "ok".to_owned().try_into().unwrap()
 }
 
-/// The rung the next `media_video_start` for the call starts on, on a
-/// measured direct path whose estimate allows it: what
-/// `media_video_settled_rung` returned at the end of the last call with this
-/// contact on this network. Empty clears it. Returns 0, or 1 for an unknown
-/// call.
+/// Where the call's video starts: what `media_video_settled_start` returned
+/// at the end of the last call with this contact on this network. Set it
+/// before `media_video_start` and `media_live_start`. Empty clears it.
+/// Returns 0, 1 for an unknown call, or 2 for a value it cannot read (which
+/// clears it).
 #[ffi_export]
-pub fn media_video_set_start_rung(call: u64, rung: char_p::Ref<'_>) -> u8 {
+pub fn media_video_set_start(call: u64, start: char_p::Ref<'_>) -> u8 {
     let Some(call) = lookup(call) else {
         return 1;
     };
-    let rung = rung.to_str();
-    *lock(&call.video.start_rung) = (!rung.is_empty()).then(|| rung.to_owned());
-    0
+    let text = start.to_str();
+    let parsed = if text.is_empty() { Ok(Start::default()) } else { serde_json::from_str(text) };
+    let (start, status) = match parsed {
+        Ok(start) => (start, 0),
+        Err(_) => (Start::default(), 2),
+    };
+    *lock(&call.video.start) = start;
+    status
 }
 
-/// The rung the call's video settled on: the last one that played 10 s
-/// without dropping. Empty when none did (a short call, no video) or for an
-/// unknown call. Read it before `media_call_close` and keep it per contact
-/// and network for `media_video_set_start_rung`.
+/// Where the call's video settled: the last rung their video played 10 s on
+/// without dropping, and the rate ours went out at over its last minute (less
+/// its last seconds). Opaque to the shell: read it before `media_call_close`
+/// and keep it per contact and network for `media_video_set_start`. Empty
+/// when nothing settled (a short call, no video) or for an unknown call.
 #[ffi_export]
-pub fn media_video_settled_rung(call: u64) -> char_p::Box {
-    let rung = lookup(call).and_then(|call| lock(&call.video.settled_rung).clone());
-    rung.unwrap_or_default().try_into().unwrap()
+pub fn media_video_settled_start(call: u64) -> char_p::Box {
+    let start = lookup(call).and_then(|call| call.video.settled_start(Instant::now()));
+    let text = start.and_then(|start| serde_json::to_string(&start).ok());
+    text.unwrap_or_default().try_into().unwrap()
 }
 
 /// Why the call's video watch failed; empty when it did not. For a stale
@@ -391,14 +435,18 @@ async fn video_loop(
     // WARNING: Regression Zone. The player stays pinned (never
     // `RenditionMode::Auto`): upstream's automatic choice trusts the delivery
     // estimate, which read ~5 Mbps on a link carrying ~650 kbps, and it held
-    // 720p at 2-9 fps (2026-12-02). The rung starts at the bottom and climbs
-    // on proof (idfon_adapt::video_rung); the player holds whichever rung it is pinned to. Audio stays with the audio
-    // leg; video presents on arrival here and against the audio playout clock
-    // below (av.rs). A measured direct path starts one rung up, or where the
-    // last call settled (`media_video_set_start_rung`).
+    // 720p at 2-9 fps (2026-12-02). A 1:1 call starts on the top rung, whose
+    // publisher follows this link with its rate (idfon_adapt::slide_down); a
+    // group call starts at the bottom and climbs on proof
+    // (idfon_adapt::video_rung). The player holds whichever rung it is pinned
+    // to. Audio stays with the audio leg; video presents on arrival here and
+    // against the audio playout clock below (av.rs). The last call's settled
+    // rung (`media_video_set_start`) steers the start.
     let link = subscription.serving_link().map(|link| link_sample(&link.sample));
-    let hint = lock(&call.video.start_rung).clone();
-    let mut abr = SlideUp::new(
+    let hint = lock(&call.video.start).rung.clone();
+    let one_to_one = !call.is_group_peer(&ticket.peer());
+    let mut abr = Abr::new(
+        one_to_one,
         ladder(&catalog.borrow_and_update()),
         Instant::now(),
         link.as_ref(),
@@ -461,7 +509,8 @@ async fn video_loop(
                 }
                 if catalog.has_changed().unwrap_or(false) {
                     let link = player.stats().network.as_ref().map(link_sample);
-                    let next = SlideUp::new(
+                    let next = Abr::new(
+                        one_to_one,
                         ladder(&catalog.borrow_and_update()),
                         now,
                         link.as_ref(),
@@ -474,7 +523,8 @@ async fn video_loop(
                     }
                 }
                 abr.set_playing(status.borrow().rendition.as_deref(), now);
-                // Voice first: audio that ran dry undoes a climb on trial.
+                // Voice first: audio that ran dry undoes a climb on trial
+                // (SlideUp) or, repeated, drops the top rung (SlideDown).
                 let audio_dry = call.audio_dry.load(Ordering::Relaxed);
                 if audio_dry != audio_dry_seen {
                     audio_dry_seen = audio_dry;
@@ -483,7 +533,9 @@ async fn video_loop(
                         continue;
                     }
                 }
-                if let Some(step) = abr.tick(now, player.stats().network.as_ref().map(link_sample).as_ref()) {
+                let network = player.stats().network.as_ref().map(link_sample);
+                let sending = call.forward.sending_from(&ticket.peer(), now);
+                if let Some(step) = abr.tick(now, network.as_ref(), sending) {
                     pin(&player, &abr, step, call.id);
                 }
                 if let Some(settled) = abr.settled_name() {
@@ -580,7 +632,90 @@ pub(crate) fn link_sample(sample: &iroh_live::media::NetworkSample) -> LinkSampl
     }
 }
 
-/// The catalog's video rungs, for [`SlideUp`] (which orders them).
+/// The incoming video rung policy: [`SlideDown`] for a 1:1 call, whose
+/// publisher follows this viewer's link with its rate, [`SlideUp`] for a
+/// group call, where every rung keeps its configured rate.
+enum Abr {
+    Up(SlideUp),
+    Down(SlideDown),
+}
+
+impl Abr {
+    fn new(one_to_one: bool, rungs: Vec<Rung>, now: Instant, link: Option<&LinkSample>, hint: Option<&str>) -> Self {
+        if one_to_one {
+            Abr::Down(SlideDown::new(rungs, now, hint))
+        } else {
+            Abr::Up(SlideUp::new(rungs, now, link, hint))
+        }
+    }
+
+    fn rungs(&self) -> &[Rung] {
+        match self {
+            Abr::Up(abr) => abr.rungs(),
+            Abr::Down(abr) => abr.rungs(),
+        }
+    }
+
+    fn start_reason(&self) -> &'static str {
+        match self {
+            Abr::Up(abr) => abr.start_reason(),
+            Abr::Down(abr) => abr.start_reason(),
+        }
+    }
+
+    fn name(&self, rung: usize) -> &str {
+        match self {
+            Abr::Up(abr) => abr.name(rung),
+            Abr::Down(abr) => abr.name(rung),
+        }
+    }
+
+    fn target_name(&self) -> &str {
+        match self {
+            Abr::Up(abr) => abr.target_name(),
+            Abr::Down(abr) => abr.target_name(),
+        }
+    }
+
+    fn settled_name(&self) -> Option<&str> {
+        match self {
+            Abr::Up(abr) => abr.settled_name(),
+            Abr::Down(abr) => abr.settled_name(),
+        }
+    }
+
+    fn set_playing(&mut self, name: Option<&str>, now: Instant) {
+        match self {
+            Abr::Up(abr) => abr.set_playing(name, now),
+            Abr::Down(abr) => abr.set_playing(name, now),
+        }
+    }
+
+    fn frame(&mut self, now: Instant, pts_us: u64) -> Option<Step> {
+        match self {
+            Abr::Up(abr) => abr.frame(now, pts_us),
+            Abr::Down(abr) => abr.frame(now, pts_us),
+        }
+    }
+
+    fn audio_dry(&mut self, now: Instant) -> Option<Step> {
+        match self {
+            Abr::Up(abr) => abr.audio_dry(now),
+            Abr::Down(abr) => abr.audio_dry(now),
+        }
+    }
+
+    /// `network` is the path's state, `sending` the rate the publisher says
+    /// it sends at (crate::forward).
+    fn tick(&mut self, now: Instant, network: Option<&LinkSample>, sending: Option<u64>) -> Option<Step> {
+        match self {
+            Abr::Up(abr) => abr.tick(now, network),
+            Abr::Down(abr) => abr.tick(now, sending),
+        }
+    }
+}
+
+/// The catalog's video rungs, for the rung policy (which orders them).
 fn ladder(catalog: &Option<Arc<Catalog>>) -> Vec<Rung> {
     catalog.as_ref().map_or_else(Vec::new, |catalog| {
         catalog
@@ -593,7 +728,7 @@ fn ladder(catalog: &Option<Arc<Catalog>>) -> Vec<Rung> {
 }
 
 /// Pins the player to the step's rung.
-fn pin(player: &Player, abr: &SlideUp, step: Step, call: u64) {
+fn pin(player: &Player, abr: &Abr, step: Step, call: u64) {
     tracing::info!(
         target: "quality",
         call,
@@ -609,6 +744,23 @@ fn pin(player: &Player, abr: &SlideUp, step: Step, call: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settled_start_reads_back_as_the_next_start() {
+        let video = CallVideo::new();
+        let start = Instant::now();
+        assert_eq!(video.settled_start(start), None, "nothing settled");
+        *lock(&video.settled_rung) = Some("high".into());
+        for secs in 0..20 {
+            video.record_sent(start + Duration::from_secs(secs), 600_000);
+        }
+        let settled = video.settled_start(start + Duration::from_secs(20)).expect("settled");
+        let text = serde_json::to_string(&settled).expect("encodes");
+        let back: Start = serde_json::from_str(&text).expect("decodes");
+        assert_eq!(back, Start { rung: Some("high".into()), bps: Some(600_000) });
+        let rung_only: Start = serde_json::from_str(r#"{"rung":"low"}"#).expect("a rung alone");
+        assert_eq!(rung_only.bps, None);
+    }
 
     unsafe extern "C" fn ignore_frame(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
 

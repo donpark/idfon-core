@@ -10,31 +10,44 @@
 //! what the middle one would; the rung sets only the picture size. So:
 //!
 //! - It starts on the top rung, unless the last call settled on the lowest.
-//!   The publisher's rate starts moderate and moves from there.
+//!   The publisher's rate starts under where the last call settled, or at
+//!   [`FIRST_START_BPS`](crate::video_rate::FIRST_START_BPS), and moves
+//!   from there.
 //! - On the top rung it leaves congestion to the publisher's rate. It drops
 //!   to the lowest rung when frames run very late or skips repeat, when the
-//!   audio runs dry [`DRY_SPELLS`] times within [`DRY_WINDOW`], or when what
-//!   arrives stays under the lowest rung's rate for [`THIN_FOR`]: below that
-//!   the smaller picture looks better for the same bits.
+//!   audio runs dry [`DRY_SPELLS`] times within [`DRY_WINDOW`], or when the
+//!   publisher's rate stays under the lowest rung's for [`THIN_FOR`]: below
+//!   that the smaller picture looks better for the same bits.
 //! - On the lowest rung it climbs back once the rung has played cleanly for
-//!   its hold and what arrives has been at least [`FULL`] of its rate for
-//!   [`FULL_FOR`] (the publisher is not holding it under its cap). The top rung then opens at
-//!   the publisher's current rate, at most twice what the lowest sent. A
+//!   its hold and the publisher's rate has cleared the lowest rung's by
+//!   [`ROOM`] for [`ROOM_FOR`]. The top rung then opens at that rate. A
 //!   climb that fails within [`FAILED_WITHIN`] doubles the hold, up to
 //!   [`MAX_HOLD`].
+//!
+//! The publisher's rate is the one it says it sends at (iroh-c-ffi's
+//! `forward` track), not what arrives: an encoder sends under its target
+//! (VideoToolbox about 70%, OpenH264 about all of it), and the lowest rung
+//! caps what arrives, so rules on what arrives either never climb or climb
+//! into a stream they then call thin. They did that on a 500 kbps link in
+//! the lab, every 20 s (docs/media-adaptation.md item 19). On the lowest
+//! rung the publisher's rate still says what the path carries: it is held
+//! to twice what that rung sends (`crate::video_rate`). Without the rate,
+//! neither rule fires.
 //!
 //! Lateness is measured as in `SlideUp`: each frame's receive time minus its
 //! timestamp, less the smallest such difference seen.
 //!
-//! Status (2026-12-03): simulator only, not wired into calls. Against
-//! SlideUp under the same rate tuning it had about 15% more audio
-//! starvation, 15% fewer freezes and a sharper picture; the rate controller
-//! moved both far more (idfon-core docs/media-adaptation.md §C14).
+//! Calls use it for 1:1 video since 2026-12-04 (group calls keep SlideUp:
+//! with several viewers every rung keeps its configured rate). In the lab
+//! it showed 720p for 95–100% of a call's first 5 s, where SlideUp, which
+//! starts low on the relay a call opens on, showed it 0–34%. On
+//! VideoToolbox it cost about the audio SlideUp did; in the lab OpenH264's
+//! 720p keyframes still cost audio on 500 kbps links
+//! (docs/media-adaptation.md item 19).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::link::LinkSample;
 use crate::video_rung::{Rung, Step};
 
 /// Clean play on the lowest rung before the climb back.
@@ -57,15 +70,15 @@ const PAUSE: Duration = Duration::from_secs(2);
 /// This many audio dry spells within [`DRY_WINDOW`] on the top rung drop it.
 const DRY_SPELLS: usize = 3;
 const DRY_WINDOW: Duration = Duration::from_secs(10);
-/// What arrives under the lowest rung's rate (plus [`AUDIO`]) for this long
-/// drops to it.
+/// The publisher's rate under the lowest rung's for this long drops to it.
 const THIN_FOR: Duration = Duration::from_secs(5);
-/// The audio's share of what arrives, left out of the comparison.
-const AUDIO: u64 = 40_000;
-/// The lowest rung runs at its cap when this much of its rate arrives (an
-/// encoder sends about 70% of its target).
-const FULL: f64 = 0.6;
-const FULL_FOR: Duration = Duration::from_secs(3);
+/// The publisher's rate over the lowest rung's by this much, for
+/// [`ROOM_FOR`], climbs back: a gap, so a climb does not land on a rate the
+/// top rung drops at. Not more: on the lowest rung the rate is held to twice
+/// what it sends, and VideoToolbox sends about 70% of it, so 1.4× is the most
+/// it can show.
+const ROOM: f64 = 1.25;
+const ROOM_FOR: Duration = Duration::from_secs(3);
 /// After a switch, frames still in flight on the old rung run late.
 const SETTLE: Duration = Duration::from_millis(2_500);
 /// A climb needs a frame this recent.
@@ -89,7 +102,7 @@ pub struct SlideDown {
     skips: VecDeque<Instant>,
     dry: VecDeque<Instant>,
     thin_since: Option<Instant>,
-    full_since: Option<Instant>,
+    room_since: Option<Instant>,
     settle_until: Option<Instant>,
     /// When the top rung was climbed into, until the climb proves itself.
     climbed_at: Option<Instant>,
@@ -120,7 +133,7 @@ impl SlideDown {
             skips: VecDeque::new(),
             dry: VecDeque::new(),
             thin_since: None,
-            full_since: None,
+            room_since: None,
             settle_until: None,
             climbed_at: None,
             settled: None,
@@ -129,6 +142,11 @@ impl SlideDown {
 
     pub fn start_reason(&self) -> &'static str {
         self.start_reason
+    }
+
+    /// The ladder, lowest bitrate first.
+    pub fn rungs(&self) -> &[Rung] {
+        &self.rungs
     }
 
     pub fn settled_name(&self) -> Option<&str> {
@@ -209,8 +227,9 @@ impl SlideDown {
         None
     }
 
-    /// Takes the link's state: drops a thin top rung, climbs a full lowest one.
-    pub fn tick(&mut self, now: Instant, network: Option<&LinkSample>) -> Option<Step> {
+    /// Takes the rate the publisher sends at, if known: drops a thin top rung,
+    /// climbs back from the lowest one when there is room.
+    pub fn tick(&mut self, now: Instant, sending: Option<u64>) -> Option<Step> {
         if self.playing == Some(self.target)
             && self.landed_at.is_some_and(|at| now.saturating_duration_since(at) >= SETTLED)
         {
@@ -220,11 +239,10 @@ impl SlideDown {
                 self.hold = BASE_HOLD;
             }
         }
-        let arriving = network.and_then(|network| network.throughput);
         let low = self.rungs.first().and_then(|rung| rung.bitrate);
         if self.target > 0 {
             let landed = self.landed_at.is_some_and(|at| now.saturating_duration_since(at) >= SETTLE);
-            let thin = matches!((arriving, low), (Some(arriving), Some(low)) if arriving < low + AUDIO);
+            let thin = matches!((sending, low), (Some(sending), Some(low)) if sending < low);
             if !(landed && thin) {
                 self.thin_since = None;
                 return None;
@@ -235,24 +253,21 @@ impl SlideDown {
             }
             return None;
         }
-        self.climb(now, arriving, low)
+        self.climb(now, sending, low)
     }
 
-    fn climb(&mut self, now: Instant, arriving: Option<u64>, low: Option<u64>) -> Option<Step> {
+    fn climb(&mut self, now: Instant, sending: Option<u64>, low: Option<u64>) -> Option<Step> {
         let top = self.top();
         if top == 0 || self.playing != Some(0) || self.settle_until.is_some_and(|until| now < until) {
             return None;
         }
-        let full = match (arriving, low) {
-            (Some(arriving), Some(low)) => arriving as f64 >= FULL * low as f64,
-            _ => true,
-        };
-        if !full {
-            self.full_since = None;
+        let room = matches!((sending, low), (Some(sending), Some(low)) if sending as f64 >= ROOM * low as f64);
+        if !room {
+            self.room_since = None;
             return None;
         }
-        let full_since = *self.full_since.get_or_insert(now);
-        if now.saturating_duration_since(full_since) < FULL_FOR {
+        let room_since = *self.room_since.get_or_insert(now);
+        if now.saturating_duration_since(room_since) < ROOM_FOR {
             return None;
         }
         let clean_since = self.landed_at?.max(self.unclean_at.unwrap_or(self.anchor));
@@ -263,7 +278,7 @@ impl SlideDown {
             return None;
         }
         self.climbed_at = Some(now);
-        Some(self.move_to(now, top, "full"))
+        Some(self.move_to(now, top, "room"))
     }
 
     fn drop_low(&mut self, now: Instant, reason: &'static str) -> Option<Step> {
@@ -288,7 +303,7 @@ impl SlideDown {
         self.entered_at = now;
         self.settle_until = Some(now + SETTLE);
         self.thin_since = None;
-        self.full_since = None;
+        self.room_since = None;
         self.landed_at = (self.playing == Some(to)).then_some(now);
         Step { from, to, reason, late: None }
     }
@@ -307,13 +322,9 @@ mod tests {
             .collect()
     }
 
-    fn arriving(bps: u64) -> LinkSample {
-        LinkSample { throughput: Some(bps), ..LinkSample::default() }
-    }
-
-    /// Play `rung` with frames every 33 ms and `link` every 100 ms for
-    /// `seconds`, returning the first step.
-    fn play(abr: &mut SlideDown, from: Instant, seconds: u64, link: LinkSample) -> Option<(Instant, Step)> {
+    /// Play `rung` with frames every 33 ms and the publisher sending at
+    /// `sending` every 100 ms for `seconds`, returning the first step.
+    fn play(abr: &mut SlideDown, from: Instant, seconds: u64, sending: Option<u64>) -> Option<(Instant, Step)> {
         for ms in (0..seconds * 1_000).step_by(33) {
             let now = from + MS * ms as u32;
             let name = abr.target_name().to_owned();
@@ -323,7 +334,7 @@ mod tests {
                 return Some((now, step));
             }
             if ms % 99 == 0 {
-                if let Some(step) = abr.tick(now, Some(&link)) {
+                if let Some(step) = abr.tick(now, sending) {
                     return Some((now, step));
                 }
             }
@@ -343,15 +354,24 @@ mod tests {
     fn a_full_stream_stays_on_top() {
         let now = Instant::now();
         let mut abr = SlideDown::new(ladder(), now, None);
-        assert_eq!(play(&mut abr, now, 30, arriving(600_000)), None);
+        assert_eq!(play(&mut abr, now, 30, Some(600_000)), None);
         assert_eq!(abr.settled_name(), Some("high"));
+    }
+
+    #[test]
+    fn without_the_publishers_rate_it_holds_its_rung() {
+        let now = Instant::now();
+        let mut abr = SlideDown::new(ladder(), now, None);
+        assert_eq!(play(&mut abr, now, 30, None), None);
+        let mut abr = SlideDown::new(ladder(), now, Some("low"));
+        assert_eq!(play(&mut abr, now, 60, None), None);
     }
 
     #[test]
     fn a_thin_stream_drops_to_the_lowest_rung_after_a_while() {
         let now = Instant::now();
         let mut abr = SlideDown::new(ladder(), now, None);
-        let (at, step) = play(&mut abr, now, 30, arriving(150_000)).expect("drop");
+        let (at, step) = play(&mut abr, now, 30, Some(150_000)).expect("drop");
         assert_eq!((step.to, step.reason), (0, "thin"));
         let after = at.duration_since(now);
         assert!(after >= THIN_FOR + SETTLE && after < THIN_FOR + SETTLE + MS * 300, "{after:?}");
@@ -370,21 +390,31 @@ mod tests {
     }
 
     #[test]
-    fn the_lowest_rung_climbs_back_when_it_runs_full_and_a_failed_climb_waits_longer() {
+    fn the_lowest_rung_climbs_back_with_room_and_a_failed_climb_waits_longer() {
         let now = Instant::now();
         let mut abr = SlideDown::new(ladder(), now, Some("low"));
-        // Held under its cap: no climb.
-        assert_eq!(play(&mut abr, now, 20, arriving(100_000)), None);
+        // Over the lowest rung's rate, but not by enough: a climb would land
+        // where the top rung drops.
+        assert_eq!(play(&mut abr, now, 20, Some(240_000)), None);
         let t1 = now + MS * 20_000;
-        let (at, step) = play(&mut abr, t1, 20, arriving(180_000)).expect("climb");
-        assert_eq!((step.to, step.reason), (2, "full"));
-        // Clean already; full for FULL_FOR.
+        let (at, step) = play(&mut abr, t1, 20, Some(260_000)).expect("climb");
+        assert_eq!((step.to, step.reason), (2, "room"));
+        // Clean already; room for ROOM_FOR.
         let after = at.duration_since(t1);
-        assert!(after >= FULL_FOR && after < FULL_FOR + MS * 300, "{after:?}");
+        assert!(after >= ROOM_FOR && after < ROOM_FOR + MS * 300, "{after:?}");
         // The climb fails: thin on top.
-        let (at, step) = play(&mut abr, at, 20, arriving(150_000)).expect("drop");
+        let (at, step) = play(&mut abr, at, 20, Some(150_000)).expect("drop");
         assert_eq!(step.to, 0);
-        let (again, _) = play(&mut abr, at, 60, arriving(180_000)).expect("climb again");
+        let (again, _) = play(&mut abr, at, 60, Some(260_000)).expect("climb again");
         assert!(again.duration_since(at) >= BASE_HOLD * 2, "{:?}", again.duration_since(at));
+    }
+
+    #[test]
+    fn a_rate_between_the_lines_neither_drops_nor_climbs() {
+        let now = Instant::now();
+        let mut abr = SlideDown::new(ladder(), now, None);
+        assert_eq!(play(&mut abr, now, 30, Some(220_000)), None, "the top rung stays");
+        let mut abr = SlideDown::new(ladder(), now, Some("low"));
+        assert_eq!(play(&mut abr, now, 30, Some(220_000)), None, "the lowest rung stays");
     }
 }

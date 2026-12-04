@@ -1212,6 +1212,93 @@ Measure first — everything below needs the same instrumentation to prove out.
       keyframe behind it, harsher than our relay (128 KiB/s with a 2 MiB
       burst). Most calls go direct, so the lab's direct links rank the
       change; keyframes on a capped relay are the next item.
+19. **SlideDown for 1:1 calls, on the publisher's rate** (2026-12-04). The
+    first picture decides it: in the lab, 30 of 32 SlideUp starts opened
+    the lowest rung, because a call starts on the relay and punches through
+    about 0.5 s later, and SlideUp starts low on a relay path. In a call's
+    first 5 s SlideUp showed 720p 0–49% of the time, SlideDown 80–100%.
+    With continuous rate the rung mostly sets the picture size (medium and
+    high are both 720p), so the rung should follow the rate, and what still
+    costs is each switch (a keyframe) and the seconds before anything is
+    measured. What the lab found on the way:
+    - **OpenH264 sent a new rung's first keyframe at the rung's configured
+      rate** (2 Mbps on high), because a rate set before the first frame
+      waited for it. Fixed in our moq fork (47e405cf5): the first frame is
+      coded once to build the encoder, dropped, and coded again at the
+      rate (1.1 KB instead of 6.0 KB at an eighth of the rate). Opening the
+      encoder at the rate instead declares a lower level in the SPS, which
+      moves the rendition to a new track. VideoToolbox already honored it.
+    - **SlideDown's rules on what arrives looped on a 500 kbps link.** It
+      climbed back when 120 kbps arrived on the lowest rung and dropped
+      when under 240 kbps arrived on top: the lines overlap, and the
+      climb's keyframe knocked the rate to 105–160 kbps, so every climb
+      ended in a "thin" drop 10 s later. An encoder sends under its target
+      (VideoToolbox about 70%) and the lowest rung caps what arrives, so
+      no line on what arrives can work. Now each end puts the rate it
+      sends at on the call's report track (`sending_bps`,
+      `crate::forward`), and SlideDown drops when that rate stays under the
+      lowest rung's for 5 s and climbs back when it clears it by 25% for
+      3 s. On the lowest rung the rate is held to twice what that rung
+      sends, so 1.4× is the most it can show there.
+    - **The lab overstates the top rung's keyframes at low rates.** OpenH264
+      keeps 720p keyframes at 20–31 KB at 300–400 kbps; VideoToolbox holds
+      a keyframe to about five frames of the target (item 16). On a 500 kbps
+      link with a 40 ms buffer that is the difference between a dropout and
+      none, so keyframe tuning from the lab needs a VideoToolbox check.
+    - **A call starts where the last one settled** with that contact on that
+      kind of network: the rung their video held 10 s, and a fifth under the
+      rate ours went out at over the last minute, less its last 5 s
+      (`media_video_settled_start`, `media_video_set_start`; the apps keep
+      it opaque). A first call starts at 450 kbps
+      (`video_rate::FIRST_START_BPS`), not the medium rung's 700: SlideDown
+      opens 720p at that rate, and 700 flooded a 500 kbps link's first
+      seconds. At the 8%/s climb a fast link reaches 700 kbps in about 6 s.
+
+    Results. Lab (direct links, OpenH264, camera footage): audio starved
+    per side, SlideUp → SlideDown with a 700 kbps start → with 450, and the
+    share of the first 5 s on 720p. SlideUp and the 700 start were
+    interleaved in one run, the 700 and 450 starts in another; sides pooled:
+
+    | Link (audio) | Sides | Starved, ms | 720p, first 5 s |
+    | --- | --- | --- | --- |
+    | wifi (Opus) | 6/10/6 | 7 → 13 → 8 | 11 → 100 → 100% |
+    | cap1200-rtt60 (Opus) | 6/10/6 | 38 → 102 → 59 | 34 → 100 → 100% |
+    | weak-4g (Opus) | 6/10/6 | 257 → 224 → 312 | 24 → 100 → 100% |
+    | cap500-rtt40 (Opus) | 6/10/6 | 258 → 555 → 481 | 0 → 85 → 100% |
+    | cap500-rtt40 (Liquid) | 6/10/6 | 88 → 229 → 88 | 5 → 92 → 100% |
+    | cap500, 300 ms buffer (Opus) | 6/10/6 | 535 → 636 → 568 | 10 → 74 → 95% |
+    | cap500, 300 ms buffer (Liquid) | 6/10/6 | 12 → 490 → 274 | 22 → 86 → 96% |
+
+    VideoToolbox, on the Mac harness's relay cap (`--burst 3000`), same
+    order; the 450 start ran later, with the 700 start repeated beside it:
+
+    | Link (audio) | Sides | Starved, ms | 720p, first 5 s |
+    | --- | --- | --- | --- |
+    | 500 kbps (Opus) | 8/14/6 | 388 → 566 → 219 | 22 → 80 → 92% |
+    | 500 kbps (Liquid) | 8/14/6 | 60 → 242 → 118 | 36 → 69 → 92% |
+    | 1.2 Mbps (Opus) | 8/12/4 | 345 → 298 → 136 | 22 → 97 → 100% |
+    | 1.2 Mbps (Liquid) | 8/12/4 | 32 → 103 → 103 | 37 → 100 → 100% |
+
+    - **The 700 kbps start cost most of SlideDown's audio.** On 500 kbps
+      links, nearly all its extra starvation with Liquid in the lab, and
+      with both codecs on VideoToolbox, fell in a call's first 8 s (192 and
+      442 ms per side in the lab, 176 and 320 on VideoToolbox, against
+      SlideUp's 2–81). The 450 start took that to 35–62 ms on
+      VideoToolbox. weak-4g reads worse with it, but its dropouts are the
+      link's 200 ms outages 20–40 s into the call, after both starts have
+      met.
+    - **What is left in the lab is OpenH264's 720p keyframe.** On cap500
+      Opus, SlideDown at about 300 kbps drops on audio dry spells every
+      few seconds where SlideUp, capped at 200 kbps on the lowest rung,
+      has none after the start: a 20–31 KB keyframe is 0.3–0.5 s of a
+      500 kbps link. VideoToolbox's run of the same link shows no such
+      cost (switch and later dropouts 64 and 89 ms per side against
+      SlideUp's 119 and 210).
+    - **A repeat call starts lower still**: on a link that settled at 300
+      kbps, at 240.
+
+    Group calls keep SlideUp: with several viewers every rung keeps its
+    configured rate.
 
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
