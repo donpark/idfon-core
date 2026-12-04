@@ -10,7 +10,10 @@
 //! - [`slide_down`]: the same choice for a 1:1 call whose publisher follows
 //!   the link with its rate (starts on top).
 //! - [`video_rate`]: the bitrate the publisher encodes at, for one viewer.
+//! - [`forward_delay`]: how late a peer's video arrives, measured by the
+//!   viewer and reported back to [`video_rate`].
 
+pub mod forward_delay;
 pub mod link;
 #[cfg(feature = "sim")]
 pub mod sim;

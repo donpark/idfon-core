@@ -556,6 +556,9 @@ pub(crate) struct MediaCall {
     /// by the pacing thread as it happens: the video rung choice drops a climb
     /// on trial when this moves (voice first).
     pub(crate) audio_dry: Arc<AtomicU64>,
+    /// How late each peer's video reaches us, and what each viewer reports
+    /// of ours (crate::forward).
+    pub(crate) forward: crate::forward::Forward,
     /// The call's incoming video (crate::video).
     pub(crate) video: crate::video::CallVideo,
     /// Tests read a call from an in-process listener node that the call never
@@ -720,6 +723,7 @@ impl MediaCall {
             group_peers: Mutex::new(HashSet::new()),
             av: crate::av::Clock::new(),
             audio_dry: Arc::new(AtomicU64::new(0)),
+            forward: crate::forward::Forward::default(),
             video: crate::video::CallVideo::new(),
             #[cfg(test)]
             test_listeners: Mutex::new(BTreeSet::new()),
@@ -921,6 +925,8 @@ fn mount_on_identity(
 struct Publication {
     /// Taken only by `drop`, which closes it inside the runtime.
     broadcast: Option<LocalBroadcast>,
+    /// Publishes the call's forward-delay reports (crate::forward).
+    reporter: tokio::task::JoinHandle<()>,
     ticket: String,
     /// The plane it is published on, kept up while the call publishes.
     plane: Arc<MediaPlane>,
@@ -934,6 +940,7 @@ impl Publication {
 
 impl Drop for Publication {
     fn drop(&mut self) {
+        self.reporter.abort();
         if let Some(broadcast) = self.broadcast.take() {
             // Closing (and dropping) a broadcast spawns its teardown, which
             // needs a Tokio context; the shells call in from bare threads.
@@ -1361,10 +1368,13 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         tracing::info!(target: "idfon.media", "live broadcast creation begin");
         // Members only (see `CallState::audience`), not `layout.publish`'s
         // `Audience::Granted`, which the layout's policy grants to every peer.
-        let (_publication, broadcast) = plane.node.publish_with(
+        let (_publication, (broadcast, reports)) = plane.node.publish_with(
             layout.path(plane.node.id(), &call.broadcast_name)?,
             iroh_live::Audience::Peers(audience),
-            |producer| LocalBroadcast::try_from(producer.clone()),
+            |producer| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                let reports = crate::forward::create_track(producer)?;
+                Ok((LocalBroadcast::try_from(producer.clone())?, reports))
+            },
         )?;
         tracing::info!(target: "idfon.media", "live broadcast created");
         if audio {
@@ -1410,6 +1420,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         anyhow::ensure!(!call.closed(), "call closed during publish setup");
         state.publication = Some(Publication {
             broadcast: Some(broadcast),
+            reporter: crate::forward::spawn_reporter(call.id, reports),
             ticket: ticket.clone(),
             plane,
         });
@@ -2199,6 +2210,9 @@ async fn subscribe_decode_once(
         }
         let broadcast = subscription.broadcast();
         let remote = subscription.remote_broadcast();
+        // What the peer reports of our stream steers our video rate; the
+        // reader ends with the subscription.
+        let _reports = crate::forward::spawn_reader(call.id, ticket.peer(), session.node.id(), &subscription);
         let signals = crate::health::signals_of(&subscription);
         // Health checks sample this session's downlink (docs/media-adaptation.md §B2.2).
         if let Some(conn) = peer_conn.as_ref() {

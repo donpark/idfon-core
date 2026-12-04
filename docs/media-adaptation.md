@@ -819,6 +819,8 @@ Measure first — everything below needs the same instrumentation to prove out.
     (283 → 107 ms) and the bursty link (847 → 315 ms) still rest on 2–3
     runs each. Item 13's simulator puts per-call variance at 55–100% of the
     mean.
+    **Since 2026-12-04** the queue comes from the viewer, with the round
+    trip as the fallback (item 18).
 13. **Model simulator** (tool, 2026-12-03). `crates/idfon-adapt` holds the
     controllers free of I/O: `video_rung` (SlideUp) and `video_rate`
     (RateControl), which iroh-c-ffi drives. Its `sim` feature runs the same
@@ -1134,6 +1136,71 @@ Measure first — everything below needs the same instrumentation to prove out.
     the queue its own stream builds. The 11–15 fps on high matches the
     climber's standing queue (frames arriving 35–140 ms late in 100 ms
     batches); to be checked once the climber sees its queue.
+18. **The viewer's forward delay steers the rate** (2026-12-04). Item 17's
+    fix. Each end measures every video frame it receives from a peer:
+    arrival less the sender's timestamp, less the smallest such value in
+    the last 30 s, so the clock offset cancels
+    (`crates/idfon-adapt/src/forward_delay.rs`). The smallest of those waits
+    over 500 ms is the standing queue on the path from that peer. Each end
+    publishes, five times a second, one entry per sender on a latest-value
+    track `rx` in its call broadcast; the sender reads its own entry and
+    `RateControl` acts on it in place of srtt − min_rtt
+    (`crates/iroh-c-ffi/src/forward.rs`). The round trip stays as the
+    fallback: a report older than 1 s, a peer without the track, a video
+    pause.
+
+    Two readings misled the first build, both found in the lab on cap1200
+    (no network queue) and both holding the rate at the 100 kbps floor:
+    - **Decoded audio frames are late.** They read 300–390 ms where video
+      frames on the same path read 5–10 ms: the audio decoder holds later
+      frames while it waits for a missing one, and its playout delay moves.
+      Only video frames are measured.
+    - **Keyframes are not a queue.** A median over 200 ms read OpenH264's
+      keyframes (15–25 KB every 2 s; 130 ms to send at 1.2 Mbps) as a
+      queue each time, and backing off does not shrink them. A standing
+      queue delays every frame; a keyframe delays the few behind it, so the
+      smallest wait over 500 ms tells them apart.
+
+    Lab A/B (`scripts/patchbay/video-call.sh`, real footage, arms
+    interleaved; audio starved per side per 45 s, mean, and the mean video
+    target over the last 30 s):
+
+    | Link (audio) | Sides | Starved, round trip → viewer | Target |
+    | --- | --- | --- | --- |
+    | cap500-rtt40 (Opus) | 4 | 306 → 126 ms | 334 → 352k |
+    | cap500-rtt40 (Liquid) | 4 | 170 → 62 ms | 298 → 372k |
+    | cap500-rtt40 relayed (Opus) | 4 | 388 → 365 ms | 184 → 288k |
+    | cap500-rtt40 relayed (Liquid) | 4 | 194 → 106 ms | 306 → 372k |
+    | cap1200-rtt60 (Opus) | 8 | 139 → 81 ms | 732 → 622k |
+    | cap500, 300 ms buffer (Opus) | 6 | 460 → 395 ms | 263 → 333k |
+    | cap500, 300 ms buffer (Liquid) | 6 | 344 → 117 ms | 289 → 304k |
+    | weak-4g (Opus) | 16 | 203 → 259 ms | 820 → 465k |
+    | weak-4g (Liquid) | 8 | 202 → 243 ms | 791 → 678k |
+    | congested-cellular (Opus) | 8 | 1718 → 1882 ms | 254 → 178k |
+
+    - **Capped links gain**: less starvation on every cap500 and cap1200
+      cell, at a similar or higher target. That includes a 300 ms tbf
+      buffer, which queues rather than drops like a bloated cellular
+      uplink.
+    - **Loss-dominated links are even.** weak-4g is an 8 Mbit link with 2%
+      burst loss, so its dropouts come from loss, not from the video rate.
+      Its per-side spread (17–638 ms) dwarfs the gap: the first eight Opus
+      sides each read 186 → 283 ms (medians), the next eight 249 → 219.
+      The viewer signal climbs less there. A third arm, the same build
+      reading the round trip, also climbed less (539k against 749k over
+      the same four rounds, the ranges overlapping), so the signal is not
+      clearly the cause, and frame rates matched (28.1 against 28.5 fps).
+    - **The harness's relay cap** (`--cap 62500 --burst 3000`, against
+      item 17's runs): one side no longer floors (both sides 240–414k,
+      where one sat at 100–135k), but audio starved more: Opus 192 → 321
+      ms per side, Liquid 6 → 44. The floored side used to leave its
+      uplink nearly idle; now both uplinks carry video, and each takes the
+      same damage the climber's did (166–461 ms against 197–386). That
+      link is the relay's limiter: a 3 KB burst that queues every
+      keyframe behind it, harsher than our relay (128 KiB/s with a 2 MiB
+      burst). Most calls go direct, so the lab's direct links rank the
+      change; keyframes on a capped relay are the next item.
+
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),

@@ -536,6 +536,7 @@ async fn video_loop(
             info.decoder = decoder;
         }
         let pts_us = frame.timestamp.as_micros().unwrap_or(0) as u64;
+        call.forward.record(ticket.peer(), last_frame_at, pts_us);
         if let Some(step) = abr.frame(last_frame_at, pts_us) {
             pin(&player, &abr, step, call.id);
         }

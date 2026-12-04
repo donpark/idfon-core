@@ -104,8 +104,12 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
         };
         let now = Instant::now();
         let video = sent.sample(now, &broadcast.stats(), &rungs);
+        // What the viewer reports of our stream outranks the round trip,
+        // which carries its uplink's queue too (crate::forward).
+        let forward = crate::media::lookup(call).and_then(|call| call.forward.queue_to(peer, now));
         let link = Link {
             video,
+            forward,
             ..Link::from(&crate::video::link_sample(&sample))
         };
         let Some(change) = control.sample(now, link) else {
@@ -117,6 +121,7 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             bps = change.bps,
             reason = change.reason,
             queue_ms = change.queue.as_millis() as u64,
+            signal = if forward.is_some() { "viewer" } else { "rtt" },
             loss_pct = (change.loss * 100.0).round() as u64,
             sent_kbps = video.map(|bps| bps / 1000),
             "video rate"

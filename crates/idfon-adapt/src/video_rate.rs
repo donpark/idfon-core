@@ -12,9 +12,17 @@
 //! does, and an idle rung opens at the rate the path is carrying rather than
 //! at its configured rate, so a climb starts small too.
 //!
-//! The signal is the queue the call's own media builds on the path: the
-//! session's smoothed round trip less the smallest one on the current path
-//! (the link sampler starts that minimum over on a path change), plus loss.
+//! The signal is the queue the call's own media builds on the path, plus
+//! loss. The viewer measures it ([`crate::forward_delay`]: how late every
+//! video frame arrives beyond the fastest recent delivery) and reports it back; the
+//! driver passes the report as [`Link::forward`]. Without a fresh report (a
+//! peer that sends none, or none yet) the queue is the session's smoothed
+//! round trip less the smallest one on the current path (the link sampler
+//! starts that minimum over on a path change). The round trip misleads in a
+//! two-way call: it carries the other side's uplink queue, and on a link that
+//! delivers in batches it misses most of this side's (docs/media-adaptation.md
+//! item 17), so in the harness one side's video went to the floor in every
+//! call while the other's queue stood at 35-75 ms unseen.
 //! A delivery-rate estimate cannot steer it: on a call's bursty,
 //! application-limited media the window over the round trip read 100 Mbps
 //! to 1 Tbps on a 500 kbps link, and BBR3's own `max_bw` read 100 Mbps, or
@@ -169,6 +177,10 @@ pub struct Link {
     /// What the encoding rung sent, in bits per second, over [`SENT_SPAN`];
     /// `None` while no rung encodes or one has just started.
     pub video: Option<u64>,
+    /// The standing queue the viewer last reported on the path to it
+    /// ([`crate::forward_delay::Report::queue`]); `None` without a fresh
+    /// report. Read in place of the round trip when set.
+    pub forward: Option<Duration>,
 }
 
 impl From<&LinkSample> for Link {
@@ -182,6 +194,7 @@ impl From<&LinkSample> for Link {
             min_rtt: sample.min_rtt,
             loss: sample.loss,
             video: None,
+            forward: None,
         }
     }
 }
@@ -242,8 +255,9 @@ impl RateControl {
         let elapsed = self.last.map(|last| now.saturating_duration_since(last));
         self.last = Some(now);
         let t = self.tuning;
-        let queue = match (link.rtt, link.min_rtt) {
-            (Some(rtt), Some(min)) => {
+        let queue = match (link.forward, link.rtt, link.min_rtt) {
+            (Some(forward), _, _) => forward,
+            (None, Some(rtt), Some(min)) => {
                 let read = match t.signal {
                     QueueSignal::Smoothed => rtt,
                     QueueSignal::Latest => rtt.max(link.latest_rtt.unwrap_or(rtt)),
@@ -402,6 +416,29 @@ mod tests {
             .sample(t0 + TICK + DROP_GAP, link(40, 500_000))
             .expect("past the gap");
         assert_eq!(again.bps, 505_750);
+    }
+
+    #[test]
+    fn the_viewers_report_outranks_the_round_trip() {
+        let t0 = Instant::now();
+        let forward = |queue_ms: u64, rtt_queue_ms: u64| Link {
+            forward: Some(MS * queue_ms as u32),
+            ..link(rtt_queue_ms, 500_000)
+        };
+        // The round trip carries the other side's queue; the viewer saw none.
+        let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        control.sample(t0, forward(2, 50));
+        let change = control
+            .sample(t0 + Duration::from_secs(2), forward(2, 50))
+            .expect("a clear forward path climbs");
+        assert_eq!(change.reason, "clear");
+        // The viewer saw this side's queue; the round trip missed it.
+        let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        control.sample(t0, forward(0, 0));
+        let change = control
+            .sample(t0 + TICK, forward(45, 0))
+            .expect("the forward queue drops the target");
+        assert_eq!((change.reason, change.queue), ("queue", MS * 45));
     }
 
     #[test]

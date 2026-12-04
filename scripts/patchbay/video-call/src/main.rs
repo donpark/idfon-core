@@ -50,6 +50,13 @@ struct Args {
     buffer_ms: Option<u32>,
     jitter_ms: Option<u32>,
     nat: bool,
+    /// Raw 720x1280 BGRA footage for the camera (video_pair `--content`).
+    content: Option<PathBuf>,
+    /// `opus` or `liquid` (video_pair `--audio`).
+    audio: Option<String>,
+    /// The relay's per-client cap: bytes per second, and the burst in bytes
+    /// (iroh-relay's default when unset).
+    relay_cap: Option<(u32, Option<u32>)>,
 }
 
 fn args() -> Result<Args> {
@@ -65,6 +72,9 @@ fn args() -> Result<Args> {
         buffer_ms: None,
         jitter_ms: None,
         nat: false,
+        content: None,
+        audio: None,
+        relay_cap: None,
     };
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -81,6 +91,15 @@ fn args() -> Result<Args> {
                     "--seconds" => args.seconds = value.parse()?,
                     "--buffer-ms" => args.buffer_ms = Some(value.parse()?),
                     "--jitter-ms" => args.jitter_ms = Some(value.parse()?),
+                    "--content" => args.content = Some(value.into()),
+                    "--audio" => args.audio = Some(value),
+                    "--relay-cap" => {
+                        let (rate, burst) = match value.split_once(':') {
+                            Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
+                            None => (value.parse()?, None),
+                        };
+                        args.relay_cap = Some((rate, burst));
+                    }
                     other => bail!("unknown flag {other}"),
                 }
             }
@@ -209,6 +228,7 @@ async fn run(args: Args) -> Result<()> {
             "switch_at_s": args.switch_at,
             "seconds": args.seconds,
             "nat": args.nat,
+            "relay_cap": args.relay_cap,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
@@ -219,10 +239,15 @@ async fn run(args: Args) -> Result<()> {
     let relay_ip = relay.ip().context("relay has no IPv4")?;
     let relay_url = format!("http://{relay_ip}:{RELAY_PORT}");
     let relay_cfg = out.join("relay.toml");
-    std::fs::write(
-        &relay_cfg,
-        format!("http_bind_addr = \"0.0.0.0:{RELAY_PORT}\"\nenable_metrics = false\nrelay_urls = [\"{relay_url}\"]\n"),
-    )?;
+    let mut relay_toml =
+        format!("http_bind_addr = \"0.0.0.0:{RELAY_PORT}\"\nenable_metrics = false\nrelay_urls = [\"{relay_url}\"]\n");
+    if let Some((rate, burst)) = args.relay_cap {
+        relay_toml.push_str(&format!("\n[limits.client.rx]\nbytes_per_second = {rate}\n"));
+        if let Some(burst) = burst {
+            relay_toml.push_str(&format!("max_burst_bytes = {burst}\n"));
+        }
+    }
+    std::fs::write(&relay_cfg, relay_toml)?;
     let mut relay_proc = spawn(&relay, &args.relay, &["--dev", "--config-path", relay_cfg.to_str().unwrap()], &[], &out, "relay")?;
     wait_tcp(&a, relay_ip, RELAY_PORT).await.context("relay not reachable")?;
     event(&out, "relay ready", serde_json::json!({}));
@@ -245,7 +270,13 @@ async fn run(args: Args) -> Result<()> {
         if args.relay_only {
             env.push(("IDFON_RELAY_ONLY", "1".into()));
         }
-        let pair_args = ["--name", name, "--dir", out.to_str().unwrap(), "--seconds", &seconds];
+        let mut pair_args = vec!["--name", name, "--dir", out.to_str().unwrap(), "--seconds", &seconds];
+        if let Some(content) = &args.content {
+            pair_args.extend(["--content", content.to_str().context("content path")?]);
+        }
+        if let Some(audio) = &args.audio {
+            pair_args.extend(["--audio", audio.as_str()]);
+        }
         sides.push(spawn(&dev, &args.pair, &pair_args, &env, &out, name)?);
     }
     event(&out, "pair started", serde_json::json!({}));

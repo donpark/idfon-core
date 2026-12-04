@@ -13,7 +13,11 @@
 # weak-4g | slow-3g | congested-cellular | wifi; --relay-only; --switch-at SECS
 # (Wi-Fi to LTE handover on side a); --seconds N (default 50); --buffer-ms MS
 # (tbf queue depth; default one round trip); --jitter-ms MS (override; netem's
-# per-packet jitter reorders packets); --nat (home NAT on both sides).
+# per-packet jitter reorders packets); --nat (home NAT on both sides);
+# --content FILE (raw 720x1280 BGRA footage inside this repo, see
+# scripts/video-pair.sh); --audio liquid (the LiquidCodec stand-in);
+# --relay-cap BYTES_PER_SEC[:BURST] (the relay's per-client limit; ours runs
+# 131072:2097152).
 #
 # Why a colima VM: patchbay needs Linux network namespaces, and the kernel of
 # Apple's `container` backend (the one `patchbay vm` picks on macOS) has no
