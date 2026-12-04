@@ -83,13 +83,87 @@ pub const SENT_SPAN: Duration = Duration::from_secs(2);
 /// A move smaller than this fraction of the applied rate is not applied,
 /// unless it reaches the floor or the ceiling or is a drop.
 const HYSTERESIS: f64 = 0.05;
+/// The audio's share of what the path carries, for [`Tuning::delivered_backoff`].
+const AUDIO_BPS: f64 = 50_000.0;
+/// What an encoder sends of its target, roughly (VideoToolbox, 2026-12-03).
+const ENCODER_YIELD: f64 = 0.65;
 /// The least a rung is retuned to.
 pub const FLOOR_BPS: u64 = 100_000;
+
+/// The thresholds, as one value the simulator can vary. `Default` is what
+/// calls run (the constants above).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tuning {
+    pub overuse: Duration,
+    pub severe: Duration,
+    pub backoff: f64,
+    pub severe_backoff: f64,
+    pub drop_gap: Duration,
+    pub climb: f64,
+    pub climb_near: f64,
+    /// The climb per second before the link has pushed back at all.
+    pub climb_free: f64,
+    pub sent_cap: f64,
+    /// When set, a drop also goes no higher than this fraction of what the
+    /// encoding rung sent: the encoder sends well under its target, so a cut
+    /// of the target alone can leave the stream above the link.
+    pub sent_backoff: Option<f64>,
+    /// Which round trip the queue is read from.
+    pub signal: QueueSignal,
+    /// When set, a drop also goes no higher than this fraction of what the
+    /// path delivered (acknowledged) while the queue stood, less the audio.
+    pub delivered_backoff: Option<f64>,
+    /// When set, the overuse threshold is at least this multiple of the
+    /// round-trip variation, so jitter alone does not read as a queue.
+    pub jitter_scaled: Option<f64>,
+}
+
+/// Which round trip, less the path's minimum, counts as the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueSignal {
+    /// The smoothed round trip (what calls read).
+    Smoothed,
+    /// The larger of the smoothed and the latest round trip.
+    Latest,
+    /// The smallest round trip since the last sample: jitter moves it
+    /// little, a standing queue moves it all.
+    RecentMin,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            overuse: OVERUSE,
+            severe: SEVERE,
+            backoff: BACKOFF,
+            severe_backoff: SEVERE_BACKOFF,
+            drop_gap: DROP_GAP,
+            climb: CLIMB,
+            climb_near: CLIMB_NEAR,
+            climb_free: CLIMB,
+            sent_cap: SENT_CAP,
+            sent_backoff: None,
+            signal: QueueSignal::Smoothed,
+            delivered_backoff: None,
+            jitter_scaled: None,
+        }
+    }
+}
 
 /// What one sample of the viewer's link says.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Link {
     pub rtt: Option<Duration>,
+    /// The latest round trip, unsmoothed (not measured in calls yet).
+    pub latest_rtt: Option<Duration>,
+    /// The smallest round trip since the last sample (not measured in calls
+    /// yet).
+    pub recent_min_rtt: Option<Duration>,
+    /// What the peer acknowledged over the last sample period, in bits per
+    /// second (not measured in calls yet).
+    pub acked: Option<u64>,
+    /// The round-trip variation (not measured in calls yet).
+    pub rtt_var: Option<Duration>,
     pub min_rtt: Option<Duration>,
     pub loss: Option<f64>,
     /// What the encoding rung sent, in bits per second, over [`SENT_SPAN`];
@@ -101,6 +175,10 @@ impl From<&LinkSample> for Link {
     fn from(sample: &LinkSample) -> Self {
         Self {
             rtt: sample.rtt,
+            latest_rtt: sample.latest_rtt,
+            recent_min_rtt: sample.recent_min_rtt,
+            acked: sample.acked,
+            rtt_var: sample.rtt_var,
             min_rtt: sample.min_rtt,
             loss: sample.loss,
             video: None,
@@ -129,6 +207,7 @@ pub struct RateControl {
     dropped_at: Option<Instant>,
     /// The target the last drop came from: where the link pushed back.
     pushed_back: Option<f64>,
+    tuning: Tuning,
 }
 
 impl RateControl {
@@ -143,7 +222,14 @@ impl RateControl {
             last: None,
             dropped_at: None,
             pushed_back: None,
+            tuning: Tuning::default(),
         }
+    }
+
+    /// The same controller with other thresholds (the simulator's).
+    pub fn with_tuning(mut self, tuning: Tuning) -> Self {
+        self.tuning = tuning;
+        self
     }
 
     /// The rate the encoder runs at.
@@ -155,49 +241,77 @@ impl RateControl {
     pub fn sample(&mut self, now: Instant, link: Link) -> Option<Change> {
         let elapsed = self.last.map(|last| now.saturating_duration_since(last));
         self.last = Some(now);
+        let t = self.tuning;
         let queue = match (link.rtt, link.min_rtt) {
-            (Some(rtt), Some(min)) => rtt.saturating_sub(min),
+            (Some(rtt), Some(min)) => {
+                let read = match t.signal {
+                    QueueSignal::Smoothed => rtt,
+                    QueueSignal::Latest => rtt.max(link.latest_rtt.unwrap_or(rtt)),
+                    QueueSignal::RecentMin => link.recent_min_rtt.unwrap_or(rtt),
+                };
+                read.saturating_sub(min)
+            }
             _ => Duration::ZERO,
         };
         let loss = link.loss.unwrap_or(0.0);
         let since_drop = self.dropped_at.map(|at| now.saturating_duration_since(at));
+        // A threshold, raised to `share` of the scaled round-trip variation.
+        let jittered = |threshold: Duration, share: f64| {
+            match (t.jitter_scaled, link.rtt_var) {
+                (Some(k), Some(var)) => threshold.max(var.mul_f64(k * share)),
+                _ => threshold,
+            }
+        };
         let overuse = if loss >= LOSSY {
             Some("loss")
-        } else if queue >= OVERUSE {
+        } else if queue >= jittered(t.overuse, 1.0) {
             Some("queue")
         } else {
             None
         };
         if let Some(reason) = overuse {
-            if since_drop.is_some_and(|since| since < DROP_GAP) {
+            if since_drop.is_some_and(|since| since < t.drop_gap) {
                 return None;
             }
             self.pushed_back = Some(self.target);
-            let backoff = if queue >= SEVERE {
-                SEVERE_BACKOFF
+            let backoff = if queue >= t.severe {
+                t.severe_backoff
             } else {
-                BACKOFF
+                t.backoff
             };
-            self.target = (self.target * backoff).max(self.floor);
+            let mut target = self.target * backoff;
+            if let (Some(fraction), Some(video)) = (t.sent_backoff, link.video) {
+                target = target.min(video as f64 * fraction);
+            }
+            if let (Some(fraction), Some(acked)) = (t.delivered_backoff, link.acked) {
+                // The encoder sends about 70% of its target.
+                let video = (acked as f64 * fraction - AUDIO_BPS).max(0.0);
+                target = target.min(video / ENCODER_YIELD);
+            }
+            self.target = target.max(self.floor);
             self.dropped_at = Some(now);
             return self.report(reason, queue, loss, true);
         }
         // Only an encoding rung's rate is evidence for a climb, and it caps
         // the target either way.
         let video = link.video?;
-        let cap = (video as f64 * SENT_CAP).max(self.floor);
+        let cap = (video as f64 * t.sent_cap).max(self.floor);
         if self.target > cap {
             self.target = cap;
             return self.report("sent", queue, loss, false);
         }
-        if queue >= UNDERUSE || since_drop.is_some_and(|since| since < HOLD) {
+        if queue >= jittered(UNDERUSE, 0.5) || since_drop.is_some_and(|since| since < HOLD) {
             return None;
         }
         let elapsed = elapsed?;
         let near = self
             .pushed_back
             .is_some_and(|edge| self.target >= edge * NEAR && self.target <= edge / NEAR);
-        let climb = if near { CLIMB_NEAR } else { CLIMB };
+        let climb = match self.pushed_back {
+            None => t.climb_free,
+            Some(_) if near => t.climb_near,
+            Some(_) => t.climb,
+        };
         let grown = self.target * (1.0 + climb * elapsed.as_secs_f64());
         self.target = grown.min(cap).min(self.ceiling);
         self.report("clear", queue, loss, false)
@@ -241,6 +355,7 @@ mod tests {
             min_rtt: Some(MS * 20),
             loss: Some(0.0),
             video: Some(sent),
+            ..Link::default()
         }
     }
 
