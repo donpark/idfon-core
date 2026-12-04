@@ -13,8 +13,11 @@
 //! one).
 //!
 //! ```text
-//! video_pair --name a --dir <dir> --seconds 30 [--camera-at 0] [--loopback] [--content <file>]
+//! video_pair --name a --dir <dir> --seconds 30 [--camera-at 0] [--loopback] [--content <file>] [--audio liquid]
 //! ```
+//!
+//! Audio is Opus at 48 kHz, or with `--audio liquid` a stand-in for
+//! LiquidCodec at 24 kHz ([`liquid_stand_in`]).
 //!
 //! Prints one JSON line: rendered frames per second in 5 s windows, and the
 //! health record's frame age, rendition, path and throughput timeline.
@@ -58,11 +61,13 @@ struct Args {
     loopback: bool,
     /// `--content <file>`: real footage in place of the gradient.
     clip: Option<PathBuf>,
+    /// `--audio liquid`: [`liquid_stand_in`] in place of Opus.
+    liquid: bool,
 }
 
 fn args() -> Args {
     let mut it = std::env::args().skip(1);
-    let mut args = Args { name: String::new(), dir: PathBuf::new(), seconds: 30, camera_at: 0, loopback: false, clip: None };
+    let mut args = Args { name: String::new(), dir: PathBuf::new(), seconds: 30, camera_at: 0, loopback: false, clip: None, liquid: false };
     while let Some(flag) = it.next() {
         if flag == "--loopback" {
             args.loopback = true;
@@ -75,6 +80,13 @@ fn args() -> Args {
             "--seconds" => args.seconds = value.parse().unwrap(),
             "--camera-at" => args.camera_at = value.parse().unwrap(),
             "--content" => args.clip = (value != "gradient").then(|| value.into()),
+            "--audio" => {
+                args.liquid = match value.as_str() {
+                    "liquid" => true,
+                    "opus" => false,
+                    other => panic!("unknown audio {other}: opus or liquid"),
+                }
+            }
             other => panic!("unknown flag {other}"),
         }
     }
@@ -137,6 +149,86 @@ impl Clip {
     }
 }
 
+/// `--audio liquid`: a stand-in for LiquidCodec, registered as the apps register
+/// the real one (`media_liquid_register`). The real codec runs on Core ML in the
+/// apps, so this harness cannot load it. The stand-in writes packets the size of
+/// LiquidCodec's (34 bytes per 80 ms frame: 3.4 kbps with its redundancy) and
+/// decodes each to 80 ms of tone, so the transport, the 80 ms framing and the
+/// 120 ms playout floor behave as in a LiquidCodec call. The sound does not.
+mod liquid_stand_in {
+    use std::ffi::c_void;
+
+    /// One packet: 3.4 kbps over 80 ms frames.
+    const PACKET: usize = 34;
+    /// 80 ms at 24 kHz.
+    const FRAME: usize = 1_920;
+
+    pub fn register() {
+        iroh_c_ffi::liquid::media_liquid_register(
+            std::ptr::null(),
+            open,
+            encode,
+            free,
+            open,
+            decode,
+            recover,
+            free,
+            3_400,
+        );
+    }
+
+    /// A stream's state: the frames it has handled.
+    unsafe extern "C" fn open(_ctx: *const c_void) -> *const c_void {
+        Box::into_raw(Box::new(0u64)).cast()
+    }
+
+    unsafe extern "C" fn free(stream: *const c_void) {
+        drop(unsafe { Box::from_raw(stream as *mut u64) });
+    }
+
+    unsafe extern "C" fn encode(stream: *const c_void, _pcm: *const f32, _frames: usize, out: *mut u8, cap: usize) -> i32 {
+        if cap < PACKET {
+            return -1;
+        }
+        let count = unsafe { &mut *(stream as *mut u64) };
+        let packet = unsafe { std::slice::from_raw_parts_mut(out, PACKET) };
+        packet.fill(0);
+        packet[..8].copy_from_slice(&count.to_le_bytes());
+        *count += 1;
+        PACKET as i32
+    }
+
+    unsafe extern "C" fn decode(stream: *const c_void, _packet: *const u8, _len: usize, out: *mut f32, cap: usize) -> i32 {
+        unsafe { tone(stream, out, cap) }
+    }
+
+    unsafe extern "C" fn recover(
+        stream: *const c_void,
+        _next: *const u8,
+        _next_len: usize,
+        _frames_to_next: u32,
+        out: *mut f32,
+        cap: usize,
+    ) -> i32 {
+        unsafe { tone(stream, out, cap) }
+    }
+
+    /// 80 ms of a 440 Hz tone, continuing the stream's phase.
+    unsafe fn tone(stream: *const c_void, out: *mut f32, cap: usize) -> i32 {
+        if cap < FRAME {
+            return -1;
+        }
+        let count = unsafe { &mut *(stream as *mut u64) };
+        let pcm = unsafe { std::slice::from_raw_parts_mut(out, FRAME) };
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            let n = *count as usize * FRAME + i;
+            *sample = (std::f32::consts::TAU * 440.0 * n as f32 / 24_000.0).sin() * 0.2;
+        }
+        *count += 1;
+        FRAME as i32
+    }
+}
+
 fn main() {
     idfon_telemetry::init("video_pair", "info");
     let args = args();
@@ -146,7 +238,11 @@ fn main() {
     let call_id = CString::new("video-pair").unwrap();
     let call = media::media_call_open(call_id.as_c_str().into());
     let source = CString::new("push").unwrap();
-    let codec = CString::new("opus").unwrap();
+    if args.liquid {
+        liquid_stand_in::register();
+    }
+    let (codec, rate) = if args.liquid { ("liquid", 24_000) } else { ("opus", 48_000) };
+    let codec = CString::new(codec).unwrap();
     let published_wall_ms = wall_ms();
     let ticket = take(media::media_live_start_with_profile(
         call,
@@ -154,7 +250,7 @@ fn main() {
         1,
         source.as_c_str().into(),
         codec.as_c_str().into(),
-        48_000,
+        rate,
         1,
     ));
     assert!(!ticket.is_empty(), "publish failed: {}", take(media::media_live_last_error(call)));
@@ -176,25 +272,26 @@ fn main() {
     let started = Instant::now();
     let audio = {
         let stop = stop.clone();
+        let rate = rate as usize;
         std::thread::spawn(move || {
             let mut n = 0usize;
             while !stop.load(Ordering::Relaxed) {
                 // Talk spurts: 2.5 s of tone, 1.5 s of silence, so the voice
                 // encode withholds silence and declares pauses as it does for
                 // a person (a tone that never stops hid every pause path).
-                let talking = n % (4 * 48_000) < 2 * 48_000 + 24_000;
-                let frame: Vec<f32> = (0..960)
+                let talking = n % (4 * rate) < 5 * rate / 2;
+                let frame: Vec<f32> = (0..rate / 50)
                     .map(|i| {
                         if talking {
-                            (2.0 * std::f32::consts::PI * 440.0 * (n + i) as f32 / 48_000.0).sin() * 0.2
+                            (2.0 * std::f32::consts::PI * 440.0 * (n + i) as f32 / rate as f32).sin() * 0.2
                         } else {
                             0.0
                         }
                     })
                     .collect();
-                unsafe { media::media_audio_push_frames(frame.as_ptr(), 960, 1) };
-                n += 960;
-                let due = started + Duration::from_micros(n as u64 * 1_000_000 / 48_000);
+                unsafe { media::media_audio_push_frames(frame.as_ptr(), frame.len(), 1) };
+                n += frame.len();
+                let due = started + Duration::from_micros(n as u64 * 1_000_000 / rate as u64);
                 if let Some(wait) = due.checked_duration_since(Instant::now()) {
                     std::thread::sleep(wait);
                 }

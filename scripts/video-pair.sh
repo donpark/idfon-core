@@ -2,7 +2,7 @@
 # Two-way 1:1 video over the app FFI (examples/video_pair.rs) on this machine,
 # homed on a local `iroh-relay --dev`: no traffic reaches n0's public relays.
 #
-#   scripts/video-pair.sh [--seconds N] [--cap BYTES_PER_SEC] [--burst BYTES] [--content FILE] [--out DIR]
+#   scripts/video-pair.sh [--seconds N] [--cap BYTES_PER_SEC] [--burst BYTES] [--content FILE] [--audio liquid] [--out DIR]
 #
 # Without --cap the pair talks over loopback (direct). With --cap, both sides
 # are relay-only and the relay limits what each side uploads; --burst sets the
@@ -13,6 +13,8 @@
 # at 30 fps; from a Xiph test clip
 # (https://media.xiph.org/video/derf/y4m/Johnny_1280x720_60.y4m, 830 MB):
 #   ffmpeg -i Johnny_1280x720_60.y4m -vf "transpose=1,fps=30,format=bgra" -f rawvideo johnny.bgra
+# --audio liquid sends a stand-in for LiquidCodec (its packet size, 80 ms
+# framing and playout floor; not its sound) in place of Opus.
 # Each side talks in spurts (2.5 s of tone, 1.5 s of silence), so the voice
 # encode declares pauses as it does for a person. Prints audio first (voice
 # comes first: how often and how long playout ran dry, i.e. dropouts heard;
@@ -24,7 +26,7 @@
 # protocol v3) and port 3340 free.
 set -euo pipefail
 
-seconds=30 cap=0 burst= out= content=gradient
+seconds=30 cap=0 burst= out= content=gradient audio=opus
 while [ $# -gt 0 ]; do
   case $1 in
     --seconds) seconds=$2; shift 2 ;;
@@ -32,6 +34,7 @@ while [ $# -gt 0 ]; do
     --burst) burst=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --content) content=$2; shift 2 ;;
+    --audio) audio=$2; shift 2 ;;
     *) echo "unknown flag $1" >&2; exit 2 ;;
   esac
 done
@@ -60,7 +63,7 @@ if [ "$cap" != 0 ]; then
   path=
 fi
 for name in a b; do
-  "$bin" --name $name --dir "$out" --seconds "$seconds" --content "$content" $path > "$out/$name.out" 2> "$out/$name.log" &
+  "$bin" --name $name --dir "$out" --seconds "$seconds" --content "$content" --audio "$audio" $path > "$out/$name.out" 2> "$out/$name.log" &
 done
 wait %2 %3
 
