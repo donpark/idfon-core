@@ -51,8 +51,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::video_rate::{Link, RateControl, FLOOR_BPS, SENT_SPAN, TICK as RATE_TICK};
-use crate::video_rung::{Rung as LadderRung, SlideUp};
+use crate::video_rate::{Link, RateControl, Tuning, FLOOR_BPS, SENT_SPAN, TICK as RATE_TICK};
+use crate::slide_down::SlideDown;
+use crate::video_rung::{Rung as LadderRung, SlideUp, Step};
 use crate::LinkSample;
 
 const MS: Duration = Duration::from_millis(1);
@@ -76,6 +77,10 @@ const PLAYOUT_CEILING: Duration = Duration::from_millis(400);
 pub const DECODE_MAX_DELAY: Duration = Duration::from_millis(250);
 const JITTER_SPAN: Duration = Duration::from_secs(10);
 /// How often a trace row is kept.
+/// The least a rung above the lowest needs to look sharp.
+pub const SHARP_BPS: u64 = 300_000;
+/// A gap between shown frames longer than this freezes the picture.
+pub const FROZEN: Duration = Duration::from_millis(100);
 const TRACE_EVERY: Duration = Duration::from_millis(50);
 
 /// The bottleneck.
@@ -151,6 +156,10 @@ pub enum Cc {
     /// At most this many round trips (with no queue) of the true link rate in
     /// flight, and never less than four packets.
     Window(f64),
+    /// Everything at once, except that video leaves no faster than this
+    /// multiple of what its encoders target, as WebRTC's pacer sends (2.5 by
+    /// default). Audio is not paced.
+    Pace(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,6 +244,70 @@ pub struct Policy {
     pub start_hint: Option<String>,
     /// How long the audio decoder waits for a missing frame.
     pub decode_wait: DecodeWait,
+    /// The viewer's rung policy.
+    pub rungs: RungPolicy,
+    /// Where [`RateControl`] starts; `None` starts at the second rung's
+    /// configured rate, as the 1:1 driver does today.
+    pub rate_start: Option<u64>,
+    /// [`RateControl`]'s thresholds.
+    pub rate_tuning: Tuning,
+}
+
+/// Which rung policy the viewer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RungPolicy {
+    SlideUp,
+    SlideDown,
+}
+
+/// The viewer's rung policy, either kind.
+enum Abr {
+    Up(SlideUp),
+    Down(SlideDown),
+}
+
+impl Abr {
+    fn name(&self, rung: usize) -> &str {
+        match self {
+            Abr::Up(abr) => abr.name(rung),
+            Abr::Down(abr) => abr.name(rung),
+        }
+    }
+
+    fn target_name(&self) -> &str {
+        match self {
+            Abr::Up(abr) => abr.target_name(),
+            Abr::Down(abr) => abr.target_name(),
+        }
+    }
+
+    fn set_playing(&mut self, name: Option<&str>, now: Instant) {
+        match self {
+            Abr::Up(abr) => abr.set_playing(name, now),
+            Abr::Down(abr) => abr.set_playing(name, now),
+        }
+    }
+
+    fn frame(&mut self, now: Instant, pts_us: u64) -> Option<Step> {
+        match self {
+            Abr::Up(abr) => abr.frame(now, pts_us),
+            Abr::Down(abr) => abr.frame(now, pts_us),
+        }
+    }
+
+    fn audio_dry(&mut self, now: Instant) -> Option<Step> {
+        match self {
+            Abr::Up(abr) => abr.audio_dry(now),
+            Abr::Down(abr) => abr.audio_dry(now),
+        }
+    }
+
+    fn tick(&mut self, now: Instant, link: Option<&LinkSample>) -> Option<Step> {
+        match self {
+            Abr::Up(abr) => abr.tick(now, link),
+            Abr::Down(abr) => abr.tick(now, link),
+        }
+    }
 }
 
 /// When the audio decoder gives a missing frame up and rebuilds it.
@@ -279,6 +352,9 @@ impl Scenario {
                 rate_control: true,
                 start_hint: None,
                 decode_wait: DecodeWait::Fixed(DECODE_MAX_DELAY),
+                rungs: RungPolicy::SlideUp,
+                rate_start: None,
+                rate_tuning: Tuning::default(),
             },
             duration: Duration::from_secs(45),
             seed: 1,
@@ -333,6 +409,16 @@ pub struct Report {
     pub dropped_packets: u64,
     /// Audio frames lost and concealed rather than waited for.
     pub concealed: u64,
+    /// How long the picture stood still: every gap between shown frames
+    /// past [`FROZEN`], summed.
+    pub frozen: Duration,
+    /// When B showed its first frame.
+    pub first_frame: Option<Duration>,
+    /// With `trace`: every rate change (when, bps, why, queue, rtt variation).
+    pub rate_log: Vec<(Duration, u64, &'static str, Duration, Duration)>,
+    /// How long B showed a rung above the lowest encoding at
+    /// [`SHARP_BPS`] or more: 720p that looks like 720p.
+    pub sharp: Duration,
     pub trace: Vec<TraceRow>,
 }
 
@@ -477,12 +563,21 @@ struct RttEstimate {
     smoothed: Option<Duration>,
     latest: Option<Duration>,
     min: Option<Duration>,
+    /// The smallest since the sampler last took it.
+    recent_min: Option<Duration>,
+    /// RFC 9002's variation: 3/4 old + 1/4 |smoothed - latest|.
+    var: Option<Duration>,
 }
 
 impl RttEstimate {
     fn sample(&mut self, rtt: Duration) {
         self.latest = Some(rtt);
         self.min = Some(self.min.map_or(rtt, |min| min.min(rtt)));
+        self.recent_min = Some(self.recent_min.map_or(rtt, |min| min.min(rtt)));
+        self.var = Some(match (self.var, self.smoothed) {
+            (Some(var), Some(srtt)) => (var * 3 + srtt.abs_diff(rtt)) / 4,
+            _ => rtt / 2,
+        });
         self.smoothed = Some(match self.smoothed {
             None => rtt,
             Some(srtt) => (srtt * 7 + rtt) / 8,
@@ -736,6 +831,8 @@ struct Sim<'a> {
     audio_q: VecDeque<Packet>,
     video_q: VecDeque<Packet>,
     in_flight: u64,
+    /// [`Cc::Pace`]'s bucket for video, in bytes.
+    pace_tokens: f64,
     audio_seq: u64,
     /// Acknowledgements on their way back: when, the packet's send time, its size.
     acks: VecDeque<(Duration, Duration, u32)>,
@@ -750,7 +847,7 @@ struct Sim<'a> {
     sample: LinkSample,
     playout: Playout,
     dry_seen: u64,
-    abr: SlideUp,
+    abr: Abr,
     /// The rung B's player is pinned to and the one it shows.
     target: usize,
     playing: Option<usize>,
@@ -759,6 +856,12 @@ struct Sim<'a> {
     frame_sizes: HashMap<(usize, u64), u32>,
     report: Report,
     video_bits_received: u64,
+    /// What arrived at B, by when, over the sampler's window.
+    received_log: VecDeque<(Duration, u32)>,
+    /// What A saw acknowledged, by when, over the last sample period.
+    acked_log: VecDeque<(Duration, u32)>,
+    /// When B last showed a frame.
+    last_shown: Option<Duration>,
     trace_video_bits: u64,
 }
 
@@ -784,7 +887,11 @@ impl<'a> Sim<'a> {
             relayed: s.link.relayed,
             ..LinkSample::default()
         };
-        let abr = SlideUp::new(ladder, epoch, Some(&sample), s.policy.start_hint.as_deref());
+        let hint = s.policy.start_hint.as_deref();
+        let abr = match s.policy.rungs {
+            RungPolicy::SlideUp => Abr::Up(SlideUp::new(ladder, epoch, Some(&sample), hint)),
+            RungPolicy::SlideDown => Abr::Down(SlideDown::new(ladder, epoch, hint)),
+        };
         let mut rungs: Vec<&RungModel> = s.rungs.iter().collect();
         rungs.sort_by_key(|rung| rung.bitrate);
         let rate = s.policy.rate_control.then(|| {
@@ -793,7 +900,7 @@ impl<'a> Sim<'a> {
                 .get(1)
                 .or(rungs.first())
                 .map_or(ceiling, |rung| rung.bitrate);
-            RateControl::new(start, FLOOR_BPS, ceiling)
+            RateControl::new(s.policy.rate_start.unwrap_or(start), FLOOR_BPS, ceiling).with_tuning(s.policy.rate_tuning)
         });
         let rate_target = rate.as_ref().map(RateControl::applied);
         let target = s
@@ -811,6 +918,7 @@ impl<'a> Sim<'a> {
             audio_q: VecDeque::new(),
             video_q: VecDeque::new(),
             in_flight: 0,
+            pace_tokens: 0.0,
             audio_seq: 0,
             acks: VecDeque::new(),
             losses: Vec::new(),
@@ -833,6 +941,9 @@ impl<'a> Sim<'a> {
                 ..Report::default()
             },
             video_bits_received: 0,
+            received_log: VecDeque::new(),
+            acked_log: VecDeque::new(),
+            last_shown: None,
             trace_video_bits: 0,
         };
         sim.control(Control::Subscribe(target));
@@ -878,6 +989,12 @@ impl<'a> Sim<'a> {
             self.tick();
             if let Some(playing) = self.playing {
                 self.report.rung_time[playing] += MS;
+                let lowest = self.s.rungs.iter().map(|rung| rung.bitrate).min();
+                let configured = self.s.rungs[playing].bitrate;
+                let target = self.rate_target.map_or(configured, |t| t.min(configured));
+                if Some(configured) != lowest && target >= SHARP_BPS {
+                    self.report.sharp += MS;
+                }
             }
             self.now += MS;
         }
@@ -1008,21 +1125,36 @@ impl<'a> Sim<'a> {
     /// A's transport: audio first, as much as the window lets in.
     fn transmit(&mut self) {
         let window = match self.s.cc {
-            Cc::Unlimited => u64::MAX,
+            Cc::Unlimited | Cc::Pace(_) => u64::MAX,
             Cc::Window(rtts) => {
                 let bdp = self.s.link.rate_bps as f64 / 8.0 * self.s.link.rtt.as_secs_f64() * rtts;
                 (bdp as u64).max(4 * u64::from(MTU + self.s.link.overhead))
             }
         };
+        let paced = if let Cc::Pace(multiple) = self.s.cc {
+            let bps = self
+                .encoders
+                .iter()
+                .map(|encoder| self.rate_target.map_or(encoder.configured, |t| t.min(encoder.configured)))
+                .sum::<u64>();
+            let depth = 2.0 * f64::from(MTU + self.s.link.overhead);
+            self.pace_tokens = (self.pace_tokens + multiple * bps as f64 / 8.0 * MS.as_secs_f64()).min(depth);
+            true
+        } else {
+            false
+        };
         loop {
-            let queue = if self.audio_q.is_empty() {
-                &mut self.video_q
-            } else {
-                &mut self.audio_q
-            };
+            let audio = !self.audio_q.is_empty();
+            let queue = if audio { &mut self.audio_q } else { &mut self.video_q };
             let Some(head) = queue.front() else { break };
             if self.in_flight + u64::from(head.bytes) > window {
                 break;
+            }
+            if paced && !audio {
+                if self.pace_tokens < f64::from(head.bytes) {
+                    break;
+                }
+                self.pace_tokens -= f64::from(head.bytes);
             }
             let mut packet = queue.pop_front().expect("head");
             packet.sent_at = self.now;
@@ -1061,6 +1193,9 @@ impl<'a> Sim<'a> {
             .is_some_and(|(at, _, _)| *at <= self.now)
         {
             let (arrived, packet, lost) = self.link.flying.pop_front().expect("front");
+            if !lost {
+                self.received_log.push_back((arrived, packet.bytes));
+            }
             if lost {
                 let noticed = arrived + self.one_way() + self.rtt_slack();
                 self.losses.push((noticed, packet));
@@ -1107,6 +1242,12 @@ impl<'a> Sim<'a> {
         if self.playing != Some(rung) {
             return;
         }
+        if let Some(last) = self.last_shown {
+            self.report.frozen += self.now.saturating_sub(last).saturating_sub(FROZEN);
+        } else {
+            self.report.first_frame = Some(self.now);
+        }
+        self.last_shown = Some(self.now);
         let now = self.instant();
         self.abr.set_playing(Some(&self.s.rungs[rung].name), now);
         if let Some(step) = self.abr.frame(now, pts.as_micros() as u64) {
@@ -1125,6 +1266,7 @@ impl<'a> Sim<'a> {
             let (_, sent_at, bytes) = self.acks.pop_front().expect("front");
             self.in_flight = self.in_flight.saturating_sub(u64::from(bytes));
             self.rtt.sample(self.now.saturating_sub(sent_at));
+            self.acked_log.push_back((self.now, bytes));
         }
         let now = self.now;
         let mut noticed = Vec::new();
@@ -1161,8 +1303,30 @@ impl<'a> Sim<'a> {
                 .iter()
                 .map(|(_, bytes, _)| u64::from(*bytes) * 8)
                 .sum();
+            while self
+                .received_log
+                .front()
+                .is_some_and(|(at, _)| self.now.saturating_sub(*at) > WINDOW)
+            {
+                self.received_log.pop_front();
+            }
+            let received: u64 = self.received_log.iter().map(|(_, bytes)| u64::from(*bytes) * 8).sum();
+            let throughput = (received as f64 / WINDOW.as_secs_f64()) as u64;
+            while self
+                .acked_log
+                .front()
+                .is_some_and(|(at, _)| self.now.saturating_sub(*at) > SAMPLE_EVERY)
+            {
+                self.acked_log.pop_front();
+            }
+            let acked_bits: u64 = self.acked_log.iter().map(|(_, bytes)| u64::from(*bytes) * 8).sum();
+            let acked = (acked_bits as f64 / SAMPLE_EVERY.as_secs_f64()) as u64;
             self.sample = LinkSample {
                 rtt: self.rtt.smoothed.or(Some(self.s.link.rtt)),
+                latest_rtt: self.rtt.latest,
+                recent_min_rtt: self.rtt.recent_min.take().or(self.rtt.latest),
+                acked: Some(acked),
+                rtt_var: self.rtt.var,
                 min_rtt: self.rtt.min.or(Some(self.s.link.rtt)),
                 loss: Some(if sent == 0 {
                     0.0
@@ -1173,6 +1337,7 @@ impl<'a> Sim<'a> {
                 path_generation: 0,
                 relayed: self.s.link.relayed,
                 send_rate: Some((bits as f64 / WINDOW.as_secs_f64()) as u64),
+                throughput: Some(throughput),
             };
         }
         if ms.is_multiple_of(RATE_TICK.as_millis()) {
@@ -1185,6 +1350,10 @@ impl<'a> Sim<'a> {
                 if let Some(change) = rate.sample(self.epoch + self.now, link) {
                     self.rate_target = Some(change.bps);
                     self.report.rate_changes += 1;
+                    if self.s.trace {
+                        let var = self.sample.rtt_var.unwrap_or_default();
+                        self.report.rate_log.push((self.now, change.bps, change.reason, change.queue, var));
+                    }
                 }
             }
         }

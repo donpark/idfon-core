@@ -565,12 +565,17 @@ async fn video_loop(
 pub(crate) fn link_sample(sample: &iroh_live::media::NetworkSample) -> LinkSample {
     LinkSample {
         rtt: sample.rtt,
+        latest_rtt: None,
+        recent_min_rtt: None,
+        acked: None,
+        rtt_var: None,
         min_rtt: sample.min_rtt,
         loss: sample.loss,
         delivery: sample.delivery,
         path_generation: sample.path_generation,
         relayed: sample.relayed,
         send_rate: sample.send_rate,
+        throughput: sample.throughput,
     }
 }
 

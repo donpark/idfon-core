@@ -871,6 +871,71 @@ Measure first — everything below needs the same instrumentation to prove out.
     - **SlideUp never climbs on 500–800 kbps links once delivery is known:**
       its fit test asks for 1.25× the next rung. That is by design; the
       slide-down policy (next) covers those links.
+14. **Slide-down, tried in the simulator** (2026-12-03; not in calls).
+    `idfon-adapt/src/slide_down.rs` (`SlideDown`) is the 1:1 policy:
+    - It starts on the top rung (720p) and leaves congestion to the
+      publisher's rate.
+    - It drops to the lowest rung only on severe trouble, three audio dry
+      spells in 10 s, or 5 s of the stream arriving thinner than the lowest
+      rung's rate.
+    - It climbs back after 10 s clean with the lowest rung running full.
+      Each failed climb doubles that hold, up to 60 s.
+
+    `RateControl` takes a `Tuning` (the defaults are what calls run), so the
+    simulator can vary it. `sim policies` and `sim tune` compare policies
+    and tunings over the harness links and the real-RTT links, with the
+    delivery estimate as BBR reads it through the relay. Two new metrics:
+    *frozen* is the sum of every gap between shown frames past 100 ms, and
+    *sharp* is time on 720p at 300 kbps or more. Over 32 seeds, assuming
+    item 13's audio fix in every arm:
+
+    | Arm | Audio starved | Frozen | Sharp |
+    | --- | --- | --- | --- |
+    | Today (SlideUp, rate as merged) | 2283 ms/min | 2326 ms/min | 73% |
+    | SlideDown, rate as merged | 2495 | 2052 | 79% |
+    | SlideDown, tuned rate (below) | 1278 | 930 | 77% |
+    | SlideUp, tuned rate | 1092 | 1090 | 69% |
+    | SlideDown, tuned + latest RTT | 1025 | 780 | 73% |
+    | SlideUp, tuned + latest RTT | 789 | 921 | 66% |
+
+    "Tuned" means: start at 300 kbps, cut to at most 0.85× what the rung
+    sent, act on a 20 ms queue, and allow cuts every 400 ms. What it found:
+    - **The rate controller matters more than the rung policy.** With the
+      rate as merged, SlideDown starves as much as SlideUp, because both
+      climb into the queue. Today, SlideUp's fit test never blocks a climb:
+      the estimate it reads is bogus. Tuning the rate cuts audio dropouts
+      44–65% and freezes 55–65% under either policy.
+    - **SlideDown against SlideUp, same tuning:** about 15% more audio
+      starvation, 15% fewer freezes, and 8 points more sharp time. It also
+      switches less. It is not a clear win; decide once the rate
+      controller is fixed.
+    - **A 15% cut leaves the queue it found.** The encoder sends about 60%
+      of its target. Measured from the target, a cut can leave the stream
+      above the link, and a 100 ms queue then drains at a few tens of kbps.
+      Cutting from what the rung sent helps; cutting from the
+      acknowledged rate (GCC-style) did no better.
+    - **The latest round trip finds a queue sooner** than the smoothed
+      one, for 20% fewer dropouts again. noq keeps it, but `PathStats`
+      leaves it out, so using it needs our noq fork and the iroh-live
+      sampler.
+    - **An absolute queue threshold fails on jittery links.** There the
+      path's minimum round trip is a rare best case, so the round trip
+      sits a steady 20–25 ms above it with nothing queued. A 20 ms
+      threshold reads that as congestion; slow-3g fell from 259 to about
+      90 kbps. A 30 ms threshold reacts late everywhere else. Scaling it by
+      the round-trip variation did not help, because that variation was
+      only 4–5 ms. The signal has to be the delay's trend, not its level,
+      as GCC uses.
+    - **Starting at 300 kbps** spares narrow links but takes about 25 s to
+      reach 2 Mbps at 8%/s: about 30% less video over a 60 s direct call. A
+      faster climb before the first push-back (25%/s) gives that back but
+      costs narrow links their audio again.
+    - **A WebRTC-style pacer** (video at 2.5× its target, audio unpaced)
+      smooths single large frames. It helps SlideUp on 1.2 Mbps (227 → 16
+      ms/min), but it does not stop a rate that is too high.
+
+    Next: a delay-trend signal for `RateControl`, designed and checked in
+    the simulator, then the harness and patchbay; then the rung policy.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
