@@ -24,7 +24,8 @@
 //!
 //! `--switch-at` models a Wi-Fi to LTE handover on `a`: `a` starts on a home
 //! NAT router with the `wifi` condition, and at that second its interface is
-//! replugged onto a carrier-NAT router and the condition becomes `lte`.
+//! replugged onto a carrier-NAT router and the condition becomes `lte`
+//! (`--jitter-ms` applies to it too).
 //!
 //! Writes to `--out`: `a.log`/`b.log` (stderr, with the `per-call record`,
 //! `video rung`/`video rate` lines and the scratch samples), `a.out`/`b.out`
@@ -210,7 +211,15 @@ async fn run(args: Args) -> Result<()> {
     if let Some(ms) = args.jitter_ms {
         cond = cond.jitter_ms(ms);
     }
-    let after = args.switch_at.map(|_| condition("lte")).transpose()?;
+    // `--jitter-ms` holds after the handover too: the `lte` preset's netem jitter
+    // reordered packets, QUIC called 12-28% of them lost, and the rate sank to its floor.
+    let after = args
+        .switch_at
+        .map(|_| condition("lte").map(|lte| match args.jitter_ms {
+            Some(ms) => lte.jitter_ms(ms),
+            None => lte,
+        }))
+        .transpose()?;
 
     let lab = Lab::new().await?;
     let router = |name: &'static str, preset: RouterPreset| {

@@ -983,7 +983,7 @@ Measure first — everything below needs the same instrumentation to prove out.
       over, and the new direct path 684–719 ms after it. A switch inside a
       pause hides the outage. A pause declared just before the switch may
       go out on the dead path (inferred from send counts), and the receiver
-      then counts the silence as starvation.
+      then counts the silence as starvation (confirmed and fixed: item 20).
     - **Both sides NATed (`--nat`) never went direct** (12 calls) until
       the lab relay served QUIC address discovery: its `--dev` mode serves
       plain HTTP, and idfon-core skips address discovery for `http://`
@@ -998,8 +998,9 @@ Measure first — everything below needs the same instrumentation to prove out.
       queues behind it. The cap binds only on calls that never go direct.
     - **Open:** a 22 s call start after two 8 s dial timeouts (slow-3g;
       netem's burst loss counts packets, so at handshake rates one burst
-      can span seconds), and 4–15 fps on high after the switch. The relayed
-      call whose redial hung 39 s is fixed (below).
+      can span seconds). The 4–15 fps on high after the switch was the
+      lab's own jitter (item 20). The relayed call whose redial hung 39 s
+      is fixed (below).
 
     `sim patchbay` mirrors the `--jitter-ms 0` cells: OpenH264 sizes with a
     keyframe floor per rung, the delivery estimate at 3× the link, and
@@ -1300,6 +1301,44 @@ Measure first — everything below needs the same instrumentation to prove out.
     Group calls keep SlideUp: with several viewers every rung keeps its
     configured rate.
 
+20. **Handovers: a dead path's packets go out again at once** (2026-12-04).
+    Lab, Wi-Fi to LTE on side `a` 15 s into the call (`--switch-at 15
+    --tls`), 4 calls per arm and codec, interleaved; audio starved per side
+    from 0.5 s before the switch to 3 s after:
+
+    | Audio | Sides | Starved, before → after | Longest |
+    | --- | --- | --- | --- |
+    | Opus | 8 | 1322 → 396 ms | 1998 → 420 ms |
+    | Liquid | 8 | 402 → 286 ms | 517 → 308 ms |
+
+    - **What held the audio.** The switch kills `a`'s Wi-Fi path. noq
+      abandons it about 0.3 s later (`UnusableAfterNetworkChange`), the
+      peer about 0.45 s. It declared the packets still in flight there lost
+      only when it discarded the path, 3 PTO after the peer's PATH_ABANDON
+      came back: 0.35 s after the abandon in most calls, 1.8 s in one
+      traced call. Their stream data waited until then. When the talker's
+      pause marker was among them (declared 0.2 s after the switch, before
+      the abandon), the listener heard no pause and counted the silence up
+      to the next talk spurt as starvation: the ~1.9 s spells on 5 of 8
+      Opus sides. Each counts toward SlideDown's audio-dry drop and deepens
+      playout.
+    - **Fix, in our noq fork (5d4a68b).** A path's in-flight packets are
+      declared lost when it is abandoned, by us or by the peer, so their
+      frames go out on the open paths at once; a packet that did arrive
+      costs a duplicate. noq-proto tests
+      `network_change_resends_in_flight_data_on_abandon` and
+      `remote_abandon_resends_in_flight_data`.
+    - **What is left** (~0.3 s) is mostly the time from the switch to the
+      abandon, while iroh notices the network change.
+    - **The 4–15 fps after a switch was the lab.** The runner's `lte`
+      condition kept netem's 10 ms jitter under `--jitter-ms 0`. netem
+      reorders packets, QUIC called 15–29% of them lost on a 40 Mbit link
+      with 0.3% loss, the rate sank to 146–343 kbps and SlideDown dropped
+      to the lowest rung at 15–25 fps. With `--jitter-ms` applied after the
+      switch too (the runner now does), loss stays at 0–3%, the rate at
+      650–790 kbps, and the video at 27–30 fps on 720p (4 calls; audio
+      starved 269 ms per side with Liquid, 196 with Opus). A path that
+      really reorders would fool the rate's loss rule the same way.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
