@@ -998,7 +998,8 @@ Measure first — everything below needs the same instrumentation to prove out.
       queues behind it. The cap binds only on calls that never go direct.
     - **Until 2026-12-04 each lab call held two connections.** Both
       sides subscribed at once, so both dialed, and each connection ran its
-      own handshake, hole-punch probes (padded to 1200 B) and MTU probes:
+      own handshake, hole-punch probes and answers (the answers padded to
+      1200 B) and MTU probes:
       about 50 KB from each side before its first media packet on a 500
       kbps link, 0.8 s of it. On phones the second side subscribes over the
       session the first one dialed, 0.17–0.54 s after admitting it (four
@@ -1008,6 +1009,40 @@ Measure first — everything below needs the same instrumentation to prove out.
       rankings stand, but their start costs (items 17–19, lab and macOS
       harness alike: both run `video_pair`) are overstated. Item 20
       measured 15 s into calls and is unaffected.
+    - **A phone offers 12–13 addresses to hole-punch; a lab side offers
+      one** (2026-12-04; `--extra-addrs N` gives each side N more IPv4
+      addresses, on a dummy interface, that nothing routes to). noq probes
+      every address the peer offers: a 35 B PATH_CHALLENGE (77 B on the
+      wire) at 0, 33, 66, 133, 266 ms…, up to 9 times over 4 s (base
+      `initial_rtt`/10). The probes bypass congestion control, and a round
+      runs until each address answers or runs out of tries. With 10 dead
+      extras, each side sent about 50 more packets (about 4 KB) in its
+      first 0.3 s, while the direct path was being validated. One
+      connection per call, 4 calls × 2 sides per arm:
+
+      | Cell | First audio, median (max) | Starved 0–6 s | Direct path selected |
+      | --- | --- | --- | --- |
+      | 500 kbps | 371 (588) → 534 (833) ms | 1 → 52 ms | 348–374 → 438–524 ms |
+      | 500 kbps, 300 ms buffer | 378 (587) → 710 (1084) | 90 → 171 | 311–349 → 415–464 |
+      | 1.2 Mbps | 291 (469) → 290 (465) | 4 → 3 | 322–330 → 322–327 |
+      | Wi-Fi | 170 (334) → 174 (338) | 0 → 0 | |
+
+      On 500 kbps, every call with extras started later, on both sides. In
+      a traced call, `b`'s 40 ms queue filled up and dropped the reply that
+      validates the direct path. noq resent the challenge only after 1 s,
+      so the call stayed on the relay until 1.3 s. In two of the four
+      deep-buffer calls with extras, `a`'s handshake took 264 and 302 ms
+      (about 90 ms in the other 30 calls; cause not traced). `b`'s 300 ms
+      stagger then came first, so `b` dialed too and the call held two
+      connections. Those two calls hold the 1084 ms maximum and most of
+      the starvation rise. Starvation at about 4.9 s and 20.8 s, in both
+      arms, comes from OpenH264's periodic keyframes.
+
+      We did not change noq. A fix there (time the early retries to the
+      RTT, or stop probing a round's other addresses after the first
+      answer) would cost every call: slower punches, or fewer second
+      direct paths. Only uplinks at 500 kbps or below would gain. Use
+      `--extra-addrs 10` to measure call start on thin cells.
     - **Open:** a 22 s call start after two 8 s dial timeouts (slow-3g;
       netem's burst loss counts packets, so at handshake rates one burst
       can span seconds). The 4–15 fps on high after the switch was the

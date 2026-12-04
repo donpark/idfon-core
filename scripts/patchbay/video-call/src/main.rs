@@ -7,6 +7,7 @@
 //!     --cond <name> [--relay-only] [--switch-at SECS] [--seconds N]
 //!     [--buffer-ms MS] [--jitter-ms MS] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
+//!     [--extra-addrs N]
 //! ```
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
@@ -21,6 +22,12 @@
 //! throwaway lab CA the endpoints trust through `IDFON_RELAY_CA_FILE`; that
 //! is how a NATed endpoint learns its public address, so `--nat` implies it
 //! (without it the two NATed sides never punch through and stay relayed).
+//!
+//! `--extra-addrs N` gives `a` and `b` N more IPv4 addresses each, on a dummy
+//! interface, that nothing routes to. A phone offers 12-13 addresses (Wi-Fi,
+//! cellular, IPv6) where a lab side has one; iroh offers these to the peer, whose
+//! hole-punch probes to them cross its shaped uplink and die past it. On 500 kbps
+//! they delay call start (docs/media-adaptation.md item 15).
 //!
 //! `--switch-at` models a Wi-Fi to LTE handover on `a`: `a` starts on a home
 //! NAT router with the `wifi` condition, and at that second its interface is
@@ -68,6 +75,8 @@ struct Args {
     /// The relay's per-client cap: bytes per second, and the burst in bytes
     /// (iroh-relay's default when unset).
     relay_cap: Option<(u32, Option<u32>)>,
+    /// Unroutable addresses added to each side (`--extra-addrs`).
+    extra_addrs: u8,
 }
 
 fn args() -> Result<Args> {
@@ -87,6 +96,7 @@ fn args() -> Result<Args> {
         content: None,
         audio: None,
         relay_cap: None,
+        extra_addrs: 0,
     };
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -106,6 +116,7 @@ fn args() -> Result<Args> {
                     "--jitter-ms" => args.jitter_ms = Some(value.parse()?),
                     "--content" => args.content = Some(value.into()),
                     "--audio" => args.audio = Some(value),
+                    "--extra-addrs" => args.extra_addrs = value.parse()?,
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
                             Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
@@ -240,6 +251,19 @@ async fn run(args: Args) -> Result<()> {
     for dev in [&a, &b] {
         dev.iface("eth0").context("eth0")?.set_condition(cond, LinkDirection::Egress).await?;
     }
+    if args.extra_addrs > 0 {
+        for (side, dev) in [(1, &a), (2, &b)] {
+            let script = format!(
+                "set -e; ip link add extra0 type dummy; ip link set extra0 up; \
+                 for k in $(seq 1 {}); do ip addr add 10.250.{side}.$k/32 dev extra0; done",
+                args.extra_addrs
+            );
+            let status = spawn(dev, Path::new("/bin/bash"), &["-c", &script], &[], &out, &format!("extra-{side}"))?
+                .wait()
+                .await?;
+            anyhow::ensure!(status.success(), "adding extra addresses failed: {status}");
+        }
+    }
     std::fs::write(
         out.join("meta.json"),
         serde_json::json!({
@@ -252,6 +276,7 @@ async fn run(args: Args) -> Result<()> {
             "nat": args.nat,
             "tls": args.tls,
             "relay_cap": args.relay_cap,
+            "extra_addrs": args.extra_addrs,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
