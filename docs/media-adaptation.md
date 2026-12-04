@@ -865,11 +865,10 @@ Measure first — everything below needs the same instrumentation to prove out.
       | 8 Mbps, 90 ms, 2% loss | 289 ms, 10 dropouts; 20% on high | 25 ms, 1.5 dropouts; 89% on high |
       | 1.5 Mbps, 300 ms, 5% loss | 2225 ms, 24 dropouts | 114 ms, 6 dropouts |
 
-      `Consumer::set_max_delay` can follow PacedPlayback's target. One
-      catch: the same delay tells the publisher how stale a group may get
-      before it is skipped. With BBR's estimate this high nothing waits at
-      the publisher, so that side does not act today. Not changed yet; it
-      needs patchbay runs with loss on the real code first.
+      **The lab only half agreed (item 15).** Giving up inside the target
+      helps where a retransmit cannot land within 250 ms, and doubled the
+      dropouts where it can. Calls now give up early only on round trips
+      above about 180 ms (`DecodeWait` in media.rs).
     - **A congestion window changes nothing on links the stream fits.** With
       two round trips of window, the queue stays under one round trip, so
       the window never binds. It acts only during overload.
@@ -981,9 +980,10 @@ Measure first — everything below needs the same instrumentation to prove out.
       pause hides the outage. A pause declared just before the switch may
       go out on the dead path (inferred from send counts), and the receiver
       then counts the silence as starvation.
-    - **Open:** two broken calls in 34 (a 22 s start after two 8 s dial
-      timeouts; a relayed call whose redial hung 39 s), and 4–15 fps on
-      high after the switch.
+    - **Open:** a 22 s call start after two 8 s dial timeouts (slow-3g;
+      netem's burst loss counts packets, so at handshake rates one burst
+      can span seconds), and 4–15 fps on high after the switch. The relayed
+      call whose redial hung 39 s is fixed (below).
 
     `sim patchbay` mirrors the `--jitter-ms 0` cells: OpenH264 sizes with a
     keyframe floor per rung, the delivery estimate at 3× the link, and
@@ -1010,6 +1010,35 @@ Measure first — everything below needs the same instrumentation to prove out.
     land in time. A two-round-trip window (`window:2`) removes most capped-
     link starvation (6 ms at 500 kbps), so the lab's BBR does not hold
     bursts back that much; the lab fits the unlimited model.
+
+    **The audio decoder's wait, checked on the real code** (2026-12-03;
+    `--jitter-ms 0`, audio dry per side per 50 s call):
+    - Giving up 40 ms inside playout's target on every path, as item 13's
+      simulator suggested, halved the dry time at 300 ms
+      (congested-cellular) but doubled it at 90 ms (weak-4g: 119 to 295 ms
+      per side over 6 sides). Logging showed why: with the 250 ms wait, each
+      loss held the packets behind it back until the retransmit came. Those
+      late arrivals kept playout's target near its 200 ms ceiling, deep
+      enough for the link's ~200 ms outages (a long loss burst takes every
+      packet). Giving up early removed them, so the target decayed to
+      60–100 ms between outages and the next one ran playout dry. The
+      simulator misses this, probably because it detects losses after a
+      burst too soon. In QUIC, a run that loses everything is found only by
+      a probe timeout.
+    - So the decoder now waits the full 250 ms while a retransmit can land
+      in it (about 1.125 × RTT + 25 ms, plus 20 ms slack; round trips up to
+      ~180 ms), and gives up inside the target beyond that, with 30 ms of
+      hysteresis. Pooled over all runs where it applied: congested-cellular
+      2553 → 1903 ms (−25%, 10 sides each), slow-3g 775 → 832 ms (+7%, 12
+      sides; within noise). Shorter round trips are unchanged. Two arms
+      running identical code differed by 12%, so treat smaller gaps as
+      noise.
+
+    **A call could stay silent until hangup** (fixed, idfon-core #78). On a
+    lossy relayed link, a dial handed back a session whose close had been
+    lost; the subscribe then waited for an announce that never came, and
+    nothing redialed. One baseline call in three never played audio. Setup
+    now gets 8 s, then retries like a stall.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
