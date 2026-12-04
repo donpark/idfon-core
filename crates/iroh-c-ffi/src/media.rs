@@ -298,6 +298,33 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
 /// Playout floor for LiquidCodec tracks: one 80 ms packet plus 40 ms of arrival slack.
 const LIQUID_PLAYOUT_FLOOR_MS: u64 = 120;
 
+/// The decoder's longest wait for a missing audio packet: the start, and the
+/// fixed wait when playback has no adaptive target (device playback).
+const DECODE_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(250);
+/// The decoder stops waiting this long before playout would run dry, and
+/// rebuilds the packet from the next one's redundancy (Opus FEC or DRED,
+/// LiquidCodec's copy).
+const DECODE_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(40);
+/// The decoder waits at least this long: a packet reordered by a few
+/// milliseconds still plays as itself.
+const DECODE_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// How long the audio decoder waits for a missing packet before rebuilding it,
+/// given playout's prebuffer `target`: the margin inside it, in 20 ms steps so
+/// jitter does not resend the subscription every packet.
+///
+/// WARNING: Regression Zone. A wait past the target runs playout dry on every
+/// lost packet whose retransmit takes longer than the target (any path with
+/// RTT above 60–200 ms), and each dry spell also ends the video climb. Check:
+/// `cargo run -p idfon-adapt --features sim --example sim -- links-wait
+/// target:40 32`, then patchbay `weak-4g` and `slow-3g` with `--jitter-ms 0`,
+/// before and after (docs/media-adaptation.md §C13, §C15).
+fn decode_wait(target: std::time::Duration) -> std::time::Duration {
+    let wait = target.saturating_sub(DECODE_WAIT_MARGIN);
+    let wait = std::time::Duration::from_millis(wait.as_millis() as u64 / 20 * 20);
+    wait.clamp(DECODE_WAIT_MIN, DECODE_WAIT_MAX)
+}
+
 /// The call's audio renditions: the chosen codec first, plus an alternate so
 /// each subscriber can pick (and switch mid-call) by what it can decode and
 /// what its network affords.
@@ -2207,12 +2234,11 @@ async fn subscribe_decode_once(
         };
         let mut decode = moq_audio::decode::Options::default();
         decode.output = output;
-        // Keep a bounded playout budget so a late group is not discarded
-        // immediately. This is the decoder's jitter tolerance; it must sit at
-        // or above the playout target ceiling (`seam::PLAYOUT_TARGET_MAX`),
-        // or a 100–250 ms burst is dropped on arrival and becomes a hole the
-        // jitter buffer can never smooth over. (The old `max_age`.)
-        decode.delay.max = Some(std::time::Duration::from_millis(250));
+        // How long a missing packet holds back the ones after it (moq-mux waits
+        // until the newest audio is this far past the hole) before it is rebuilt
+        // from the next packet. Starts long; with paced playback the read loop
+        // brings it inside the playout target (`decode_wait`).
+        decode.delay.max = Some(DECODE_WAIT_MAX);
         // Live playout rebuilds lost packets from the next packet's in-band FEC copy or
         // DRED, concealing what neither covers (moq-audio's recovering decode; LiquidCodec
         // recovers from its redundant copy by default). Holes past the codec's burst bound
@@ -2243,7 +2269,7 @@ async fn subscribe_decode_once(
         // the next): hold a packet plus slack, not Opus's 60 ms.
         let playout_floor =
             liquid_track.then_some(std::time::Duration::from_millis(LIQUID_PLAYOUT_FLOOR_MS));
-        let mut floor_handle: Option<idfon_media::seam::PlayoutFloor> = None;
+        let mut playout_handle: Option<idfon_media::seam::PlayoutHandle> = None;
         // Copied out: the fallback arm awaits, and the guard must not live
         // across it.
         let playback_cb = *AUDIO_PLAYBACK_CB.lock().unwrap();
@@ -2276,7 +2302,7 @@ async fn subscribe_decode_once(
                     paced.set_target_floor(floor);
                 }
                 paced.count_dry_into(call.audio_dry.clone());
-                floor_handle = Some(paced.floor_handle());
+                playout_handle = Some(paced.handle());
                 Box::new(paced)
             }
             None => {
@@ -2339,6 +2365,8 @@ async fn subscribe_decode_once(
         let mut pending_switch: Option<PendingSwitch> = None;
         // The current consumer's loss counters already folded into the health record.
         let mut losses_seen = moq_audio::decode::Losses::default();
+        // The current consumer's wait for a missing packet (`decode_wait`).
+        let mut decode_wait_set = DECODE_WAIT_MAX;
         loop {
             if stop.load(Ordering::Relaxed) {
                 if !started && !startup.is_empty() {
@@ -2424,6 +2452,13 @@ async fn subscribe_decode_once(
                     }));
                 }
             }
+            if let Some(handle) = playout_handle.as_ref() {
+                let wait = decode_wait(handle.target());
+                if wait != decode_wait_set {
+                    consumer.set_max_delay(wait);
+                    decode_wait_set = wait;
+                }
+            }
             let frame = tokio::select! {
                 ready = async { pending_switch.as_mut().expect("guarded").await }, if pending_switch.is_some() => {
                     pending_switch = None;
@@ -2445,8 +2480,8 @@ async fn subscribe_decode_once(
                                     }
                                     tracing::info!(target: "idfon.media", from = %current.codec, to = %want.codec,
                                         "audio rendition switch: cut over");
-                                    if let Some(floor) = floor_handle.as_ref() {
-                                        floor.set(if want.codec == "liquid" {
+                                    if let Some(handle) = playout_handle.as_ref() {
+                                        handle.set_floor(if want.codec == "liquid" {
                                             std::time::Duration::from_millis(LIQUID_PLAYOUT_FLOOR_MS)
                                         } else {
                                             std::time::Duration::ZERO
@@ -2454,6 +2489,7 @@ async fn subscribe_decode_once(
                                     }
                                     *lock(&call.incoming_codec) = Some(want.codec.clone());
                                     consumer = next;
+                                    decode_wait_set = DECODE_WAIT_MAX;
                                     losses_seen = moq_audio::decode::Losses::default();
                                     current = want;
                                     if first.data.is_empty() { continue; }
@@ -3024,7 +3060,10 @@ pub fn media_emergency_stop() {
 }
 #[cfg(test)]
 mod tests {
-    use super::{AudioCodec, VideoCodec};
+    use super::{
+        AudioCodec, DECODE_WAIT_MARGIN, DECODE_WAIT_MAX, DECODE_WAIT_MIN, LIQUID_PLAYOUT_FLOOR_MS,
+        VideoCodec, decode_wait,
+    };
     use std::sync::Arc;
 
     /// Direct on loopback: tests never use a public relay. The relay
@@ -3194,6 +3233,23 @@ mod tests {
             addrs.extend(loopback);
         }
         serde_json::from_value(value).expect("publisher addr")
+    }
+
+    #[test]
+    fn decode_wait_ends_inside_the_playout_target() {
+        let ms = std::time::Duration::from_millis;
+        // Opus at the 60 ms floor target: the minimum, so reordering still plays.
+        assert_eq!(decode_wait(ms(60)), DECODE_WAIT_MIN);
+        // LiquidCodec's 120 ms floor: the next 80 ms packet arrives inside it.
+        assert_eq!(decode_wait(ms(LIQUID_PLAYOUT_FLOOR_MS)), ms(80));
+        // Jitter moves it in 20 ms steps, always the margin inside the target.
+        assert_eq!(decode_wait(ms(135)), ms(80));
+        assert_eq!(decode_wait(ms(200)), ms(160));
+        for target in (60..=400).step_by(5) {
+            let wait = decode_wait(ms(target));
+            assert!(wait <= DECODE_WAIT_MAX);
+            assert!(wait + DECODE_WAIT_MARGIN <= ms(target).max(DECODE_WAIT_MIN + DECODE_WAIT_MARGIN));
+        }
     }
 
     #[test]

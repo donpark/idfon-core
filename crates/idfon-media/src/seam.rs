@@ -251,10 +251,10 @@ impl PacedPlayback {
         let _ = self.shared.dry_counter.set(counter);
     }
 
-    /// A handle that changes the floor later (a mid-call codec switch), after the
-    /// playback has been boxed.
-    pub fn floor_handle(&self) -> PlayoutFloor {
-        PlayoutFloor(self.shared.clone())
+    /// A handle that reads the target and changes the floor (a mid-call codec
+    /// switch) after the playback has been boxed.
+    pub fn handle(&self) -> PlayoutHandle {
+        PlayoutHandle(self.shared.clone())
     }
 
     /// Interleaved f32 PCM, matching [`AudioInput::format`] (the only layout
@@ -349,12 +349,23 @@ impl PacedPlayback {
     }
 }
 
-/// See [`PacedPlayback::floor_handle`].
-pub struct PlayoutFloor(Arc<PacedState>);
+/// See [`PacedPlayback::handle`].
+pub struct PlayoutHandle(Arc<PacedState>);
 
-impl PlayoutFloor {
+impl PlayoutHandle {
+    /// The adaptive prebuffer target right now (codec floor included): how
+    /// much audio playout holds before it runs dry. The decoder's wait for a
+    /// lost packet must end inside it.
+    pub fn target(&self) -> Duration {
+        Duration::from_micros(
+            self.0
+                .target_us
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Same as [`PacedPlayback::set_target_floor`]; `Duration::ZERO` removes the floor.
-    pub fn set(&self, floor: Duration) {
+    pub fn set_floor(&self, floor: Duration) {
         let floor_us = floor.as_micros().min(u128::from(u64::MAX)) as u64;
         self.0
             .floor_us
