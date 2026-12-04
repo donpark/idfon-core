@@ -58,26 +58,26 @@ noq-proto = { git = "https://github.com/donpark/noq", rev = "b9ef07cea13073fd5f8
 noq-udp = { git = "https://github.com/donpark/noq", rev = "b9ef07cea13073fd5f8f28f42d76f1403ad373a1" }
 
 [patch."https://github.com/moq-dev/moq"]
-hang = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-kio = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-kio-macros = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-audio = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-congestion = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-crypto = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-json = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-loc = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-msf = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-mux = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-net = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-nvenc = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-pattern = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-quic = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-sock = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-tokio = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-v4l = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-vaapi = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-moq-video = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
-qmux = { git = "https://github.com/donpark/moq", rev = "8607cc414" }
+hang = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+kio = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+kio-macros = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-audio = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-congestion = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-crypto = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-json = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-loc = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-msf = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-mux = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-net = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-nvenc = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-pattern = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-quic = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-sock = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-tokio = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-v4l = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-vaapi = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+moq-video = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
+qmux = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
 iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
