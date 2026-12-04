@@ -77,6 +77,13 @@ pub enum MediaPolicy {
 #[error("unknown policy {0:?} (expected {1})")]
 pub struct PolicyParseError(String, &'static str);
 
+impl PolicyParseError {
+    /// `value` is not one of the words in `expected`.
+    pub fn new(value: &str, expected: &'static str) -> Self {
+        Self(value.to_string(), expected)
+    }
+}
+
 impl FromStr for BulkPolicy {
     type Err = PolicyParseError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {

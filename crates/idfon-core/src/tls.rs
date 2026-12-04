@@ -12,6 +12,15 @@
 //! [`crypto_provider`] as that default at startup
 //! ([`install_process_default`]) so they offer hybrid first too.
 //!
+//! [`KeyExchange`] (`tls.key_exchange`, `IDFON_TLS_KEY_EXCHANGE`) says whether
+//! iroh connections (peers, relay HTTPS, relay address discovery) only prefer
+//! hybrid (the default) or require it. Requiring it refuses peers and relays
+//! without ML-KEM, such as stock iroh (`ring`). TLS 1.3 signs the handshake,
+//! so between two endpoints that offer hybrid an attacker can't force X25519
+//! either way: requiring it guards against misconfigured and old peers, and is
+//! policy. It doesn't cover the process default: we don't run the speech and
+//! LLM providers' servers, and a provider without ML-KEM would stop working.
+//!
 //! The builder also requires relay protocol v3 (iroh-relay 1.6), which binds
 //! the relay handshake signature to the relay's URL. With v2 or older, a
 //! relay this endpoint connects to can replay the signature to another relay
@@ -26,7 +35,7 @@
 //! that names another relay (n0's, from an old contact card) never makes it
 //! connect there.
 
-use std::sync::Arc;
+use std::{fmt, str::FromStr, sync::Arc};
 
 use iroh::{
     endpoint::{presets, Builder},
@@ -34,29 +43,86 @@ use iroh::{
 };
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
 
-/// aws-lc-rs with key exchange groups in preference order: hybrid
-/// X25519MLKEM768 first; X25519 and the NIST curves remain for peers and
-/// relays without ML-KEM. Never a standalone ML-KEM group: the ECC half is
-/// what still protects the session if ML-KEM breaks (SIKE did, suddenly).
-pub fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(provider())
+use crate::relay::PolicyParseError;
+
+/// The setting [`key_exchange`] reads (`tls.key_exchange` in config.toml).
+pub const KEY_EXCHANGE_SETTING: &str = "IDFON_TLS_KEY_EXCHANGE";
+
+/// Which key exchange iroh connections accept: peers, relay HTTPS and relay
+/// address discovery (`tls.key_exchange`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyExchange {
+    /// Hybrid X25519MLKEM768 first; X25519 and the NIST curves remain for
+    /// peers and relays without ML-KEM.
+    #[default]
+    PreferHybrid,
+    /// X25519MLKEM768 only: peers and relays without ML-KEM can't connect.
+    RequireHybrid,
 }
 
-fn provider() -> CryptoProvider {
-    use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
-    CryptoProvider {
-        kx_groups: vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
-        ..aws_lc_rs::default_provider()
+impl FromStr for KeyExchange {
+    type Err = PolicyParseError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "prefer-hybrid" | "prefer" => Ok(Self::PreferHybrid),
+            "require-hybrid" | "require" => Ok(Self::RequireHybrid),
+            _ => Err(PolicyParseError::new(value, "prefer-hybrid or require-hybrid")),
+        }
     }
 }
 
-/// Makes [`crypto_provider`] rustls' process default, for TLS clients that
-/// don't take a provider (reqwest, tokio-websockets). Call first thing at
-/// startup: the first install wins. Returns whether the process default now
+impl fmt::Display for KeyExchange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::PreferHybrid => "prefer-hybrid",
+            Self::RequireHybrid => "require-hybrid",
+        })
+    }
+}
+
+/// The configured [`KeyExchange`] (env, then config.toml; default
+/// [`KeyExchange::PreferHybrid`]). An unknown value fails closed: it is
+/// logged and read as [`KeyExchange::RequireHybrid`].
+pub fn key_exchange() -> KeyExchange {
+    parse_key_exchange(idfon_config::get(KEY_EXCHANGE_SETTING))
+}
+
+fn parse_key_exchange(value: Option<String>) -> KeyExchange {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return KeyExchange::default();
+    };
+    value.parse().unwrap_or_else(|error| {
+        tracing::warn!(target: "idfon.tls", "tls.key_exchange: {error}; requiring hybrid");
+        KeyExchange::RequireHybrid
+    })
+}
+
+/// aws-lc-rs with key exchange groups in preference order. Preferring
+/// hybrid: X25519MLKEM768 first; X25519 and the NIST curves remain for peers
+/// and relays without ML-KEM. Requiring it: X25519MLKEM768 alone. Never a
+/// standalone ML-KEM group: the ECC half is what still protects the session
+/// if ML-KEM breaks (SIKE did, suddenly).
+pub fn crypto_provider(key_exchange: KeyExchange) -> Arc<CryptoProvider> {
+    Arc::new(provider(key_exchange))
+}
+
+fn provider(key_exchange: KeyExchange) -> CryptoProvider {
+    use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    let kx_groups = match key_exchange {
+        KeyExchange::PreferHybrid => vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+        KeyExchange::RequireHybrid => vec![X25519MLKEM768],
+    };
+    CryptoProvider { kx_groups, ..aws_lc_rs::default_provider() }
+}
+
+/// Makes [`crypto_provider`] (preferring hybrid, whatever [`key_exchange`]
+/// says) rustls' process default, for TLS clients that don't take a provider
+/// (reqwest, tokio-websockets). Call first thing at startup: the first
+/// install wins. Returns whether the process default now
 /// prefers hybrid key exchange; when something installed another provider
 /// first (`ring`: X25519 only), logs a warning and returns false.
 pub fn install_process_default() -> bool {
-    let _ = provider().install_default();
+    let _ = provider(KeyExchange::PreferHybrid).install_default();
     let hybrid = CryptoProvider::get_default()
         .is_some_and(|installed| installed.kx_groups.first().map(|group| group.name()) == Some(rustls::NamedGroup::X25519MLKEM768));
     if !hybrid {
@@ -65,12 +131,18 @@ pub fn install_process_default() -> bool {
     hybrid
 }
 
-/// An empty builder (no relays, no address lookup) with [`crypto_provider`],
-/// relay protocol v3 or later, and sends through relays in its map only.
-/// Bind sites use [`crate::relay::endpoint_builder`], which adds the relays.
+/// An empty builder (no relays, no address lookup) with [`crypto_provider`]
+/// for the configured [`key_exchange`], relay protocol v3 or later, and sends
+/// through relays in its map only. Bind sites use
+/// [`crate::relay::endpoint_builder`], which adds the relays.
 pub fn builder() -> Builder {
+    builder_with(key_exchange())
+}
+
+/// [`builder`] with `key_exchange` instead of the configured one.
+pub fn builder_with(key_exchange: KeyExchange) -> Builder {
     Endpoint::builder(presets::Empty)
-        .crypto_provider(crypto_provider())
+        .crypto_provider(crypto_provider(key_exchange))
         .min_relay_protocol_version(RelayProtocolVersion::V3)
         .relay_map_only(true)
 }
@@ -100,10 +172,27 @@ mod tests {
 
     #[test]
     fn prefers_hybrid_and_never_offers_standalone_ml_kem() {
-        let groups: Vec<_> = crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
-        assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
+        let groups = |key_exchange| -> Vec<_> { crypto_provider(key_exchange).kx_groups.iter().map(|g| g.name()).collect() };
+        let (prefer, require) = (groups(KeyExchange::PreferHybrid), groups(KeyExchange::RequireHybrid));
+        assert_eq!(prefer.first(), Some(&NamedGroup::X25519MLKEM768));
+        assert!(prefer.contains(&NamedGroup::X25519));
+        assert_eq!(require, [NamedGroup::X25519MLKEM768]);
         for standalone in [NamedGroup::MLKEM512, NamedGroup::MLKEM768, NamedGroup::MLKEM1024] {
-            assert!(!groups.contains(&standalone), "{standalone:?} has no ECC half");
+            assert!(!prefer.contains(&standalone) && !require.contains(&standalone), "{standalone:?} has no ECC half");
+        }
+    }
+
+    #[test]
+    fn key_exchange_defaults_to_prefer_and_fails_closed() {
+        let parse = |value: Option<&str>| parse_key_exchange(value.map(str::to_string));
+        assert_eq!(parse(None), KeyExchange::PreferHybrid);
+        assert_eq!(parse(Some(" ")), KeyExchange::PreferHybrid);
+        assert_eq!(parse(Some("prefer-hybrid")), KeyExchange::PreferHybrid);
+        assert_eq!(parse(Some("Require-Hybrid")), KeyExchange::RequireHybrid);
+        assert_eq!(parse(Some("require")), KeyExchange::RequireHybrid);
+        assert_eq!(parse(Some("x25519")), KeyExchange::RequireHybrid, "an unknown value never weakens it");
+        for policy in [KeyExchange::PreferHybrid, KeyExchange::RequireHybrid] {
+            assert_eq!(policy.to_string().parse::<KeyExchange>().unwrap(), policy);
         }
     }
 }
