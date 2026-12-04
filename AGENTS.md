@@ -111,6 +111,12 @@ same way.
   of its mean, so a few harness runs confirm a change but cannot rank one.
   For real bottlenecks, loss and handovers, `scripts/patchbay/video-call.sh`
   (a Linux VM; OpenH264, not VideoToolbox).
+- Audio decoder wait (`iroh-c-ffi/src/media.rs` `decode_wait`): how long a
+  lost audio packet holds back the rest before it is rebuilt. Past the
+  playout target, every loss on a long round trip runs playout dry. Check:
+  `sim -- links-wait target:40 32` and `sim -- patchbay 16 target:40`, then
+  patchbay `weak-4g`, `slow-3g` and `congested-cellular` with
+  `--jitter-ms 0`, before and after.
 - Outgoing video rate (`idfon-adapt/src/video_rate.rs`, driven by
   `iroh-c-ffi/src/video_rate.rs`): the queue and loss thresholds that set a
   1:1 call's video bitrate. Check: the same simulator and

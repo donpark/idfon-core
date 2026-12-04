@@ -317,8 +317,10 @@ const DECODE_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(40
 /// lost packet whose retransmit takes longer than the target (any path with
 /// RTT above 60–200 ms), and each dry spell also ends the video climb. Check:
 /// `cargo run -p idfon-adapt --features sim --example sim -- links-wait
-/// target:40 32`, then patchbay `weak-4g` and `slow-3g` with `--jitter-ms 0`,
-/// before and after (docs/media-adaptation.md §C13, §C15).
+/// target:40 32` and `-- patchbay 16 target:40`, then
+/// `scripts/patchbay/video-call.sh` on `weak-4g`, `slow-3g` and
+/// `congested-cellular` with `--jitter-ms 0`, several runs before and after
+/// (docs/media-adaptation.md items 13 and 15).
 fn decode_wait(target: std::time::Duration) -> std::time::Duration {
     let wait = target.saturating_sub(DECODE_WAIT_MARGIN);
     let wait = std::time::Duration::from_millis(wait.as_millis() as u64 / 20 * 20);
