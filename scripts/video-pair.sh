@@ -2,29 +2,36 @@
 # Two-way 1:1 video over the app FFI (examples/video_pair.rs) on this machine,
 # homed on a local `iroh-relay --dev`: no traffic reaches n0's public relays.
 #
-#   scripts/video-pair.sh [--seconds N] [--cap BYTES_PER_SEC] [--burst BYTES] [--out DIR]
+#   scripts/video-pair.sh [--seconds N] [--cap BYTES_PER_SEC] [--burst BYTES] [--content FILE] [--out DIR]
 #
 # Without --cap the pair talks over loopback (direct). With --cap, both sides
 # are relay-only and the relay limits what each side uploads; --burst sets the
 # token bucket (default cap/4; a large burst hides the cap from the sender's
-# delivery estimate, like a bursty Wi-Fi link). Each side talks in spurts
-# (2.5 s of tone, 1.5 s of silence), so the voice encode declares pauses as it
-# does for a person. Prints audio first (voice comes first: how often and how
-# long playout ran dry, i.e. dropouts heard; arrival gaps over 100 ms outside
-# pauses; how deep audio is buffered before it plays), then frames per second in
-# 5 s windows, goodput, the path, and each video rung change.
+# delivery estimate, like a bursty Wi-Fi link). --content FILE sends real
+# footage in place of the default gradient, whose keyframes are 4-8x smaller
+# than a camera's (docs/media-adaptation.md item 16). FILE is raw 720x1280 BGRA
+# at 30 fps; from a Xiph test clip
+# (https://media.xiph.org/video/derf/y4m/Johnny_1280x720_60.y4m, 830 MB):
+#   ffmpeg -i Johnny_1280x720_60.y4m -vf "transpose=1,fps=30,format=bgra" -f rawvideo johnny.bgra
+# Each side talks in spurts (2.5 s of tone, 1.5 s of silence), so the voice
+# encode declares pauses as it does for a person. Prints audio first (voice
+# comes first: how often and how long playout ran dry, i.e. dropouts heard;
+# arrival gaps over 100 ms outside pauses; how deep audio is buffered before it
+# plays), then frames per second in 5 s windows, goodput, the path, and each
+# video rung change.
 #
 # Needs `iroh-relay` 1.6 or later on PATH (`cargo install iroh-relay`; relay
 # protocol v3) and port 3340 free.
 set -euo pipefail
 
-seconds=30 cap=0 burst= out=
+seconds=30 cap=0 burst= out= content=gradient
 while [ $# -gt 0 ]; do
   case $1 in
     --seconds) seconds=$2; shift 2 ;;
     --cap) cap=$2; shift 2 ;;
     --burst) burst=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
+    --content) content=$2; shift 2 ;;
     *) echo "unknown flag $1" >&2; exit 2 ;;
   esac
 done
@@ -53,7 +60,7 @@ if [ "$cap" != 0 ]; then
   path=
 fi
 for name in a b; do
-  "$bin" --name $name --dir "$out" --seconds "$seconds" $path > "$out/$name.out" 2> "$out/$name.log" &
+  "$bin" --name $name --dir "$out" --seconds "$seconds" --content "$content" $path > "$out/$name.out" 2> "$out/$name.log" &
 done
 wait %2 %3
 

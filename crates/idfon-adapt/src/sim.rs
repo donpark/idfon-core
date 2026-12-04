@@ -191,9 +191,12 @@ pub struct EncoderModel {
 impl EncoderModel {
     /// What the harness's synthetic camera gives VideoToolbox (2026-12-03):
     /// medium sent 506 kbps of 700, keyframes 3.7 KB against 2.1 KB deltas,
-    /// and a retuned rung sent a median 0.55-0.6 of its target at every
-    /// rate from 200 kbps to 2 Mbps (VideoToolbox aims ~30% under its
-    /// `DataRateLimits`; the sent meter's 2 s also lags a climbing target).
+    /// and a retuned rung read a median 0.55-0.6 of its target at every
+    /// rate from 200 kbps to 2 Mbps. That 0.6 came off the 2 s sent meter,
+    /// which lags a climbing target and which the simulator models on its
+    /// own ([`SentMeter`]), so it counts the lag twice; it stays because the
+    /// harness calibration (item 13) was made with it. Phones send real
+    /// camera pictures: [`Self::videotoolbox`].
     pub fn harness() -> Self {
         Self {
             efficiency: 0.72,
@@ -206,10 +209,30 @@ impl EncoderModel {
         }
     }
 
+    /// VideoToolbox on real footage (Xiph's 720p talking head through an
+    /// M4, 2026-12-03): 0.68-0.70 of its target at every rung, codec and
+    /// rate from 200 kbps to 2 Mbps, before and after a retune, which lands
+    /// within the second. A keyframe every 2 s holds about five frames of
+    /// the target (its 5-frame `DataRateLimits` window): HEVC about 8x a
+    /// delta frame on low and medium (14-15 KB at 700 kbps) and 5x on high;
+    /// H.264 9-11x. Phones encode HEVC since the switch (core #69). Not the
+    /// default anywhere: against the harness, the simulator with this model
+    /// starves 2-3x more than the real calls did (item 16).
+    pub fn videotoolbox() -> Self {
+        Self {
+            efficiency: 0.7,
+            retuned_efficiency: 0.7,
+            keyframe_ratio: 8.0,
+            ..Self::harness()
+        }
+    }
+
     /// OpenH264 on patchbay's synthetic camera (2026-12-03): it sends what it
     /// is asked for, before and after a retune (p50 0.95-1.34x), with a
     /// keyframe every 2 s of 20-24 KB on medium at 700 kbps against ~2.6 KB
-    /// deltas (3 KB against 0.8 KB on low at 200 kbps).
+    /// deltas (3 KB against 0.8 KB on low at 200 kbps). On real footage it
+    /// sends 1.0x too, with keyframes of 4.2 KB on low, 15.4 KB on medium
+    /// and 34.5 KB on high, so the lab's figures stand.
     pub fn openh264() -> Self {
         Self {
             efficiency: 1.0,

@@ -826,7 +826,9 @@ Measure first — everything below needs the same instrumentation to prove out.
     drop-tail bottleneck, a transport that sends everything at once (on the
     loopback harness nothing below QUIC limits the send, so the congestion
     controller never holds media back), a VideoToolbox
-    encoder that sends 72% of its target (60% after a retune, as measured),
+    encoder that sends 72% of its target (60% after a retune, as read off
+    the sent meter on the harness's synthetic camera; item 16 has real
+    footage),
     the player's switch behaviour, and PacedPlayback behind the audio
     decoder. 64 calls of 45 s take about half a second:
     `cargo run -p idfon-adapt --features sim --example sim -- harness 64`
@@ -914,7 +916,7 @@ Measure first — everything below needs the same instrumentation to prove out.
       switches less. It is not a clear win; decide once the rate
       controller is fixed.
     - **A 15% cut leaves the queue it found.** The encoder sends about 60%
-      of its target. Measured from the target, a cut can leave the stream
+      of its target (70% on real footage, item 16). Measured from the target, a cut can leave the stream
       above the link, and a 100 ms queue then drains at a few tens of kbps.
       Cutting from what the rung sent helps; cutting from the
       acknowledged rate (GCC-style) did no better.
@@ -967,8 +969,8 @@ Measure first — everything below needs the same instrumentation to prove out.
       climb to medium puts 20 KB on the wire at once, 390 ms of a 500 kbps
       link against a ~100 ms buffer, so climbs fail there (96–98% of the
       call on low at 500 kbps). Item 13's VideoToolbox figures (60% of target,
-      small keyframes) come from the macOS harness's synthetic camera and
-      are still unchecked on real content.
+      small keyframes) came from the macOS harness's synthetic camera; item
+      16 checks them on real footage.
     - **netem's jitter reorders packets,** and QUIC declares 2–9× the loss
       the link made; the rate then sits at its 100 kbps floor. The
       `--jitter-ms 0` cells are the better model of those links.
@@ -1039,6 +1041,54 @@ Measure first — everything below needs the same instrumentation to prove out.
     lost; the subscribe then waited for an announce that never came, and
     nothing redialed. One baseline call in three never played audio. Setup
     now gets 8 s, then retries like a stall.
+16. **Encoders on real footage** (2026-12-04). Items 13–15 measured the
+    encoders on synthetic pictures. A bench fed VideoToolbox (M4) and
+    OpenH264 Xiph's 720p talking head (`Johnny`, turned to portrait; as
+    shot, and with a hand-held sway added): each rung at its configured
+    rate, steps from 2 Mbps down to 250 kbps and back, and an 8%/s climb
+    from 300 kbps.
+    - **VideoToolbox sends 0.68–0.70 of its target** on every rung, in both
+      codecs, at every rate from 200 kbps to 2 Mbps, before and after a
+      retune. moq-video's backend notes it aims about 30% under its
+      `DataRateLimits`; the content does not change that.
+    - **A retune lands within the second**, up or down. The harness's "0.6
+      after a retune" (item 13) was the 2 s sent meter lagging a climbing
+      target.
+    - **Keyframes hold about five frames of the target** (the backend's
+      5-frame limit window), every 2 s. HEVC: 4.5–6 KB on low, 14–15 KB on
+      medium (about 8× a delta frame), 27 KB on high (5×). H.264: 4.5–7,
+      17–20 and 36–42 KB (9–11×). The first after a step down can run 50%
+      over. The harness's gradient made 1–7 KB keyframes, 1–2× a delta
+      frame.
+    - **OpenH264 sends 1.0× its target** on real footage too, with keyframes
+      of 4.2, 15.4 and 34.5 KB, so item 15's lab figures stand.
+
+    **Real keyframes did not hurt the harness's audio.** `scripts/video-
+    pair.sh --content <file>` plays the clip into the real call. Audio
+    starved per side per 45 s, the clip against the gradient, interleaved:
+    `--cap 62500` 321 against 854 ms (6 sides each), `--cap 150000` 563
+    against 582 ms (6), and `--cap 62500 --burst 3000`, so the relay's
+    bucket cannot swallow a keyframe, 154 against 227 ms (8). Playout
+    depth was the same (p50 89–122 ms against 91–143). The clip gave
+    slightly more frequent short dropouts at the default burst (33 against
+    23 over 6 sides), shorter ones.
+
+    **The simulator does not agree.** With these sizes
+    (`EncoderModel::videotoolbox`, `enc:vt`) it starves the harness links
+    2–3× more (cap500 190 → 402 ms, cap1200 95 → 275 ms), and most of that
+    comes from the retuned rung sending 0.7 rather than 0.6 of its target,
+    not from the keyframes (at the old keyframe ratio, cap500 is already
+    334 ms). So the simulator is pessimistic somewhere, and its harness
+    calibration leaned on the low 0.6. On the realistic links it also
+    starves a 500 kbps link on the lowest rung (258 ms per 60 s call
+    against 8), in 12–30 ms spells every 4 s, about 140 ms into a talk
+    spurt, just after playout has prebuffered; starting the spurts at a
+    random point did not remove them. `videotoolbox()` stays out of every
+    default until the simulator matches the harness with it.
+
+    Pacing video at 1.5× its target cleared those simulated keyframe cells,
+    but the simulator overstates them, so pacing goes to the lab, with a
+    delay-trend signal for `RateControl`, rather than being designed here.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),

@@ -16,10 +16,14 @@
 //! `trace` prints the rate changes, the switches and 50 ms rows around each
 //! dropout (`down` and `jit` are SlideDown, untuned and tuned); `patchbay`
 //! mirrors `scripts/patchbay/video-call.sh`'s cells (compare with the lab).
+//! Add `enc:vt` to any command but `patchbay` to encode as VideoToolbox does
+//! real camera pictures (`EncoderModel::videotoolbox`) in place of the
+//! harness's synthetic camera.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use idfon_adapt::sim::{self, Cc, DecodeWait, Delivery, LinkModel, Report, RungPolicy, Scenario};
+use idfon_adapt::sim::{self, Cc, DecodeWait, Delivery, EncoderModel, LinkModel, Report, RungPolicy, Scenario};
 use idfon_adapt::video_rate::{QueueSignal, Tuning};
 
 fn harness_links() -> Vec<(&'static str, LinkModel)> {
@@ -41,6 +45,18 @@ fn harness_links() -> Vec<(&'static str, LinkModel)> {
         ("cap1200", LinkModel::harness_cap(150_000)),
         ("bursty", bursty),
     ]
+}
+
+/// `enc:vt`: encode as VideoToolbox does real camera pictures.
+static VT: AtomicBool = AtomicBool::new(false);
+
+/// A scenario as `harness` builds it, with `enc:vt` applied.
+fn base_scenario(link: LinkModel) -> Scenario {
+    let mut scenario = Scenario::harness(link);
+    if VT.load(Ordering::Relaxed) {
+        scenario.encoder = EncoderModel::videotoolbox();
+    }
+    scenario
 }
 
 fn real_links() -> Vec<(&'static str, LinkModel)> {
@@ -168,14 +184,14 @@ fn sweep(links: Vec<(&'static str, LinkModel)>, seeds: u64, prepare: impl Fn(&mu
         for on in [false, true] {
             let reports: Vec<Report> = (1..=seeds)
                 .map(|seed| {
-                    let mut scenario = Scenario::harness(link);
+                    let mut scenario = base_scenario(link);
                     scenario.policy.rate_control = on;
                     scenario.seed = seed;
                     prepare(&mut scenario);
                     sim::run(&scenario)
                 })
                 .collect();
-            let mut scenario = Scenario::harness(link);
+            let mut scenario = base_scenario(link);
             prepare(&mut scenario);
             let seconds = scenario.duration.as_secs_f64();
             row(name, if on { "on" } else { "off" }, &reports, seconds);
@@ -190,7 +206,7 @@ fn trace(link: &str, policy: &str, seed: u64, window: Option<f64>) {
         eprintln!("unknown link {link}");
         std::process::exit(2);
     };
-    let mut scenario = Scenario::harness(link);
+    let mut scenario = base_scenario(link);
     scenario.policy.rate_control = policy != "off";
     if policy == "down" {
         scenario.policy.rungs = RungPolicy::SlideDown;
@@ -290,7 +306,7 @@ fn policies(seeds: u64, wait: DecodeWait, cc: Cc, bogus: bool) {
         for policy in [RungPolicy::SlideUp, RungPolicy::SlideDown] {
             let reports: Vec<Report> = (1..=seeds)
                 .map(|seed| {
-                    let mut scenario = Scenario::harness(link);
+                    let mut scenario = base_scenario(link);
                     if real {
                         if !bogus {
                             scenario.delivery = Delivery::LinkRate;
@@ -399,7 +415,7 @@ fn tune(seeds: u64, wait: DecodeWait) {
         for (index, (variant, policy, tuning, start, cc)) in variants.iter().enumerate() {
             let reports: Vec<Report> = (1..=seeds)
                 .map(|seed| {
-                    let mut scenario = Scenario::harness(*link);
+                    let mut scenario = base_scenario(*link);
                     if *real {
                         scenario.duration = Duration::from_secs(60);
                     }
@@ -458,6 +474,7 @@ fn decode_wait(spec: &str) -> DecodeWait {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    VT.store(args.iter().any(|a| a == "enc:vt"), Ordering::Relaxed);
     let seeds = |at: usize| args.get(at).and_then(|s| s.parse().ok()).unwrap_or(8);
     match args.first().map(String::as_str) {
         Some("harness") => sweep(harness_links(), seeds(1), |_| {}),
@@ -520,7 +537,7 @@ fn main() {
                 for on in [false, true] {
                     let mut ms: Vec<u128> = (1..=seeds(1))
                         .map(|seed| {
-                            let mut scenario = Scenario::harness(link);
+                            let mut scenario = base_scenario(link);
                             scenario.policy.rate_control = on;
                             scenario.seed = seed;
                             sim::run(&scenario).starved().as_millis()

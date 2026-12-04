@@ -5,12 +5,15 @@
 //! (`media_live_start_with_profile`, `media_live_set_video_enabled`), writes its
 //! ticket and address to `<dir>/<name>.json`, waits for the other's, then
 //! watches its video (`media_video_start`) and subscribes to its audio
-//! (`media_live_subscribe_with_addrs`). A synthetic 720x1280 camera pushes a
-//! drifting gradient with a moving noise patch at 30 fps, roughly what a
-//! camera gives the encoder.
+//! (`media_live_subscribe_with_addrs`). A synthetic 720x1280 camera pushes
+//! 30 fps: by default a drifting gradient with a moving noise patch, whose
+//! keyframes come out 4-8x smaller than a real camera's; with `--content
+//! <file>`, raw 720x1280 BGRA frames from a file (real footage, played forward
+//! then back so the loop never cuts; `scripts/video-pair.sh` says how to make
+//! one).
 //!
 //! ```text
-//! video_pair --name a --dir <dir> --seconds 30 [--camera-at 0] [--loopback]
+//! video_pair --name a --dir <dir> --seconds 30 [--camera-at 0] [--loopback] [--content <file>]
 //! ```
 //!
 //! Prints one JSON line: rendered frames per second in 5 s windows, and the
@@ -53,11 +56,13 @@ struct Args {
     seconds: u64,
     camera_at: u64,
     loopback: bool,
+    /// `--content <file>`: real footage in place of the gradient.
+    clip: Option<PathBuf>,
 }
 
 fn args() -> Args {
     let mut it = std::env::args().skip(1);
-    let mut args = Args { name: String::new(), dir: PathBuf::new(), seconds: 30, camera_at: 0, loopback: false };
+    let mut args = Args { name: String::new(), dir: PathBuf::new(), seconds: 30, camera_at: 0, loopback: false, clip: None };
     while let Some(flag) = it.next() {
         if flag == "--loopback" {
             args.loopback = true;
@@ -69,6 +74,7 @@ fn args() -> Args {
             "--dir" => args.dir = value.into(),
             "--seconds" => args.seconds = value.parse().unwrap(),
             "--camera-at" => args.camera_at = value.parse().unwrap(),
+            "--content" => args.clip = (value != "gradient").then(|| value.into()),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -105,6 +111,30 @@ fn noise(len: usize) -> Vec<u8> {
             (state >> 24) as u8
         })
         .collect()
+}
+
+/// Raw 720x1280 BGRA frames from a file, played forward then back, so the loop
+/// never cuts (a cut is a keyframe's worth of change no camera makes).
+struct Clip {
+    file: std::fs::File,
+    frames: u64,
+}
+
+impl Clip {
+    fn open(path: &std::path::Path) -> Self {
+        let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let frames = file.metadata().unwrap().len() / (WIDTH as u64 * HEIGHT as u64 * 4);
+        assert!(frames >= 2, "{}: not raw 720x1280 BGRA frames", path.display());
+        Self { file, frames }
+    }
+
+    fn draw(&self, n: u64, frame: &mut [u8]) {
+        use std::os::unix::fs::FileExt as _;
+        let period = 2 * (self.frames - 1);
+        let k = n % period;
+        let index = if k < self.frames { k } else { period - k };
+        self.file.read_exact_at(frame, index * frame.len() as u64).unwrap();
+    }
 }
 
 fn main() {
@@ -174,11 +204,12 @@ fn main() {
     let camera = {
         let stop = stop.clone();
         let camera_at = Duration::from_secs(args.camera_at);
+        let clip = args.clip.as_deref().map(Clip::open);
         std::thread::spawn(move || {
-            // A smooth gradient that drifts, with a moving 192x192 noise patch:
-            // roughly what a camera gives the encoder (motion, some texture).
+            // Without a clip: a smooth gradient that drifts, with a moving
+            // 192x192 noise patch.
             let (w, h) = (WIDTH as usize, HEIGHT as usize);
-            let pool = noise(w * h * 4);
+            let pool = if clip.is_none() { noise(w * h * 4) } else { Vec::new() };
             let mut frame = vec![0u8; w * h * 4];
             let mut enabled = camera_at.is_zero();
             let mut n = 0u64;
@@ -187,21 +218,25 @@ fn main() {
                     media::media_live_set_video_enabled(call, 1);
                     enabled = true;
                 }
-                let shift = n as usize * 2;
-                for y in 0..h {
-                    let row = &mut frame[y * w * 4..(y + 1) * w * 4];
-                    for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        px[0] = ((x + shift) / 3) as u8;
-                        px[1] = ((y + shift) / 5) as u8;
-                        px[2] = ((x + y) / 7) as u8;
-                        px[3] = 255;
+                if let Some(clip) = &clip {
+                    clip.draw(n, &mut frame);
+                } else {
+                    let shift = n as usize * 2;
+                    for y in 0..h {
+                        let row = &mut frame[y * w * 4..(y + 1) * w * 4];
+                        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            px[0] = ((x + shift) / 3) as u8;
+                            px[1] = ((y + shift) / 5) as u8;
+                            px[2] = ((x + y) / 7) as u8;
+                            px[3] = 255;
+                        }
                     }
-                }
-                let (px, py) = ((n as usize * 7) % (w - 192), (n as usize * 11) % (h - 192));
-                for y in 0..192 {
-                    let src = ((y * 191 + n as usize * 4099) % (h - 1)) * w * 4;
-                    let dst = ((py + y) * w + px) * 4;
-                    frame[dst..dst + 192 * 4].copy_from_slice(&pool[src..src + 192 * 4]);
+                    let (px, py) = ((n as usize * 7) % (w - 192), (n as usize * 11) % (h - 192));
+                    for y in 0..192 {
+                        let src = ((y * 191 + n as usize * 4099) % (h - 1)) * w * 4;
+                        let dst = ((py + y) * w + px) * 4;
+                        frame[dst..dst + 192 * 4].copy_from_slice(&pool[src..src + 192 * 4]);
+                    }
                 }
                 let pts_ms = started.elapsed().as_millis() as u64;
                 unsafe { media::media_video_push_frame(frame.as_ptr(), frame.len(), WIDTH, HEIGHT, pts_ms) };
