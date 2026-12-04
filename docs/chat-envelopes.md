@@ -111,17 +111,33 @@ a message waits in its sender's outbox until you are reachable. While it waits,
 the sender's app (or any client, through the daemon's `peer.doorbell`) asks the
 edge to send you one alert push ("New message") so your phone wakes up and
 comes online. The push carries only the sender's name and
-account id, sealed to this key, so the edge and Apple see neither of them.
-The phone's notification extension opens it to show who it is from.
+account id, sealed to this key, so the edge and Apple see neither of them,
+and signed with the sender's account key, so the phone knows who rang: every
+contact holds the same doorbell key and could otherwise seal anyone's name
+and id. The phone's notification extension opens it, checks the signature,
+and shows the phone's own name for that contact.
 
 - Sealing: `idfon-seal` (crates/idfon-seal), hybrid post-quantum: X-Wing
   (ML-KEM-768 + X25519) to the key, then HKDF-SHA256 with info
   `idfon-doorbell/2` to a single-use ChaCha20-Poly1305 key. The sealed blob is
   the 1120-byte X-Wing ciphertext followed by the AEAD ciphertext and tag,
-  base64 (about 1.6 KB; the edge accepts up to 2560 characters). The
-  plaintext is the JSON `{"n": "<name, at most 64 chars>", "i": "<account id>"}`.
-  Every side runs the same Rust code: the daemon directly, the apps and the
-  iPhone's notification extension through its C ABI.
+  base64 (about 1.7 KB; the edge accepts up to 2560 characters). The
+  plaintext (`idfon_seal::doorbell`) is `sender (32 bytes: the Ed25519 public
+  key behind the sender's peer id) || sent_at (8, big-endian Unix seconds) ||
+  signature (64) || name (UTF-8, at most 64 characters)`. The signature, by
+  the sender's account key, covers `"idfon-doorbell/2 sender\n" ||
+  SHA3-256(the recipient's doorbell key) || sent_at || name`, so a doorbell
+  opens only for the key it was sealed to and only within two days of
+  `sent_at` (five minutes ahead at most).
+- Only the daemon seals (it holds the account key): the apps ask it with
+  `doorbell.seal`, the CLI and agents ring with `peer.doorbell`. The apps and
+  the iPhone's notification extension open with `idfon_doorbell_open` (the
+  C ABI). The extension shows a name only for a sender that signed and is
+  one of your contacts, never for a blocked one, and never the name the push
+  carries; otherwise the push stays a plain "New message".
+- A phone replaces its doorbell key when it blocks someone or deletes all
+  its data, and sends the new key to every other contact: the blocked
+  contact's copy stops opening.
 - `IDFON-DOORBELL/1` (a 32-byte X25519 key, HPKE) is gone: a recording of
   its pushes would open once X25519 falls to a quantum computer. Receivers
   ignore it, and a stored X25519 key no longer rings.

@@ -1315,6 +1315,13 @@ async fn handle_request(
         }
         return encode_json(&doorbell::ring_request(&request, store).await).map_err(io::Error::other);
     }
+    if request.method == "doorbell.seal" {
+        let mut request = request.clone();
+        if request_text(&request.params, "identity").is_none() {
+            request.params["identity"] = serde_json::Value::String(session_identity.clone());
+        }
+        return encode_json(&doorbell::seal_request(&request, store)).map_err(io::Error::other);
+    }
     if request.method == "provider.start" {
         let identity = request_text(&request.params, "identity")
             .unwrap_or_else(|| session_identity.clone());

@@ -3,11 +3,14 @@
 //! "New message", so it wakes and comes online for what waits in our outbox.
 //! The push carries only our name and account id, sealed to the contact's
 //! doorbell key (hybrid post-quantum, `idfon_seal`), so the edge and Apple see
-//! neither, now or after X25519 falls to a quantum computer.
+//! neither, now or after X25519 falls to a quantum computer. It is signed
+//! with our account key (`idfon_seal::doorbell`), so the phone knows the
+//! doorbell is ours and not another contact's posing as us.
 //!
-//! The apps ring from their own outbox; this is the same doorbell for every
-//! other client (the `idfon` CLI, agents): the daemon keeps each contact's
-//! key from their `IDFON-DOORBELL/2`, and `peer.doorbell` rings it.
+//! The apps ring from their own outbox, with doorbells this daemon seals and
+//! signs for them (`doorbell.seal`: Swift never holds the account key). Every
+//! other client (the `idfon` CLI, agents) rings through `peer.doorbell`: the
+//! daemon keeps each contact's key from their `IDFON-DOORBELL/2` and rings it.
 
 use std::{
     collections::HashMap,
@@ -20,12 +23,13 @@ use idfon_protocol::{ErrorCode, Request, Response};
 
 use crate::{error_response, request_identity, request_text, success, Store};
 
-/// `idfon_seal` info for doorbells; the apps use the same.
-const INFO: &[u8] = b"idfon-doorbell/2";
 const PREFIX: &str = "IDFON-DOORBELL/2\n";
 /// At most one ring per contact this often while messages wait (the apps'
 /// spacing; the edge also limits rings per caller).
 const SPACING: Duration = Duration::from_secs(10 * 60);
+/// How long the statement we show the edge for a ring stays valid: it is a
+/// bearer ticket, and `url` may name any server.
+const STATEMENT_TTL_SECS: u64 = 10 * 60;
 
 /// The key in an `IDFON-DOORBELL/2` envelope (base64 of a 1216-byte X-Wing
 /// public key), or `None` for any other text or an invalid key.
@@ -63,26 +67,51 @@ pub fn on_received(state: &mut Store, identity: &str, sender: &str, text: &str) 
     true
 }
 
-/// Seals `{"n": name, "i": account}` to `recipient` (base64 X-Wing public
-/// key) with `idfon_seal`: the X-Wing ciphertext, then the AEAD ciphertext,
-/// base64.
-pub fn seal(name: &str, account: &str, recipient: &str) -> Result<String, String> {
+/// A doorbell from `account` (our account key, which signs it) named `name`,
+/// sealed to `recipient` (base64 X-Wing public key), base64
+/// (`idfon_seal::doorbell`).
+pub fn seal(name: &str, account: &idfon_core::IdentityKey, recipient: &str) -> Result<String, String> {
+    use ed25519_dalek::Signer as _;
     let key = STANDARD.decode(recipient).map_err(|_| "doorbell key is not base64")?;
-    let name: String = name.chars().take(64).collect();
-    let plaintext = serde_json::to_vec(&serde_json::json!({"n": name, "i": account}))
-        .map_err(|error| error.to_string())?;
-    let sealed = idfon_seal::seal(&key, INFO, &plaintext).map_err(|error| format!("doorbell key: {error}"))?;
+    let sender = account.signing_key().verifying_key().to_bytes();
+    let sent_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let sealed = idfon_seal::doorbell::seal(&key, &sender, name, sent_at, |message| {
+        account.signing_key().sign(message).to_bytes()
+    })
+    .map_err(|error| format!("doorbell key: {error}"))?;
     Ok(STANDARD.encode(sealed))
 }
 
-/// Opens a sealed doorbell with the recipient's private key: (name, account).
-/// The phone's notification extension does this; kept here for tests.
-#[cfg(test)]
-pub fn open(sealed: &str, private_key: &[u8]) -> Option<(String, String)> {
-    let data = STANDARD.decode(sealed).ok()?;
-    let plain = idfon_seal::open(private_key, INFO, &data).ok()?;
-    let object: serde_json::Value = serde_json::from_slice(&plain).ok()?;
-    Some((object["n"].as_str()?.to_owned(), object["i"].as_str()?.to_owned()))
+/// `doorbell.seal { key, identity? }`: a doorbell from this identity, sealed
+/// to `key` (base64 X-Wing public key, from the contact's
+/// `IDFON-DOORBELL/2`) and signed with its account key. Answers `{sealed}`.
+/// The apps post it from their own outbox (they keep the contact's key and
+/// ring grants); the account key never leaves the daemon.
+///
+/// Local only (the unix socket, or the app's in-process daemon): a peer
+/// can't reach it. It signs only our own name for the key given.
+pub fn seal_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    let fail = |code: ErrorCode, message: String| error_response(request.id.clone(), &request.method, code, message, false);
+    let Some(key) = request_text(&request.params, "key").filter(|key| usable(key)) else {
+        return fail(ErrorCode::InvalidRequest, "key must be a doorbell key (IDFON-DOORBELL/2)".into());
+    };
+    let (name, account) = {
+        let state = store.lock().expect("store mutex poisoned");
+        let Some(identity) = state.find_identity(&request_identity(request)) else {
+            return fail(ErrorCode::InvalidRequest, "unknown identity".into());
+        };
+        match state.identity_key(&identity.id) {
+            Ok(account) => (identity.name.clone(), account),
+            Err(error) => return fail(ErrorCode::Internal, format!("identity key: {error}")),
+        }
+    };
+    match seal(&name, &account, &key) {
+        Ok(sealed) => success(request, serde_json::json!({"sealed": sealed})),
+        Err(message) => fail(ErrorCode::Internal, message),
+    }
 }
 
 /// When each (identity, peer) doorbell last rang.
@@ -97,7 +126,7 @@ struct Ring {
     peer_id: String,
     key: String,
     name: String,
-    account: String,
+    account: idfon_core::IdentityKey,
 }
 
 /// `peer.doorbell { peer, identity?, url? }`: ring the contact's doorbell, so their
@@ -128,8 +157,9 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
                 format!("{} has no doorbell key: their idfon app sends one once it has you as a contact", peer.name),
             );
         };
-        let Some(account) = identity.public_key.clone() else {
-            return fail(ErrorCode::Internal, "this identity has no account id".into());
+        let account = match state.identity_key(&identity.id) {
+            Ok(account) => account,
+            Err(error) => return fail(ErrorCode::Internal, format!("identity key: {error}")),
         };
         Ring { identity: identity.id.clone(), peer_id: peer.id.clone(), key, name: identity.name.clone(), account }
     };
@@ -148,13 +178,23 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
         Err(message) => return fail(ErrorCode::Internal, message),
     };
     // Our own statement (no subject, message.send), as the apps present when
-    // the contact gave them no ring grant; the edge caps these per ref.
+    // the contact gave them no ring grant; the edge caps these per ref. It
+    // expires in ten minutes: it is a bearer ticket, and `url` can name any
+    // server.
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() + STATEMENT_TTL_SECS)
+        .unwrap_or_default();
     let statement = crate::capability_ticket_issue(
         &Request {
             version: idfon_protocol::PROTOCOL_VERSION,
             id: "doorbell-statement".into(),
             method: "access.ticket".into(),
-            params: serde_json::json!({"identity": ring.identity, "capabilities": ["message.send"]}),
+            params: serde_json::json!({
+                "identity": ring.identity,
+                "capabilities": ["message.send"],
+                "expires_at": expires_at.to_string(),
+            }),
         },
         store,
     );
@@ -167,7 +207,7 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
     };
     let caller = idfon_core::CapabilityTicket::decode(&ticket)
         .map(|ticket| ticket.issuer())
-        .unwrap_or_else(|_| ring.account.clone());
+        .unwrap_or_else(|_| ring.account.peer_id());
     let payload = serde_json::json!({"caller_id": caller, "sealed": sealed}).to_string();
     let response = reqwest::Client::new()
         .post(&url)
@@ -216,17 +256,28 @@ mod tests {
         (private, STANDARD.encode(public))
     }
 
+    fn now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    /// Opens a sealed doorbell as the phone does: (name, sender's peer id).
+    fn open(sealed: &str, private_key: &[u8]) -> Option<(String, String)> {
+        let opened = idfon_seal::doorbell::open(private_key, &STANDARD.decode(sealed).ok()?, now()).ok()?;
+        Some((opened.name.clone(), opened.sender_id()))
+    }
+
     #[test]
-    fn seal_opens_with_the_recipient_key() {
+    fn seal_opens_with_the_recipient_key_as_our_account() {
         let (private, public) = keypair();
-        let sealed = seal("Ann Example", "acct-1", &public).unwrap();
-        assert_eq!(open(&sealed, &private), Some(("Ann Example".into(), "acct-1".into())));
+        let account = idfon_core::IdentityKey::generate();
+        let sealed = seal("Ann Example", &account, &public).unwrap();
+        assert_eq!(open(&sealed, &private), Some(("Ann Example".into(), account.peer_id())));
     }
 
     #[test]
     fn names_are_cut_to_64_characters() {
         let (private, public) = keypair();
-        let sealed = seal(&"x".repeat(100), "acct-1", &public).unwrap();
+        let sealed = seal(&"x".repeat(100), &idfon_core::IdentityKey::generate(), &public).unwrap();
         assert_eq!(open(&sealed, &private).unwrap().0.len(), 64);
     }
 
@@ -235,8 +286,33 @@ mod tests {
     #[test]
     fn the_longest_doorbell_fits_the_edge() {
         let (_, public) = keypair();
-        let sealed = seal(&"\u{1F600}".repeat(64), &"a".repeat(64), &public).unwrap();
+        let sealed = seal(&"\u{1F600}".repeat(64), &idfon_core::IdentityKey::generate(), &public).unwrap();
         assert!(sealed.len() <= 2560, "{} base64 chars", sealed.len());
+    }
+
+    /// `doorbell.seal` signs as the identity asked for and seals to the key
+    /// given; a key that isn't a doorbell key is refused.
+    #[test]
+    fn seal_request_signs_as_the_identity() {
+        let (private, public) = keypair();
+        let (dir, store, _) = store_with_phone(None);
+        let request = |key: &str| Request {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: "seal".into(),
+            method: "doorbell.seal".into(),
+            params: serde_json::json!({"key": key, "identity": "default"}),
+        };
+        let response = seal_request(&request(&public), &store);
+        let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else { panic!("{response:?}") };
+        let (name, sender) = open(result["sealed"].as_str().unwrap(), &private).unwrap();
+        {
+            let state = store.lock().unwrap();
+            let me = state.identities.iter().find(|identity| identity.id == "default").unwrap();
+            assert_eq!((name.as_str(), Some(sender.as_str())), (me.name.as_str(), me.public_key.as_deref()));
+        }
+        let bad = seal_request(&request(&STANDARD.encode([9u8; 32])), &store);
+        assert!(matches!(bad.body, idfon_protocol::ResponseBody::Failure { .. }), "{bad:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -251,11 +327,15 @@ mod tests {
     }
 
     fn store_with_phone(key: Option<String>) -> (std::path::PathBuf, Arc<Mutex<Store>>, String) {
+        // A counter, not the clock: tests run in parallel and the clock ticks
+        // in microseconds here.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "idfond-doorbell-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         let mut state = Store::load(&dir).unwrap();
         let phone = "1".repeat(64);
         let mut peer: idfon_protocol::Peer = serde_json::from_value(serde_json::json!({
@@ -312,8 +392,10 @@ mod tests {
         assert_eq!(result["rung"], 1);
         let (path, ticket, body) = seen.lock().unwrap()[0].clone();
         assert_eq!(path, format!("/{phone}/_push/doorbell"));
-        let issuer = idfon_core::CapabilityTicket::decode(&ticket).unwrap().issuer();
-        assert_eq!(body["caller_id"], issuer.as_str());
+        let statement = idfon_core::CapabilityTicket::decode(&ticket).unwrap();
+        assert_eq!(body["caller_id"], statement.issuer().as_str());
+        let expires = statement.expires_at().expect("the statement expires");
+        assert!(expires <= now() + STATEMENT_TTL_SECS && expires > now(), "in ten minutes, not {expires}");
         let (name, account) = open(body["sealed"].as_str().unwrap(), &private).unwrap();
         {
             let state = store.lock().unwrap();

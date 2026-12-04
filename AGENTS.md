@@ -81,6 +81,18 @@ reach, design the authorization first and add a negative test.
   tampering, both ciphertext halves bind), `the_c_abi_round_trips`,
   `key_envelopes_parse_and_bad_keys_do_not` (an `IDFON-DOORBELL/1` X25519 key
   is refused), `the_longest_doorbell_fits_the_edge`.
+- **A doorbell names its sender only with the sender's signature.** Every
+  contact holds the same doorbell key, so the sealed name and id prove
+  nothing (security review M3). `idfon_seal::doorbell` signs with the
+  account key, binds the recipient's key and the time, and the phone opens
+  only through `idfon_doorbell_open`. Never seal a doorbell outside the
+  daemon or add a payload field the signature doesn't cover. Tests:
+  `a_contact_cannot_ring_as_someone_else`,
+  `a_doorbell_does_not_reseal_to_another_recipient`,
+  `a_changed_name_or_time_breaks_the_signature`,
+  `old_and_future_doorbells_do_not_open`,
+  `the_doorbell_opens_through_the_c_abi`,
+  `seal_request_signs_as_the_identity`.
 - **Every endpoint requires relay protocol v3.** `tls::builder()` sets
   `min_relay_protocol_version(V3)`. With v2 or older, a relay we connect to
   can replay our handshake signature to another relay and disconnect us

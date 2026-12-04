@@ -351,6 +351,10 @@ methods! {
     // Ring a contact's message doorbell: one "New message" push that wakes
     // their phone for what waits in the outbox (`IDFON-DOORBELL/2`).
     "peer.doorbell" => PeerDoorbell { pub peer: String }
+    // A doorbell from this identity, sealed to `key` (a contact's
+    // `IDFON-DOORBELL/2` key) and signed with its account key, for the apps
+    // to post from their own outbox. Local only.
+    "doorbell.seal" => DoorbellSeal { pub key: String }
 
     // Rooms
     "room.create" => RoomCreate {

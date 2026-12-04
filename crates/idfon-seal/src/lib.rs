@@ -20,6 +20,9 @@
 //! ChaCha20-Poly1305 key. Sealed bytes are the X-Wing ciphertext, then the
 //! AEAD ciphertext and tag.
 //!
+//! [`doorbell`] is the message doorbell's payload: sealed, and signed by
+//! the sender's account key.
+//!
 //! The same code runs everywhere: the daemon, both apps (iroh-c-ffi
 //! re-exports [`ffi`]) and the iPhone's notification extension (this crate's
 //! own static library).
@@ -31,6 +34,7 @@ use aws_lc_rs::{
     rand::SystemRandom,
 };
 
+pub mod doorbell;
 pub mod ffi;
 
 const ML_KEM_PUBLIC_LEN: usize = 1184;
@@ -215,9 +219,16 @@ fn message_key(shared: &[u8; SHARED_SECRET_LEN], info: &[u8]) -> Result<aead::Le
     Ok(aead::LessSafeKey::new(aead::UnboundKey::from(okm)))
 }
 
-fn copy32(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn copy32(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0; 32];
     out.copy_from_slice(&bytes[..32]);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn copy64(bytes: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    out.copy_from_slice(bytes);
     out
 }
 
