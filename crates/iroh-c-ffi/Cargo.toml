@@ -81,3 +81,6 @@ default = ["linux-vaapi"]
 # keep it enabled by default.
 linux-vaapi = ["iroh-live/vaapi", "idfon-daemon/linux-vaapi"]
 relay-gate = ["idfon-daemon/relay-gate"]
+# Software H.264 (vendored OpenH264) for Linux hosts without VAAPI, such as
+# the patchbay lab (scripts/patchbay/).
+openh264 = ["moq-video/openh264"]

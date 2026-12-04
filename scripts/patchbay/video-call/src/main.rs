@@ -1,0 +1,316 @@
+//! One headless 1:1 video call (`crates/iroh-c-ffi/examples/video_pair.rs`,
+//! sides `a` and `b`) across a patchbay lab, with our own `iroh-relay` inside
+//! the lab. Linux only; run as root in the patchbay VM (`../video-call.sh`).
+//!
+//! ```text
+//! pb-video-call --pair <video_pair> --relay <iroh-relay> --out <dir>
+//!     --cond <name> [--relay-only] [--switch-at SECS] [--seconds N]
+//!     [--buffer-ms MS] [--jitter-ms MS] [--nat]
+//! ```
+//!
+//! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
+//! and `dc` with the relay. The condition goes on the egress of both `a` and
+//! `b`, with half the round trip each way, so each direction of the call has
+//! exactly one bottleneck (the sender's own uplink) with the condition's rate,
+//! loss and buffer, and the round trip is the condition's. With
+//! `--relay-only` both sides run `IDFON_RELAY_ONLY=1`: the media crosses the
+//! same shaped uplinks plus the relay's TCP hop.
+//!
+//! `--switch-at` models a Wi-Fi to LTE handover on `a`: `a` starts on a home
+//! NAT router with the `wifi` condition, and at that second its interface is
+//! replugged onto a carrier-NAT router and the condition becomes `lte`.
+//!
+//! Writes to `--out`: `a.log`/`b.log` (stderr, with the `per-call record`,
+//! `video rung`/`video rate` lines and the scratch samples), `a.out`/`b.out`
+//! (the result JSON), `relay.log`, `queue-a.out`/`queue-b.out` (each uplink's
+//! qdisc stats and relay TCP Send-Q every 50 ms: the real bottleneck queue),
+//! `events.jsonl` and
+//! `meta.json`. No endpoint ids or keys; the lab addresses appear only in the
+//! raw logs.
+
+use std::fs::File;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use patchbay::{Device, IpSupport, Lab, LinkCondition, LinkDirection, RouterPreset};
+
+const RELAY_PORT: u16 = 3340;
+
+struct Args {
+    pair: PathBuf,
+    relay: PathBuf,
+    out: PathBuf,
+    cond: String,
+    relay_only: bool,
+    switch_at: Option<u64>,
+    seconds: u64,
+    buffer_ms: Option<u32>,
+    jitter_ms: Option<u32>,
+    nat: bool,
+}
+
+fn args() -> Result<Args> {
+    let mut it = std::env::args().skip(1);
+    let mut args = Args {
+        pair: PathBuf::new(),
+        relay: PathBuf::new(),
+        out: PathBuf::new(),
+        cond: String::new(),
+        relay_only: false,
+        switch_at: None,
+        seconds: 50,
+        buffer_ms: None,
+        jitter_ms: None,
+        nat: false,
+    };
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--relay-only" => args.relay_only = true,
+            "--nat" => args.nat = true,
+            _ => {
+                let value = it.next().with_context(|| format!("{flag} needs a value"))?;
+                match flag.as_str() {
+                    "--pair" => args.pair = value.into(),
+                    "--relay" => args.relay = value.into(),
+                    "--out" => args.out = value.into(),
+                    "--cond" => args.cond = value,
+                    "--switch-at" => args.switch_at = Some(value.parse()?),
+                    "--seconds" => args.seconds = value.parse()?,
+                    "--buffer-ms" => args.buffer_ms = Some(value.parse()?),
+                    "--jitter-ms" => args.jitter_ms = Some(value.parse()?),
+                    other => bail!("unknown flag {other}"),
+                }
+            }
+        }
+    }
+    if args.pair.as_os_str().is_empty() || args.relay.as_os_str().is_empty() || args.out.as_os_str().is_empty() {
+        bail!("--pair, --relay and --out are required");
+    }
+    if args.cond.is_empty() {
+        args.cond = if args.switch_at.is_some() { "wifi".into() } else { bail!("--cond is required") };
+    }
+    Ok(args)
+}
+
+/// The link conditions, by name. The degrade rungs are copied from iroh's
+/// `tests/patchbay/degrade.rs`; `rtt_ms` also sizes the tbf buffer to one
+/// round trip unless `--buffer-ms` overrides it.
+fn condition(name: &str) -> Result<LinkCondition> {
+    Ok(match name {
+        "cap500-rtt40" => LinkCondition::new().rate_kbit(500).rtt_ms(40).label("cap500-rtt40"),
+        "cap1200-rtt60" => LinkCondition::new().rate_kbit(1200).rtt_ms(60).label("cap1200-rtt60"),
+        "weak-4g" => LinkCondition::new()
+            .rate_mbit(8)
+            .rtt_ms(90)
+            .jitter_ms(15)
+            .loss_pct(2.0)
+            .loss_burst_pkts(8)
+            .label("weak-4g"),
+        "slow-3g" => LinkCondition::new()
+            .rate_mbit(3)
+            .rtt_ms(200)
+            .jitter_ms(30)
+            .loss_pct(3.0)
+            .loss_burst_pkts(10)
+            .label("slow-3g"),
+        "congested-cellular" => LinkCondition::new()
+            .rate_kbit(1500)
+            .rtt_ms(300)
+            .jitter_ms(40)
+            .loss_pct(5.0)
+            .loss_burst_pkts(12)
+            .label("congested-cellular"),
+        // patchbay presets: 200 Mbit, 8 ms, 15 ms buffer / 40 Mbit, 50 ms,
+        // 100 ms buffer.
+        "wifi" => LinkCondition::wifi(),
+        "lte" => LinkCondition::mobile_4g(),
+        other => bail!("unknown condition {other}"),
+    })
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+fn event(out: &Path, name: &str, extra: serde_json::Value) {
+    use std::io::Write as _;
+    let mut line = serde_json::json!({ "wall_ms": wall_ms(), "event": name });
+    if let (Some(line), Some(extra)) = (line.as_object_mut(), extra.as_object()) {
+        line.extend(extra.clone());
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(out.join("events.jsonl")).unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn describe(cond: &LinkCondition) -> serde_json::Value {
+    serde_json::json!({
+        "label": cond.label,
+        "rate_kbit": cond.rate_kbit,
+        "one_way_ms": cond.latency_ms,
+        "jitter_ms": cond.jitter_ms,
+        "loss_pct": cond.loss_pct,
+        "loss_burst_pkts": cond.loss_burst_pkts,
+        "buffer_ms": cond.buffer_ms,
+    })
+}
+
+fn main() -> Result<()> {
+    patchbay::init_userns()?;
+    let args = args()?;
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
+}
+
+async fn run(args: Args) -> Result<()> {
+    let out = std::fs::canonicalize(&args.out).or_else(|_| {
+        std::fs::create_dir_all(&args.out)?;
+        std::fs::canonicalize(&args.out)
+    })?;
+    let mut cond = condition(&args.cond)?;
+    if let Some(ms) = args.buffer_ms {
+        cond = cond.buffer_ms(ms);
+    }
+    // netem applies jitter per packet from its time-sorted queue, so any
+    // jitter reorders packets (QUIC then declares some of them lost);
+    // `--jitter-ms 0` is the control.
+    if let Some(ms) = args.jitter_ms {
+        cond = cond.jitter_ms(ms);
+    }
+    let after = args.switch_at.map(|_| condition("lte")).transpose()?;
+
+    let lab = Lab::new().await?;
+    let router = |name: &'static str, preset: RouterPreset| {
+        let lab = &lab;
+        async move { lab.add_router(name).preset(preset).ip_support(IpSupport::V4Only).build().await }
+    };
+    let dc = router("dc", RouterPreset::PublicV4).await?;
+    let home = if args.nat { RouterPreset::Home } else { RouterPreset::PublicV4 };
+    let (net_a, lte) = if args.switch_at.is_some() {
+        (router("wifi", RouterPreset::Home).await?, Some(router("lte", RouterPreset::IspCgnat).await?))
+    } else {
+        (router("net-a", home).await?, None)
+    };
+    let net_b = router("net-b", home).await?;
+    let relay = lab.add_device("relay").iface("eth0", dc.id()).build().await?;
+    let a = lab.add_device("a").iface("eth0", net_a.id()).build().await?;
+    let b = lab.add_device("b").iface("eth0", net_b.id()).build().await?;
+    for dev in [&a, &b] {
+        dev.iface("eth0").context("eth0")?.set_condition(cond, LinkDirection::Egress).await?;
+    }
+    std::fs::write(
+        out.join("meta.json"),
+        serde_json::json!({
+            "cond": args.cond,
+            "condition": describe(&cond),
+            "after_switch": after.as_ref().map(describe),
+            "relay_only": args.relay_only,
+            "switch_at_s": args.switch_at,
+            "seconds": args.seconds,
+            "nat": args.nat,
+            "shaping": "egress of both a and b, one-way latency each",
+        })
+        .to_string(),
+    )?;
+
+    // Our relay, HTTP on 3340 (relay protocol v3; relay_urls must equal the
+    // URL the endpoints dial).
+    let relay_ip = relay.ip().context("relay has no IPv4")?;
+    let relay_url = format!("http://{relay_ip}:{RELAY_PORT}");
+    let relay_cfg = out.join("relay.toml");
+    std::fs::write(
+        &relay_cfg,
+        format!("http_bind_addr = \"0.0.0.0:{RELAY_PORT}\"\nenable_metrics = false\nrelay_urls = [\"{relay_url}\"]\n"),
+    )?;
+    let mut relay_proc = spawn(&relay, &args.relay, &["--dev", "--config-path", relay_cfg.to_str().unwrap()], &[], &out, "relay")?;
+    wait_tcp(&a, relay_ip, RELAY_PORT).await.context("relay not reachable")?;
+    event(&out, "relay ready", serde_json::json!({}));
+
+    let mut queues = Vec::new();
+    for (name, dev) in [("a", &a), ("b", &b)] {
+        queues.push(spawn(&dev, Path::new("/bin/bash"), &["-c", QUEUE_LOOP], &[], &out, &format!("queue-{name}"))?);
+    }
+
+    let seconds = args.seconds.to_string();
+    let mut sides = Vec::new();
+    for (name, dev) in [("a", &a), ("b", &b)] {
+        let home = out.join(format!("home-{name}"));
+        std::fs::create_dir_all(&home)?;
+        let mut env = vec![
+            ("IDFON_RELAY_URLS", relay_url.clone()),
+            ("IDFON_HOME", home.display().to_string()),
+            ("HOME", home.display().to_string()),
+        ];
+        if args.relay_only {
+            env.push(("IDFON_RELAY_ONLY", "1".into()));
+        }
+        let pair_args = ["--name", name, "--dir", out.to_str().unwrap(), "--seconds", &seconds];
+        sides.push(spawn(&dev, &args.pair, &pair_args, &env, &out, name)?);
+    }
+    event(&out, "pair started", serde_json::json!({}));
+
+    if let (Some(at), Some(lte), Some(after)) = (args.switch_at, lte.as_ref(), after) {
+        tokio::time::sleep(Duration::from_secs(at)).await;
+        event(&out, "switch begin", serde_json::json!({}));
+        let iface = a.iface("eth0").context("eth0")?;
+        iface.replug(lte.id()).await?;
+        a.iface("eth0").context("eth0")?.set_condition(after, LinkDirection::Egress).await?;
+        event(&out, "switch done", serde_json::json!({}));
+    }
+
+    let deadline = Duration::from_secs(args.seconds + 90);
+    for side in &mut sides {
+        match tokio::time::timeout(deadline, side.wait()).await {
+            Ok(status) => {
+                let status = status?;
+                if !status.success() {
+                    eprintln!("a side exited with {status}");
+                }
+            }
+            Err(_) => {
+                eprintln!("a side timed out; killing");
+                let _ = side.kill().await;
+            }
+        }
+    }
+    event(&out, "pair done", serde_json::json!({}));
+    for queue in &mut queues {
+        let _ = queue.kill().await;
+    }
+    let _ = relay_proc.kill().await;
+    Ok(())
+}
+
+/// Each uplink's qdisc stats every 50 ms: `<wall ms> <tc -s -j json>`. The
+/// tbf child (handle 10:) is the bottleneck; its backlog is the queue. Also
+/// `tcp <wall ms> <bytes>`: the Send-Q of this side's TCP connections to the
+/// relay, where a relayed call queues above the tbf.
+const QUEUE_LOOP: &str = "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
+    echo \"tcp $t $(ss -tnH '( dport = :3340 )' | awk '{s+=$3} END {print s+0}')\"; sleep 0.05; done";
+
+fn spawn(dev: &Device, bin: &Path, args: &[&str], env: &[(&str, String)], out: &Path, name: &str) -> Result<tokio::process::Child> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(out.join(format!("{name}.out")))?))
+        .stderr(Stdio::from(File::create(out.join(format!("{name}.log")))?))
+        .kill_on_drop(true);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    dev.spawn_command(cmd).with_context(|| format!("spawn {name}"))
+}
+
+async fn wait_tcp(dev: &Device, ip: Ipv4Addr, port: u16) -> Result<()> {
+    dev.spawn(async move |_| {
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect((ip, port)).await.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        bail!("no answer on {port} after 10 s")
+    })?
+    .await?
+}
