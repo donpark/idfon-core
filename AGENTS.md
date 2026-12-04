@@ -109,6 +109,8 @@ same way.
   before and after), then `scripts/video-pair.sh` (direct, `--cap`,
   `--burst`), several runs each: audio starvation per call varies by 55–100%
   of its mean, so a few harness runs confirm a change but cannot rank one.
+  For real bottlenecks, loss and handovers, `scripts/patchbay/video-call.sh`
+  (a Linux VM; OpenH264, not VideoToolbox).
 - Outgoing video rate (`idfon-adapt/src/video_rate.rs`, driven by
   `iroh-c-ffi/src/video_rate.rs`): the queue and loss thresholds that set a
   1:1 call's video bitrate. Check: the same simulator and

@@ -1,0 +1,16 @@
+[package]
+name = "pb-video-call"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Runs the two video_pair sides across a patchbay lab (Linux only)."
+
+# Not a member of the idfon-core workspace: it builds only on Linux, in the
+# patchbay VM (see ../video-call.sh).
+[workspace]
+
+[dependencies]
+anyhow = "1"
+patchbay = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "fs", "io-util"] }
