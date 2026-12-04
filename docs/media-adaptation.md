@@ -1376,8 +1376,25 @@ Measure first — everything below needs the same instrumentation to prove out.
       costs a duplicate. noq-proto tests
       `network_change_resends_in_flight_data_on_abandon` and
       `remote_abandon_resends_in_flight_data`.
-    - **What is left** (~0.3 s) is mostly the time from the switch to the
-      abandon, while iroh notices the network change.
+    - **Then most of what was left (~0.3 s) was netwatch's debounce.**
+      Every network message moved its 250 ms wait later. In the lab
+      replug, the old addresses went at 3 ms and the new address and
+      default route came at 62–72 ms, so iroh heard of the change at 312
+      ms. Our netwatch fork (donpark/net-tools `idfon-0.20`, on 0.20.3)
+      also reads the interfaces 100 ms after a burst's first message, and
+      publishes only a changed state. Same calls, 4 per arm and codec:
+
+      | | iroh hears (`a`) | Direct again | Starved −0.5…3 s, per side | Longest |
+      | --- | --- | --- | --- | --- |
+      | Opus | 312 → 105 ms | 362 → 162 ms | 387 → 180 ms | 422 → 200 ms |
+      | Liquid | 312 → 104 | 372 → 158 | 269 → 56 | 305 → 110 |
+
+      Every call still saw one network change: the trailing read changed
+      nothing. A burst longer than 100 ms (joining Wi-Fi, cellular waking
+      up) shows iroh a partial state first, so it rebinds, checks the
+      relay and probes twice. The lab does not cover that. On a phone,
+      Wi-Fi usually fades for seconds before the interface goes, so this
+      cuts only the last step.
     - **The 4–15 fps after a switch was the lab.** The runner's `lte`
       condition kept netem's 10 ms jitter under `--jitter-ms 0`. netem
       reorders packets, QUIC called 15–29% of them lost on a 40 Mbit link
