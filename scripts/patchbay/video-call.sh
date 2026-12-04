@@ -19,7 +19,8 @@
 # --relay-cap BYTES_PER_SEC[:BURST] (the relay's per-client limit; ours runs
 # 131072:2097152); --tls (the relay serves HTTPS and QUIC address discovery
 # with a lab CA; --nat implies it, as NATed sides learn their public address
-# only that way).
+# only that way); --extra-addrs N (N unroutable addresses per side, as a phone
+# offers 12-13 to hole-punch; use 10 to measure call start on thin cells).
 #
 # Why a colima VM: patchbay needs Linux network namespaces, and the kernel of
 # Apple's `container` backend (the one `patchbay vm` picks on macOS) has no
