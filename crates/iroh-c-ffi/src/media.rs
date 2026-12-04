@@ -1683,6 +1683,43 @@ fn normal_stall_window(relay: bool) -> std::time::Duration {
     }
 }
 
+/// Subscribing, the catalog and the audio track's answer must all land within
+/// this after the dial, or the attempt ends as a stall does.
+///
+/// WARNING: Regression Zone. Unbounded, an attempt whose dial handed back a
+/// session the peer had already closed (to redial; 5% loss ate the close)
+/// subscribed over it and waited for an announce that never came: the call
+/// stayed silent until hangup (patchbay `congested-cellular --relay-only`,
+/// 2026-12-03). Check: `subscribe_to_a_missing_broadcast_ends_the_attempt`.
+const SETUP_WINDOW: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(8)
+};
+
+/// A setup step outlasted [`SETUP_WINDOW`]. It counts as a stall; returns
+/// whether the retry redials (the session is closed, or it is the second
+/// stall in a row), as the read loop's stall does.
+fn setup_stalled(
+    attempt: u32,
+    stalls_in_row: &mut u32,
+    session: Option<&iroh_live::Session>,
+    stage: &'static str,
+) -> bool {
+    *stalls_in_row += 1;
+    let conn_closed = session.is_some_and(|session| session.connection().close_reason().is_some());
+    let redial = conn_closed || *stalls_in_row >= 2;
+    tracing::warn!(
+        attempt,
+        stage,
+        stalls_in_row = *stalls_in_row,
+        conn_closed,
+        redial,
+        "subscribe setup stalled; treating as early track end"
+    );
+    redial
+}
+
 fn stall_window(call: &MediaCall, relay: bool) -> std::time::Duration {
     let recent_path = PATH_CHANGED_AT
         .lock()
@@ -2024,15 +2061,22 @@ async fn subscribe_decode_once(
                     .map_err(|_| anyhow::anyhow!("dial timed out"))??;
             used_session = Some(dialed);
         }
+        let setup_deadline = tokio::time::Instant::now() + SETUP_WINDOW;
         // A subscribe to a broadcast that is gone (the far end hung up between
-        // attempts) waits for it indefinitely; poll the stop flag so a hangup
-        // here still ends the leg (and `stop_subscriber`'s join returns).
+        // attempts, or its session died unseen) waits for it indefinitely;
+        // poll the stop flag so a hangup here still ends the leg (and
+        // `stop_subscriber`'s join returns), and give up at the setup window.
         let subscribe = session
             .node
             .subscribe(ticket.path().clone(), Reach::Direct(ticket.peer()));
         let subscription = tokio::select! {
             subscription = subscribe => subscription?,
             _ = wait_for_stop(stop) => return Ok(true),
+            _ = tokio::time::sleep_until(setup_deadline) => {
+                redial = setup_stalled(attempt, stalls_in_row, used_session.as_ref(), "subscribe");
+                call.set_sub_state(SUB_RECONNECTING);
+                return Err(anyhow::anyhow!(SubscribeEndError::Transient));
+            }
         };
         if let Some(serving) = subscription.session() {
             used_session = Some(serving);
@@ -2095,6 +2139,11 @@ async fn subscribe_decode_once(
         let catalog = loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(true);
+            }
+            if tokio::time::Instant::now() >= setup_deadline {
+                redial = setup_stalled(attempt, stalls_in_row, used_session.as_ref(), "catalog");
+                call.set_sub_state(SUB_RECONNECTING);
+                return Err(anyhow::anyhow!(SubscribeEndError::Transient));
             }
             if let Some(catalog) = catalog_watch
                 .borrow()
@@ -2169,8 +2218,17 @@ async fn subscribe_decode_once(
         // recovers from its redundant copy by default). Holes past the codec's burst bound
         // still read as gaps.
         decode.recover = Some(true);
-        let mut consumer =
-            moq_audio::decode::Consumer::new(&broadcast, &config, name, decode.clone()).await?;
+        let consumer = tokio::time::timeout_at(
+            setup_deadline,
+            moq_audio::decode::Consumer::new(&broadcast, &config, name, decode.clone()),
+        )
+        .await;
+        let Ok(consumer) = consumer else {
+            redial = setup_stalled(attempt, stalls_in_row, used_session.as_ref(), "audio track");
+            call.set_sub_state(SUB_RECONNECTING);
+            return Err(anyhow::anyhow!(SubscribeEndError::Transient));
+        };
+        let mut consumer = consumer?;
         let input = AudioInput {
             format: Format::F32,
             sample_rate: 48_000,
@@ -4370,6 +4428,64 @@ mod tests {
         assert!(attempts >= 2, "the close should end the first attempt");
         let recovered = recovered.expect("audio came back after the session closed");
         assert!(recovered < 6_000, "recovery took {recovered} ms");
+    }
+
+    /// A subscribe that is never answered (the broadcast is gone, or the session died unseen)
+    /// must end the attempt at the setup window instead of waiting until hangup, and a second
+    /// one in a row must redial (patchbay, 2026-12-03: a relayed call silent for 39 s).
+    #[test]
+    fn subscribe_to_a_missing_broadcast_ends_the_attempt() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        no_relay();
+        let call = TestCall::open();
+        let ticket_text = call.publish(true, AudioCodec::Opus, 24_000, 1);
+        let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
+        let missing = super::BroadcastTicket::at(
+            ticket.peer(),
+            moq_net::Path::new(&format!("{}-gone", ticket.path())).expect("path"),
+        );
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stalls_in_row = 0u32;
+        let mut ended = Vec::new();
+        for attempt in 1..=2 {
+            let started = std::time::Instant::now();
+            let result = super::tokio_executor(super::subscribe_decode_once(
+                &call.call,
+                listener.clone(),
+                missing.clone(),
+                Some(addr.clone()),
+                &stop,
+                None,
+                None,
+                &mut 0,
+                std::time::Instant::now(),
+                attempt,
+                &mut 0u32,
+                &mut stalls_in_row,
+            ));
+            let err = result.expect_err("an unanswered subscribe ends the attempt");
+            assert!(
+                matches!(err.downcast_ref::<super::SubscribeEndError>(), Some(super::SubscribeEndError::Transient)),
+                "{err:#}"
+            );
+            ended.push(started.elapsed());
+        }
+        super::media_live_stop(call.handle);
+        super::tokio_executor(async move {
+            listener.node.shutdown().await;
+            listener.endpoint.close().await;
+        });
+        for elapsed in &ended {
+            assert!(
+                *elapsed >= super::SETUP_WINDOW && *elapsed < super::SETUP_WINDOW + std::time::Duration::from_secs(3),
+                "ended after {elapsed:?}"
+            );
+        }
+        assert_eq!(stalls_in_row, 2, "each counts as a stall");
     }
 
 
