@@ -130,6 +130,27 @@ It needs the iroh and noq forks pinned in the workspace `Cargo.toml`
 (n0-computer/iroh#3535); without the feature, nothing changes. Background:
 idfon-home `docs/ip-exposure.md`.
 
+## Post-quantum key exchange (`tls.key_exchange`)
+
+Every iroh connection (peers, relay HTTPS, relay address discovery) offers
+hybrid X25519MLKEM768 first (`idfon_core::tls`). `tls.key_exchange` /
+`IDFON_TLS_KEY_EXCHANGE` decides what happens with a peer or relay that has
+no ML-KEM (stock iroh, which uses `ring`):
+
+- `prefer-hybrid` (default): fall back to X25519.
+- `require-hybrid`: refuse it. The dial fails at once (our noq fork sends the
+  CONNECTION_CLOSE that n0-computer/noq#892 drops).
+
+An unknown value is read as `require-hybrid`. Between two endpoints that both
+offer hybrid nothing changes: TLS 1.3 signs the handshake, so an attacker
+can't force X25519 either way. So requiring it guards against misconfigured
+and old peers, and is policy. TLS to services we don't run (speech and LLM
+providers) keeps preferring. The apps have no switch for it yet.
+
+Our relay has the same choice in its own config: `[tls] key_exchange =
+"prefer-hybrid" | "require-hybrid"` (iroh fork, `iroh-relay` built with
+`tls-aws-lc-rs`; idfon-edge deploys it).
+
 ## What each process does
 
 | Process | Configuration | Parameter |

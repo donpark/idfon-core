@@ -41,6 +41,7 @@ pub const SETTINGS: &[Setting] = &[
     setting("IDFON_RELAY_BULK", "relay.bulk", "file transfers: auto (direct, or a relay other than the shared free ones), direct-only, or any"),
     setting("IDFON_RELAY_MEDIA", "relay.media", "call media: any (relay fallback) or direct-only"),
     setting("IDFON_RELAY_CA_FILE", "relay.ca_file", "PEM bundle for a relay with a private CA"),
+    setting("IDFON_TLS_KEY_EXCHANGE", "tls.key_exchange", "peer and relay connections: prefer-hybrid (default; X25519 fallback) or require-hybrid (post-quantum X25519MLKEM768 only)"),
     setting("IDFON_EDGE_URL", "edge.url", "public edge base URL (gateway fallback, `publish`, `web`)"),
     secret("IDFON_EDGE_TOKEN", "edge.token", "edge bearer token"),
     secret("IDFON_EDGE_TICKET", "edge.ticket", "edge capability ticket"),

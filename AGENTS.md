@@ -55,9 +55,15 @@ reach, design the authorization first and add a negative test.
   never `Endpoint::builder(presets::…)` or iroh-live's `EndpointConfig`/`MoqPreset`: iroh's presets pick `ring`, which is
   X25519 only, so recorded calls and messages become decryptable once quantum
   computers can break X25519. Never offer a standalone ML-KEM group either; the
-  X25519 half keeps the session safe if ML-KEM breaks. Tests:
+  X25519 half keeps the session safe if ML-KEM breaks. `tls.key_exchange =
+  require-hybrid` drops the X25519 fallback; an unknown value must read as
+  require, never as prefer. A refused dial must fail at once, not hang: keep
+  the noq fork's fix for n0-computer/noq#892 until upstream has one. Tests:
   `idfon_endpoints_agree_on_hybrid_post_quantum`,
-  `prefers_hybrid_and_never_offers_standalone_ml_kem`.
+  `prefers_hybrid_and_never_offers_standalone_ml_kem`,
+  `key_exchange_defaults_to_prefer_and_fails_closed`,
+  `requiring_hybrid_refuses_peers_without_ml_kem_promptly` (re-run it on
+  every noq pin move).
 - **Every other TLS client prefers hybrid post-quantum key exchange too.**
   reqwest and tokio-websockets (the speech and LLM providers a voice agent
   streams call audio to, the edge, OTLP) use rustls' process default: every
