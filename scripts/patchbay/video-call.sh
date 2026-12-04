@@ -20,7 +20,8 @@
 # netem, tbf or htb, so link conditions fail there. Colima's Ubuntu kernel has
 # them. The VM is a dedicated profile ($PB_PROFILE, default idfon-pb); it
 # mounts this repo read-write, so OUT must be inside it (default under
-# target/patchbay-video/).
+# target/patchbay-video/). The mount is the checkout that last ran `setup`:
+# re-run `setup` from another checkout to move it.
 #
 # Linux encodes with OpenH264 (software): rate control and keyframe sizes
 # differ from VideoToolbox on a phone.
