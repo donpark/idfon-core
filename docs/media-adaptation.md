@@ -1090,6 +1090,51 @@ Measure first — everything below needs the same instrumentation to prove out.
     but the simulator overstates them, so pacing goes to the lab, with a
     delay-trend signal for `RateControl`, rather than being designed here.
 
+17. **Two-way calls: one side's video floors** (2026-12-04). The harness
+    with LiquidCodec (`--audio liquid`: a stand-in with its packet size,
+    80 ms framing and 120 ms playout floor) against Opus, real footage,
+    `--cap 62500 --burst 3000`, 4 calls each:
+    - **Liquid starved 52 ms over 8 sides, Opus 1,532 ms** (about 190 ms
+      per side per 45 s). Arrival gaps were the same; Liquid's deeper
+      playout (p50 210–230 ms against 80–110) absorbs them, at about
+      0.1 s more delay.
+    - **In every call, with either codec, one side's video went to the
+      100 kbps floor** while the other climbed to 400–540 kbps on the same
+      500 kbps link. The floored side read a 40–60 ms queue, the climbing
+      side 6–28 ms, at the same moments. On Liquid calls the climber
+      reached the high rung, and the floored side's view of it fell to
+      11–15 fps.
+
+    Traced (noq logging each packet sent and received, both sides on one
+    clock), the queue is real and sits in the **climbing** side's uplink:
+    its packets waited 35–75 ms (p50) and up to 140 ms, while the floored
+    side's waited under 1 ms. Two faults put each side's reading in the
+    wrong place:
+    - **The relay delivers in 100 ms batches.** iroh-relay's rate limit
+      refills its bucket every 100 ms (`Bucket`, refill period 100 ms), so
+      a saturated client's packets reach the peer in batches of one
+      period's bytes. The peer acks each batch at once, and QUIC takes one
+      round-trip sample per ack, from the largest packet acked: the newest
+      in the batch, which waited least. So the climber's samples (one per
+      100 ms) read 0.3–67 ms where its packets waited up to 140, its
+      smoothed round trip stayed under the 30 ms overuse line, and it kept
+      climbing. Our relay limits this way in open mode (1 Mbit/s each,
+      `pnpm edge open`), so relayed calls over that rate do the same.
+    - **A round trip carries the other side's uplink queue.** The floored
+      side's packets go out on an idle uplink, but the acks for them ride
+      back on the climber's queued uplink. Its round trip reads the
+      climber's whole queue, and it backs off for traffic that is not
+      its own. This one holds on any link, relay or direct: in a two-way
+      call each side's round trip includes the other's uplink.
+
+    A round-trip queue signal cannot tell the two directions apart. The
+    next `RateControl` reads the forward path alone: the receiver measures
+    how late each frame arrives against the sender's timestamp (a trend,
+    so clock offset cancels) and reports it back, and the sender acts on
+    the queue its own stream builds. The 11–15 fps on high matches the
+    climber's standing queue (frames arriving 35–140 ms late in 100 ms
+    batches); to be checked once the climber sees its queue.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.
