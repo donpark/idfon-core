@@ -5,8 +5,9 @@
 //! (`media_live_start_with_profile`, `media_live_set_video_enabled`), writes its
 //! ticket and address to `<dir>/<name>.json`, waits for the other's, then
 //! watches its video (`media_video_start`) and subscribes to its audio
-//! (`media_live_subscribe_with_addrs`). A synthetic 720x1280 camera pushes
-//! 30 fps: by default a drifting gradient with a moving noise patch, whose
+//! (`media_live_subscribe_with_addrs`); `b` subscribes 300 ms after `a`, over
+//! the session `a` dialed, as the second phone in a real call does. A
+//! synthetic 720x1280 camera pushes 30 fps: by default a drifting gradient with a moving noise patch, whose
 //! keyframes come out 4-8x smaller than a real camera's; with `--content
 //! <file>`, raw 720x1280 BGRA frames from a file (real footage, played forward
 //! then back so the loop never cuts; `scripts/video-pair.sh` says how to make
@@ -23,8 +24,8 @@
 //! health record's frame age, rendition, path and throughput timeline.
 //!
 //! Run it through `scripts/video-pair.sh`, which homes both sides on a local
-//! relay (optionally rate-limited). Run bare, the endpoints home on n0's
-//! public relays and the media may go through them.
+//! relay (optionally rate-limited). Run bare, it needs a relay set
+//! (`IDFON_RELAY_URLS`, docs/relay-config.md); there is no default relay.
 
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -359,6 +360,24 @@ fn main() {
     let peer_ticket = CString::new(peer["ticket"].as_str().unwrap()).unwrap();
     let peer_addr = CString::new(peer["addr"].as_str().unwrap()).unwrap();
 
+    // A real call staggers the two subscriptions: one phone dials, and the other subscribes
+    // over that session 0.17-0.54 s (median 0.18 s) after admitting it (two iPhones,
+    // 2026-12-03: one connection per call). Started together, both would dial and hold two
+    // connections, each with its own handshake, hole-punch and MTU probes, doubling what a
+    // call's first second sends. So b subscribes 300 ms after a dials: b admits a's session
+    // 60-150 ms after the dial on the lab's links. Not after a plays: a call's broadcast is
+    // announced only to the peers the call subscribes to, so a plays only once b has
+    // subscribed.
+    let a_dialing = args.dir.join("a.dialing");
+    if args.name == "a" {
+        std::fs::write(&a_dialing, b"").unwrap();
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !a_dialing.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
     let subscribed = media::media_live_subscribe_with_addrs(call, peer_ticket.as_c_str().into(), peer_addr.as_c_str().into());
     video::media_video_set_render_cb(call, std::ptr::null(), render);
     let watching = take(video::media_video_start(call, peer_ticket.as_c_str().into()));

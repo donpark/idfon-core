@@ -996,6 +996,18 @@ Measure first — everything below needs the same instrumentation to prove out.
       fast with our live cap (128 KiB/s, 2 MiB burst) and with 64 KiB/s
       and a 3 KB burst as with none, since the punch finishes before video
       queues behind it. The cap binds only on calls that never go direct.
+    - **Until 2026-12-04 each lab call held two connections.** Both
+      sides subscribed at once, so both dialed, and each connection ran its
+      own handshake, hole-punch probes (padded to 1200 B) and MTU probes:
+      about 50 KB from each side before its first media packet on a 500
+      kbps link, 0.8 s of it. On phones the second side subscribes over the
+      session the first one dialed, 0.17–0.54 s after admitting it (four
+      calls, 2026-12-03), so the lab doubled what a call starts with.
+      `video_pair`'s `b` now subscribes 300 ms after `a` dials. A/Bs run
+      before then compared arms under the same doubled setup, so their
+      rankings stand, but their start costs (items 17–19, lab and macOS
+      harness alike: both run `video_pair`) are overstated. Item 20
+      measured 15 s into calls and is unaffected.
     - **Open:** a 22 s call start after two 8 s dial timeouts (slow-3g;
       netem's burst loss counts packets, so at handshake rates one burst
       can span seconds). The 4–15 fps on high after the switch was the
@@ -1255,7 +1267,8 @@ Measure first — everything below needs the same instrumentation to prove out.
       opens 720p at that rate, and 700 flooded a 500 kbps link's first
       seconds. At the 8%/s climb a fast link reaches 700 kbps in about 6 s.
 
-    Results. Lab (direct links, OpenH264, camera footage): audio starved
+    Results (two connections per call, so the start costs are overstated:
+    item 15). Lab (direct links, OpenH264, camera footage): audio starved
     per side, SlideUp → SlideDown with a 700 kbps start → with 450, and the
     share of the first 5 s on 720p. SlideUp and the 700 start were
     interleaved in one run, the 700 and 450 starts in another; sides pooled:
