@@ -1,0 +1,19 @@
+[package]
+name = "idfon-adapt"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Call media adaptation policy: pure controllers (video rung, video rate) and a model simulator to tune them in."
+
+[features]
+default = []
+# The model simulator (src/sim): a bottleneck link, an encoder and audio
+# playout in simulated time, for tuning the controllers. Tests and the `sim`
+# example use it; the apps never build it.
+sim = []
+
+[dependencies]
+
+[[example]]
+name = "sim"
+required-features = ["sim"]

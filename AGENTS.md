@@ -102,12 +102,16 @@ the crate, and run the check it names before and after the change. When a fix
 lands for a regression that tests could not have caught, mark the spot the
 same way.
 
-- Incoming video (`iroh-c-ffi/src/video.rs`, `video_abr.rs`, `av.rs`): frame
-  rate, rung choice, the lip-sync gate, and the camera-off clear. Check:
-  `scripts/video-pair.sh` (direct, `--cap`, `--burst`), several runs each:
-  some failures show in one run in three.
-- Outgoing video rate (`iroh-c-ffi/src/video_rate.rs`): the queue and loss
-  thresholds that set a 1:1 call's video bitrate. Check: the same
+- Incoming video (`iroh-c-ffi/src/video.rs`, `idfon-adapt/src/video_rung.rs`,
+  `iroh-c-ffi/src/av.rs`): frame rate, rung choice, the lip-sync gate, and
+  the camera-off clear. Check: the model simulator first (`cargo run -p
+  idfon-adapt --features sim --example sim -- harness 64` and `links 32`,
+  before and after), then `scripts/video-pair.sh` (direct, `--cap`,
+  `--burst`), several runs each: audio starvation per call varies by 55–100%
+  of its mean, so a few harness runs confirm a change but cannot rank one.
+- Outgoing video rate (`idfon-adapt/src/video_rate.rs`, driven by
+  `iroh-c-ffi/src/video_rate.rs`): the queue and loss thresholds that set a
+  1:1 call's video bitrate. Check: the same simulator and
   `scripts/video-pair.sh` runs, before and after; compare audio starvations
   first.
 

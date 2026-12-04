@@ -809,6 +809,68 @@ Measure first — everything below needs the same instrumentation to prove out.
     a failed climb every 30 s. The bursty link is the
     weak spot: it shows no queue until its bucket runs dry, so the rate
     climbs unseen and then drops 40% at a time.
+    **Correction (2026-12-03):** the table adds up both sides of the call,
+    and two to three runs cannot rank policies. Per side, over more runs,
+    `--cap 62500` is a wash (about 250 ms off, 257 ms on); `--cap 150000`
+    (283 → 107 ms) and the bursty link (847 → 315 ms) still rest on 2–3
+    runs each. Item 13's simulator puts per-call variance at 55–100% of the
+    mean.
+13. **Model simulator** (tool, 2026-12-03). `crates/idfon-adapt` holds the
+    controllers free of I/O: `video_rung` (SlideUp) and `video_rate`
+    (RateControl), which iroh-c-ffi drives. Its `sim` feature runs the same
+    controllers over a modelled call in simulated time: a token-bucket and
+    drop-tail bottleneck, a transport that sends everything at once (what a
+    BBR estimate of 1.1 Gbps through the relay amounts to), a VideoToolbox
+    encoder that sends 72% of its target (60% after a retune, as measured),
+    the player's switch behaviour, and PacedPlayback behind the audio
+    decoder. 64 calls of 45 s take about half a second:
+    `cargo run -p idfon-adapt --features sim --example sim -- harness 64`
+    (the harness links), `links 32` (real round trips and loss), `trace
+    <link> <on|off> [seed]` (50 ms rows around each dropout).
+    Calibrated against `scripts/video-pair.sh`, audio starved per side per
+    45 s (sim over 16 seeds; harness over 2–5 runs):
+
+    | Link | Rate | Sim | Harness |
+    | --- | --- | --- | --- |
+    | direct | either | 0 ms | 0 ms |
+    | `--cap 62500` | off / on | 186 / 190 ms | ~250 / ~257 ms |
+    | `--cap 150000` | off / on | 112 / 95 ms | ~283 / ~107 ms |
+    | bursty | off / on | 559 / 333 ms | ~847 / ~315 ms |
+
+    Rung shares match the harness. What it found:
+    - **The harness can't rank policies by itself.** Over 64 seeds,
+      `--cap 62500` with the rate off starves 174 ms per call on average,
+      with a standard deviation of 127 ms and a range of 28–889 ms. That is
+      why the harness runs disagreed.
+    - **Lost audio waits 250 ms.** A call's audio decoder waits for a missing
+      frame until the newest frame is 250 ms past it (`decode.delay.max` in
+      media.rs; moq-mux's `Delay::max`), and only then rebuilds it from the
+      next frame's redundancy. A retransmit comes about a round trip late,
+      but playout holds only 60–200 ms. So on any path whose round trip is
+      longer than the prebuffer, every lost audio packet runs playout dry.
+      Each dry spell also ends SlideUp's climb, so video sinks with it.
+      Giving the frame up 40 ms before playout would run dry
+      (`DecodeWait::Target`) changes, over 32 seeds of 60 s with the rate
+      off:
+
+      | Link | Today (250 ms) | Target − 40 ms |
+      | --- | --- | --- |
+      | 20 Mbps, 40 ms, 0.5% loss | 77 ms, 6.5 dropouts; 52% on 720p high | 0 ms; 95% on high |
+      | 5 Mbps relayed, 180 ms, 0.5% loss | 485 ms, 6.5 dropouts | 15 ms, 0.8 dropouts |
+      | 8 Mbps, 90 ms, 2% loss | 289 ms, 10 dropouts; 20% on high | 25 ms, 1.5 dropouts; 89% on high |
+      | 1.5 Mbps, 300 ms, 5% loss | 2225 ms, 24 dropouts | 114 ms, 6 dropouts |
+
+      `Consumer::set_max_delay` can follow PacedPlayback's target. One
+      catch: the same delay tells the publisher how stale a group may get
+      before it is skipped. With BBR's estimate this high nothing waits at
+      the publisher, so that side does not act today. Not changed yet; it
+      needs patchbay runs with loss on the real code first.
+    - **A congestion window changes nothing on links the stream fits.** With
+      two round trips of window, the queue stays under one round trip, so
+      the window never binds. It acts only during overload.
+    - **SlideUp never climbs on 500–800 kbps links once delivery is known:**
+      its fit test asks for 1.25× the next rung. That is by design; the
+      slide-down policy (next) covers those links.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
