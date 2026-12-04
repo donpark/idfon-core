@@ -17,7 +17,9 @@
 # --content FILE (raw 720x1280 BGRA footage inside this repo, see
 # scripts/video-pair.sh); --audio liquid (the LiquidCodec stand-in);
 # --relay-cap BYTES_PER_SEC[:BURST] (the relay's per-client limit; ours runs
-# 131072:2097152).
+# 131072:2097152); --tls (the relay serves HTTPS and QUIC address discovery
+# with a lab CA; --nat implies it, as NATed sides learn their public address
+# only that way).
 #
 # Why a colima VM: patchbay needs Linux network namespaces, and the kernel of
 # Apple's `container` backend (the one `patchbay vm` picks on macOS) has no

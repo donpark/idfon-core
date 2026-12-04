@@ -984,6 +984,18 @@ Measure first — everything below needs the same instrumentation to prove out.
       pause hides the outage. A pause declared just before the switch may
       go out on the dead path (inferred from send counts), and the receiver
       then counts the silence as starvation.
+    - **Both sides NATed (`--nat`) never went direct** (12 calls) until
+      the lab relay served QUIC address discovery: its `--dev` mode serves
+      plain HTTP, and idfon-core skips address discovery for `http://`
+      relays, so neither side learned its public address. With `--tls`
+      (HTTPS and address discovery on a lab CA, trusted through
+      `IDFON_RELAY_CA_FILE`; `--nat` now implies it) both sides are direct
+      by the first 0.5 s sample, and back on a direct path within 0.5 s of
+      a Wi-Fi to LTE switch. **A relay cap does not slow the punch**
+      (2026-12-04, `--relay-cap`): fresh calls and handovers punched as
+      fast with our live cap (128 KiB/s, 2 MiB burst) and with 64 KiB/s
+      and a 3 KB burst as with none, since the punch finishes before video
+      queues behind it. The cap binds only on calls that never go direct.
     - **Open:** a 22 s call start after two 8 s dial timeouts (slow-3g;
       netem's burst loss counts packets, so at handshake rates one burst
       can span seconds), and 4–15 fps on high after the switch. The relayed
