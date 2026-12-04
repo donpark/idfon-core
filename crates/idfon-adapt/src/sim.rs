@@ -96,6 +96,10 @@ pub struct LinkModel {
     pub buffer: Duration,
     /// The fraction of packets lost at random.
     pub loss: f64,
+    /// The mean run of consecutive losses, in packets (netem's Gilbert-Elliott
+    /// model, as patchbay's `loss_burst_pkts` sets it). At most 1 loses each
+    /// packet on its own.
+    pub loss_burst: f64,
     /// Extra one-way delay, uniform up to this.
     pub jitter: Duration,
     pub relayed: bool,
@@ -113,6 +117,7 @@ impl LinkModel {
             burst_bytes: u64::from(MTU + 40),
             buffer,
             loss: 0.0,
+            loss_burst: 1.0,
             jitter: Duration::ZERO,
             relayed: false,
             overhead: 40,
@@ -131,6 +136,7 @@ impl LinkModel {
             burst_bytes: bytes_per_second / 4,
             buffer: Duration::from_secs(4),
             loss: 0.0,
+            loss_burst: 1.0,
             jitter: Duration::ZERO,
             relayed: true,
             overhead: 80,
@@ -146,6 +152,10 @@ pub enum Delivery {
     Fixed(u64),
     /// The link's true rate.
     LinkRate,
+    /// This multiple of the link's rate. On patchbay's real bottlenecks the
+    /// estimate calls read (cwnd over the round trip) is 2-8x the link, p50
+    /// about 3x (2026-12-03).
+    Scaled(f64),
 }
 
 /// How much the transport lets into the network.
@@ -195,6 +205,19 @@ impl EncoderModel {
             startup: Duration::from_millis(50),
         }
     }
+
+    /// OpenH264 on patchbay's synthetic camera (2026-12-03): it sends what it
+    /// is asked for, before and after a retune (p50 0.95-1.34x), with a
+    /// keyframe every 2 s of 20-24 KB on medium at 700 kbps against ~2.6 KB
+    /// deltas (3 KB against 0.8 KB on low at 200 kbps).
+    pub fn openh264() -> Self {
+        Self {
+            efficiency: 1.0,
+            retuned_efficiency: 1.0,
+            keyframe_ratio: 7.0,
+            ..Self::harness()
+        }
+    }
 }
 
 /// One rung of the published ladder.
@@ -202,6 +225,9 @@ impl EncoderModel {
 pub struct RungModel {
     pub name: String,
     pub bitrate: u64,
+    /// The smallest keyframe the encoder makes at this rung's picture size,
+    /// in bytes, however low its target (0: keyframes scale with the target).
+    pub keyframe_floor: u32,
 }
 
 /// The call ladder (iroh-c-ffi media.rs `live_video_rungs_for`).
@@ -211,6 +237,22 @@ pub fn call_ladder() -> Vec<RungModel> {
         .map(|(name, bitrate)| RungModel {
             name: name.into(),
             bitrate,
+            keyframe_floor: 0,
+        })
+        .collect()
+}
+
+/// The call ladder as OpenH264 encodes it on patchbay (2026-12-03): a
+/// keyframe stays 15.5 KB on medium's 720p even at a 170 kbps target, and
+/// 1.6 KB on low's 360p at 100 kbps.
+pub fn openh264_ladder() -> Vec<RungModel> {
+    let floors = [1_600, 15_500, 15_500];
+    call_ladder()
+        .into_iter()
+        .zip(floors)
+        .map(|(rung, keyframe_floor)| RungModel {
+            keyframe_floor,
+            ..rung
         })
         .collect()
 }
@@ -361,6 +403,18 @@ impl Scenario {
             trace: false,
         }
     }
+
+    /// A `scripts/patchbay/video-call.sh` call on `link`: OpenH264, the
+    /// delivery estimate as calls read it there, 50 s.
+    pub fn patchbay(link: LinkModel) -> Self {
+        Self {
+            delivery: Delivery::Scaled(3.0),
+            encoder: EncoderModel::openh264(),
+            rungs: openh264_ladder(),
+            duration: Duration::from_secs(50),
+            ..Self::harness(link)
+        }
+    }
 }
 
 /// One audio dropout.
@@ -502,6 +556,8 @@ struct Bottleneck {
     last_arrival: Duration,
     /// Arrival time at B, the packet, whether it is lost.
     flying: VecDeque<(Duration, Packet, bool)>,
+    /// In a loss burst ([`LinkModel::loss_burst`]).
+    losing: bool,
 }
 
 impl Bottleneck {
@@ -513,7 +569,25 @@ impl Bottleneck {
             tokens: model.burst_bytes as f64,
             last_arrival: Duration::ZERO,
             flying: VecDeque::new(),
+            losing: false,
         }
+    }
+
+    /// Whether the next packet is lost: independently at [`LinkModel::loss`],
+    /// or in Gilbert-Elliott runs averaging [`LinkModel::loss_burst`] packets
+    /// at the same long-run rate (patchbay: r = 1/B, p = L / (B (1 - L))).
+    fn lose(&mut self, rng: &mut Rng) -> bool {
+        let (loss, burst) = (self.model.loss, self.model.loss_burst);
+        if burst <= 1.0 || loss <= 0.0 {
+            return rng.unit() < loss;
+        }
+        let loss = loss.min(0.999);
+        self.losing = if self.losing {
+            rng.unit() >= 1.0 / burst
+        } else {
+            rng.unit() < loss / (burst * (1.0 - loss))
+        };
+        self.losing
     }
 
     fn capacity(&self) -> u64 {
@@ -551,7 +625,7 @@ impl Bottleneck {
             let jitter = self.model.jitter.mul_f64(rng.unit());
             let arrival = (now + self.model.rtt / 2 + jitter).max(self.last_arrival);
             self.last_arrival = arrival;
-            let lost = rng.unit() < self.model.loss;
+            let lost = self.lose(rng);
             self.flying.push_back((arrival, packet, lost));
         }
     }
@@ -883,6 +957,7 @@ impl<'a> Sim<'a> {
             delivery: Some(match s.delivery {
                 Delivery::Fixed(bps) => bps,
                 Delivery::LinkRate => s.link.rate_bps,
+                Delivery::Scaled(times) => (s.link.rate_bps as f64 * times) as u64,
             }),
             relayed: s.link.relayed,
             ..LinkSample::default()
@@ -1082,10 +1157,15 @@ impl<'a> Sim<'a> {
                 model.efficiency
             };
             let gop_bits = efficiency * target as f64 * model.gop.as_secs_f64();
-            let delta = gop_bits / (per_gop as f64 - 1.0 + model.keyframe_ratio);
+            let scaled = gop_bits / (per_gop as f64 - 1.0 + model.keyframe_ratio);
+            // A keyframe floor takes its excess out of the deltas, so the rung
+            // still averages its target.
+            let floor = f64::from(self.s.rungs[encoder.rung].keyframe_floor) * 8.0;
+            let key_bits = (scaled * model.keyframe_ratio).max(floor);
+            let delta = ((gop_bits - key_bits) / (per_gop as f64 - 1.0).max(1.0)).max(8.0);
             let key = encoder.frames.is_multiple_of(per_gop);
             let bits = if key {
-                delta * model.keyframe_ratio
+                key_bits
             } else {
                 delta * self.rng.lognormal(model.size_sigma)
             };
@@ -1431,6 +1511,29 @@ impl<'a> Sim<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_loss_keeps_the_rate_in_runs_of_the_mean_length() {
+        let model = LinkModel {
+            loss: 0.05,
+            loss_burst: 12.0,
+            ..LinkModel::plain(1_500_000, Duration::from_millis(300), Duration::from_millis(300))
+        };
+        let mut link = Bottleneck::new(model);
+        let mut rng = Rng::new(7);
+        let (mut lost, mut runs, mut was) = (0u32, 0u32, false);
+        let packets = 400_000;
+        for _ in 0..packets {
+            let now = link.lose(&mut rng);
+            lost += u32::from(now);
+            runs += u32::from(now && !was);
+            was = now;
+        }
+        let rate = f64::from(lost) / f64::from(packets);
+        let mean_run = f64::from(lost) / f64::from(runs);
+        assert!((rate - 0.05).abs() < 0.005, "rate {rate}");
+        assert!((mean_run - 12.0).abs() < 1.0, "mean run {mean_run}");
+    }
 
     #[test]
     fn a_wide_link_never_starves_and_climbs_to_the_top() {
