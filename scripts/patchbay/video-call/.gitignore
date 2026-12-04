@@ -1,0 +1,2 @@
+# A local `cargo check`; the lab builds into the VM's ~/tgt-pb.
+/target/
