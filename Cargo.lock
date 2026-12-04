@@ -3071,7 +3071,7 @@ dependencies = [
 [[package]]
 name = "iroh-live"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3095,7 +3095,7 @@ dependencies = [
 [[package]]
 name = "iroh-live-node"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3922,7 +3922,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-access"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "async-channel",
  "moq-net",
@@ -3935,7 +3935,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-adaptive"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "tracing",
 ]
@@ -3943,7 +3943,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-json"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "moq-json",
  "moq-net",
@@ -3953,7 +3953,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-player"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "derive_more",
  "hang",
@@ -3974,7 +3974,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-publisher"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3998,7 +3998,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-sources"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "bytes",
  "derive_more",
@@ -4216,7 +4216,7 @@ dependencies = [
 [[package]]
 name = "moq-transport-iroh"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e219a4f3#e219a4f3281bab695d37371f1007b3f0c811a5e0"
+source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
 dependencies = [
  "bytes",
  "iroh",

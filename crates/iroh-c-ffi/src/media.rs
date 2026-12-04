@@ -1166,12 +1166,8 @@ impl AudioPlayback for DevicePlayback {
 }
 
 /// Every rung keeps motion: a still rung reads as a frozen call, so capacity
-/// pressure removes pixels or bits (down a rung) or the picture, never the
-/// cadence.
-fn live_video_renditions() -> VideoEncoding {
-    VideoEncoding::ladder(live_video_rungs())
-}
-
+/// pressure removes pixels or bits (down a rung, or a lower bitrate from
+/// crate::video_rate) or the picture, never the cadence.
 fn live_video_rungs() -> Vec<VideoRendition> {
     live_video_rungs_for(live_video_codec())
 }
@@ -1327,7 +1323,14 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             // The codec is fixed for the publication, so the first call after
             // launch waits briefly for the switch rather than settle for H.264.
             crate::switches::first_answer(std::time::Duration::from_millis(500)).await;
-            broadcast.set_video(shell_video_source(capture.clone()), live_video_renditions())?;
+            let rungs = live_video_rungs();
+            let rates = rungs
+                .iter()
+                .filter_map(|rung| Some((rung.name.clone(), rung.config.bitrate?.as_bps())))
+                .collect();
+            broadcast.set_video(shell_video_source(capture.clone()), VideoEncoding::ladder(rungs))?;
+            // Each rung's bitrate follows the viewer's link (crate::video_rate).
+            crate::video_rate::start(call.id, rates);
         }
         tracing::info!(target: "idfon.media", "live track setup complete; creating ticket");
         let ticket = layout.ticket(plane.node.id(), &call.broadcast_name)?.to_string();
@@ -1589,6 +1592,7 @@ fn stop_live(call: &MediaCall) {
     // Fold the per-call report before the counters reset (health §B2.2).
     crate::health::finish_call_sampling(call.id);
     crate::abr::stop(call.id);
+    crate::video_rate::stop(call.id);
     let capture = &call.capture;
     capture.video_enabled.store(false, Ordering::Relaxed);
     let underruns = capture.underruns.swap(0, Ordering::Relaxed);

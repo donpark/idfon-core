@@ -778,6 +778,37 @@ Measure first — everything below needs the same instrumentation to prove out.
     allowed degradation range; the policy state machine of B2.4 runs over it.
     `stereo-calls.md`'s stereo toggle is the first "form" input already in the
     UI.
+12. **Continuous video rate for 1:1 calls** (change). The rung sets the
+    picture size; the bitrate inside the rung follows the viewer's link in
+    small steps, like FaceTime's single stream. A retune takes effect on the
+    next frame with no keyframe; a rung switch starts with one, and on a
+    500 kbps link that burst ran the audio dry 0.2–1.5 s after every climb.
+    **Landed 2026-12-03**: `crates/iroh-c-ffi/src/video_rate.rs` drives the
+    publisher's `set_video_bitrate` (our iroh-live fork) from the queue the
+    call builds on the path (smoothed round trip minus the path's minimum)
+    and from loss. A queue of 30 ms or more drops the rate 15%, and a queue
+    of 100 ms or more drops it 40%. A clear path (under 10 ms) climbs 8%/s,
+    or 2%/s near the rate the link last pushed back at. The rate never
+    goes above twice what the encoding rung actually sends, so an idle rung
+    opens near what the path has carried. With several viewers, every rung
+    keeps its configured rate. Delivery estimates cannot steer it: cwnd/rtt
+    read 100 Mbps–1 Tbps and BBR3's `max_bw` read 100 Mbps on a 500 kbps
+    link (application-limited, bursty media).
+    Measured with `scripts/video-pair.sh` (45 s runs; 2 baseline and 3 new
+    runs per link). Audio starved per run, on average:
+
+    | Link | Before | After |
+    | --- | --- | --- |
+    | direct | 0 ms | 0 ms |
+    | `--cap 62500` | 606 ms | 488 ms |
+    | `--cap 150000` | 565 ms | 213 ms |
+    | `--cap 81250 --burst 400000` | 1694 ms | 630 ms |
+
+    On the capped links the call climbed to the 720p rung and held it (the
+    bursty link stepped down once). Before, it sat on the lowest rung, with
+    a failed climb every 30 s. The bursty link is the
+    weak spot: it shows no queue until its bucket runs dry, so the rate
+    climbs unseen and then drops 40% at a time.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),

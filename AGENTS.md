@@ -106,6 +106,10 @@ same way.
   rate, rung choice, the lip-sync gate, and the camera-off clear. Check:
   `scripts/video-pair.sh` (direct, `--cap`, `--burst`), several runs each:
   some failures show in one run in three.
+- Outgoing video rate (`iroh-c-ffi/src/video_rate.rs`): the queue and loss
+  thresholds that set a 1:1 call's video bitrate. Check: the same
+  `scripts/video-pair.sh` runs, before and after; compare audio starvations
+  first.
 
 ## Checks
 
