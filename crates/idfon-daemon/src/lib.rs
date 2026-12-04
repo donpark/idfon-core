@@ -1838,8 +1838,13 @@ fn answer_callers(
 
 /// Resolves the dial target peer (MessageSend grant enforced, matching the
 /// message path) and hands the serialized endpoint address to the live dial
-/// handler.
-fn live_dial_dispatch(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+/// handler, which dials from the identity's own endpoint: the callee answers
+/// only callers it knows by endpoint id.
+fn live_dial_dispatch(
+    request: &Request,
+    store: &Arc<Mutex<Store>>,
+    transport: Option<&Arc<TransportMode>>,
+) -> Response {
     let Some(to) = request_text(&request.params, "to").filter(|value| !value.is_empty()) else {
         return error_response(
             request.id.clone(),
@@ -1913,9 +1918,21 @@ fn live_dial_dispatch(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         );
     }
     drop(state);
+    let Some(transport) = transport else {
+        return transport_not_ready(request);
+    };
+    let Some(transport) = transport.current_transport(&identity_id) else {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "no transport for identity".into(),
+            false,
+        );
+    };
     let mut last = None;
     for (_, address) in targets {
-        let response = live::live_dial(request, &address);
+        let response = live::live_dial(request, &address, Arc::clone(&transport));
         if response.ok {
             return response;
         }
@@ -3173,7 +3190,7 @@ fn dispatch_with_transport(
         "blob.progress" => media_resource_progress(&request, store),
         "session.list" => media_sessions(&request, store),
         "live.publish" => live::live_publish(&request),
-        "live.dial" => live_dial_dispatch(&request, store),
+        "live.dial" => live_dial_dispatch(&request, store, transport),
         "live.answer" => {
             let identity_id = resolved_identity_id(&request, store);
             let from = request_text(&request.params, "from").filter(|from| !from.is_empty());

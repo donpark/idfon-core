@@ -260,18 +260,30 @@ pub fn listen_to_wav(
     handle.join().map_err(|_| anyhow::anyhow!("listener thread panicked"))?
 }
 
+/// A node on the daemon's identity endpoint for an outgoing 1:1 call. The
+/// callee answers only callers it knows (contacts or `--from`) by endpoint
+/// id, so the call must come from ours: a throwaway endpoint is a stranger
+/// it never accepts. The node dials only; the transport's accept loop keeps
+/// the endpoint.
+pub(crate) fn identity_node(transport: &idfon_core::transport::IrohTransport) -> (Node, LiveLayout) {
+    apply_media_paths();
+    let layout = LiveLayout::default();
+    (Node::new(transport.endpoint().clone(), layout.config()), layout)
+}
+
 /// Dials `peer_addr` (a serde_json-serialized iroh `EndpointAddr`, as stored
-/// in the daemon's peer registry) and publishes `path`'s audio on the
-/// session only. Unlike [`LivePublisher`] there is no ticket: the session
-/// is the capability, so no third party can subscribe. Blocks until the
-/// peer hangs up (its subscribe session closes) or `seconds` elapses
-/// (`None` = wait for hangup). Returns wall-clock time held open.
+/// in the daemon's peer registry) from `transport`'s endpoint (our identity)
+/// and publishes `path`'s audio on the session only. Unlike
+/// [`LivePublisher`] there is no ticket: the session is the capability, so
+/// no third party can subscribe. Blocks until the peer hangs up (its
+/// subscribe session closes) or `seconds` elapses (`None` = wait for
+/// hangup). Returns wall-clock time held open.
 pub fn stream_to_peer(
+    transport: std::sync::Arc<idfon_core::transport::IrohTransport>,
     path: &Path,
     loop_playback: bool,
     peer_addr: &str,
     seconds: Option<u64>,
-    relay: bool,
 ) -> anyhow::Result<u64> {
     let path = path.to_path_buf();
     let peer_addr = peer_addr.to_string();
@@ -279,35 +291,31 @@ pub fn stream_to_peer(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(stream_peer(&path, loop_playback, &peer_addr, seconds, relay))
+            .block_on(stream_peer(&transport, &path, loop_playback, &peer_addr, seconds))
     });
     handle.join().map_err(|_| anyhow::anyhow!("caller thread panicked"))?
 }
 
 async fn stream_peer(
+    transport: &idfon_core::transport::IrohTransport,
     path_arg: &Path,
     loop_playback: bool,
     peer_addr: &str,
     seconds: Option<u64>,
-    relay: bool,
 ) -> anyhow::Result<u64> {
     let addr: EndpointAddr = serde_json::from_str(peer_addr)
         .map_err(|err| anyhow::anyhow!("invalid peer endpoint address: {err}"))?;
     let peer = addr.id;
-    let endpoint = build_endpoint(relay).await?;
-    let live = MountedNode::spawn(endpoint);
+    let (node, layout) = identity_node(transport);
     // The session is the capability: the call broadcast is visible to the
     // dialed peer only.
-    let path = live.layout.path(live.node.id(), CALL_NAME)?;
-    let (_publication, broadcast) =
-        live.node
-            .publish_with(path, Audience::peers([peer]), |producer| {
-                LocalBroadcast::try_from(producer.clone())
-            })?;
+    let path = layout.path(node.id(), CALL_NAME)?;
+    let (_publication, broadcast) = node.publish_with(path, Audience::peers([peer]), |producer| {
+        LocalBroadcast::try_from(producer.clone())
+    })?;
     let capture = FileAudioCapture::open(path_arg, loop_playback).await?;
     broadcast.set_audio(Box::new(capture).into_source(), audio_encoding::voice())?;
-    let session = live
-        .node
+    let session = node
         .connect(addr)
         .await
         .map_err(|err| anyhow::anyhow!("dial call: {err}"))?;
@@ -323,7 +331,8 @@ async fn stream_peer(
     }
     let held_ms = base.elapsed().as_millis() as u64;
     drop(broadcast);
-    live.shutdown().await;
+    session.connection().close(0u32.into(), b"hangup");
+    node.shutdown().await;
     Ok(held_ms)
 }
 
