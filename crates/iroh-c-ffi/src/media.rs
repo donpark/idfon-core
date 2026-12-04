@@ -298,33 +298,76 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
 /// Playout floor for LiquidCodec tracks: one 80 ms packet plus 40 ms of arrival slack.
 const LIQUID_PLAYOUT_FLOOR_MS: u64 = 120;
 
-/// The decoder's longest wait for a missing audio packet: the start, and the
-/// fixed wait when playback has no adaptive target (device playback).
+/// The decoder's longest wait for a missing audio packet: the start, the
+/// wait while a retransmit can still land in time, and the fixed wait when
+/// playback has no adaptive target (device playback).
 const DECODE_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(250);
-/// The decoder stops waiting this long before playout would run dry, and
-/// rebuilds the packet from the next one's redundancy (Opus FEC or DRED,
-/// LiquidCodec's copy).
+/// When a retransmit cannot land within [`DECODE_WAIT_MAX`], the decoder stops
+/// waiting this long before playout would run dry, and rebuilds the packet
+/// from the next one's redundancy (Opus FEC or DRED, LiquidCodec's copy).
 const DECODE_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(40);
 /// The decoder waits at least this long: a packet reordered by a few
 /// milliseconds still plays as itself.
 const DECODE_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(40);
+/// A retransmit must land this far inside [`DECODE_WAIT_MAX`] to be waited for.
+const RETRANSMIT_SLACK: std::time::Duration = std::time::Duration::from_millis(20);
+/// Once giving up early, a retransmit must land this much further inside the
+/// long wait before the decoder waits for it again, so a round trip near the
+/// edge does not flip the subscription back and forth.
+const RETRANSMIT_HYSTERESIS: std::time::Duration = std::time::Duration::from_millis(30);
 
-/// How long the audio decoder waits for a missing packet before rebuilding it,
-/// given playout's prebuffer `target`: the margin inside it, in 20 ms steps so
-/// jitter does not resend the subscription every packet.
-///
-/// WARNING: Regression Zone. A wait past the target runs playout dry on every
-/// lost packet whose retransmit takes longer than the target (any path with
-/// RTT above 60–200 ms), and each dry spell also ends the video climb. Check:
-/// `cargo run -p idfon-adapt --features sim --example sim -- links-wait
-/// target:40 32` and `-- patchbay 16 target:40`, then
-/// `scripts/patchbay/video-call.sh` on `weak-4g`, `slow-3g` and
-/// `congested-cellular` with `--jitter-ms 0`, several runs before and after
-/// (docs/media-adaptation.md items 13 and 15).
-fn decode_wait(target: std::time::Duration) -> std::time::Duration {
+/// How much later than a lost packet its retransmit lands: QUIC declares the
+/// loss 9/8 of a round trip after sending (on a later packet's
+/// acknowledgement, which may wait 25 ms), and the copy takes the same trip.
+fn retransmit_lateness(rtt: std::time::Duration) -> std::time::Duration {
+    rtt * 9 / 8 + std::time::Duration::from_millis(25)
+}
+
+/// [`DECODE_WAIT_MARGIN`] inside playout's prebuffer `target`, in 20 ms steps
+/// so jitter does not resend the subscription every packet.
+fn wait_inside_target(target: std::time::Duration) -> std::time::Duration {
     let wait = target.saturating_sub(DECODE_WAIT_MARGIN);
     let wait = std::time::Duration::from_millis(wait.as_millis() as u64 / 20 * 20);
     wait.clamp(DECODE_WAIT_MIN, DECODE_WAIT_MAX)
+}
+
+/// How long the audio decoder waits for a missing packet before rebuilding it.
+/// While a retransmit can land within [`DECODE_WAIT_MAX`] (round trips up to
+/// about 180 ms), it waits for it: the listener hears the real audio. On
+/// longer round trips the wait could only run playout dry, so it ends
+/// [`DECODE_WAIT_MARGIN`] inside playout's target.
+///
+/// WARNING: Regression Zone. Both directions broke on patchbay (2026-12-03):
+/// - Waiting 250 ms on a 300 ms round trip ran playout dry on every loss
+///   (congested-cellular: about 4.6 s dry per minute; giving up early, 3.1 s).
+/// - Giving up early on a 90 ms round trip doubled the dropouts (weak-4g:
+///   119 to 295 ms per side). The held-back packets had been keeping
+///   playout's target near its 200 ms ceiling, deep enough for the link's
+///   200 ms outages; without them it decayed to 60–100 ms between outages.
+///
+/// Check: patchbay `weak-4g`, `slow-3g` and `congested-cellular` with
+/// `--jitter-ms 0`, several runs before and after (docs/media-adaptation.md
+/// items 13 and 15). The simulator misses the second effect.
+#[derive(Default)]
+struct DecodeWait {
+    /// Giving up inside the target (the retransmit would land too late).
+    early: bool,
+}
+
+impl DecodeWait {
+    /// The wait for playout's `target` on a path whose round trip is `rtt`
+    /// (unknown keeps the last choice).
+    fn wait(&mut self, target: std::time::Duration, rtt: Option<std::time::Duration>) -> std::time::Duration {
+        if let Some(rtt) = rtt {
+            let lands = retransmit_lateness(rtt) + RETRANSMIT_SLACK;
+            if lands > DECODE_WAIT_MAX {
+                self.early = true;
+            } else if lands + RETRANSMIT_HYSTERESIS <= DECODE_WAIT_MAX {
+                self.early = false;
+            }
+        }
+        if self.early { wait_inside_target(target) } else { DECODE_WAIT_MAX }
+    }
 }
 
 /// The call's audio renditions: the chosen codec first, plus an alternate so
@@ -2238,8 +2281,8 @@ async fn subscribe_decode_once(
         decode.output = output;
         // How long a missing packet holds back the ones after it (moq-mux waits
         // until the newest audio is this far past the hole) before it is rebuilt
-        // from the next packet. Starts long; with paced playback the read loop
-        // brings it inside the playout target (`decode_wait`).
+        // from the next packet. Starts long; with paced playback on a long round
+        // trip the read loop brings it inside the playout target (`DecodeWait`).
         decode.delay.max = Some(DECODE_WAIT_MAX);
         // Live playout rebuilds lost packets from the next packet's in-band FEC copy or
         // DRED, concealing what neither covers (moq-audio's recovering decode; LiquidCodec
@@ -2367,7 +2410,8 @@ async fn subscribe_decode_once(
         let mut pending_switch: Option<PendingSwitch> = None;
         // The current consumer's loss counters already folded into the health record.
         let mut losses_seen = moq_audio::decode::Losses::default();
-        // The current consumer's wait for a missing packet (`decode_wait`).
+        // The wait for a missing packet, and the current consumer's.
+        let mut decode_wait = DecodeWait::default();
         let mut decode_wait_set = DECODE_WAIT_MAX;
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -2455,7 +2499,10 @@ async fn subscribe_decode_once(
                 }
             }
             if let Some(handle) = playout_handle.as_ref() {
-                let wait = decode_wait(handle.target());
+                let rtt = subscription
+                    .serving_link()
+                    .and_then(|link| link.sample.rtt.or(link.sample.min_rtt));
+                let wait = decode_wait.wait(handle.target(), rtt);
                 if wait != decode_wait_set {
                     consumer.set_max_delay(wait);
                     decode_wait_set = wait;
@@ -3063,8 +3110,8 @@ pub fn media_emergency_stop() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioCodec, DECODE_WAIT_MARGIN, DECODE_WAIT_MAX, DECODE_WAIT_MIN, LIQUID_PLAYOUT_FLOOR_MS,
-        VideoCodec, decode_wait,
+        AudioCodec, DECODE_WAIT_MARGIN, DECODE_WAIT_MAX, DECODE_WAIT_MIN, DecodeWait,
+        LIQUID_PLAYOUT_FLOOR_MS, VideoCodec, wait_inside_target,
     };
     use std::sync::Arc;
 
@@ -3238,19 +3285,27 @@ mod tests {
     }
 
     #[test]
-    fn decode_wait_ends_inside_the_playout_target() {
+    fn decode_wait_holds_for_a_retransmit_that_lands_in_time() {
         let ms = std::time::Duration::from_millis;
-        // Opus at the 60 ms floor target: the minimum, so reordering still plays.
-        assert_eq!(decode_wait(ms(60)), DECODE_WAIT_MIN);
-        // LiquidCodec's 120 ms floor: the next 80 ms packet arrives inside it.
-        assert_eq!(decode_wait(ms(LIQUID_PLAYOUT_FLOOR_MS)), ms(80));
-        // Jitter moves it in 20 ms steps, always the margin inside the target.
-        assert_eq!(decode_wait(ms(135)), ms(80));
-        assert_eq!(decode_wait(ms(200)), ms(160));
+        let mut wait = DecodeWait::default();
+        // No round trip yet, or a short one: wait for the retransmit.
+        assert_eq!(wait.wait(ms(60), None), DECODE_WAIT_MAX);
+        assert_eq!(wait.wait(ms(60), Some(ms(90))), DECODE_WAIT_MAX);
+        // A 300 ms round trip: the retransmit lands ~360 ms late, so give up inside the target.
+        assert_eq!(wait.wait(ms(200), Some(ms(300))), ms(160));
+        assert_eq!(wait.wait(ms(60), Some(ms(300))), DECODE_WAIT_MIN);
+        assert_eq!(wait.wait(ms(LIQUID_PLAYOUT_FLOOR_MS), Some(ms(300))), ms(80));
+        // Near the edge it keeps its choice until clearly back inside.
+        assert_eq!(wait.wait(ms(200), Some(ms(170))), ms(160));
+        assert_eq!(wait.wait(ms(200), Some(ms(150))), DECODE_WAIT_MAX);
+        assert_eq!(wait.wait(ms(200), Some(ms(180))), DECODE_WAIT_MAX);
+        assert_eq!(wait.wait(ms(200), Some(ms(185))), ms(160));
+        // Unknown keeps the last choice.
+        assert_eq!(wait.wait(ms(200), None), ms(160));
         for target in (60..=400).step_by(5) {
-            let wait = decode_wait(ms(target));
-            assert!(wait <= DECODE_WAIT_MAX);
-            assert!(wait + DECODE_WAIT_MARGIN <= ms(target).max(DECODE_WAIT_MIN + DECODE_WAIT_MARGIN));
+            let inside = wait_inside_target(ms(target));
+            assert!(inside <= DECODE_WAIT_MAX);
+            assert!(inside + DECODE_WAIT_MARGIN <= ms(target).max(DECODE_WAIT_MIN + DECODE_WAIT_MARGIN));
         }
     }
 
