@@ -170,7 +170,8 @@ See "Introductions".
 | `peer.remove` | `{ ref }` | `{}` |
 | `peer.resolve` | `{ ref }` | live channel info |
 | `peer.show` / `peer.status` | `{ ref }` | `{ peer }`; `peer.status` adds `path`: `"direct"` (an open IP path to any of the peer's endpoints), `"relay"` (open only through a relay) or `"unknown"` (no recent connection, or no transport yet). A snapshot of iroh's `remote_info` on the requesting identity's endpoint, not a watcher; automatic downloads use it to weigh relay cost |
-| `peer.doorbell` | `{ peer, url? }` | `{ rung }` (devices the edge pushed to) or `{ rung: 0, skipped: "recent" }` — rings the contact's message doorbell (docs/chat-envelopes.md `IDFON-DOORBELL/2`): seals our name and account id to their `doorbell_key` and posts it to `<edge>/<peer>/_push/doorbell` with our own `message.send` statement. At most once per contact every ten minutes (reset when a message to them is delivered). Fails without their key or an edge (`IDFON_EDGE_URL`, or `url`) |
+| `peer.doorbell` | `{ peer, url? }` | `{ rung }` (devices the edge pushed to) or `{ rung: 0, skipped: "recent" }` — rings the contact's message doorbell (docs/chat-envelopes.md `IDFON-DOORBELL/2`): seals our name and account id to their `doorbell_key` and posts it to `<edge>/<peer>/_push/doorbell` with our own `message.send` statement. At most once per contact every ten minutes (reset when a message to them is delivered). Fails without their key or an edge (`IDFON_EDGE_URL`, or `url`). The doorbell is signed with our account key; the statement expires in ten minutes |
+| `doorbell.seal` | `{ key, identity? }` | `{ sealed }` — a doorbell from this identity, sealed to `key` (base64 of a contact's `IDFON-DOORBELL/2` key) and signed with its account key (docs/chat-envelopes.md), for the apps to post from their own outbox; the account key never leaves the daemon. Local only |
 
 #### Contact exchange (vCards)
 
