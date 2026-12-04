@@ -5,7 +5,8 @@
 //! ```text
 //! pb-video-call --pair <video_pair> --relay <iroh-relay> --out <dir>
 //!     --cond <name> [--relay-only] [--switch-at SECS] [--seconds N]
-//!     [--buffer-ms MS] [--jitter-ms MS] [--nat]
+//!     [--buffer-ms MS] [--jitter-ms MS] [--nat] [--tls]
+//!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
 //! ```
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
@@ -15,6 +16,11 @@
 //! loss and buffer, and the round trip is the condition's. With
 //! `--relay-only` both sides run `IDFON_RELAY_ONLY=1`: the media crosses the
 //! same shaped uplinks plus the relay's TCP hop.
+//!
+//! With `--tls` the relay serves HTTPS and QUIC address discovery, with a
+//! throwaway lab CA the endpoints trust through `IDFON_RELAY_CA_FILE`; that
+//! is how a NATed endpoint learns its public address, so `--nat` implies it
+//! (without it the two NATed sides never punch through and stay relayed).
 //!
 //! `--switch-at` models a Wi-Fi to LTE handover on `a`: `a` starts on a home
 //! NAT router with the `wifi` condition, and at that second its interface is
@@ -38,6 +44,8 @@ use anyhow::{bail, Context, Result};
 use patchbay::{Device, IpSupport, Lab, LinkCondition, LinkDirection, RouterPreset};
 
 const RELAY_PORT: u16 = 3340;
+/// The relay's HTTPS port with `--tls` (QUIC address discovery is on 7842).
+const RELAY_TLS_PORT: u16 = 3443;
 
 struct Args {
     pair: PathBuf,
@@ -50,6 +58,8 @@ struct Args {
     buffer_ms: Option<u32>,
     jitter_ms: Option<u32>,
     nat: bool,
+    /// The relay serves HTTPS and QUIC address discovery (implied by `--nat`).
+    tls: bool,
     /// Raw 720x1280 BGRA footage for the camera (video_pair `--content`).
     content: Option<PathBuf>,
     /// `opus` or `liquid` (video_pair `--audio`).
@@ -72,6 +82,7 @@ fn args() -> Result<Args> {
         buffer_ms: None,
         jitter_ms: None,
         nat: false,
+        tls: false,
         content: None,
         audio: None,
         relay_cap: None,
@@ -80,6 +91,7 @@ fn args() -> Result<Args> {
         match flag.as_str() {
             "--relay-only" => args.relay_only = true,
             "--nat" => args.nat = true,
+            "--tls" => args.tls = true,
             _ => {
                 let value = it.next().with_context(|| format!("{flag} needs a value"))?;
                 match flag.as_str() {
@@ -105,6 +117,7 @@ fn args() -> Result<Args> {
             }
         }
     }
+    args.tls |= args.nat;
     if args.pair.as_os_str().is_empty() || args.relay.as_os_str().is_empty() || args.out.as_os_str().is_empty() {
         bail!("--pair, --relay and --out are required");
     }
@@ -228,19 +241,32 @@ async fn run(args: Args) -> Result<()> {
             "switch_at_s": args.switch_at,
             "seconds": args.seconds,
             "nat": args.nat,
+            "tls": args.tls,
             "relay_cap": args.relay_cap,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
     )?;
 
-    // Our relay, HTTP on 3340 (relay protocol v3; relay_urls must equal the
-    // URL the endpoints dial).
+    // Our relay, HTTP on 3340, or HTTPS on 3443 with `--tls` (relay protocol
+    // v3; relay_urls must equal the URL the endpoints dial).
     let relay_ip = relay.ip().context("relay has no IPv4")?;
-    let relay_url = format!("http://{relay_ip}:{RELAY_PORT}");
+    let tls = if args.tls { Some(lab_certs(&out, relay_ip)?) } else { None };
+    let (relay_url, relay_port) = match tls {
+        Some(_) => (format!("https://{relay_ip}:{RELAY_TLS_PORT}"), RELAY_TLS_PORT),
+        None => (format!("http://{relay_ip}:{RELAY_PORT}"), RELAY_PORT),
+    };
     let relay_cfg = out.join("relay.toml");
     let mut relay_toml =
         format!("http_bind_addr = \"0.0.0.0:{RELAY_PORT}\"\nenable_metrics = false\nrelay_urls = [\"{relay_url}\"]\n");
+    if let Some(certs) = &tls {
+        relay_toml.push_str(&format!(
+            "enable_quic_addr_discovery = true\n\n[tls]\ncert_mode = \"Manual\"\nhttps_bind_addr = \"0.0.0.0:{RELAY_TLS_PORT}\"\n\
+             manual_cert_path = \"{}\"\nmanual_key_path = \"{}\"\n",
+            certs.cert.display(),
+            certs.key.display()
+        ));
+    }
     if let Some((rate, burst)) = args.relay_cap {
         relay_toml.push_str(&format!("\n[limits.client.rx]\nbytes_per_second = {rate}\n"));
         if let Some(burst) = burst {
@@ -248,8 +274,10 @@ async fn run(args: Args) -> Result<()> {
         }
     }
     std::fs::write(&relay_cfg, relay_toml)?;
-    let mut relay_proc = spawn(&relay, &args.relay, &["--dev", "--config-path", relay_cfg.to_str().unwrap()], &[], &out, "relay")?;
-    wait_tcp(&a, relay_ip, RELAY_PORT).await.context("relay not reachable")?;
+    let cfg_path = relay_cfg.to_str().context("relay config path")?;
+    let relay_args: &[&str] = if tls.is_some() { &["--config-path", cfg_path] } else { &["--dev", "--config-path", cfg_path] };
+    let mut relay_proc = spawn(&relay, &args.relay, relay_args, &[], &out, "relay")?;
+    wait_tcp(&a, relay_ip, relay_port).await.context("relay not reachable")?;
     event(&out, "relay ready", serde_json::json!({}));
 
     let mut queues = Vec::new();
@@ -269,6 +297,9 @@ async fn run(args: Args) -> Result<()> {
         ];
         if args.relay_only {
             env.push(("IDFON_RELAY_ONLY", "1".into()));
+        }
+        if let Some(certs) = &tls {
+            env.push(("IDFON_RELAY_CA_FILE", certs.ca.display().to_string()));
         }
         let mut pair_args = vec!["--name", name, "--dir", out.to_str().unwrap(), "--seconds", &seconds];
         if let Some(content) = &args.content {
@@ -319,6 +350,71 @@ async fn run(args: Args) -> Result<()> {
 /// relay, where a relayed call queues above the tbf.
 const QUEUE_LOOP: &str = "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
     echo \"tcp $t $(ss -tnH '( dport = :3340 )' | awk '{s+=$3} END {print s+0}')\"; sleep 0.05; done";
+
+/// The relay's certificate and key, and the CA the endpoints trust (`--tls`).
+struct LabCerts {
+    cert: PathBuf,
+    key: PathBuf,
+    ca: PathBuf,
+}
+
+/// A throwaway CA and a relay certificate for `ip`, made with the VM's
+/// openssl into `out/relay-tls` (lab-only; deleted with the run).
+fn lab_certs(out: &Path, ip: Ipv4Addr) -> Result<LabCerts> {
+    let dir = out.join("relay-tls");
+    std::fs::create_dir_all(&dir)?;
+    let path = |name: &str| dir.join(name).display().to_string();
+    std::fs::write(
+        dir.join("relay.ext"),
+        format!(
+            "subjectAltName=IP:{ip}\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n\
+             extendedKeyUsage=serverAuth\n"
+        ),
+    )?;
+    let ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
+    let steps: Vec<Vec<String>> = vec![
+        [&["req", "-x509"][..], &ec, &["-days", "2", "-subj", "/CN=idfon lab CA"]]
+            .concat()
+            .into_iter()
+            .map(String::from)
+            .chain(["-keyout".into(), path("ca.key"), "-out".into(), path("ca.pem")])
+            .collect(),
+        [&["req"][..], &ec, &["-subj", "/CN=relay"]]
+            .concat()
+            .into_iter()
+            .map(String::from)
+            .chain(["-keyout".into(), path("relay.key"), "-out".into(), path("relay.csr")])
+            .collect(),
+        ["x509", "-req", "-days", "2", "-CAcreateserial"]
+            .into_iter()
+            .map(String::from)
+            .chain([
+                "-in".into(),
+                path("relay.csr"),
+                "-CA".into(),
+                path("ca.pem"),
+                "-CAkey".into(),
+                path("ca.key"),
+                "-extfile".into(),
+                path("relay.ext"),
+                "-out".into(),
+                path("relay.crt"),
+            ])
+            .collect(),
+    ];
+    for step in &steps {
+        let status = std::process::Command::new("openssl")
+            .args(step)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("openssl")?;
+        if !status.success() {
+            bail!("openssl {} failed", step[0]);
+        }
+    }
+    Ok(LabCerts { cert: dir.join("relay.crt"), key: dir.join("relay.key"), ca: dir.join("ca.pem") })
+}
 
 fn spawn(dev: &Device, bin: &Path, args: &[&str], env: &[(&str, String)], out: &Path, name: &str) -> Result<tokio::process::Child> {
     let mut cmd = tokio::process::Command::new(bin);
