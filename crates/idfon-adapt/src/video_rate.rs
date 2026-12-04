@@ -357,6 +357,74 @@ impl RateControl {
     }
 }
 
+/// Where a call starts with no settled rate kept for the contact on that
+/// network: under the medium rung's 700 kbps. A 1:1 viewer opens the top rung
+/// at this rate, and 700 kbps flooded a 500 kbps link's first seconds
+/// (docs/media-adaptation.md item 19). The climb is 8% a second, so a fast
+/// link reaches 700 kbps in about 6 s.
+pub const FIRST_START_BPS: u64 = 450_000;
+
+/// One sample of the rate a second at most.
+const MEMORY_EVERY: Duration = Duration::from_secs(1);
+/// The span of the call the settled rate comes from.
+const MEMORY_SPAN: Duration = Duration::from_secs(60);
+/// The last seconds before the call ends are left out: a call often ends as
+/// its link goes (walking out of the Wi-Fi), and the next call should not
+/// start there.
+const MEMORY_TAIL: Duration = Duration::from_secs(5);
+/// Fewer samples than this is too short a call to say where it settled.
+const MEMORY_MIN: usize = 10;
+/// The next call with the same contact on the same network starts this much
+/// under the rate the last one settled at: too high costs the audio, which
+/// cannot be taken back, too low only a few seconds of a softer picture.
+const START_SHARE: f64 = 0.8;
+
+/// Where a call's rate settled, for the next call with the same contact on
+/// the same network to start from ([`start_from`]).
+#[derive(Debug, Default)]
+pub struct RateMemory {
+    samples: std::collections::VecDeque<(Instant, u64)>,
+}
+
+impl RateMemory {
+    pub const fn new() -> Self {
+        Self { samples: std::collections::VecDeque::new() }
+    }
+
+    /// The rate was `bps` at `now`.
+    pub fn record(&mut self, now: Instant, bps: u64) {
+        if self.samples.back().is_some_and(|(at, _)| now.saturating_duration_since(*at) < MEMORY_EVERY) {
+            return;
+        }
+        self.samples.push_back((now, bps));
+        while self.samples.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > MEMORY_SPAN + MEMORY_TAIL) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// The median rate over the last [`MEMORY_SPAN`] before `now`, less its
+    /// last [`MEMORY_TAIL`]; `None` for a call too short to say.
+    pub fn settled(&self, now: Instant) -> Option<u64> {
+        let mut rates: Vec<u64> = self
+            .samples
+            .iter()
+            .filter(|(at, _)| now.saturating_duration_since(*at) >= MEMORY_TAIL)
+            .map(|(_, bps)| *bps)
+            .collect();
+        if rates.len() < MEMORY_MIN {
+            return None;
+        }
+        rates.sort_unstable();
+        Some(rates[rates.len() / 2])
+    }
+}
+
+/// Where a call starts when the last one with the same contact on the same
+/// network settled at `settled`.
+pub fn start_from(settled: u64, floor: u64, ceiling: u64) -> u64 {
+    ((settled as f64 * START_SHARE) as u64).clamp(floor, ceiling.max(floor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +655,34 @@ mod tests {
         // One tick climbs 1.6%, under the 5% it takes to retune.
         assert_eq!(control.sample(t0 + TICK, link(0, 10_000_000)), None);
         assert_eq!(control.applied(), 1_000_000);
+    }
+
+    #[test]
+    fn the_settled_rate_is_the_middle_of_the_last_minute_less_its_end() {
+        let start = Instant::now();
+        let mut memory = RateMemory::default();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        for secs in 0..8 {
+            memory.record(at(secs), 900_000);
+        }
+        assert_eq!(memory.settled(at(8)), None, "too short a call");
+        // A minute at 600k, a burst at 2M, then the link goes as the call ends.
+        for secs in 8..70 {
+            memory.record(at(secs), if secs == 40 { 2_000_000 } else { 600_000 });
+        }
+        for secs in 70..74 {
+            memory.record(at(secs), 120_000);
+        }
+        assert_eq!(memory.settled(at(74)), Some(600_000));
+        // Samples come a second apart at most.
+        memory.record(at(73) + Duration::from_millis(200), 1);
+        assert_eq!(memory.samples.back().map(|(_, bps)| *bps), Some(120_000));
+    }
+
+    #[test]
+    fn a_call_starts_under_where_the_last_one_settled() {
+        assert_eq!(start_from(600_000, FLOOR_BPS, 2_000_000), 480_000);
+        assert_eq!(start_from(110_000, FLOOR_BPS, 2_000_000), FLOOR_BPS);
+        assert_eq!(start_from(5_000_000, FLOOR_BPS, 2_000_000), 2_000_000);
     }
 }

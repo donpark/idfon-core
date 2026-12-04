@@ -69,15 +69,18 @@ uint8_t media_video_set_render_cb(uint64_t call, void const *ctx,
                                   void (*cb)(void const *, uint8_t const *, size_t,
                                              uint32_t, uint32_t, uint64_t));
 void    media_video_clear_render_cb(uint64_t call);
-uint8_t media_video_set_start_rung(uint64_t call, char const *rung);
-char *  media_video_settled_rung(uint64_t call);
+uint8_t media_video_set_start(uint64_t call, char const *start);
+char *  media_video_settled_start(uint64_t call);
 ```
 
-- `media_video_settled_rung` is the rung the call's video settled on (held
-  10 s without a drop; empty if none). Read it before `media_call_close`,
-  keep it per contact and network, and pass it to the next call's
-  `media_video_set_start_rung` before `media_video_start`: a measured direct
-  path starts there (`idfon-adapt/src/video_rung.rs`).
+- `media_video_settled_start` is where the call's video settled: the rung
+  their video held 10 s without a drop, and the rate ours went out at over
+  its last minute (empty if neither). It is opaque: read it before
+  `media_call_close`, keep it per contact and network as it is, and pass it
+  to the next call's `media_video_set_start` before `media_video_start` and
+  `media_live_start`. The rung picks where their video starts
+  (`idfon-adapt/src/slide_down.rs`, `video_rung.rs`); our rate starts a
+  fifth under the kept one (`video_rate.rs`, `start_from`).
 
 - `media_live_subscribe_with_addrs` is the 1:1 entry: its leg replaces this
   call's legs. Other calls keep theirs.

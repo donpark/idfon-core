@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use idfon_adapt::video_rate::{Link, RateControl, FLOOR_BPS, SENT_SPAN, TICK};
+use idfon_adapt::video_rate::{
+    start_from, Link, RateControl, FIRST_START_BPS, FLOOR_BPS, SENT_SPAN, TICK,
+};
 use iroh::Watcher as _;
 use moq_net::bandwidth::Rate;
 
@@ -48,11 +50,8 @@ pub(crate) fn stop(call: u64) {
 
 async fn drive(call: u64, rungs: Vec<(String, u64)>) {
     let ceiling = rungs.iter().map(|(_, bps)| *bps).max().unwrap_or(FLOOR_BPS);
-    // Where SlideUp starts a direct call: one rung above the lowest.
-    let start = rungs
-        .get(1)
-        .or(rungs.first())
-        .map_or(ceiling, |(_, bps)| *bps);
+    // With no settled rate kept for this contact and network.
+    let start = FIRST_START_BPS.clamp(FLOOR_BPS, ceiling.max(FLOOR_BPS));
     let mut following: Option<(iroh::EndpointId, RateControl)> = None;
     let mut standing_down = None;
     let mut sent = SentMeter::default();
@@ -77,6 +76,7 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
                 tracing::info!(target: "quality", call, viewers = peers.len(), "video rate: configured rates");
                 following = None;
                 retune(&broadcast, &rungs, None);
+                tell(call, None);
             }
             continue;
         };
@@ -85,9 +85,15 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             .as_ref()
             .is_none_or(|(followed, _)| followed != peer)
         {
+            // Under where the last call with them on this network settled,
+            // when the shell kept it (`media_video_set_start`).
+            let start = crate::media::lookup(call)
+                .and_then(|call| call.video.start_bps())
+                .map_or(start, |settled| start_from(settled, FLOOR_BPS, ceiling));
             let control = RateControl::new(start, FLOOR_BPS, ceiling);
             tracing::info!(target: "quality", call, bps = control.applied(), "video rate: following the viewer");
             retune(&broadcast, &rungs, Some(control.applied()));
+            tell(call, Some(control.applied()));
             following = Some((*peer, control));
         }
         let Some((_, control)) = following.as_mut() else {
@@ -103,6 +109,9 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             continue;
         };
         let now = Instant::now();
+        if let Some(call) = crate::media::lookup(call) {
+            call.video.record_sent(now, control.applied());
+        }
         let video = sent.sample(now, &broadcast.stats(), &rungs);
         // What the viewer reports of our stream outranks the round trip,
         // which carries its uplink's queue too (crate::forward).
@@ -127,6 +136,15 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             "video rate"
         );
         retune(&broadcast, &rungs, Some(change.bps));
+        tell(call, Some(change.bps));
+    }
+}
+
+/// Tell the viewer the rate our video goes out at (crate::forward), for its
+/// rung policy.
+fn tell(call: u64, bps: Option<u64>) {
+    if let Some(call) = crate::media::lookup(call) {
+        call.forward.set_sending(bps);
     }
 }
 

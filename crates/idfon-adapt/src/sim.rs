@@ -367,10 +367,12 @@ impl Abr {
         }
     }
 
-    fn tick(&mut self, now: Instant, link: Option<&LinkSample>) -> Option<Step> {
+    /// `sending` is the publisher's rate, which SlideDown reads as the call
+    /// reports it (iroh-c-ffi `forward`), here without the report's delay.
+    fn tick(&mut self, now: Instant, link: Option<&LinkSample>, sending: Option<u64>) -> Option<Step> {
         match self {
             Abr::Up(abr) => abr.tick(now, link),
-            Abr::Down(abr) => abr.tick(now, link),
+            Abr::Down(abr) => abr.tick(now, sending),
         }
     }
 }
@@ -1471,7 +1473,7 @@ impl<'a> Sim<'a> {
                 }
             }
             let sample = self.sample;
-            if let Some(step) = self.abr.tick(now, Some(&sample)) {
+            if let Some(step) = self.abr.tick(now, Some(&sample), self.rate_target) {
                 self.step(step.to, step.reason);
             }
         }

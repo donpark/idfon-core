@@ -763,7 +763,7 @@ impl MediaCall {
         }
     }
 
-    fn is_group_peer(&self, peer: &EndpointId) -> bool {
+    pub(crate) fn is_group_peer(&self, peer: &EndpointId) -> bool {
         lock(&self.group_peers).contains(peer)
     }
 }
