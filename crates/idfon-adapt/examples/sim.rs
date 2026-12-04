@@ -6,6 +6,7 @@
 //! cargo run -p idfon-adapt --features sim --example sim -- tune [seeds] [decode wait]
 //! cargo run -p idfon-adapt --features sim --example sim -- policies [seeds] [decode wait] [pace:<multiple>|none] [bogus]
 //! cargo run -p idfon-adapt --features sim --example sim -- trace <link> <off|on|down|jit> [seed] [window rtts]
+//! cargo run -p idfon-adapt --features sim --example sim -- patchbay [seeds] [decode wait] [window:<rtts>]
 //! ```
 //!
 //! `harness` mirrors `scripts/video-pair.sh`'s Regression Zone runs (compare
@@ -13,7 +14,8 @@
 //! trips, plain bottlenecks); `policies` compares SlideUp and SlideDown;
 //! `tune` compares rate tunings (`SIM_VARIANTS=today,combo` picks some);
 //! `trace` prints the rate changes, the switches and 50 ms rows around each
-//! dropout (`down` and `jit` are SlideDown, untuned and tuned).
+//! dropout (`down` and `jit` are SlideDown, untuned and tuned); `patchbay`
+//! mirrors `scripts/patchbay/video-call.sh`'s cells (compare with the lab).
 
 use std::time::Duration;
 
@@ -95,6 +97,31 @@ fn real_links() -> Vec<(&'static str, LinkModel)> {
                 ..LinkModel::plain(5_000_000, ms(180), ms(400))
             },
         ),
+    ]
+}
+
+/// `scripts/patchbay/video-call.sh` cells without netem jitter (its per-packet
+/// jitter reorders, which QUIC reads as loss). The tbf buffer is one round
+/// trip plus its 4 KB burst unless named; losses come in Gilbert-Elliott runs.
+fn patchbay_links() -> Vec<(&'static str, LinkModel)> {
+    let ms = Duration::from_millis;
+    let tbf = |rate: u64, rtt: u64, buffer: Option<u64>| LinkModel {
+        burst_bytes: 4096,
+        ..LinkModel::plain(rate, ms(rtt), ms(buffer.unwrap_or(rtt + 4096 * 8 * 1000 / rate)))
+    };
+    let lossy = |rate: u64, rtt: u64, loss: f64, burst: f64| LinkModel {
+        loss,
+        loss_burst: burst,
+        ..tbf(rate, rtt, None)
+    };
+    vec![
+        ("cap500", tbf(500_000, 40, None)),
+        ("cap500-buf400", tbf(500_000, 40, Some(400))),
+        ("cap1200", tbf(1_200_000, 60, None)),
+        ("cap1200-buf400", tbf(1_200_000, 60, Some(400))),
+        ("weak-4g", lossy(8_000_000, 90, 0.02, 8.0)),
+        ("slow-3g", lossy(3_000_000, 200, 0.03, 10.0)),
+        ("cellular", lossy(1_500_000, 300, 0.05, 12.0)),
     ]
 }
 
@@ -446,6 +473,23 @@ fn main() {
         }),
         // When the audio decoder gives a missing frame up: fixed:<ms>,
         // target:<margin ms>, or dry.
+        Some("patchbay") => {
+            // [seeds] [decode wait] [window:<rtts>]
+            let wait = decode_wait(args.get(2).map_or("fixed:250", String::as_str));
+            let cc = args
+                .iter()
+                .find_map(|a| a.strip_prefix("window:"))
+                .map_or(Cc::Unlimited, |rtts| Cc::Window(rtts.parse().expect("window:<rtts>")));
+            sweep(patchbay_links(), seeds(1), |s| {
+                let patchbay = Scenario::patchbay(s.link);
+                s.delivery = patchbay.delivery;
+                s.encoder = patchbay.encoder;
+                s.rungs = patchbay.rungs;
+                s.duration = patchbay.duration;
+                s.cc = cc;
+                s.policy.decode_wait = wait;
+            })
+        }
         Some("links-wait") => {
             let wait = decode_wait(args.get(1).map_or("dry", String::as_str));
             sweep(real_links(), seeds(2), |s| {

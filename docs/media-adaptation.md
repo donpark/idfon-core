@@ -791,9 +791,13 @@ Measure first — everything below needs the same instrumentation to prove out.
     or 2%/s near the rate the link last pushed back at. The rate never
     goes above twice what the encoding rung actually sends, so an idle rung
     opens near what the path has carried. With several viewers, every rung
-    keeps its configured rate. Delivery estimates cannot steer it: cwnd/rtt
-    read 100 Mbps–1 Tbps and BBR3's `max_bw` read 100 Mbps on a 500 kbps
-    link (application-limited, bursty media).
+    keeps its configured rate. Delivery estimates cannot steer it. On the
+    loopback harness cwnd/rtt read 100 Mbps–1 Tbps; on real bottlenecks
+    (item 15) it reads 2–8× the link. BBR3's estimate reads 1–2× the link
+    when the link is the limit and only what was sent when the call is
+    application-limited, so it cannot show spare room either. (An earlier
+    note here said BBR3 read 100 Mbps on a 500 kbps link; that was a ×8
+    unit error in the scratch sampler plus the loopback topology.)
     Measured with `scripts/video-pair.sh` (45 s runs; 2 baseline and 3 new
     runs per link). Audio starved per run, on average:
 
@@ -819,8 +823,9 @@ Measure first — everything below needs the same instrumentation to prove out.
     controllers free of I/O: `video_rung` (SlideUp) and `video_rate`
     (RateControl), which iroh-c-ffi drives. Its `sim` feature runs the same
     controllers over a modelled call in simulated time: a token-bucket and
-    drop-tail bottleneck, a transport that sends everything at once (what a
-    BBR estimate of 1.1 Gbps through the relay amounts to), a VideoToolbox
+    drop-tail bottleneck, a transport that sends everything at once (on the
+    loopback harness nothing below QUIC limits the send, so the congestion
+    controller never holds media back), a VideoToolbox
     encoder that sends 72% of its target (60% after a retune, as measured),
     the player's switch behaviour, and PacedPlayback behind the audio
     decoder. 64 calls of 45 s take about half a second:
@@ -884,7 +889,7 @@ Measure first — everything below needs the same instrumentation to prove out.
     `RateControl` takes a `Tuning` (the defaults are what calls run), so the
     simulator can vary it. `sim policies` and `sim tune` compare policies
     and tunings over the harness links and the real-RTT links, with the
-    delivery estimate as BBR reads it through the relay. Two new metrics:
+    delivery estimate far above the link, as calls read it. Two new metrics:
     *frozen* is the sum of every gap between shown frames past 100 ms, and
     *sharp* is time on 720p at 300 kbps or more. Over 32 seeds, assuming
     item 13's audio fix in every arm:
@@ -936,6 +941,75 @@ Measure first — everything below needs the same instrumentation to prove out.
 
     Next: a delay-trend signal for `RateControl`, designed and checked in
     the simulator, then the harness and patchbay; then the rung policy.
+15. **Patchbay lab** (tool, 2026-12-03). `scripts/patchbay/video-call.sh`
+    runs the real call (`examples/video_pair.rs`, OpenH264) in a Linux VM,
+    between two shaped uplinks, with our own relay inside the lab. What it
+    settled:
+    - **Delivery estimates.** BBR3's estimate reads 1–2× the link where the
+      link is the limit, and about what was sent where the call is
+      application-limited (0.09–0.98× of fat links). The "1.1 Gbps on a
+      500 kbps link" was a ×8 unit error plus the loopback harness, which
+      has no 500 kbps link to measure. The estimate calls use (cwnd over
+      the round trip) reads 2–8× the link. Neither shows spare room. Swapping
+      in BBR's estimate would block SlideUp's climbs on fast links (the fit
+      test asks for 1.25× the next rung of an estimate that only follows
+      what was sent) and could mark an audio-only call constrained
+      (< 64 kbps). Not changed; the iroh-live branch that did it
+      (`fix/bbr-estimate`, 21909e51) is dropped.
+    - **The smoothed round trip lags the queue.** Playout ran dry while
+      srtt − min was still under 1 ms (p50). The path's srtt trails the
+      real queue by 150–270 ms, the session srtt (sampled every 200 ms) by
+      250–535 ms; deeper buffers and the relay add more. So the "dropouts
+      with no visible queue" had a queue (80+ ms) that srtt had not shown
+      yet. The rate controller needs a faster signal (item 14).
+    - **OpenH264 keyframes barely shrink with the target:** 1.6–3.2 KB on
+      low, 15.5 KB on medium even at 170 kbps, 20–25 KB at 400–750 kbps,
+      20–31 KB on high. After a retune it sends about 1.0× its target. A
+      climb to medium puts 20 KB on the wire at once, 390 ms of a 500 kbps
+      link against a ~100 ms buffer, so climbs fail there (96–98% of the
+      call on low at 500 kbps). Item 13's VideoToolbox figures (60% of target,
+      small keyframes) come from the macOS harness's synthetic camera and
+      are still unchecked on real content.
+    - **netem's jitter reorders packets,** and QUIC declares 2–9× the loss
+      the link made; the rate then sits at its 100 kbps floor. The
+      `--jitter-ms 0` cells are the better model of those links.
+    - **Relay-only calls on lossy links** get 0.5–2.1 s gaps: the relay
+      leg is TCP, so one loss holds everything behind it.
+    - **Wi-Fi to LTE in mid-speech** leaves the audio dry 0.47–0.64 s. The
+      old path closes 306–434 ms after the switch, the relay path takes
+      over, and the new direct path 684–719 ms after it. A switch inside a
+      pause hides the outage. A pause declared just before the switch may
+      go out on the dead path (inferred from send counts), and the receiver
+      then counts the silence as starvation.
+    - **Open:** two broken calls in 34 (a 22 s start after two 8 s dial
+      timeouts; a relayed call whose redial hung 39 s), and 4–15 fps on
+      high after the switch.
+
+    `sim patchbay` mirrors the `--jitter-ms 0` cells: OpenH264 sizes with a
+    keyframe floor per rung, the delivery estimate at 3× the link, and
+    netem's Gilbert-Elliott burst loss. Audio starved per side per 50 s
+    call, rate on, 250 ms decoder wait (sim: 16 seeds; lab: 2 runs × 2
+    sides), with time on low / medium / high:
+
+    | Cell | Sim | Lab |
+    | --- | --- | --- |
+    | 500 kbps, 40 ms | 342 ms, 3.4×; 98/1/0% | 200 ms, 3.5×; 96/4/0% |
+    | 500 kbps, 400 ms buffer | 661 ms, 2.4×; 92/6/0% | 730 ms, 3.3×; 98/2/0% |
+    | 1.2 Mbps, 60 ms | 161 ms, 5.3×; 25/58/16% | 110 ms, 5×; 45/54/1% |
+    | 1.2 Mbps, 400 ms buffer | 485 ms, 9.4×; 7/21/72% | 76 ms, 1×; 99/1/0% |
+    | weak-4g (8 Mbps, 90 ms, 2%) | 385 ms, 5.5×; 21/33/46% | 172 ms, 4×; 36/27/37% |
+    | slow-3g (3 Mbps, 200 ms, 3%) | 838 ms, 5.8×; 39/48/11% | 1199 ms, 8×; 85/15/0% |
+    | cellular (1.5 Mbps, 300 ms, 5%) | 968 ms, 8.6×; 89/7/2% | 2536 ms, 10.5×; 96/4/0% |
+
+    The capped cells match. The lossy ones starve 1.4–2.6× more in the
+    lab, in longer spells (about 240 ms against 110 ms), and climb less.
+    Likely causes the model leaves out: lost acknowledgements on the lossy
+    reverse path, and BBR3 cutting its window after loss. On 1.2 Mbps with
+    a 400 ms buffer the lab's first climb arrived 153 ms late, just past
+    SlideUp's limit, and the doubled hold kept it on low; the sim's climbs
+    land in time. A two-round-trip window (`window:2`) removes most capped-
+    link starvation (6 ms at 500 kbps), so the lab's BBR does not hold
+    bursts back that much; the lab fits the unlimited model.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
