@@ -42,6 +42,7 @@ moq-net = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
 moq-mux = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
 # moq-net's poll primitives (`kio::wait` bridges a send-estimate consumer to async).
 kio = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
+idfon-adapt = { path = "../idfon-adapt" }
 idfon-protocol = { path = "../idfon-protocol" }
 idfon-core = { path = "../idfon-core" }
 idfon-client = { path = "../idfon-client" }

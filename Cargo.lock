@@ -2444,6 +2444,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfdd7caa900436d8f13b2346fe10257e0c05c1f1f9e351f4f5d57c03bd5f45da"
 
 [[package]]
+name = "idfon-adapt"
+version = "0.16.0"
+
+[[package]]
 name = "idfon-client"
 version = "0.16.0"
 dependencies = [
@@ -2927,6 +2931,7 @@ version = "0.101.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "idfon-adapt",
  "idfon-client",
  "idfon-core",
  "idfon-daemon",

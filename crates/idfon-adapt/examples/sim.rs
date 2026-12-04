@@ -1,0 +1,304 @@
+//! Runs the model simulator over a set of links and policies.
+//!
+//! ```text
+//! cargo run -p idfon-adapt --features sim --example sim -- harness [seeds]
+//! cargo run -p idfon-adapt --features sim --example sim -- links [seeds]
+//! cargo run -p idfon-adapt --features sim --example sim -- trace <link> <on|off> [seed] [window rtts]
+//! ```
+//!
+//! `harness` mirrors `scripts/video-pair.sh`'s Regression Zone runs (compare
+//! with the harness to calibrate); `links` runs realistic links (real round
+//! trips, plain bottlenecks); `trace` prints 50 ms rows around each dropout.
+
+use std::time::Duration;
+
+use idfon_adapt::sim::{self, Cc, DecodeWait, Delivery, LinkModel, Report, Scenario};
+
+fn harness_links() -> Vec<(&'static str, LinkModel)> {
+    let direct = LinkModel {
+        relayed: false,
+        ..LinkModel::plain(
+            1_000_000_000,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        )
+    };
+    let bursty = LinkModel {
+        burst_bytes: 400_000,
+        ..LinkModel::harness_cap(81_250)
+    };
+    vec![
+        ("direct", direct),
+        ("cap500", LinkModel::harness_cap(62_500)),
+        ("cap1200", LinkModel::harness_cap(150_000)),
+        ("bursty", bursty),
+    ]
+}
+
+fn real_links() -> Vec<(&'static str, LinkModel)> {
+    let ms = Duration::from_millis;
+    vec![
+        ("500k-40ms", LinkModel::plain(500_000, ms(40), ms(200))),
+        ("1.2M-60ms", LinkModel::plain(1_200_000, ms(60), ms(250))),
+        (
+            "weak-4g",
+            LinkModel {
+                jitter: ms(15),
+                loss: 0.02,
+                ..LinkModel::plain(8_000_000, ms(90), ms(300))
+            },
+        ),
+        (
+            "slow-3g",
+            LinkModel {
+                jitter: ms(30),
+                loss: 0.03,
+                ..LinkModel::plain(3_000_000, ms(200), ms(600))
+            },
+        ),
+        (
+            "cellular-1.5M",
+            LinkModel {
+                jitter: ms(40),
+                loss: 0.05,
+                ..LinkModel::plain(1_500_000, ms(300), ms(900))
+            },
+        ),
+        ("bloated-800k", LinkModel::plain(800_000, ms(50), ms(1_500))),
+        (
+            "policer-600k",
+            LinkModel {
+                burst_bytes: 150_000,
+                ..LinkModel::plain(600_000, ms(50), ms(400))
+            },
+        ),
+        (
+            "wifi-0.5%",
+            LinkModel {
+                jitter: ms(10),
+                loss: 0.005,
+                ..LinkModel::plain(20_000_000, ms(40), ms(200))
+            },
+        ),
+        (
+            "far-relay-0.5%",
+            LinkModel {
+                jitter: ms(10),
+                loss: 0.005,
+                relayed: true,
+                ..LinkModel::plain(5_000_000, ms(180), ms(400))
+            },
+        ),
+    ]
+}
+
+fn row(name: &str, policy: &str, reports: &[Report], seconds: f64) {
+    let n = reports.len() as f64;
+    let starved: f64 = reports
+        .iter()
+        .map(|r| r.starved().as_secs_f64() * 1000.0)
+        .sum::<f64>()
+        / n;
+    let count: f64 = reports
+        .iter()
+        .map(|r| r.starvations.len() as f64)
+        .sum::<f64>()
+        / n;
+    let longest = reports
+        .iter()
+        .map(|r| r.longest())
+        .max()
+        .unwrap_or_default();
+    let rungs = reports[0].rung_time.len();
+    let share: Vec<String> = (0..rungs)
+        .map(|rung| {
+            let t: f64 = reports
+                .iter()
+                .map(|r| r.rung_time[rung].as_secs_f64())
+                .sum::<f64>()
+                / n;
+            format!("{:>3.0}%", 100.0 * t / seconds)
+        })
+        .collect();
+    let switches: f64 = reports.iter().map(|r| r.switches.len() as f64).sum::<f64>() / n;
+    let video: f64 = reports.iter().map(|r| r.video_bps as f64).sum::<f64>() / n / 1000.0;
+    let concealed: f64 = reports.iter().map(|r| r.concealed as f64).sum::<f64>() / n;
+    println!(
+        "{name:>14} {policy:>4} | starved {starved:6.0} ms {count:4.1}x longest {:4} ms | rungs l/m/h {} | switches {switches:4.1} | video {video:5.0} kbps | concealed {concealed:4.0}",
+        longest.as_millis(),
+        share.join(" ")
+    );
+}
+
+fn sweep(links: Vec<(&'static str, LinkModel)>, seeds: u64, prepare: impl Fn(&mut Scenario)) {
+    for (name, link) in links {
+        for on in [false, true] {
+            let reports: Vec<Report> = (1..=seeds)
+                .map(|seed| {
+                    let mut scenario = Scenario::harness(link);
+                    scenario.policy.rate_control = on;
+                    scenario.seed = seed;
+                    prepare(&mut scenario);
+                    sim::run(&scenario)
+                })
+                .collect();
+            let mut scenario = Scenario::harness(link);
+            prepare(&mut scenario);
+            let seconds = scenario.duration.as_secs_f64();
+            row(name, if on { "on" } else { "off" }, &reports, seconds);
+        }
+    }
+}
+
+fn trace(link: &str, on: bool, seed: u64, window: Option<f64>) {
+    let link_name = link;
+    let links: Vec<_> = harness_links().into_iter().chain(real_links()).collect();
+    let Some((_, link)) = links.into_iter().find(|(name, _)| *name == link) else {
+        eprintln!("unknown link {link}");
+        std::process::exit(2);
+    };
+    let mut scenario = Scenario::harness(link);
+    scenario.policy.rate_control = on;
+    scenario.seed = seed;
+    scenario.trace = true;
+    if real_links().iter().any(|(name, _)| *name == link_name) {
+        scenario.delivery = Delivery::LinkRate;
+        scenario.duration = Duration::from_secs(60);
+    }
+    if let Some(rtts) = window {
+        scenario.cc = Cc::Window(rtts);
+    }
+    let report = sim::run(&scenario);
+    println!(
+        "dropped {} packets, concealed {} frames, mean queue {} ms",
+        report.dropped_packets,
+        report.concealed,
+        report
+            .trace
+            .iter()
+            .map(|r| r.queue.as_millis())
+            .sum::<u128>()
+            / report.trace.len().max(1) as u128
+    );
+    for switch in &report.switches {
+        println!(
+            "{:6.2}s switch {} -> {} ({})",
+            switch.at.as_secs_f64(),
+            switch.from,
+            switch.to,
+            switch.reason
+        );
+    }
+    for starvation in &report.starvations {
+        println!(
+            "{:6.2}s starved {} ms (queue {} ms, srtt over min {} ms when it ran dry)",
+            starvation.at.as_secs_f64(),
+            starvation.quiet.as_millis(),
+            starvation.queue.as_millis(),
+            starvation.srtt_excess.as_millis()
+        );
+        let from = starvation.at.saturating_sub(Duration::from_millis(1_500));
+        let to = starvation.at + starvation.quiet + Duration::from_millis(300);
+        println!("     t  queue srtt+ late+ playout rung rate video");
+        for r in report
+            .trace
+            .iter()
+            .filter(|r| r.at >= from && r.at <= to)
+            .step_by(2)
+        {
+            println!(
+                "  {:5.2} {:5} {:5} {:5} {:7} {:>2}/{:<2} {:>5} {:>5}",
+                r.at.as_secs_f64(),
+                r.queue.as_millis(),
+                r.srtt_excess.as_millis(),
+                r.latest_excess.as_millis(),
+                r.playout.as_millis(),
+                r.target_rung,
+                r.playing_rung.map_or("-".into(), |p| p.to_string()),
+                r.rate_target.map_or("-".into(), |b| (b / 1000).to_string()),
+                r.video_bps / 1000
+            );
+        }
+    }
+}
+
+fn decode_wait(spec: &str) -> DecodeWait {
+    let ms = |v: &str| Duration::from_millis(v.parse().expect("milliseconds"));
+    match spec.split_once(':') {
+        Some(("fixed", v)) => DecodeWait::Fixed(ms(v)),
+        Some(("target", v)) => DecodeWait::Target { margin: ms(v) },
+        _ if spec == "dry" => DecodeWait::WhenDry,
+        _ => {
+            eprintln!("decode wait: fixed:<ms> | target:<margin ms> | dry");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let seeds = |at: usize| args.get(at).and_then(|s| s.parse().ok()).unwrap_or(8);
+    match args.first().map(String::as_str) {
+        Some("harness") => sweep(harness_links(), seeds(1), |_| {}),
+        Some("links") => sweep(real_links(), seeds(1), |s| {
+            s.delivery = Delivery::LinkRate;
+            s.cc = Cc::Unlimited;
+            s.duration = Duration::from_secs(60);
+        }),
+        Some("links-window") => sweep(real_links(), seeds(1), |s| {
+            s.delivery = Delivery::LinkRate;
+            s.cc = Cc::Window(2.0);
+            s.duration = Duration::from_secs(60);
+        }),
+        // When the audio decoder gives a missing frame up: fixed:<ms>,
+        // target:<margin ms>, or dry.
+        Some("links-wait") => {
+            let wait = decode_wait(args.get(1).map_or("dry", String::as_str));
+            sweep(real_links(), seeds(2), |s| {
+                s.delivery = Delivery::LinkRate;
+                s.cc = Cc::Unlimited;
+                s.duration = Duration::from_secs(60);
+                s.policy.decode_wait = wait;
+            })
+        }
+        Some("harness-wait") => {
+            let wait = decode_wait(args.get(1).map_or("dry", String::as_str));
+            sweep(harness_links(), seeds(2), |s| s.policy.decode_wait = wait)
+        }
+        Some("spread") => {
+            for (name, link) in harness_links() {
+                for on in [false, true] {
+                    let mut ms: Vec<u128> = (1..=seeds(1))
+                        .map(|seed| {
+                            let mut scenario = Scenario::harness(link);
+                            scenario.policy.rate_control = on;
+                            scenario.seed = seed;
+                            sim::run(&scenario).starved().as_millis()
+                        })
+                        .collect();
+                    ms.sort();
+                    let n = ms.len();
+                    let mean = ms.iter().sum::<u128>() as f64 / n as f64;
+                    let sd = (ms.iter().map(|&m| (m as f64 - mean).powi(2)).sum::<f64>()
+                        / n as f64)
+                        .sqrt();
+                    println!(
+                        "{name:>8} {:>3} | mean {mean:5.0} sd {sd:5.0} | min {:4} p25 {:4} p50 {:4} p75 {:4} max {:4} ms",
+                        if on { "on" } else { "off" },
+                        ms[0], ms[n / 4], ms[n / 2], ms[3 * n / 4], ms[n - 1]
+                    );
+                }
+            }
+        }
+        Some("trace") => trace(
+            args.get(1).map_or("cap500", String::as_str),
+            args.get(2).is_some_and(|s| s == "on"),
+            args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1),
+            args.get(4).and_then(|s| s.parse().ok()),
+        ),
+        _ => {
+            eprintln!("usage: sim harness [seeds] | links [seeds] | trace <link> <on|off> [seed]");
+            std::process::exit(2);
+        }
+    }
+}

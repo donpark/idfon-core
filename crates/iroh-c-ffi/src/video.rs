@@ -21,7 +21,8 @@ use std::{
 use moq_video::Frame as VideoFrame;
 
 use crate::media::{lookup, MediaCall, STALE_HANDLE};
-use crate::video_abr::{Rung, SlideUp, Step};
+use idfon_adapt::video_rung::{Rung, SlideUp, Step};
+use idfon_adapt::LinkSample;
 
 static VIDEO_FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
 /// The newest frame any call presented, and its rendition, for health.
@@ -391,11 +392,11 @@ async fn video_loop(
     // `RenditionMode::Auto`): upstream's automatic choice trusts the delivery
     // estimate, which read ~5 Mbps on a link carrying ~650 kbps, and it held
     // 720p at 2-9 fps (2026-12-02). The rung starts at the bottom and climbs
-    // on proof (video_abr.rs); the player holds whichever rung it is pinned to. Audio stays with the audio
+    // on proof (idfon_adapt::video_rung); the player holds whichever rung it is pinned to. Audio stays with the audio
     // leg; video presents on arrival here and against the audio playout clock
     // below (av.rs). A measured direct path starts one rung up, or where the
     // last call settled (`media_video_set_start_rung`).
-    let link = subscription.serving_link().map(|link| link.sample);
+    let link = subscription.serving_link().map(|link| link_sample(&link.sample));
     let hint = lock(&call.video.start_rung).clone();
     let mut abr = SlideUp::new(
         ladder(&catalog.borrow_and_update()),
@@ -459,7 +460,7 @@ async fn video_loop(
                     cleared = true;
                 }
                 if catalog.has_changed().unwrap_or(false) {
-                    let link = player.stats().network;
+                    let link = player.stats().network.as_ref().map(link_sample);
                     let next = SlideUp::new(
                         ladder(&catalog.borrow_and_update()),
                         now,
@@ -482,7 +483,7 @@ async fn video_loop(
                         continue;
                     }
                 }
-                if let Some(step) = abr.tick(now, player.stats().network.as_ref()) {
+                if let Some(step) = abr.tick(now, player.stats().network.as_ref().map(link_sample).as_ref()) {
                     pin(&player, &abr, step, call.id);
                 }
                 if let Some(settled) = abr.settled_name() {
@@ -558,6 +559,19 @@ async fn video_loop(
     render.clear();
     drop(player);
     drop(subscription);
+}
+
+/// The transport's link sample, for the adaptation policy.
+pub(crate) fn link_sample(sample: &iroh_live::media::NetworkSample) -> LinkSample {
+    LinkSample {
+        rtt: sample.rtt,
+        min_rtt: sample.min_rtt,
+        loss: sample.loss,
+        delivery: sample.delivery,
+        path_generation: sample.path_generation,
+        relayed: sample.relayed,
+        send_rate: sample.send_rate,
+    }
 }
 
 /// The catalog's video rungs, for [`SlideUp`] (which orders them).

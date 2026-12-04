@@ -77,7 +77,7 @@ char *  media_video_settled_rung(uint64_t call);
   10 s without a drop; empty if none). Read it before `media_call_close`,
   keep it per contact and network, and pass it to the next call's
   `media_video_set_start_rung` before `media_video_start`: a measured direct
-  path starts there (`video_abr.rs`).
+  path starts there (`idfon-adapt/src/video_rung.rs`).
 
 - `media_live_subscribe_with_addrs` is the 1:1 entry: its leg replaces this
   call's legs. Other calls keep theirs.

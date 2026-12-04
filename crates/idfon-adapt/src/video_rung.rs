@@ -72,7 +72,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use iroh_live::media::NetworkSample;
+use crate::link::LinkSample;
 
 /// How long a rung plays cleanly before the next rung up is tried. Not 2 s:
 /// on a 500 kbps relay cap the first climb came 1 s sooner and audio gaps
@@ -123,14 +123,14 @@ const SETTLED: Duration = Duration::from_secs(10);
 
 /// One rung of the ladder, as the catalog names it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Rung {
+pub struct Rung {
     pub name: String,
     pub bitrate: Option<u64>,
 }
 
 /// A rung change for the player.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Step {
+pub struct Step {
     pub from: usize,
     pub to: usize,
     pub reason: &'static str,
@@ -138,7 +138,7 @@ pub(crate) struct Step {
     pub late: Option<Duration>,
 }
 
-pub(crate) struct SlideUp {
+pub struct SlideUp {
     /// Lowest bitrate first.
     rungs: Vec<Rung>,
     /// The hold before climbing into each rung, from when it was last left.
@@ -180,10 +180,10 @@ impl SlideUp {
     /// A policy for `rungs`, starting from what `link` (the serving link's
     /// latest sample, if any) says about the path, and from `hint`: the rung
     /// the last call with this contact on this network settled on.
-    pub(crate) fn new(
+    pub fn new(
         mut rungs: Vec<Rung>,
         now: Instant,
-        link: Option<&NetworkSample>,
+        link: Option<&LinkSample>,
         hint: Option<&str>,
     ) -> Self {
         rungs.sort_by(|a, b| (a.bitrate, &a.name).cmp(&(b.bitrate, &b.name)));
@@ -216,31 +216,31 @@ impl SlideUp {
 
     /// The rung the call settled on (played [`SETTLED`] without a drop), if
     /// any: what the app remembers for the next call's start.
-    pub(crate) fn settled_name(&self) -> Option<&str> {
+    pub fn settled_name(&self) -> Option<&str> {
         self.settled.map(|rung| self.name(rung))
     }
 
-    pub(crate) fn rungs(&self) -> &[Rung] {
+    pub fn rungs(&self) -> &[Rung] {
         &self.rungs
     }
 
     /// Why the first rung was chosen.
-    pub(crate) fn start_reason(&self) -> &'static str {
+    pub fn start_reason(&self) -> &'static str {
         self.start_reason
     }
 
     /// The rung's name, or "" past the ladder.
-    pub(crate) fn name(&self, rung: usize) -> &str {
+    pub fn name(&self, rung: usize) -> &str {
         self.rungs.get(rung).map_or("", |rung| rung.name.as_str())
     }
 
     /// The name of the rung to pin.
-    pub(crate) fn target_name(&self) -> &str {
+    pub fn target_name(&self) -> &str {
         self.name(self.target)
     }
 
     /// Records the rendition the player shows.
-    pub(crate) fn set_playing(&mut self, name: Option<&str>, now: Instant) {
+    pub fn set_playing(&mut self, name: Option<&str>, now: Instant) {
         let playing = name.and_then(|name| self.rungs.iter().position(|rung| rung.name == name));
         if playing != self.playing {
             self.playing = playing;
@@ -252,7 +252,7 @@ impl SlideUp {
     }
 
     /// Takes a decoded frame received at `now` with timestamp `pts_us`.
-    pub(crate) fn frame(&mut self, now: Instant, pts_us: u64) -> Option<Step> {
+    pub fn frame(&mut self, now: Instant, pts_us: u64) -> Option<Step> {
         let offset = now.saturating_duration_since(self.anchor).as_micros() as i64 - pts_us as i64;
         let mut skipped = false;
         if let Some((at, pts)) = self.last_frame {
@@ -324,7 +324,7 @@ impl SlideUp {
     }
 
     /// The call's audio playout ran dry outside a declared pause at `now`.
-    pub(crate) fn audio_dry(&mut self, now: Instant) -> Option<Step> {
+    pub fn audio_dry(&mut self, now: Instant) -> Option<Step> {
         self.unclean_at = Some(now);
         if self.on_trial(now) {
             return self.drop_rung(now, false, "audio dry");
@@ -333,7 +333,7 @@ impl SlideUp {
     }
 
     /// Takes the link's state; climbs when the current rung has earned it.
-    pub(crate) fn tick(&mut self, now: Instant, network: Option<&NetworkSample>) -> Option<Step> {
+    pub fn tick(&mut self, now: Instant, network: Option<&LinkSample>) -> Option<Step> {
         if let Some(network) = network {
             let generation = network.path_generation;
             if self.path_generation.replace(generation).is_some_and(|old| old != generation) {
@@ -447,9 +447,9 @@ impl Step {
 /// else one above the lowest, either unless the delivery estimate is known
 /// and does not cover it with headroom. The lowest otherwise: a relay path
 /// is shared and paid for, and an unmeasured one may be anything.
-/// `NetworkSample::default()` reads as direct (`relayed` is false), so a path
+/// `LinkSample::default()` reads as direct (`relayed` is false), so a path
 /// counts as measured only once it has a round trip.
-fn start(rungs: &[Rung], link: Option<&NetworkSample>, hint: Option<&str>) -> (usize, &'static str) {
+fn start(rungs: &[Rung], link: Option<&LinkSample>, hint: Option<&str>) -> (usize, &'static str) {
     let Some(link) = link.filter(|link| link.min_rtt.or(link.rtt).is_some()) else {
         return (0, "no path yet");
     };
@@ -489,13 +489,13 @@ mod tests {
         ]
     }
 
-    fn link(delivery: u64) -> NetworkSample {
-        NetworkSample { loss: Some(0.0), delivery: Some(delivery), ..Default::default() }
+    fn link(delivery: u64) -> LinkSample {
+        LinkSample { loss: Some(0.0), delivery: Some(delivery), ..Default::default() }
     }
 
     /// A measured path: it has a round trip.
-    fn path(relayed: bool, delivery: Option<u64>) -> NetworkSample {
-        NetworkSample {
+    fn path(relayed: bool, delivery: Option<u64>) -> LinkSample {
+        LinkSample {
             min_rtt: Some(Duration::from_millis(8)),
             loss: Some(0.0),
             delivery,
@@ -519,7 +519,7 @@ mod tests {
         }
 
         /// A player that starts on whatever `link` earns and shows it at once.
-        fn start(link: Option<NetworkSample>) -> Self {
+        fn start(link: Option<LinkSample>) -> Self {
             let now = Instant::now();
             let mut abr = SlideUp::new(ladder(), now, link.as_ref(), None);
             let name = abr.target_name().to_owned();
@@ -527,7 +527,7 @@ mod tests {
             Self { abr, now, pts: Duration::ZERO, steps: Vec::new() }
         }
 
-        fn run(&mut self, for_: Duration, late: Duration, network: Option<NetworkSample>) {
+        fn run(&mut self, for_: Duration, late: Duration, network: Option<LinkSample>) {
             let end = self.now + for_;
             let mut next_tick = self.now;
             while self.now < end {
@@ -660,7 +660,7 @@ mod tests {
         let mut sim = Sim::new();
         sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium");
-        let lossy = NetworkSample { loss: Some(0.15), ..link(10_000_000) };
+        let lossy = LinkSample { loss: Some(0.15), ..link(10_000_000) };
         sim.run(Duration::from_millis(700), Duration::ZERO, Some(lossy));
         assert_eq!(sim.playing(), "low");
         assert_eq!(sim.steps.last().unwrap().reason, "loss");
@@ -737,7 +737,7 @@ mod tests {
 
     #[test]
     fn the_start_rung_follows_the_path() {
-        let start = |link: Option<NetworkSample>| {
+        let start = |link: Option<LinkSample>| {
             let abr = SlideUp::new(ladder(), Instant::now(), link.as_ref(), None);
             (abr.target_name().to_owned(), abr.start_reason())
         };
@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(start(Some(path(false, Some(800_000)))), "low (estimate short)");
         assert_eq!(start(None), "low (no path yet)");
         // A default sample says "not relayed" but measured nothing.
-        assert_eq!(start(Some(NetworkSample::default())), "low (no path yet)");
+        assert_eq!(start(Some(LinkSample::default())), "low (no path yet)");
     }
 
     #[test]
@@ -802,7 +802,7 @@ mod tests {
     /// when the estimate allows, a relay path still starts lowest.
     #[test]
     fn a_direct_start_follows_the_last_call() {
-        let start = |link: NetworkSample, hint: &str| {
+        let start = |link: LinkSample, hint: &str| {
             let abr = SlideUp::new(ladder(), Instant::now(), Some(&link), Some(hint));
             format!("{} ({})", abr.target_name(), abr.start_reason())
         };
