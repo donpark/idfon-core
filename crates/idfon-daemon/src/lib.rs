@@ -885,6 +885,9 @@ pub fn request_json(payload: &[u8]) -> io::Result<(Vec<u8>, bool)> {
 /// until ctrl_c or an error. Used by the thin `idfond` binary through the
 /// dylib's `idfon_daemon_run` C ABI.
 pub fn run_blocking(config: DaemonConfig) -> io::Result<()> {
+    // Hybrid post-quantum TLS for every client in the process, before
+    // anything (telemetry's OTLP exporter included) installs another default.
+    idfon_core::tls::install_process_default();
     // Install the shared subscriber unless the embedding app already did
     // (first call wins), so a CLI-spawned daemon's tracing reaches a log file
     // instead of the discarded stderr. `IDFON_LOG_FILE` picks the sink.
@@ -910,6 +913,7 @@ pub fn run_blocking(config: DaemonConfig) -> io::Result<()> {
 }
 
 pub async fn run(config: DaemonConfig) -> io::Result<()> {
+    idfon_core::tls::install_process_default();
     let DaemonConfig {
         socket,
         data_dir,
@@ -4891,7 +4895,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         envelope.conversation.as_deref(),
         text,
     );
-    // Their doorbell key (`IDFON-DOORBELL/1`): kept for `peer.doorbell`.
+    // Their doorbell key (`IDFON-DOORBELL/2`): kept for `peer.doorbell`.
     doorbell::on_received(&mut state, &receiving_identity, &envelope.sender.peer_id, text);
     let result = state.save(&state.data_dir);
     drop(state);

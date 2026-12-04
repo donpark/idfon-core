@@ -182,9 +182,12 @@ fn init_otlp(service: &str, endpoint: &str) {
     use opentelemetry_otlp::WithExportConfig;
 
     // Multiple rustls provider features can be unified into one binary, leaving
-    // no process default; reqwest's blocking client then panics. Install ring
-    // unless a provider is already set (the holder does this too).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // no process default; reqwest's blocking client then panics. Binaries
+    // install idfon-core's hybrid post-quantum provider first
+    // (`idfon_core::tls::install_process_default`); this fallback is the same
+    // key exchange: aws-lc with `prefer-post-quantum` puts X25519MLKEM768
+    // first. Never ring: it has no ML-KEM.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let exporter = match opentelemetry_otlp::SpanExporter::builder()
         .with_http()

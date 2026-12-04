@@ -58,6 +58,23 @@ reach, design the authorization first and add a negative test.
   X25519 half keeps the session safe if ML-KEM breaks. Tests:
   `idfon_endpoints_agree_on_hybrid_post_quantum`,
   `prefers_hybrid_and_never_offers_standalone_ml_kem`.
+- **Every other TLS client prefers hybrid post-quantum key exchange too.**
+  reqwest and tokio-websockets (the speech and LLM providers a voice agent
+  streams call audio to, the edge, OTLP) use rustls' process default: every
+  process installs `tls::install_process_default()` first thing
+  (`idfon_daemon::run_blocking`/`run`, idfon-mcp, the holder), before
+  anything else can install one. Never install or enable `ring` as a rustls
+  provider; telemetry's fallback is aws-lc with `prefer-post-quantum`.
+  Tests: `the_process_default_prefers_hybrid`, `aws_lc_defaults_prefer_hybrid`.
+- **What we encrypt outside iroh's TLS is hybrid post-quantum too.** The
+  message doorbell (our name, through the edge and APNs) and Transfer to New
+  iPhone use `idfon-seal` (X-Wing: ML-KEM-768 + X25519), never X25519 or
+  HPKE alone, and never ML-KEM alone. One implementation for every side: the
+  daemon calls it directly; the apps and the iPhone's notification extension
+  through its C ABI (`idfon_seal_*`). Tests: idfon-seal's tests (round trip,
+  tampering, both ciphertext halves bind), `the_c_abi_round_trips`,
+  `key_envelopes_parse_and_bad_keys_do_not` (an `IDFON-DOORBELL/1` X25519 key
+  is refused), `the_longest_doorbell_fits_the_edge`.
 - **Every endpoint requires relay protocol v3.** `tls::builder()` sets
   `min_relay_protocol_version(V3)`. With v2 or older, a relay we connect to
   can replay our handshake signature to another relay and disconnect us

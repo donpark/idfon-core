@@ -13,5 +13,10 @@ pub mod util;
 pub mod video;
 mod video_rate;
 pub mod voice_message;
+/// `idfon_seal_*`: hybrid post-quantum sealing for the apps' doorbell and
+/// Transfer to New iPhone (crates/idfon-seal; its `ffi` module documents the
+/// C ABI). Re-exported so this library carries the symbols; the iPhone's
+/// notification extension links idfon-seal's own static library instead.
+pub use idfon_seal::ffi as seal;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub mod voice;
