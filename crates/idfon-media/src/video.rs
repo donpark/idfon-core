@@ -11,7 +11,7 @@ use iroh_live::media::{EncodedVideo, LocalBroadcast, MediaFile, SubscriptionExt 
 use iroh_live::{Audience, BroadcastTicket, Node, NodeConfig, Reach};
 use moq_video::encode::{Config as EncodeConfig, Encoder};
 
-use crate::live::{build_endpoint, mount_side_channels, MountedNode, CALL_NAME};
+use crate::live::{build_endpoint, identity_node, mount_side_channels, MountedNode, CALL_NAME};
 use crate::seam::FileVideoCapture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,11 +150,14 @@ pub fn listen_to_h264(
     }).join().map_err(|_| anyhow::anyhow!("video listener thread panicked"))?
 }
 
+/// Dials `peer_addr` from `transport`'s endpoint (our identity, which the
+/// callee's answer accepts; see [`crate::live::stream_to_peer`]) and
+/// publishes the video file on the session only.
 pub fn dial_to_peer(
+    transport: std::sync::Arc<idfon_core::transport::IrohTransport>,
     path: &Path,
     peer_addr: &str,
     seconds: Option<u64>,
-    relay: bool,
 ) -> anyhow::Result<u64> {
     let path = path.to_path_buf();
     let peer_addr = peer_addr.to_owned();
@@ -163,16 +166,15 @@ pub fn dial_to_peer(
         runtime.block_on(async move {
             let addr: iroh::EndpointAddr = serde_json::from_str(&peer_addr)?;
             let peer = addr.id;
-            let endpoint = build_endpoint(relay).await?;
-            let live = MountedNode::spawn(endpoint);
-            let call_path = live.layout.path(live.node.id(), CALL_NAME)?;
-            let (_publication, broadcast) = live.node.publish_with(
+            let (node, layout) = identity_node(&transport);
+            let call_path = layout.path(node.id(), CALL_NAME)?;
+            let (_publication, broadcast) = node.publish_with(
                 call_path,
                 Audience::peers([peer]),
                 |producer| LocalBroadcast::try_from(producer.clone()),
             )?;
             set_file_video(&broadcast, &path).await?;
-            let session = live.node.connect(addr).await.map_err(|err| anyhow::anyhow!("dial: {err}"))?;
+            let session = node.connect(addr).await.map_err(|err| anyhow::anyhow!("dial: {err}"))?;
             let started = std::time::Instant::now();
             match seconds {
                 Some(seconds) => tokio::time::sleep(std::time::Duration::from_secs(seconds)).await,
@@ -180,7 +182,8 @@ pub fn dial_to_peer(
             }
             let elapsed = started.elapsed().as_millis() as u64;
             drop(broadcast);
-            live.shutdown().await;
+            session.connection().close(0u32.into(), b"hangup");
+            node.shutdown().await;
             Ok(elapsed)
         })
     }).join().map_err(|_| anyhow::anyhow!("video dial thread panicked"))?

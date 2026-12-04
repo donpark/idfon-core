@@ -305,11 +305,17 @@ pub fn live_subscribe(request: &Request) -> Response {
     }
 }
 
-/// `media.live.dial` — 1:1 session-scoped stream to a peer. The audio is
-/// published on the peer connection only; no ticket exists. Params: `file`
-/// (required), `loop` (bool), `seconds` (optional hold cap), `relay` (bool).
-/// Blocking: returns when the peer hangs up or the cap expires.
-pub fn live_dial(request: &Request, peer_addr: &str) -> Response {
+/// `media.live.dial` — 1:1 session-scoped stream to a peer, dialed from the
+/// identity's endpoint (`transport`; the peer's answer accepts only callers
+/// it knows). The audio is published on the peer connection only; no ticket
+/// exists. Params: `file` (required), `loop` (bool), `seconds` (optional
+/// hold cap), `video` (bool). Blocking: returns when the peer hangs up or
+/// the cap expires.
+pub fn live_dial(
+    request: &Request,
+    peer_addr: &str,
+    transport: std::sync::Arc<idfon_core::transport::IrohTransport>,
+) -> Response {
     let method = &request.method;
     let Some(file) = request
         .params
@@ -328,11 +334,6 @@ pub fn live_dial(request: &Request, peer_addr: &str) -> Response {
         .params
         .get("seconds")
         .and_then(serde_json::Value::as_u64);
-    let relay = request
-        .params
-        .get("relay")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
     let path = PathBuf::from(file);
     if !path.is_file() {
         return error(&request.id, method, format!("file not found: {file}"));
@@ -346,7 +347,7 @@ pub fn live_dial(request: &Request, peer_addr: &str) -> Response {
         if loop_playback {
             return error(&request.id, method, "loop is not supported for video dial");
         }
-        return match idfon_media::video::dial_to_peer(&path, peer_addr, seconds, relay) {
+        return match idfon_media::video::dial_to_peer(transport, &path, peer_addr, seconds) {
             Ok(held_ms) => ok(
                 &request.id,
                 serde_json::json!({"held_ms": held_ms, "session_scoped": true, "kind": "video"}),
@@ -354,7 +355,7 @@ pub fn live_dial(request: &Request, peer_addr: &str) -> Response {
             Err(err) => error(&request.id, method, format!("live dial failed: {err:#}")),
         };
     }
-    match idfon_media::live::stream_to_peer(&path, loop_playback, peer_addr, seconds, relay) {
+    match idfon_media::live::stream_to_peer(transport, &path, loop_playback, peer_addr, seconds) {
         Ok(held_ms) => ok(
             &request.id,
             serde_json::json!({"held_ms": held_ms, "session_scoped": true}),
