@@ -30,6 +30,10 @@ const SPACING: Duration = Duration::from_secs(10 * 60);
 /// How long the statement we show the edge for a ring stays valid: it is a
 /// bearer ticket, and `url` may name any server.
 const STATEMENT_TTL_SECS: u64 = 10 * 60;
+/// The capability of that statement: the edge takes it for `/_push/doorbell`
+/// only, and nothing else honors it, so a leaked one rings no call and opens
+/// nothing on our daemon (idfon-edge `PUSH_DOORBELL`).
+const PUSH_DOORBELL: &str = "push.doorbell";
 
 /// The key in an `IDFON-DOORBELL/2` envelope (base64 of a 1216-byte X-Wing
 /// public key), or `None` for any other text or an invalid key.
@@ -177,10 +181,10 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
         Ok(sealed) => sealed,
         Err(message) => return fail(ErrorCode::Internal, message),
     };
-    // Our own statement (no subject, message.send), as the apps present when
-    // the contact gave them no ring grant; the edge caps these per ref. It
-    // expires in ten minutes: it is a bearer ticket, and `url` can name any
-    // server.
+    // Our own statement (no subject, push.doorbell), as the apps present
+    // when the contact gave them no ring grant; the edge caps these per ref.
+    // It is a bearer ticket and `url` can name any server, so it is good for
+    // doorbells only and for ten minutes.
     let expires_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() + STATEMENT_TTL_SECS)
@@ -192,7 +196,7 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
             method: "access.ticket".into(),
             params: serde_json::json!({
                 "identity": ring.identity,
-                "capabilities": ["message.send"],
+                "capabilities": [PUSH_DOORBELL],
                 "expires_at": expires_at.to_string(),
             }),
         },
@@ -396,6 +400,8 @@ mod tests {
         assert_eq!(body["caller_id"], statement.issuer().as_str());
         let expires = statement.expires_at().expect("the statement expires");
         assert!(expires <= now() + STATEMENT_TTL_SECS && expires > now(), "in ten minutes, not {expires}");
+        assert!(statement.subject().is_none());
+        assert_eq!(statement.capabilities(), [idfon_protocol::Capability::new(PUSH_DOORBELL)], "doorbells only");
         let (name, account) = open(body["sealed"].as_str().unwrap(), &private).unwrap();
         {
             let state = store.lock().unwrap();
