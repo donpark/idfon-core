@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/idfon-adapt", "crates/idfon-client", "crates/idfon-config", "crates/idfon-core", "crates/idfon-daemon", "crates/idfon-director", "crates/idfon-gateway", "crates/idfon-h3", "crates/idfon-mcp", "crates/idfon-media", "crates/idfon-protocol", "crates/idfon-telemetry", "crates/idfon-voice", "crates/idfond", "crates/iroh-c-ffi"]
+members = ["crates/idfon-adapt", "crates/idfon-client", "crates/idfon-config", "crates/idfon-core", "crates/idfon-daemon", "crates/idfon-director", "crates/idfon-gateway", "crates/idfon-h3", "crates/idfon-mcp", "crates/idfon-media", "crates/idfon-protocol", "crates/idfon-seal", "crates/idfon-telemetry", "crates/idfon-voice", "crates/idfond", "crates/iroh-c-ffi"]
 
 [workspace.package]
 license = "MIT OR Apache-2.0"
@@ -41,14 +41,15 @@ strip = "symbols"
 #   Without hooks, behaves as 1.6.0. Used by the `relay-gate` feature of idfon-core.
 #   `Builder::relay_map_only`: never send through a relay outside the endpoint's
 #   map (docs/relay-config.md, "Our relays only"). Required: idfon-core sets it
-#   on every endpoint.
+#   on every endpoint. The iroh-relay binary's TLS (and QAD) uses aws-lc-rs with
+#   hybrid X25519MLKEM768 first (idfon-edge builds our relay from this rev).
 # Keep idfon-sdk's and idfon-edge's [patch] on the same revs: they build these
 # crates by path.
 [patch.crates-io]
-iroh = { git = "https://github.com/donpark/iroh", rev = "0d81cfea9eeaca168348defba1346e64ea356fb1" }
-iroh-base = { git = "https://github.com/donpark/iroh", rev = "0d81cfea9eeaca168348defba1346e64ea356fb1" }
-iroh-dns = { git = "https://github.com/donpark/iroh", rev = "0d81cfea9eeaca168348defba1346e64ea356fb1" }
-iroh-relay = { git = "https://github.com/donpark/iroh", rev = "0d81cfea9eeaca168348defba1346e64ea356fb1" }
+iroh = { git = "https://github.com/donpark/iroh", rev = "83d436e60596ce68866acd77dad6f06e86967c6a" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "83d436e60596ce68866acd77dad6f06e86967c6a" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "83d436e60596ce68866acd77dad6f06e86967c6a" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "83d436e60596ce68866acd77dad6f06e86967c6a" }
 noq = { git = "https://github.com/donpark/noq", rev = "b7833c6234ed18150f6f82db5943bd233257594d" }
 noq-proto = { git = "https://github.com/donpark/noq", rev = "b7833c6234ed18150f6f82db5943bd233257594d" }
 noq-udp = { git = "https://github.com/donpark/noq", rev = "b7833c6234ed18150f6f82db5943bd233257594d" }

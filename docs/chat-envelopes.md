@@ -99,11 +99,11 @@ Your photo, sent to the contacts allowed to see it
 allowed, and once to new contacts. An empty `photo=` removes it: it's sent to
 anyone who had it and no longer may. Durable (outbox).
 
-### Doorbell key — `IDFON-DOORBELL/1`
+### Doorbell key — `IDFON-DOORBELL/2`
 
 ```
-IDFON-DOORBELL/1
-key=<base64 of a 32-byte X25519 public key>
+IDFON-DOORBELL/2
+key=<base64 of a 1216-byte X-Wing public key>
 ```
 
 The key a contact uses to ring your message doorbell. There is no mailbox:
@@ -114,13 +114,20 @@ comes online. The push carries only the sender's name and
 account id, sealed to this key, so the edge and Apple see neither of them.
 The phone's notification extension opens it to show who it is from.
 
-- Sealing: HPKE (RFC 9180) with X25519, HKDF-SHA256 and ChaCha20-Poly1305,
-  info `idfon-doorbell/1`. The sealed blob is the 32-byte encapsulated key
-  followed by the ciphertext, base64. The plaintext is the JSON
-  `{"n": "<name, at most 64 chars>", "i": "<account id>"}`.
+- Sealing: `idfon-seal` (crates/idfon-seal), hybrid post-quantum: X-Wing
+  (ML-KEM-768 + X25519) to the key, then HKDF-SHA256 with info
+  `idfon-doorbell/2` to a single-use ChaCha20-Poly1305 key. The sealed blob is
+  the 1120-byte X-Wing ciphertext followed by the AEAD ciphertext and tag,
+  base64 (about 1.6 KB; the edge accepts up to 2560 characters). The
+  plaintext is the JSON `{"n": "<name, at most 64 chars>", "i": "<account id>"}`.
+  Every side runs the same Rust code: the daemon directly, the apps and the
+  iPhone's notification extension through its C ABI.
+- `IDFON-DOORBELL/1` (a 32-byte X25519 key, HPKE) is gone: a recording of
+  its pushes would open once X25519 falls to a quantum computer. Receivers
+  ignore it, and a stored X25519 key no longer rings.
 - An app sends its key once to each contact, and again when the key changes.
   Durable (outbox). A receiver keeps the latest key per contact and ignores a
-  `key` that is not a valid X25519 public key. The daemon keeps it on the
+  `key` that is not a valid X-Wing public key. The daemon keeps it on the
   contact (`doorbell_key` in `peer.show`).
 - A sender rings a contact's doorbell at most once every ten minutes while
   messages wait, and not at all without their key. The edge route and its rate

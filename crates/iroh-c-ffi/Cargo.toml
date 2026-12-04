@@ -48,6 +48,9 @@ idfon-core = { path = "../idfon-core" }
 idfon-client = { path = "../idfon-client" }
 idfon-media = { path = "../idfon-media" }
 idfon-daemon = { path = "../idfon-daemon" }
+# Hybrid post-quantum sealing (doorbell, Transfer to New iPhone): its C ABI
+# rides in this library for both apps (src/lib.rs re-exports it).
+idfon-seal = { path = "../idfon-seal" }
 idfon-telemetry = { path = "../idfon-telemetry" }
 
 # Hardware H.264 in the Rust pipeline: VideoToolbox on Apple, VAAPI on Linux.

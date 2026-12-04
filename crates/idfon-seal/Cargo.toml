@@ -1,0 +1,17 @@
+[package]
+name = "idfon-seal"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Hybrid post-quantum sealing (X-Wing: ML-KEM-768 + X25519) for what idfon encrypts outside iroh's TLS: the message doorbell and Transfer to New iPhone."
+
+[lib]
+crate-type = [
+  "lib",        # the daemon and iroh-c-ffi (which re-exports the C ABI)
+  "staticlib",  # the iPhone's notification extension links libidfon_seal.a alone
+]
+
+[dependencies]
+# The aws-lc backend only (no ring-compat extras): the extension links this
+# crate alone.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }

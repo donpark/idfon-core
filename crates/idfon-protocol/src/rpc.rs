@@ -349,7 +349,7 @@ methods! {
         pub durable: bool,
     }
     // Ring a contact's message doorbell: one "New message" push that wakes
-    // their phone for what waits in the outbox (`IDFON-DOORBELL/1`).
+    // their phone for what waits in the outbox (`IDFON-DOORBELL/2`).
     "peer.doorbell" => PeerDoorbell { pub peer: String }
 
     // Rooms

@@ -84,6 +84,7 @@ enum Mode {
 }
 
 fn main() -> Result<()> {
+    idfon_core::tls::install_process_default();
     // Shared subscriber on stderr; stdout is the MCP stdio channel.
     idfon_telemetry::init("idfon-mcp", "info");
     let cli = Cli::parse();

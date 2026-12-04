@@ -40,7 +40,11 @@ rand_core = "0.10"
 idfon-config = { path = "../idfon-config" }
 iroh-gossip = "0.103"
 # Hybrid post-quantum key exchange for every endpoint (src/tls.rs).
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# `prefer-post-quantum` puts X25519MLKEM768 first in every
+# `aws_lc_rs::default_provider()` in any binary that links idfon-core (reqwest's
+# fallback, iroh's default provider), so a TLS client that skips
+# `tls::install_process_default` still offers hybrid first.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util", "sync"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 

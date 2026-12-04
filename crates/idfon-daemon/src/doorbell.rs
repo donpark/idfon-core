@@ -1,12 +1,13 @@
 //! The message doorbell from the daemon (docs/chat-envelopes.md
-//! `IDFON-DOORBELL/1`): a contact's phone that is asleep gets one alert push,
+//! `IDFON-DOORBELL/2`): a contact's phone that is asleep gets one alert push,
 //! "New message", so it wakes and comes online for what waits in our outbox.
 //! The push carries only our name and account id, sealed to the contact's
-//! doorbell key, so the edge and Apple see neither.
+//! doorbell key (hybrid post-quantum, `idfon_seal`), so the edge and Apple see
+//! neither, now or after X25519 falls to a quantum computer.
 //!
 //! The apps ring from their own outbox; this is the same doorbell for every
 //! other client (the `idfon` CLI, agents): the daemon keeps each contact's
-//! key from their `IDFON-DOORBELL/1`, and `peer.doorbell` rings it.
+//! key from their `IDFON-DOORBELL/2`, and `peer.doorbell` rings it.
 
 use std::{
     collections::HashMap,
@@ -15,29 +16,31 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use hpke::{
-    aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, OpModeS,
-    Serializable,
-};
 use idfon_protocol::{ErrorCode, Request, Response};
 
 use crate::{error_response, request_identity, request_text, success, Store};
 
-/// HPKE `info` for doorbells; the apps use the same.
-const INFO: &[u8] = b"idfon-doorbell/1";
-const PREFIX: &str = "IDFON-DOORBELL/1\n";
+/// `idfon_seal` info for doorbells; the apps use the same.
+const INFO: &[u8] = b"idfon-doorbell/2";
+const PREFIX: &str = "IDFON-DOORBELL/2\n";
 /// At most one ring per contact this often while messages wait (the apps'
 /// spacing; the edge also limits rings per caller).
 const SPACING: Duration = Duration::from_secs(10 * 60);
 
-/// The key in an `IDFON-DOORBELL/1` envelope (base64 of 32 bytes that make an
-/// X25519 public key), or `None` for any other text or an invalid key.
+/// The key in an `IDFON-DOORBELL/2` envelope (base64 of a 1216-byte X-Wing
+/// public key), or `None` for any other text or an invalid key.
 pub fn key_in(text: &str) -> Option<String> {
     let rest = text.strip_prefix(PREFIX)?;
     let key = rest.lines().find_map(|line| line.strip_prefix("key="))?.trim();
     let bytes = STANDARD.decode(key).ok()?;
-    <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&bytes).ok()?;
-    Some(STANDARD.encode(bytes))
+    idfon_seal::is_public_key(&bytes).then(|| STANDARD.encode(bytes))
+}
+
+/// A stored doorbell key that still seals: the 32-byte X25519 keys of
+/// `IDFON-DOORBELL/1` don't, so a contact that sent one has no doorbell until
+/// their app sends its new key.
+fn usable(key: &str) -> bool {
+    STANDARD.decode(key).is_ok_and(|bytes| idfon_seal::is_public_key(&bytes))
 }
 
 /// A received message from `sender`: keep their doorbell key if it is one.
@@ -60,25 +63,15 @@ pub fn on_received(state: &mut Store, identity: &str, sender: &str, text: &str) 
     true
 }
 
-/// HPKE-seals `{"n": name, "i": account}` to `recipient` (base64 X25519
-/// public key): the encapsulated key, then the ciphertext, base64.
+/// Seals `{"n": name, "i": account}` to `recipient` (base64 X-Wing public
+/// key) with `idfon_seal`: the X-Wing ciphertext, then the AEAD ciphertext,
+/// base64.
 pub fn seal(name: &str, account: &str, recipient: &str) -> Result<String, String> {
-    let bytes = STANDARD.decode(recipient).map_err(|_| "doorbell key is not base64")?;
-    let key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&bytes)
-        .map_err(|_| "doorbell key is not an X25519 public key")?;
+    let key = STANDARD.decode(recipient).map_err(|_| "doorbell key is not base64")?;
     let name: String = name.chars().take(64).collect();
     let plaintext = serde_json::to_vec(&serde_json::json!({"n": name, "i": account}))
         .map_err(|error| error.to_string())?;
-    let (encapsulated, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
-        &OpModeS::Base,
-        &key,
-        INFO,
-        &plaintext,
-        b"",
-    )
-    .map_err(|error| format!("sealing failed: {error:?}"))?;
-    let mut sealed = encapsulated.to_bytes().to_vec();
-    sealed.extend_from_slice(&ciphertext);
+    let sealed = idfon_seal::seal(&key, INFO, &plaintext).map_err(|error| format!("doorbell key: {error}"))?;
     Ok(STANDARD.encode(sealed))
 }
 
@@ -87,21 +80,7 @@ pub fn seal(name: &str, account: &str, recipient: &str) -> Result<String, String
 #[cfg(test)]
 pub fn open(sealed: &str, private_key: &[u8]) -> Option<(String, String)> {
     let data = STANDARD.decode(sealed).ok()?;
-    if data.len() <= 32 {
-        return None;
-    }
-    let (encapsulated, ciphertext) = data.split_at(32);
-    let key = <X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(private_key).ok()?;
-    let encapsulated = <X25519HkdfSha256 as hpke::Kem>::EncappedKey::from_bytes(encapsulated).ok()?;
-    let plain = hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
-        &hpke::OpModeR::Base,
-        &key,
-        &encapsulated,
-        INFO,
-        ciphertext,
-        b"",
-    )
-    .ok()?;
+    let plain = idfon_seal::open(private_key, INFO, &data).ok()?;
     let object: serde_json::Value = serde_json::from_slice(&plain).ok()?;
     Some((object["n"].as_str()?.to_owned(), object["i"].as_str()?.to_owned()))
 }
@@ -143,7 +122,7 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
         }) else {
             return fail(ErrorCode::InvalidRequest, "peer not found".into());
         };
-        let Some(key) = peer.doorbell_key.clone() else {
+        let Some(key) = peer.doorbell_key.clone().filter(|key| usable(key)) else {
             return fail(
                 ErrorCode::InvalidRequest,
                 format!("{} has no doorbell key: their idfon app sends one once it has you as a contact", peer.name),
@@ -233,8 +212,8 @@ mod tests {
     use super::*;
 
     fn keypair() -> (Vec<u8>, String) {
-        let (private, public) = <X25519HkdfSha256 as hpke::Kem>::derive_keypair(b"idfon doorbell test key material");
-        (private.to_bytes().to_vec(), STANDARD.encode(public.to_bytes()))
+        let (private, public) = idfon_seal::generate().unwrap();
+        (private, STANDARD.encode(public))
     }
 
     #[test]
@@ -251,19 +230,23 @@ mod tests {
         assert_eq!(open(&sealed, &private).unwrap().0.len(), 64);
     }
 
-    /// Sealed by the iPhone's code (CryptoKit, `Doorbell.seal`): the two
-    /// sides speak the same HPKE.
+    /// The sealed doorbell fits the edge's cap (`MAX_SEALED`, 2560 base64
+    /// chars) with the longest name: 64 characters of 4-byte UTF-8.
     #[test]
-    fn opens_what_cryptokit_sealed() {
-        let private = STANDARD.decode(CRYPTOKIT_PRIVATE).unwrap();
-        assert_eq!(open(CRYPTOKIT_SEALED, &private), Some(("Ann".into(), "acct-cryptokit".into())));
+    fn the_longest_doorbell_fits_the_edge() {
+        let (_, public) = keypair();
+        let sealed = seal(&"\u{1F600}".repeat(64), &"a".repeat(64), &public).unwrap();
+        assert!(sealed.len() <= 2560, "{} base64 chars", sealed.len());
     }
 
     #[test]
     fn key_envelopes_parse_and_bad_keys_do_not() {
         let (_, public) = keypair();
-        assert_eq!(key_in(&format!("IDFON-DOORBELL/1\nkey={public}")), Some(public));
-        assert_eq!(key_in("IDFON-DOORBELL/1\nkey=abc"), None);
+        assert_eq!(key_in(&format!("IDFON-DOORBELL/2\nkey={public}")), Some(public.clone()));
+        assert_eq!(key_in("IDFON-DOORBELL/2\nkey=abc"), None);
+        assert_eq!(key_in(&format!("IDFON-DOORBELL/1\nkey={public}")), None, "the X25519-only version");
+        let x25519 = STANDARD.encode([9u8; 32]);
+        assert_eq!(key_in(&format!("IDFON-DOORBELL/2\nkey={x25519}")), None, "a 32-byte key");
         assert_eq!(key_in("hello"), None);
     }
 
@@ -289,10 +272,10 @@ mod tests {
         let (_, public) = keypair();
         let (dir, store, phone) = store_with_phone(None);
         let mut state = store.lock().unwrap();
-        assert!(on_received(&mut state, "default", &phone, &format!("IDFON-DOORBELL/1\nkey={public}")));
+        assert!(on_received(&mut state, "default", &phone, &format!("IDFON-DOORBELL/2\nkey={public}")));
         assert_eq!(state.peers[0].doorbell_key.as_deref(), Some(public.as_str()));
-        assert!(!on_received(&mut state, "default", &phone, &format!("IDFON-DOORBELL/1\nkey={public}")), "same key");
-        assert!(!on_received(&mut state, "default", &"2".repeat(64), &format!("IDFON-DOORBELL/1\nkey={public}")), "not a contact");
+        assert!(!on_received(&mut state, "default", &phone, &format!("IDFON-DOORBELL/2\nkey={public}")), "same key");
+        assert!(!on_received(&mut state, "default", &"2".repeat(64), &format!("IDFON-DOORBELL/2\nkey={public}")), "not a contact");
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -346,7 +329,14 @@ mod tests {
 
     #[tokio::test]
     async fn without_their_key_there_is_no_doorbell() {
-        let (dir, store, _) = store_with_phone(None);
+        for key in [None, Some(STANDARD.encode([9u8; 32]))] {
+            no_doorbell_with(key).await;
+        }
+    }
+
+    /// No key, or a stored `IDFON-DOORBELL/1` X25519 key: no doorbell.
+    async fn no_doorbell_with(key: Option<String>) {
+        let (dir, store, _) = store_with_phone(key);
         let response = ring_request(
             &Request {
                 version: idfon_protocol::PROTOCOL_VERSION,
@@ -361,7 +351,4 @@ mod tests {
         assert!(error.message.contains("no doorbell key"), "{}", error.message);
         let _ = std::fs::remove_dir_all(dir);
     }
-
-    const CRYPTOKIT_PRIVATE: &str = "QEMAV69vtcRZhY7Gqe+UlXQumOJXprkRw+WO8+jmjEA=";
-    const CRYPTOKIT_SEALED: &str = "1r5eE8YBEKBVB3j0u21vRf52TaoIlDmYFtixc5NRUgcnAYrOfXi3ZEK5rrxornRIrS/0DhMCKmg5elDQf6MCr/j+CPTFNuTyoeFt09y4gAc=";
 }
