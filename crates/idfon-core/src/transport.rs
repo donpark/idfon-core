@@ -285,11 +285,21 @@ impl IrohTransport {
         // impossible (enterprise NAT); its WebSocket transport uses TCP 443,
         // which such networks allow.
         let relay = crate::relay::resolve();
-        // BBR3, as iroh-live's MoQ preset sets: call media rides this endpoint
-        // (one endpoint per device), and messages and blobs do fine on it.
+        // CUBIC, iroh's own default, for call media (it rides this endpoint
+        // on iOS), messages and blobs alike. WARNING: Regression Zone. iroh-live
+        // sets BBR3 for media, and BBR3 paces to the delivery rate it measures;
+        // a call's media sends below the link (app-limited), so that estimate
+        // sinks to what the call sends. In the patchbay lab (2026-12-04,
+        // docs/media-adaptation.md item 22) BBR3 paced a 200 Mbit Wi-Fi link at
+        // 290-700 kbps: keyframes queued 200-550 ms in the sender and the video
+        // rate fell to ~640 kbps (CUBIC: 1.56 Mbps). Audio-only calls got extra
+        // dropouts after each fade (LTE: 279 ms per side per call). Tests
+        // cannot see this. Before changing the controller, run the paired
+        // patchbay campaign (wifi, wifi-fades, lte-fades, a deep buffer, slow
+        // links, with and without --no-camera) and compare audio first.
         let transport_config = iroh::endpoint::QuicTransportConfig::builder()
             .congestion_controller_factory(std::sync::Arc::new(
-                noq_proto::congestion::Bbr3Config::default(),
+                noq_proto::congestion::CubicConfig::default(),
             ))
             .build();
         let mut builder = crate::relay::apply(

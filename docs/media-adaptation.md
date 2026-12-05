@@ -1484,8 +1484,63 @@ Measure first — everything below needs the same instrumentation to prove out.
       path queue there can hold, and cut the rate to 330–470 kbps on one
       side of most calls in both builds. It counts from the camera's
       timestamp, so the sender's encode and scheduling delay in the lab VM
-      reads as queue. Not yet traced; a phone's hardware encoder may not
-      show it.
+      reads as queue. Traced in item 22: BBR3's pacing, not the encoder.
+
+22. **CUBIC, not BBR3, for every endpoint** (2026-12-04). Item 21's queue
+    on fast Wi-Fi came from the sender's congestion controller.
+    - **Why.** iroh-live sets BBR3 for media. BBR3 paces to the delivery
+      rate it measures, and a call sends below the link (app-limited), so
+      its estimate sinks to what the call sends. At each queue episode on
+      the 200 Mbit `wifi` cell it paced the sender at 290–700 kbps: a
+      keyframe waited 200–550 ms to leave, the viewer read that as queue,
+      and the rate fell. With only audio to send, the estimate sinks
+      further: after a fade on `lte-fades` BBR3 audio-only calls had 35
+      short dropouts (0–95 ms) 0.6–8 s after the fade had ended; CUBIC
+      none. CUBIC is iroh's own default and paces from its window, so a
+      burst leaves at once.
+    - **Results.** Paired patchbay calls (same cell, fade seed and side;
+      arm order rotating), 16 sides per cell, BBR3 → CUBIC:
+
+      | Cell | Audio starved, per side | Video rate | fps |
+      | --- | --- | --- | --- |
+      | wifi | 0 → 0 ms | 638 → 1558 kbps | 27.6 → 29.4 |
+      | wifi-fades | 683 → 671 | 1101 → 1405 | 28.5 → 29.2 |
+      | lte-fades | 732 → 734 | 419 → 1007 | 27.3 → 28.8 |
+      | deep buffer (1.2 Mbit, 300 ms FIFO, fades) | 799 → 832 | 435 → 542 | 26.7 → 27.5 |
+      | weak-4g-fades | 773 → 855 (+82, 95% CI +38 to +123) | 1113 → 1169 | 29.0 → 28.8 |
+      | slow-3g-fades | 978 → 986 | 793 → 681 | 28.7 → 28.0 |
+      | All 96 | 661 → 680 (+19, CI −11 to +48) | 750 → 1060 | 28.0 → 28.6 |
+      | Wi-Fi → LTE handover (24) | 60 → 42 | 770 → 1250 | 28.3 → 29.5 |
+
+      An earlier campaign of the same design (64 calls) agreed on video,
+      and read weak-4g-fades audio +2 ms. Audio-only calls (`--no-camera`,
+      20 sides per cell): CUBIC starved less on every cell, lte-fades
+      −279 ms per side (CI −353 to −208, 20 of 20 sides), deep buffer
+      −107, wifi-fades −37, slow-3g-fades −22. On the relay-capped harness
+      (`scripts/video-pair.sh --cap 150000`, 6 sides each) the two did not
+      differ.
+    - **The cost.** With video on 90–120 ms round trips, a fade's audio gap
+      lasts ~20–30 ms longer with CUBIC (weak-4g-fades 240 → 265 ms per
+      fade). On the fade's loss CUBIC cuts its window (to two packets after
+      a whole lost outage) and grows it back one round trip at a time; BBR3
+      sets its window from its model on the next ack. CUBIC with its window
+      held at its initial window was tried: audio −10 ms per side against
+      CUBIC (CI −36 to +15), video the same, so it was not kept.
+    - **Messages and blobs** ride the identity endpoint, and so CUBIC, too.
+      A transfer during a call fills a deep buffer, and the call's audio
+      waits behind it; BBR3 held that queue lower. Accepted
+      (2026-12-04); not measured.
+    - **Open: video lengthens audio gaps.** The same fades with and without
+      the camera: video adds 200–270 ms of audio starvation per call (both
+      sides) on wifi-fades and the deep buffer, and none on slow-3g-fades.
+      Audio already outranks video in moq (priority 80 against 60), so the
+      cause is elsewhere.
+    - **The lab.** These ran on DigitalOcean c-4 droplets (Ubuntu 24.04,
+      the runner's netem and tbf), calibrated against the local VM. The
+      first BBR3/CUBIC campaign was void: a self-deadlock in the health
+      record (fixed before core #98 merged) hung every live report, and
+      the runner exited 0 with empty results. It now fails a run whose side
+      hangs and names the side (core #99).
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
@@ -1499,8 +1554,10 @@ live-streaming project, where nothing is addressed or nothing is modern yet.
 
 ### Already modern upstream (use as-is, verified in sources)
 
-- **BBR3** congestion control for media publishers (deliberately replacing
-  iroh's CUBIC default — `iroh-live/src/util.rs`).
+- ~~**BBR3** congestion control for media publishers (deliberately replacing
+  iroh's CUBIC default — `iroh-live/src/util.rs`).~~ Not kept: BBR3 paces an
+  app-limited call far below the link; every idfon endpoint uses CUBIC
+  (item 22).
 - **Capacity estimate on the wire** (`delivery_bps` / PROBE) plus
   `NetworkSignals` with honest freshness semantics (per-path `min_rtt`,
   `rtt_samples`, goodput vs estimate as lower/upper bounds).

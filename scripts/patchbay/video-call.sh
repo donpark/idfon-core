@@ -13,7 +13,8 @@
 # weak-4g | slow-3g | congested-cellular | wifi; any of these
 # with -fades (e.g. wifi-fades: fades in place of netem loss; --fade-seed N
 # gives two builds the same fades); --ping (each side pings the other every
-# 20 ms through the lab, into ping-<side>.out);
+# 20 ms through the lab, into ping-<side>.out); --no-camera (both cameras
+# off: an audio-only call);
 # --relay-only; --switch-at SECS
 # (Wi-Fi to LTE handover on side a); --seconds N (default 50); --buffer-ms MS
 # (tbf queue depth; default one round trip); --jitter-ms MS (override; netem's
