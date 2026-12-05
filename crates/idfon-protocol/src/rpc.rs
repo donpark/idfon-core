@@ -490,6 +490,9 @@ methods! {
     "blob.progress" => BlobProgress {
         pub blob_ticket: String,
     }
+    "blob.cancel" => BlobCancel {
+        pub blob_ticket: String,
+    }
 
     // Live streams
     "live.publish" => LivePublish {

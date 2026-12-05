@@ -3188,6 +3188,7 @@ fn dispatch_with_transport(
         "blob.put" => media_resource_put(&request, store, transport),
         "blob.get" => media_resource_fetch(&request, store, transport),
         "blob.progress" => media_resource_progress(&request, store),
+        "blob.cancel" => media_resource_cancel(&request),
         "session.list" => media_sessions(&request, store),
         "live.publish" => live::live_publish(&request),
         "live.dial" => live_dial_dispatch(&request, store, transport),
@@ -6456,6 +6457,15 @@ fn media_resource_fetch(
                     false,
                 )
             }
+            Err(error) if error.is::<blob::FetchCancelled>() => {
+                return error_response(
+                    request.id.clone(),
+                    &request.method,
+                    ErrorCode::Cancelled,
+                    error.to_string(),
+                    false,
+                )
+            }
             Err(error) => {
                 return error_response(
                     request.id.clone(),
@@ -6565,6 +6575,32 @@ fn media_resource_progress(request: &Request, store: &Arc<Mutex<Store>>) -> Resp
             success(request, serde_json::json!({"state": "cached", "total_size": total_size}))
         }
         Ok(blob::FetchProgress::Idle) => success(request, serde_json::json!({"state": "idle"})),
+        Err(error) => error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            error.to_string(),
+            false,
+        ),
+    }
+}
+
+/// `blob.cancel { blob_ticket }`: stops the fetch of that blob under way
+/// (its `blob.get` answers `cancelled`). What came down is kept, so the next
+/// `blob.get` downloads only the rest. `{ cancelled }`: false when none was
+/// running. Local IPC only, like `blob.get`.
+fn media_resource_cancel(request: &Request) -> Response {
+    let Some(ticket) = request_text(&request.params, "blob_ticket") else {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "blob_ticket is required".into(),
+            false,
+        );
+    };
+    match blob::cancel_fetch(&ticket) {
+        Ok(cancelled) => success(request, serde_json::json!({"cancelled": cancelled})),
         Err(error) => error_response(
             request.id.clone(),
             &request.method,

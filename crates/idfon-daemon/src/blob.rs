@@ -48,13 +48,22 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
 }
 
-/// Fetches in flight, by blob hash: how many are running and the payload
-/// bytes received so far. `blob.get`'s first chunk blocks for the whole
-/// transfer, so this is what `blob.progress` reports meanwhile.
-static FETCHING: OnceLock<std::sync::Mutex<HashMap<iroh_blobs::Hash, (usize, u64)>>> =
-    OnceLock::new();
+/// Fetches in flight, by blob hash: how many are running, the payload bytes
+/// on this device so far (what an earlier, stopped fetch left included), and
+/// the switch `cancel_fetch` throws. `blob.get`'s first chunk blocks for the
+/// whole transfer, so this is what `blob.progress` reports meanwhile.
+static FETCHING: OnceLock<std::sync::Mutex<HashMap<iroh_blobs::Hash, Fetching>>> = OnceLock::new();
 
-fn fetching() -> std::sync::MutexGuard<'static, HashMap<iroh_blobs::Hash, (usize, u64)>> {
+struct Fetching {
+    count: usize,
+    received: u64,
+    /// Tells this entry from a newer one for the same hash, made by a fetch
+    /// that starts after `cancel_fetch` removed this one.
+    id: u64,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+fn fetching() -> std::sync::MutexGuard<'static, HashMap<iroh_blobs::Hash, Fetching>> {
     FETCHING
         .get_or_init(Default::default)
         .lock()
@@ -62,22 +71,46 @@ fn fetching() -> std::sync::MutexGuard<'static, HashMap<iroh_blobs::Hash, (usize
 }
 
 /// Registers a fetch of `hash` for its lifetime (dial, retries, transfer).
-struct FetchingGuard(iroh_blobs::Hash);
+struct FetchingGuard {
+    hash: iroh_blobs::Hash,
+    id: u64,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+}
 
 impl FetchingGuard {
     fn new(hash: iroh_blobs::Hash) -> Self {
-        fetching().entry(hash).or_insert((0, 0)).0 += 1;
-        Self(hash)
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let mut fetching = fetching();
+        let entry = fetching.entry(hash).or_insert_with(|| Fetching {
+            count: 0,
+            received: 0,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            cancel: tokio::sync::watch::channel(false).0,
+        });
+        entry.count += 1;
+        Self { hash, id: entry.id, cancelled: entry.cancel.subscribe() }
+    }
+
+    /// Resolves once `cancel_fetch` stops this fetch; never otherwise.
+    async fn cancelled(&self) {
+        let mut cancelled = self.cancelled.clone();
+        if cancelled.wait_for(|cancelled| *cancelled).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
     }
 }
 
 impl Drop for FetchingGuard {
     fn drop(&mut self) {
         let mut fetching = fetching();
-        if let Some(entry) = fetching.get_mut(&self.0) {
-            entry.0 -= 1;
-            if entry.0 == 0 {
-                fetching.remove(&self.0);
+        if let Some(entry) = fetching.get_mut(&self.hash).filter(|entry| entry.id == self.id) {
+            entry.count -= 1;
+            if entry.count == 0 {
+                fetching.remove(&self.hash);
             }
         }
     }
@@ -85,14 +118,39 @@ impl Drop for FetchingGuard {
 
 fn record_received(hash: iroh_blobs::Hash, bytes: u64) {
     if let Some(entry) = fetching().get_mut(&hash) {
-        entry.1 = entry.1.max(bytes);
+        entry.received = entry.received.max(bytes);
     }
 }
+
+/// `blob.cancel`: stops every fetch of `ticket`'s blob under way. What came
+/// down stays in the fetch store, so the next fetch asks only for the rest.
+/// False when none was running.
+pub fn cancel_fetch(ticket: &str) -> anyhow::Result<bool> {
+    let ticket: BlobTicket = ticket.parse()?;
+    let Some(entry) = fetching().remove(&ticket.hash()) else {
+        return Ok(false);
+    };
+    entry.cancel.send_replace(true);
+    Ok(true)
+}
+
+/// A fetch `cancel_fetch` stopped (`blob.get` answers `cancelled`).
+#[derive(Debug)]
+pub struct FetchCancelled;
+
+impl std::fmt::Display for FetchCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("download cancelled")
+    }
+}
+
+impl std::error::Error for FetchCancelled {}
 
 /// Where a fetch of a ticket's blob stands (`blob.progress`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum FetchProgress {
-    /// In flight: payload bytes received so far (0 while dialing).
+    /// In flight: payload bytes on this device so far, counting what a
+    /// stopped fetch left (0 while dialing a first fetch).
     Fetching(u64),
     /// The verified copy is cached under `root`: its size.
     Cached(u64),
@@ -103,8 +161,8 @@ pub enum FetchProgress {
 /// `ticket`'s fetch state; `root` is the cache `run_fetch` writes to.
 pub fn fetch_progress(ticket: &str, root: &Path) -> anyhow::Result<FetchProgress> {
     let ticket: BlobTicket = ticket.parse()?;
-    if let Some((_, bytes)) = fetching().get(&ticket.hash()) {
-        return Ok(FetchProgress::Fetching(*bytes));
+    if let Some(entry) = fetching().get(&ticket.hash()) {
+        return Ok(FetchProgress::Fetching(entry.received));
     }
     Ok(match std::fs::metadata(root.join(format!("{}.blob", ticket.hash()))) {
         Ok(meta) => FetchProgress::Cached(meta.len()),
@@ -291,29 +349,39 @@ pub async fn fetch(
     // a ticket naming us here is a blob this process doesn't serve (yet):
     // dial from a throwaway endpoint, as for any provider.
     let endpoint = endpoint.filter(|endpoint| endpoint.id() != ticket.addr().id);
-    let _fetching = FetchingGuard::new(ticket.hash());
+    let guard = FetchingGuard::new(ticket.hash());
     let mut last = None;
     for attempt in 0..6 {
         if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                _ = guard.cancelled() => return Err(FetchCancelled.into()),
+            }
         }
         let result = match &endpoint {
-            Some(endpoint) => fetch_with(&ticket, endpoint, &root, &output, max_bytes).await,
+            Some(endpoint) => fetch_with(&ticket, endpoint, &root, &output, max_bytes, &guard).await,
             None => {
                 let lookup = MemoryLookup::from_endpoint_info([ticket.addr().clone()]);
                 let endpoint = idfon_core::relay::endpoint_builder()?
                     .address_lookup(lookup)
                     .bind()
                     .await?;
-                let result = fetch_with(&ticket, &endpoint, &root, &output, max_bytes).await;
-                endpoint.close().await;
+                let result = fetch_with(&ticket, &endpoint, &root, &output, max_bytes, &guard).await;
+                // A stopped fetch answers now; the close (which can wait
+                // seconds on an unanswered dial) finishes behind it.
+                if guard.is_cancelled() {
+                    tokio::spawn(async move { endpoint.close().await });
+                } else {
+                    endpoint.close().await;
+                }
                 result
             }
         };
         match result {
             Ok(path) => return Ok(path),
-            // Another attempt would pull the same too-large blob again.
-            Err(error) if error.is::<BlobTooLarge>() => return Err(error),
+            // Another attempt would pull the same too-large blob again, and
+            // a stopped fetch stays stopped.
+            Err(error) if error.is::<BlobTooLarge>() || error.is::<FetchCancelled>() => return Err(error),
             Err(error) => last = Some(error),
         }
     }
@@ -393,26 +461,43 @@ async fn fetch_with(
     root: &PathBuf,
     output: &Path,
     max_bytes: Option<u64>,
+    guard: &FetchingGuard,
 ) -> anyhow::Result<PathBuf> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    if guard.is_cancelled() {
+        return Err(FetchCancelled.into());
+    }
     let store = FsStore::load(root).await?;
     let result = async {
+        // What an earlier, stopped fetch left: the transfer asks only for
+        // the rest, and progress counts from here.
+        let local = store.remote().local(ticket.hash()).await?.local_bytes();
+        record_received(ticket.hash(), local);
         // Dial, then give hole punching a moment before the transfer starts:
         // a direct path found here keeps a short transfer off the relay.
-        let conn = endpoint.connect(ticket.addr().clone(), BLOBS_ALPN).await?;
+        let conn = tokio::select! {
+            conn = endpoint.connect(ticket.addr().clone(), BLOBS_ALPN) => conn?,
+            _ = guard.cancelled() => return Err(FetchCancelled.into()),
+        };
         let direct = wait_for_direct_path(&conn, std::time::Duration::from_secs(2)).await;
-        tracing::debug!(target: "idfon.blob", direct, "blob fetch connected");
+        tracing::debug!(target: "idfon.blob", direct, local, "blob fetch connected");
         // The transfer has no internal timeout; a stuck connection must not
         // hang the daemon request (and worker) indefinitely. The limit is on
         // silence, not on the whole transfer, so a large file on a slow link
         // still finishes while its progress moves.
         let mut transfer = std::pin::pin!(store.remote().fetch(conn.clone(), ticket.hash()).stream());
         loop {
-            let item = tokio::time::timeout(FETCH_IDLE_LIMIT, transfer.next())
-                .await
-                .map_err(|_| anyhow::anyhow!("blob fetch stalled"))?;
+            // A stop leaves the loop here, so the store below shuts down
+            // cleanly and keeps what arrived for the next fetch.
+            let item = tokio::select! {
+                item = tokio::time::timeout(FETCH_IDLE_LIMIT, transfer.next()) => {
+                    item.map_err(|_| anyhow::anyhow!("blob fetch stalled"))?
+                }
+                _ = guard.cancelled() => return Err(FetchCancelled.into()),
+            };
             match item {
                 Some(GetProgressItem::Progress(bytes)) => {
+                    let bytes = local + bytes;
                     record_received(ticket.hash(), bytes);
                     if let Some(max) = max_bytes.filter(|max| bytes > *max) {
                         return Err(BlobTooLarge(max).into());
@@ -657,6 +742,85 @@ mod tests {
             provider.close().await;
             let _ = std::fs::remove_dir_all(&base);
         });
+    }
+
+    /// A fetch stopped part way keeps what arrived in the fetch store, and
+    /// the next fetch of the same blob completes from there (iroh-blobs asks
+    /// only for the missing ranges).
+    #[test]
+    fn stopped_fetch_resumes_from_what_arrived() {
+        runtime().block_on(async {
+            let base =
+                std::env::temp_dir().join(format!("idfon-blob-resume-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            no_relay();
+            let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
+            let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
+            let protocol = PolicedBlobs::new(provider_store.as_ref());
+            let router = iroh::protocol::Router::builder(provider.clone())
+                .accept(BLOBS_ALPN, protocol)
+                .spawn();
+            let data: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+            let content = provider_store.blobs().add_slice(&data).await.unwrap();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                idfon_core::relay::dialable(&provider),
+            )
+            .await;
+            let ticket = BlobTicket::new(provider.addr(), content.hash, content.format);
+            let fetch_root = base.join("fetched");
+
+            let error = fetch(ticket.to_string(), fetch_root.clone(), None, Some(512 * 1024))
+                .await
+                .unwrap_err();
+            assert!(error.is::<BlobTooLarge>(), "{error}");
+            let store = FsStore::load(&fetch_root).await.unwrap();
+            let kept = store.remote().local(ticket.hash()).await.unwrap().local_bytes();
+            store.shutdown().await.unwrap();
+            assert!(kept > 0 && kept < data.len() as u64, "kept {kept} of {}", data.len());
+
+            let path = fetch(ticket.to_string(), fetch_root.clone(), None, None).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+
+            router.shutdown().await.ok();
+            provider.close().await;
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    /// `cancel_fetch` stops a fetch still dialing at once (`FetchCancelled`,
+    /// no retries), and a fetch of the same blob started after it isn't
+    /// stopped too.
+    #[test]
+    fn cancel_stops_a_fetch() {
+        no_relay();
+        let base =
+            std::env::temp_dir().join(format!("idfon-blob-cancel-test-{}", std::process::id()));
+        // A provider nobody answers for: the dial hangs until its timeout.
+        let nobody = iroh::SecretKey::generate().public();
+        let addr = iroh::EndpointAddr::new(nobody)
+            .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+        let ticket = BlobTicket::new(addr, iroh_blobs::Hash::new(b"never served"), BlobFormat::Raw);
+        let text = ticket.to_string();
+        assert!(!cancel_fetch(&text).unwrap(), "nothing to cancel yet");
+        let root = base.join("fetched");
+        let fetch = runtime().spawn(fetch(text.clone(), root, None, None));
+        let started = std::time::Instant::now();
+        while !fetching().contains_key(&ticket.hash()) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "fetch never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let stopped_at = std::time::Instant::now();
+        assert!(cancel_fetch(&text).unwrap());
+        let error = runtime().block_on(fetch).unwrap().unwrap_err();
+        assert!(error.is::<FetchCancelled>(), "{error}");
+        assert!(stopped_at.elapsed() < std::time::Duration::from_secs(2), "{:?}", stopped_at.elapsed());
+        let next = FetchingGuard::new(ticket.hash());
+        assert!(!next.is_cancelled());
+        drop(next);
+        assert!(!fetching().contains_key(&ticket.hash()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Blobs ride the identity endpoint: the ticket names the provider's
