@@ -12,11 +12,13 @@
 # Runner flags (video-call/src/main.rs): --cond cap500-rtt40 | cap1200-rtt60 |
 # weak-4g | slow-3g | congested-cellular | wifi; any of these
 # with -fades (e.g. wifi-fades: fades in place of netem loss; --fade-seed N
-# gives two builds the same fades);
+# gives two builds the same fades); --ping (each side pings the other every
+# 20 ms through the lab, into ping-<side>.out);
 # --relay-only; --switch-at SECS
 # (Wi-Fi to LTE handover on side a); --seconds N (default 50); --buffer-ms MS
 # (tbf queue depth; default one round trip); --jitter-ms MS (override; netem's
-# per-packet jitter reorders packets); --nat (home NAT on both sides);
+# per-packet jitter reorders packets); --loss-pct PCT (override the
+# condition's netem loss); --nat (home NAT on both sides);
 # --content FILE (raw 720x1280 BGRA footage inside this repo, see
 # scripts/video-pair.sh); --audio liquid (the LiquidCodec stand-in);
 # --relay-cap BYTES_PER_SEC[:BURST] (the relay's per-client limit; ours runs

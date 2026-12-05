@@ -5,9 +5,9 @@
 //! ```text
 //! pb-video-call --pair <video_pair> --relay <iroh-relay> --out <dir>
 //!     --cond <name> [--relay-only] [--switch-at SECS] [--seconds N]
-//!     [--buffer-ms MS] [--jitter-ms MS] [--nat] [--tls]
+//!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
-//!     [--extra-addrs N] [--dual-stack] [--fade-seed N]
+//!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--ping]
 //! ```
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
@@ -69,6 +69,8 @@ struct Args {
     seconds: u64,
     buffer_ms: Option<u32>,
     jitter_ms: Option<u32>,
+    /// Overrides the condition's netem loss (`--loss-pct 0`: none).
+    loss_pct: Option<f32>,
     nat: bool,
     /// The relay serves HTTPS and QUIC address discovery (implied by `--nat`).
     tls: bool,
@@ -85,6 +87,8 @@ struct Args {
     dual_stack: bool,
     /// Seeds a `-fades` condition's fades, so two builds can meet the same ones.
     fade_seed: Option<u16>,
+    /// Each side pings the other every 20 ms through the lab (`ping-<side>.out`).
+    ping: bool,
 }
 
 fn args() -> Result<Args> {
@@ -99,6 +103,7 @@ fn args() -> Result<Args> {
         seconds: 50,
         buffer_ms: None,
         jitter_ms: None,
+        loss_pct: None,
         nat: false,
         tls: false,
         content: None,
@@ -107,6 +112,7 @@ fn args() -> Result<Args> {
         extra_addrs: 0,
         dual_stack: false,
         fade_seed: None,
+        ping: false,
     };
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -114,6 +120,7 @@ fn args() -> Result<Args> {
             "--nat" => args.nat = true,
             "--tls" => args.tls = true,
             "--dual-stack" => args.dual_stack = true,
+            "--ping" => args.ping = true,
             _ => {
                 let value = it.next().with_context(|| format!("{flag} needs a value"))?;
                 match flag.as_str() {
@@ -125,6 +132,7 @@ fn args() -> Result<Args> {
                     "--seconds" => args.seconds = value.parse()?,
                     "--buffer-ms" => args.buffer_ms = Some(value.parse()?),
                     "--jitter-ms" => args.jitter_ms = Some(value.parse()?),
+                    "--loss-pct" => args.loss_pct = Some(value.parse()?),
                     "--content" => args.content = Some(value.into()),
                     "--audio" => args.audio = Some(value),
                     "--extra-addrs" => args.extra_addrs = value.parse()?,
@@ -250,6 +258,9 @@ async fn run(args: Args) -> Result<()> {
     if let Some(ms) = args.jitter_ms {
         cond = cond.jitter_ms(ms);
     }
+    if let Some(pct) = args.loss_pct {
+        cond = cond.loss_pct(pct);
+    }
     // `--jitter-ms` holds after the handover too: the `lte` preset's netem jitter
     // reordered packets, QUIC called 12-28% of them lost, and the rate sank to its floor.
     let after = args
@@ -308,6 +319,7 @@ async fn run(args: Args) -> Result<()> {
             "extra_addrs": args.extra_addrs,
             "dual_stack": args.dual_stack,
             "fade_seed": args.fade_seed,
+            "ping": args.ping,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
@@ -346,8 +358,15 @@ async fn run(args: Args) -> Result<()> {
     event(&out, "relay ready", serde_json::json!({}));
 
     let mut queues = Vec::new();
-    for (name, dev) in [("a", &a), ("b", &b)] {
-        queues.push(spawn(&dev, Path::new("/bin/bash"), &["-c", QUEUE_LOOP], &[], &out, &format!("queue-{name}"))?);
+    for (name, dev, other) in [("a", &a, &b), ("b", &b, &a)] {
+        // The lab's own delay, with the call's: ICMP crosses the same qdiscs
+        // and routers as the call's packets.
+        if args.ping {
+            let target = other.ip().context("no IPv4 to ping")?.to_string();
+            let ping_args = ["-D", "-n", "-i", "0.02", target.as_str()];
+            queues.push(spawn(dev, Path::new("/usr/bin/ping"), &ping_args, &[], &out, &format!("ping-{name}"))?);
+        }
+        queues.push(spawn(dev, Path::new("/bin/bash"), &["-c", QUEUE_LOOP], &[], &out, &format!("queue-{name}"))?);
         if args.cond.ends_with("-fades") {
             let delay = match cond.jitter_ms {
                 0 => format!("{}ms", cond.latency_ms),
@@ -359,7 +378,7 @@ async fn run(args: Args) -> Result<()> {
                 let side = u32::from(name == "b");
                 fades = format!("RANDOM={}; {fades}", u32::from(seed) * 2 + side);
             }
-            queues.push(spawn(&dev, Path::new("/bin/bash"), &["-c", &fades], &[], &out, &format!("fades-{name}"))?);
+            queues.push(spawn(dev, Path::new("/bin/bash"), &["-c", &fades], &[], &out, &format!("fades-{name}"))?);
         }
     }
 
@@ -386,7 +405,7 @@ async fn run(args: Args) -> Result<()> {
         if let Some(audio) = &args.audio {
             pair_args.extend(["--audio", audio.as_str()]);
         }
-        sides.push(spawn(&dev, &args.pair, &pair_args, &env, &out, name)?);
+        sides.push(spawn(dev, &args.pair, &pair_args, &env, &out, name)?);
     }
     event(&out, "pair started", serde_json::json!({}));
 
@@ -400,25 +419,30 @@ async fn run(args: Args) -> Result<()> {
     }
 
     let deadline = Duration::from_secs(args.seconds + 90);
-    for side in &mut sides {
+    let mut failed = Vec::new();
+    for (name, side) in ["a", "b"].into_iter().zip(&mut sides) {
         match tokio::time::timeout(deadline, side.wait()).await {
             Ok(status) => {
                 let status = status?;
                 if !status.success() {
-                    eprintln!("a side exited with {status}");
+                    eprintln!("side {name} exited with {status}");
+                    failed.push(name);
                 }
             }
             Err(_) => {
-                eprintln!("a side timed out; killing");
+                eprintln!("side {name} timed out; killing");
                 let _ = side.kill().await;
+                failed.push(name);
             }
         }
     }
-    event(&out, "pair done", serde_json::json!({}));
+    event(&out, "pair done", serde_json::json!({ "failed": failed }));
     for queue in &mut queues {
         let _ = queue.kill().await;
     }
     let _ = relay_proc.kill().await;
+    // A hung side writes no result: fail the run so a campaign notices.
+    anyhow::ensure!(failed.is_empty(), "side(s) {failed:?} failed; their results are missing");
     Ok(())
 }
 
