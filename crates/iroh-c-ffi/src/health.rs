@@ -423,8 +423,9 @@ fn with_audio(f: impl FnOnce(&mut AudioArrival)) {
 }
 
 /// Fold the call's accumulators into the record (the same shape whether the
-/// call is still running or just ended).
-fn build_record(call: &CallSampler) -> CallRecord {
+/// call is still running or just ended). `codecs` are the received audio and
+/// video codecs, for the tags.
+fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord {
     let underruns = crate::media::underruns().saturating_sub(call.underruns_at_start);
     let points = call
         .timeline
@@ -461,6 +462,8 @@ fn build_record(call: &CallSampler) -> CallRecord {
     leg.video_rendition = crate::video::current_rendition();
     leg.video_frame_age_ms = crate::video::last_frame_age_ms();
     let report = Report::one_sided(leg, context);
+    // One snapshot: a guard held across the literal would deadlock `tags`.
+    let conn = CONN.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
     CallRecord {
         started_ms: call.started_wall_ms,
         duration_ms: call.started.elapsed().as_millis() as u64,
@@ -473,12 +476,39 @@ fn build_record(call: &CallSampler) -> CallRecord {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone(),
-        packets: CONN
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .map(packet_counts),
+        packets: conn.as_ref().map(packet_counts),
+        tags: tags(conn.as_ref(), context, codecs),
     }
+}
+
+/// The record's badges ([`CallRecord::tags`]): the key exchange of the
+/// attached connection, then the call's received codecs.
+fn tags(conn: Option<&Connection>, context: Context, (audio, video): crate::media::Codecs) -> Vec<String> {
+    let post_quantum = conn
+        .and_then(idfon_core::tls::negotiated_group)
+        .is_some_and(idfon_core::tls::is_post_quantum);
+    badges(post_quantum, audio.as_deref(), video.as_deref(), context)
+}
+
+/// The badges for a call: `PQC`, the video codec on a video call (catalog
+/// strings: `avc1.`/`avc3.` H.264, `hev1.`/`hvc1.` HEVC), the audio codec,
+/// `Stereo`. Codecs it does not name get no badge.
+fn badges(post_quantum: bool, audio: Option<&str>, video: Option<&str>, context: Context) -> Vec<String> {
+    let video = video.filter(|_| context.video_on).and_then(|codec| match codec.get(..4) {
+        Some("hev1" | "hvc1") => Some("HEVC"),
+        Some("avc1" | "avc3") => Some("H.264"),
+        _ => None,
+    });
+    let audio = audio.and_then(|codec| match codec {
+        "liquid" => Some("Liquid"),
+        "opus" => Some("Opus"),
+        _ => None,
+    });
+    [post_quantum.then_some("PQC"), video, audio, context.stereo.then_some("Stereo")]
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
+        .collect()
 }
 
 /// What this side sent and lost on `conn`: over every path, and on the one
@@ -505,11 +535,12 @@ fn packet_counts(conn: &Connection) -> PacketCounts {
 /// Produce the per-call quality record at call `call`'s hangup: fold the
 /// call's timeline, path switches and audio stats; log it (telemetry); keep
 /// it for [`media_health_last_report`] so the shell can ship it to `Diag`.
-/// No-op unless health follows `call`.
-pub(crate) fn finish_call_sampling(call: u64) {
+/// No-op unless health follows `media`. Reads the codecs from `media`
+/// itself: on a close the call has already left the open-call map.
+pub(crate) fn finish_call_sampling(media: &crate::media::MediaCall) {
     {
         let mut owner = OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
-        if *owner != call {
+        if *owner != media.id {
             return;
         }
         *owner = 0;
@@ -518,7 +549,7 @@ pub(crate) fn finish_call_sampling(call: u64) {
         return;
     };
     call.stop.store(true, Ordering::Relaxed);
-    let json = serde_json::to_string(&build_record(&call)).unwrap_or_default();
+    let json = serde_json::to_string(&build_record(&call, crate::media::incoming_codecs(media))).unwrap_or_default();
     tracing::info!(target: "quality", "per-call record: {json}");
     eprintln!("[health] per-call record: {json}");
     *LAST_REPORT.lock().unwrap_or_else(|poison| poison.into_inner()) = json;
@@ -530,9 +561,13 @@ pub(crate) fn finish_call_sampling(call: u64) {
 /// when no call is being sampled. Same shape as [`media_health_last_report`].
 #[ffi_export]
 pub fn media_health_live_report() -> char_p::Box {
+    let owner = *OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
+    let codecs = crate::media::lookup(owner)
+        .map(|media| crate::media::incoming_codecs(&media))
+        .unwrap_or_default();
     let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
     match call.as_ref() {
-        Some(call) => serde_json::to_string(&build_record(call))
+        Some(call) => serde_json::to_string(&build_record(call, codecs))
             .unwrap_or_default()
             .try_into()
             .unwrap(),
@@ -716,4 +751,19 @@ fn run_check(
         emit(&Progress::Done { report: Box::new(report) });
     });
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badges_name_the_key_exchange_and_received_codecs() {
+        let video = Context { video_on: true, stereo: true };
+        assert_eq!(badges(true, Some("liquid"), Some("hev1.1.6.L93.B0"), video), ["PQC", "HEVC", "Liquid", "Stereo"]);
+        let audio_only = Context { video_on: false, stereo: false };
+        assert_eq!(badges(false, Some("opus"), Some("avc1.64001f"), audio_only), ["Opus"]);
+        assert_eq!(badges(false, Some("pcm"), Some("vp8"), video), ["Stereo"]);
+        assert!(badges(false, None, None, audio_only).is_empty());
+    }
 }

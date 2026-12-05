@@ -107,6 +107,8 @@ impl CallVideo {
 struct VideoInfo {
     rendition: Option<String>,
     bitrate: Option<u64>,
+    /// The rendition's catalog codec string (`avc1.…`, `hev1.…`).
+    codec: Option<String>,
     decoder: Option<String>,
     size: Option<(u32, u32)>,
     last_frame_at: Option<Instant>,
@@ -120,6 +122,7 @@ impl VideoInfo {
         Self {
             rendition: None,
             bitrate: None,
+            codec: None,
             decoder: None,
             size: None,
             last_frame_at: None,
@@ -152,6 +155,11 @@ pub(crate) struct IncomingVideo {
     pub fps: Option<f32>,
     pub hardware: Option<bool>,
     pub bitrate: Option<u64>,
+}
+
+/// The codec of the call's incoming video, once a frame has arrived.
+pub(crate) fn incoming_codec(video: &CallVideo) -> Option<String> {
+    lock(&video.info).codec.clone()
 }
 
 /// The call's incoming video for its status line, while frames are arriving.
@@ -575,14 +583,15 @@ async fn video_loop(
         {
             let mut info = lock(&call.video.info);
             if info.rendition != rendition {
-                info.bitrate = rendition.as_ref().and_then(|name| {
+                let config = rendition.as_ref().and_then(|name| {
                     remote
                         .catalog()
                         .borrow()
                         .as_ref()
-                        .and_then(|catalog| catalog.video.renditions.get(name))
-                        .and_then(|config| config.bitrate)
+                        .and_then(|catalog| catalog.video.renditions.get(name).cloned())
                 });
+                info.bitrate = config.as_ref().and_then(|config| config.bitrate);
+                info.codec = config.map(|config| config.codec.to_string());
                 info.rendition = rendition;
             }
             info.decoder = decoder;

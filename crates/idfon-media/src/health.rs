@@ -481,6 +481,11 @@ pub struct CallRecord {
     /// What this side sent and lost on the call's connection, at hangup.
     #[serde(default)]
     pub packets: Option<PacketCounts>,
+    /// Short labels for how the call ran, for a shell to show as badges:
+    /// `PQC` (post-quantum key exchange), the received video codec (`HEVC`,
+    /// `H.264`), the received audio codec (`Liquid`, `Opus`), `Stereo`.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// What one side sent and lost on a call's connection, read at hangup: over
@@ -772,11 +777,12 @@ mod tests {
                 remote_addr: "192.168.1.7:50000".into(),
             }],
             packets: Some(PacketCounts::default()),
+            tags: vec!["PQC".into()],
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
             keys(&json),
-            ["audio", "context", "duration_ms", "packets", "path_switches", "report", "started_ms", "timeline"]
+            ["audio", "context", "duration_ms", "packets", "path_switches", "report", "started_ms", "tags", "timeline"]
         );
         assert_eq!(
             keys(&json["packets"]),
