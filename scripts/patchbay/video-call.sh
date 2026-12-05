@@ -10,7 +10,10 @@
 #   scripts/patchbay/video-call.sh down                   # stop the VM
 #
 # Runner flags (video-call/src/main.rs): --cond cap500-rtt40 | cap1200-rtt60 |
-# weak-4g | slow-3g | congested-cellular | wifi; --relay-only; --switch-at SECS
+# weak-4g | slow-3g | congested-cellular | wifi; any of these
+# with -fades (e.g. wifi-fades: fades in place of netem loss; --fade-seed N
+# gives two builds the same fades);
+# --relay-only; --switch-at SECS
 # (Wi-Fi to LTE handover on side a); --seconds N (default 50); --buffer-ms MS
 # (tbf queue depth; default one round trip); --jitter-ms MS (override; netem's
 # per-packet jitter reorders packets); --nat (home NAT on both sides);
@@ -20,7 +23,9 @@
 # 131072:2097152); --tls (the relay serves HTTPS and QUIC address discovery
 # with a lab CA; --nat implies it, as NATed sides learn their public address
 # only that way); --extra-addrs N (N unroutable addresses per side, as a phone
-# offers 12-13 to hole-punch; use 10 to measure call start on thin cells).
+# offers 12-13 to hole-punch; use 10 to measure call start on thin cells);
+# --dual-stack (IPv4 and IPv6 on every router, so each side has two reachable
+# addresses, as phones on one home network do).
 #
 # Why a colima VM: patchbay needs Linux network namespaces, and the kernel of
 # Apple's `container` backend (the one `patchbay vm` picks on macOS) has no

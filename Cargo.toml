@@ -34,7 +34,8 @@ strip = "symbols"
 # - iroh-live: donpark/iroh-live branch iroh-1.5-05f690c, on n0-computer 05f690cd.
 #   Publisher-ordered audio renditions, player rendition choice, live bitrate retune,
 #   mDNS via iroh-mdns-address-lookup (iroh-mdns-peer-lookup declares no license),
-#   iroh 1.5 (upstream is on 1.4.1), StreamPaths (stream affinity).
+#   iroh 1.5 (upstream is on 1.4.1), StreamPaths (stream affinity), loss counted on the
+#   media's path, less its MTU probes.
 # - iroh + noq: donpark/iroh and donpark/noq branch relay-gate-1.6, on the 1.6.0 releases.
 #   Nat traversal gate: an endpoint with hooks keeps strangers on the relay until it
 #   allows direct paths (n0-computer/iroh#3535; idfon-home docs/ip-exposure.md).
@@ -50,7 +51,10 @@ strip = "symbols"
 #   PATH_ABANDON (docs/media-adaptation.md item 20: after a network change that held
 #   an audio pause marker back for up to 1.8 s). WARNING: Regression Zone. A noq
 #   without it brings back ~1.9 s false dry spells at handovers; check with the lab's
-#   `--switch-at 15 --tls` calls (item 20) before moving off this fork.
+#   `--switch-at 15 --tls` calls (item 20) before moving off this fork. noq also counts
+#   a path's spurious losses (`PathStats::spurious_lost_packets`): the video rate takes
+#   them out of its loss rate (docs/media-adaptation.md item 21), and stock noq does not
+#   build with core.
 # - netwatch (donpark/net-tools, branch idfon-0.20 on netwatch 0.20.3): a handover's new
 #   interface state is read 100 ms into the burst of network messages instead of 250 ms
 #   after it stops (docs/media-adaptation.md item 20). WARNING: Regression Zone. Stock
@@ -62,9 +66,9 @@ iroh = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408
 iroh-base = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408559b8390293eee9a5" }
 iroh-dns = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408559b8390293eee9a5" }
 iroh-relay = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408559b8390293eee9a5" }
-noq = { git = "https://github.com/donpark/noq", rev = "5d4a68b64231132a667aea556436da4b94b5f36a" }
-noq-proto = { git = "https://github.com/donpark/noq", rev = "5d4a68b64231132a667aea556436da4b94b5f36a" }
-noq-udp = { git = "https://github.com/donpark/noq", rev = "5d4a68b64231132a667aea556436da4b94b5f36a" }
+noq = { git = "https://github.com/donpark/noq", rev = "8095857fc2944db6de527cac603ffddc31d8427b" }
+noq-proto = { git = "https://github.com/donpark/noq", rev = "8095857fc2944db6de527cac603ffddc31d8427b" }
+noq-udp = { git = "https://github.com/donpark/noq", rev = "8095857fc2944db6de527cac603ffddc31d8427b" }
 netwatch = { git = "https://github.com/donpark/net-tools", rev = "759bc5c5bd966e7c3d8eeb5ac428e07ca8be3a65" }
 
 [patch."https://github.com/moq-dev/moq"]
@@ -90,12 +94,12 @@ moq-video = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
 qmux = { git = "https://github.com/donpark/moq", rev = "47e405cf5" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
-iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
-moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "6a9fbe3a" }
+iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }
+moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "53e6db6a" }

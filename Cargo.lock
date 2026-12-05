@@ -3011,7 +3011,7 @@ dependencies = [
 [[package]]
 name = "iroh-live"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3035,7 +3035,7 @@ dependencies = [
 [[package]]
 name = "iroh-live-node"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3862,7 +3862,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-access"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "async-channel",
  "moq-net",
@@ -3875,7 +3875,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-adaptive"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "tracing",
 ]
@@ -3883,7 +3883,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-json"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "moq-json",
  "moq-net",
@@ -3893,7 +3893,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-player"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "derive_more",
  "hang",
@@ -3914,7 +3914,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-publisher"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3938,7 +3938,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-sources"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "bytes",
  "derive_more",
@@ -4156,7 +4156,7 @@ dependencies = [
 [[package]]
 name = "moq-transport-iroh"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=6a9fbe3a#6a9fbe3aecc1efe968813aa1b6577075aeef7f96"
+source = "git+https://github.com/donpark/iroh-live?rev=53e6db6a#53e6db6a1014727f5029fb5c03ddaf9c8ad9d3c4"
 dependencies = [
  "bytes",
  "iroh",
@@ -4536,7 +4536,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=5d4a68b64231132a667aea556436da4b94b5f36a#5d4a68b64231132a667aea556436da4b94b5f36a"
+source = "git+https://github.com/donpark/noq?rev=8095857fc2944db6de527cac603ffddc31d8427b#8095857fc2944db6de527cac603ffddc31d8427b"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4557,7 +4557,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=5d4a68b64231132a667aea556436da4b94b5f36a#5d4a68b64231132a667aea556436da4b94b5f36a"
+source = "git+https://github.com/donpark/noq?rev=8095857fc2944db6de527cac603ffddc31d8427b#8095857fc2944db6de527cac603ffddc31d8427b"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -4585,7 +4585,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=5d4a68b64231132a667aea556436da4b94b5f36a#5d4a68b64231132a667aea556436da4b94b5f36a"
+source = "git+https://github.com/donpark/noq?rev=8095857fc2944db6de527cac603ffddc31d8427b#8095857fc2944db6de527cac603ffddc31d8427b"
 dependencies = [
  "cfg_aliases",
  "libc",

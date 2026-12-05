@@ -1405,6 +1405,84 @@ Measure first — everything below needs the same instrumentation to prove out.
       starved 269 ms per side with Liquid, 196 with Opus). A path that
       really reorders would fool the rate's loss rule the same way.
 
+21. **Loss counted once, on the call's path** (2026-12-04). A real call
+    between two phones on one home Wi-Fi: one side's face broke up on the
+    other's screen when it moved. That video was 720p at 184–500 kbps all
+    call.
+    - **Why so low.** The rate dropped 15% each time it read a loss rate of
+      10% or more, and it read the link sampler's 2 s window every 200 ms
+      tick, so one Wi-Fi burst of under half a second dropped it three
+      times, 450 to 276 kbps (39%), twice in the call, while the viewer
+      saw no queue. Each drop also marked the rate the link "pushed back"
+      at, so the climb after it ran at the 2%/s near that mark: 184 to
+      241 kbps in 12 s. The loss itself was read on the whole connection,
+      with PLPMTUD probes (lost by design) and packets QUIC declared lost
+      and then saw acked.
+    - **The rule now** (WebRTC's): loss is counted over 2 s spans that do
+      not overlap, at least 20 packets each, so each lost packet counts
+      once. A span that lost 10% or more drops the rate by half the share
+      lost (20% lost: 10% drop). A drop on loss alone marks no push-back,
+      so the climb after it runs at the full 8%/s. The counts come from the
+      selected path, less its MTU probes and less its spurious losses (our
+      noq fork counts them: `PathStats::spurious_lost_packets`, 8095857f),
+      and a new path starts a new span. Not an EWMA: an average over
+      overlapping time still counts one burst on several ticks. Spans of 1 s
+      crossed 10% half again as often as the old 2 s window on weak-4g.
+    - **The lab's burst loss was not a fade.** netem's bursty loss is
+      counted in packets. A QUIC sender that hears nothing sends a probe or
+      two per probe timeout, each twice the last, so a run of lost packets
+      lasts as long as the sender takes to send that many. With the
+      `wifi` preset and bursts of 50 (the first try at modelling the call),
+      a burst held a side's audio back 3–38 s, and the video stopped for
+      the rest of the call on 24 of 40 sides, with either rule; with
+      slow-3g's runs of 10, a burst at the handshake kept one call's video
+      from ever starting (every 8 s dial timed out). It also explains how noisy
+      audio was on those cells (weak-4g starvation 17–638 ms per side,
+      item 15): a side sending fewer packets waits longer for each burst
+      to end, so the comparison measures the model as much as the build.
+      The runner's `<cell>-fades` conditions instead cut all of a side's
+      packets for 150–450 ms every 4–12 s (`tc qdisc change` on the netem
+      root), with no netem loss or jitter, and `--fade-seed N` gives two
+      builds the same fades.
+    - **Results.** Paired calls (same cell, fade seed and side; arms
+      alternating), main 00e7a27 against this change, 16 sides per cell:
+
+      | Cell | Audio starved, per side | Video rate | fps | Loss drops |
+      | --- | --- | --- | --- | --- |
+      | wifi-fades | 728 → 768 ms | 503 → 613 kbps | 26.1 → 26.6 | 9.6 → 1.8 |
+      | slow-3g-fades | 972 → 983 | 369 → 822 | 25.8 → 28.2 | 12.2 → 3.3 |
+      | weak-4g-fades | 764 → 807 | 353 → 966 | 25.8 → 28.5 | 13.2 → 3.6 |
+      | All 48 | 821 → 853 (+31, 95% CI −13 to +76) | 408 → 800 | 25.9 → 27.8 | 11.7 → 2.9 |
+
+      The audio cost of a fade is the fade: starvation began ~250 ms into
+      it (the 220 ms buffer) and ended ~230 ms after it, the same in both
+      builds, and did not grow with the video rate at the fade. Two
+      unpaired campaigns first read +19–44% audio for this change; an
+      accidental A/A run (main against main, 8 sides per cell) differed by
+      up to 25%, so unpaired fade cells cannot resolve that. On the
+      netem-loss cells with `--jitter-ms 0` (12 sides): weak-4g 406 → 190
+      ms starved, 781 → 979 kbps; congested-cellular 1921 → 1518 ms, 273 →
+      390 kbps; with weak-4g's 15 ms jitter on (reordering), main sat at
+      167 kbps (11.8 loss drops per side) and this change at 949.
+    - **Two addresses per side** (`--dual-stack`, as two phones on one home
+      network have): paths opened and closed only in the first 5–6 s, no
+      network change came, and main dropped on loss once in 6 sides. Path
+      churn did not cut the call's rate; core #92 is not implicated.
+    - **On the phones**, logs now note each change of the path the media
+      rides (`video rate: media path`: path id, `relay`/`ipv4`/`ipv6`, open
+      paths; never an address, while iroh's own path events would log the
+      peer's IP), and the call record has a `packets` block (connection and
+      selected-path sent/lost, spurious, MTU probes, open paths), so the
+      next real call shows whether a burst was Wi-Fi loss, reordering or a
+      path change.
+    - **Open: fast Wi-Fi reads a queue.** On the `wifi` cells (200 Mbit,
+      15 ms buffer) the viewer's forward delay read 37–275 ms, which no
+      path queue there can hold, and cut the rate to 330–470 kbps on one
+      side of most calls in both builds. It counts from the camera's
+      timestamp, so the sender's encode and scheduling delay in the lab VM
+      reads as queue. Not yet traced; a phone's hardware encoder may not
+      show it.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.

@@ -938,6 +938,10 @@ struct Sim<'a> {
     /// Lost packets, by when the loss is noticed.
     losses: Vec<(Duration, Packet)>,
     sent_log: VecDeque<(Duration, u32, bool)>,
+    /// Packets A sent, and those noticed lost, running counts (what noq's
+    /// path statistics give the rate control).
+    sent_packets: u64,
+    lost_packets: u64,
     controls: VecDeque<(Duration, Control)>,
     encoders: Vec<Encoder>,
     rate: Option<RateControl>,
@@ -1023,6 +1027,8 @@ impl<'a> Sim<'a> {
             acks: VecDeque::new(),
             losses: Vec::new(),
             sent_log: VecDeque::new(),
+            sent_packets: 0,
+            lost_packets: 0,
             controls: VecDeque::new(),
             encoders: Vec::new(),
             rate,
@@ -1266,6 +1272,7 @@ impl<'a> Sim<'a> {
             self.in_flight += u64::from(packet.bytes);
             let accepted = self.link.enqueue(packet);
             self.sent_log.push_back((self.now, packet.bytes, !accepted));
+            self.sent_packets += 1;
             if matches!(packet.payload, Payload::Video { .. }) {
                 self.trace_video_bits += u64::from(packet.bytes) * 8;
             }
@@ -1384,6 +1391,7 @@ impl<'a> Sim<'a> {
             }
         });
         for packet in noticed {
+            self.lost_packets += 1;
             self.in_flight = self.in_flight.saturating_sub(u64::from(packet.bytes));
             match packet.payload {
                 Payload::Audio { .. } | Payload::Pause { .. } => self.audio_q.push_back(packet),
@@ -1450,6 +1458,8 @@ impl<'a> Sim<'a> {
                 let video = self.meter.sample(self.now, &self.encoders);
                 let link = Link {
                     video,
+                    sent_packets: self.sent_packets,
+                    lost_packets: self.lost_packets,
                     ..Link::from(&self.sample)
                 };
                 if let Some(change) = rate.sample(self.epoch + self.now, link) {

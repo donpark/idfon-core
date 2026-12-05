@@ -7,7 +7,7 @@
 //!     --cond <name> [--relay-only] [--switch-at SECS] [--seconds N]
 //!     [--buffer-ms MS] [--jitter-ms MS] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
-//!     [--extra-addrs N]
+//!     [--extra-addrs N] [--dual-stack] [--fade-seed N]
 //! ```
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
@@ -28,6 +28,10 @@
 //! cellular, IPv6) where a lab side has one; iroh offers these to the peer, whose
 //! hole-punch probes to them cross its shaped uplink and die past it. On 500 kbps
 //! they delay call start (docs/media-adaptation.md item 15).
+//!
+//! `--dual-stack` gives every router, and so `a` and `b`, IPv6 as well as
+//! IPv4, so each side has two addresses the other reaches, as two phones on
+//! one home network do, and iroh can open a direct path on each.
 //!
 //! `--switch-at` models a Wi-Fi to LTE handover on `a`: `a` starts on a home
 //! NAT router with the `wifi` condition, and at that second its interface is
@@ -77,6 +81,10 @@ struct Args {
     relay_cap: Option<(u32, Option<u32>)>,
     /// Unroutable addresses added to each side (`--extra-addrs`).
     extra_addrs: u8,
+    /// Every router, and so `a` and `b`, has IPv4 and IPv6.
+    dual_stack: bool,
+    /// Seeds a `-fades` condition's fades, so two builds can meet the same ones.
+    fade_seed: Option<u16>,
 }
 
 fn args() -> Result<Args> {
@@ -97,12 +105,15 @@ fn args() -> Result<Args> {
         audio: None,
         relay_cap: None,
         extra_addrs: 0,
+        dual_stack: false,
+        fade_seed: None,
     };
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--relay-only" => args.relay_only = true,
             "--nat" => args.nat = true,
             "--tls" => args.tls = true,
+            "--dual-stack" => args.dual_stack = true,
             _ => {
                 let value = it.next().with_context(|| format!("{flag} needs a value"))?;
                 match flag.as_str() {
@@ -117,6 +128,7 @@ fn args() -> Result<Args> {
                     "--content" => args.content = Some(value.into()),
                     "--audio" => args.audio = Some(value),
                     "--extra-addrs" => args.extra_addrs = value.parse()?,
+                    "--fade-seed" => args.fade_seed = Some(value.parse()?),
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
                             Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
@@ -171,7 +183,23 @@ fn condition(name: &str) -> Result<LinkCondition> {
         // 100 ms buffer.
         "wifi" => LinkCondition::wifi(),
         "lte" => LinkCondition::mobile_4g(),
-        other => bail!("unknown condition {other}"),
+        // `<name>-fades`: the rate, delay and buffer of `<name>`, no netem loss
+        // or jitter, and fades instead ([`FADE_LOOP`]): all of a side's
+        // packets lost for a few hundred ms at a time, as when Wi-Fi or a
+        // radio link fades out. On a real LAN call (2026-12-04) Wi-Fi fades
+        // cut the video rate 39% each. netem's burst loss models no fade: its
+        // bursts are counted in packets, and a QUIC sender that hears nothing
+        // sends a probe or two per probe timeout, each timeout twice the
+        // last. On `wifi` with bursts of 50 packets, a burst held a side's
+        // audio back 3-38 s and stopped the video for the rest of most calls
+        // (2026-12-04, with either loss rule); with shorter bursts, a
+        // side that sends fewer packets waits longer for each burst to end.
+        other => match other.strip_suffix("-fades") {
+            Some(base) => {
+                condition(base)?.jitter_ms(0).loss_pct(0.0).label(Box::leak(other.to_string().into_boxed_str()))
+            }
+            _ => bail!("unknown condition {other}"),
+        },
     })
 }
 
@@ -233,9 +261,10 @@ async fn run(args: Args) -> Result<()> {
         .transpose()?;
 
     let lab = Lab::new().await?;
+    let ip = if args.dual_stack { IpSupport::DualStack } else { IpSupport::V4Only };
     let router = |name: &'static str, preset: RouterPreset| {
         let lab = &lab;
-        async move { lab.add_router(name).preset(preset).ip_support(IpSupport::V4Only).build().await }
+        async move { lab.add_router(name).preset(preset).ip_support(ip).build().await }
     };
     let dc = router("dc", RouterPreset::PublicV4).await?;
     let home = if args.nat { RouterPreset::Home } else { RouterPreset::PublicV4 };
@@ -277,6 +306,8 @@ async fn run(args: Args) -> Result<()> {
             "tls": args.tls,
             "relay_cap": args.relay_cap,
             "extra_addrs": args.extra_addrs,
+            "dual_stack": args.dual_stack,
+            "fade_seed": args.fade_seed,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
@@ -317,6 +348,19 @@ async fn run(args: Args) -> Result<()> {
     let mut queues = Vec::new();
     for (name, dev) in [("a", &a), ("b", &b)] {
         queues.push(spawn(&dev, Path::new("/bin/bash"), &["-c", QUEUE_LOOP], &[], &out, &format!("queue-{name}"))?);
+        if args.cond.ends_with("-fades") {
+            let delay = match cond.jitter_ms {
+                0 => format!("{}ms", cond.latency_ms),
+                jitter => format!("{}ms {jitter}ms", cond.latency_ms),
+            };
+            let mut fades = FADE_LOOP.replace("{delay}", &delay);
+            if let Some(seed) = args.fade_seed {
+                // Assigning RANDOM seeds bash's generator; each side gets its own.
+                let side = u32::from(name == "b");
+                fades = format!("RANDOM={}; {fades}", u32::from(seed) * 2 + side);
+            }
+            queues.push(spawn(&dev, Path::new("/bin/bash"), &["-c", &fades], &[], &out, &format!("fades-{name}"))?);
+        }
     }
 
     let seconds = args.seconds.to_string();
@@ -384,6 +428,13 @@ async fn run(args: Args) -> Result<()> {
 /// relay, where a relayed call queues above the tbf.
 const QUEUE_LOOP: &str = "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
     echo \"tcp $t $(ss -tnH '( dport = :3340 )' | awk '{s+=$3} END {print s+0}')\"; sleep 0.05; done";
+
+/// A `-fades` condition's fades on one side's uplink: every 4-12 s, all
+/// of its packets are lost for 150-450 ms. Prints `fade <wall ms> <ms>` for
+/// each. `tc qdisc change` on the netem root keeps its tbf child.
+const FADE_LOOP: &str = "while :; do sleep $((4 + RANDOM % 9)).$((RANDOM % 10)); ms=$((150 + RANDOM % 301)); \
+    t=$(date +%s%3N); tc qdisc change dev eth0 root handle 1: netem delay {delay} loss 100%; \
+    sleep 0.$(printf %03d $ms); tc qdisc change dev eth0 root handle 1: netem delay {delay}; echo \"fade $t $ms\"; done";
 
 /// The relay's certificate and key, and the CA the endpoints trust (`--tls`).
 struct LabCerts {
