@@ -478,6 +478,32 @@ pub struct CallRecord {
     pub timeline: Vec<NetPoint>,
     /// Selected-path changes, the first entry being the path at sampling start.
     pub path_switches: Vec<PathSwitch>,
+    /// What this side sent and lost on the call's connection, at hangup.
+    #[serde(default)]
+    pub packets: Option<PacketCounts>,
+}
+
+/// What one side sent and lost on a call's connection, read at hangup: over
+/// every path the connection had, and on the path selected at the end. A
+/// real call (2026-12-04) showed loss bursts of 16-21% on a clean 9 ms LAN
+/// path, and its record could not tell loss on the media's path from loss on
+/// paths that opened and closed, or real loss from reordering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PacketCounts {
+    /// Packets sent over every path, MTU probes included.
+    pub sent: u64,
+    /// Packets lost over every path, MTU probes included.
+    pub lost: u64,
+    /// Packets sent on the selected path.
+    pub path_sent: u64,
+    /// Packets lost on the selected path, its MTU probes included.
+    pub path_lost: u64,
+    /// Of those, the ones acknowledged after all: late or out of order.
+    pub path_spurious: u64,
+    /// Of those, the path's MTU probes.
+    pub path_mtu_probes: u64,
+    /// The paths open at hangup.
+    pub open_paths: u32,
 }
 
 /// Cap for [`CallRecord::timeline`]: on overflow the fold keeps every
@@ -745,11 +771,16 @@ mod tests {
                 local_addr: "192.168.1.42".into(),
                 remote_addr: "192.168.1.7:50000".into(),
             }],
+            packets: Some(PacketCounts::default()),
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
             keys(&json),
-            ["audio", "context", "duration_ms", "path_switches", "report", "started_ms", "timeline"]
+            ["audio", "context", "duration_ms", "packets", "path_switches", "report", "started_ms", "timeline"]
+        );
+        assert_eq!(
+            keys(&json["packets"]),
+            ["lost", "open_paths", "path_lost", "path_mtu_probes", "path_sent", "path_spurious", "sent"]
         );
         assert_eq!(
             keys(&json["audio"]),

@@ -28,17 +28,27 @@
 //! to 1 Tbps on a 500 kbps link, and BBR3's own `max_bw` read 100 Mbps, or
 //! swung between 0.2 and 7 Mbps from one 2 s sample to the next.
 //!
-//! - A queue of [`OVERUSE`] or more, or loss of [`LOSSY`] or more, drops the
-//!   target to [`BACKOFF`] of itself, and a queue of [`SEVERE`] or more to
-//!   [`SEVERE_BACKOFF`], at most once per [`DROP_GAP`], so the queue the
-//!   last drop left can drain first. A link that lets bursts through (a
-//!   token bucket, like a cellular policer) shows no queue until the bucket
-//!   runs dry, and then a long one: on such a link (2026-12-03) the target
-//!   climbed to 1.7 Mbps unseen, the queue reached 350 ms, and 15% steps took
-//!   5 s to come back down while the audio ran dry.
+//! - A queue of [`OVERUSE`] or more drops the target to [`BACKOFF`] of
+//!   itself, and a queue of [`SEVERE`] or more to [`SEVERE_BACKOFF`], at most
+//!   once per [`DROP_GAP`], so the queue the last drop left can drain first.
+//!   A link that lets bursts through (a token bucket, like a cellular
+//!   policer) shows no queue until the bucket runs dry, and then a long one:
+//!   on such a link (2026-12-03) the target climbed to 1.7 Mbps unseen, the
+//!   queue reached 350 ms, and 15% steps took 5 s to come back down while the
+//!   audio ran dry.
+//! - Loss is counted over spans of [`LOSS_SPAN`] that do not overlap, so
+//!   each lost packet counts once. A span that lost [`LOSSY`] or more drops
+//!   the target by half the share it lost (WebRTC's loss rule): 20% lost, a
+//!   10% drop. Until 2026-12-04 loss was read over the link sampler's 2 s
+//!   window every tick, and every read of it dropped the target 15%: on a
+//!   real LAN call one Wi-Fi burst of under half a second dropped it three
+//!   times, 450 to 276 kbps, while the viewer saw no queue.
 //! - A queue under [`UNDERUSE`], [`HOLD`] after the last drop, climbs
 //!   [`CLIMB`] a second, and [`CLIMB_NEAR`] a second near the rate the link
-//!   last pushed back at.
+//!   last pushed back at with a queue. A drop on loss alone does not mark
+//!   that rate: a Wi-Fi burst says nothing about what the path carries, and
+//!   marking it held the climb back at 2% a second, 184 to 241 kbps in 12 s
+//!   on that call.
 //! - In between, the target holds.
 //! - While a rung encodes, the target never exceeds [`SENT_CAP`] times what
 //!   that rung actually sends, so it says what the path has carried, not
@@ -50,7 +60,10 @@
 //! WARNING: Regression Zone. The thresholds set what calls look and sound
 //! like on a weak link. Before and after changing one, run the checks listed
 //! in crate::video_rung (`scripts/video-pair.sh` direct and capped) and
-//! compare audio first.
+//! compare audio first. For the loss rule, run the lab's fade cells paired
+//! (`--cond wifi-fades|slow-3g-fades|weak-4g-fades --fade-seed N`, both builds
+//! on each seed, docs/media-adaptation.md item 21): unpaired, two runs of the
+//! same build differed by up to 25% in audio starved.
 
 use std::time::{Duration, Instant};
 
@@ -63,8 +76,15 @@ pub const TICK: Duration = Duration::from_millis(200);
 const OVERUSE: Duration = Duration::from_millis(30);
 /// A queue shorter than this lets the target climb.
 const UNDERUSE: Duration = Duration::from_millis(10);
-/// A loss rate this high or higher (over the sampler's 2 s) drops the target.
+/// A loss rate this high or higher over one [`LOSS_SPAN`] drops the target.
 const LOSSY: f64 = 0.10;
+/// The span loss is counted over. Spans do not overlap, so each lost packet
+/// counts once. Not 1 s: on the lab's weak-4g link (2% random loss in runs
+/// of 8 packets, no congestion) 1 s spans crossed [`LOSSY`] half again as
+/// often as the old 2 s window did.
+const LOSS_SPAN: Duration = Duration::from_secs(2);
+/// The fewest packets a span needs for a loss rate; one with fewer runs on.
+const LOSS_MIN_PACKETS: u64 = 20;
 /// A drop takes the target to this fraction of itself.
 const BACKOFF: f64 = 0.85;
 /// A queue this long or longer drops the target harder.
@@ -173,7 +193,14 @@ pub struct Link {
     /// The round-trip variation (not measured in calls yet).
     pub rtt_var: Option<Duration>,
     pub min_rtt: Option<Duration>,
-    pub loss: Option<f64>,
+    /// The packets sent on the media's path, a running count, less MTU
+    /// probes.
+    pub sent_packets: u64,
+    /// The packets lost on that path, a running count, less MTU probes and
+    /// less losses later acknowledged (reordering, not loss).
+    pub lost_packets: u64,
+    /// A new value is a new path, whose counts start over.
+    pub path_generation: u64,
     /// What the encoding rung sent, in bits per second, over [`SENT_SPAN`];
     /// `None` while no rung encodes or one has just started.
     pub video: Option<u64>,
@@ -192,7 +219,10 @@ impl From<&LinkSample> for Link {
             acked: sample.acked,
             rtt_var: sample.rtt_var,
             min_rtt: sample.min_rtt,
-            loss: sample.loss,
+            // The driver reads the counts off the path itself.
+            sent_packets: 0,
+            lost_packets: 0,
+            path_generation: sample.path_generation,
             video: None,
             forward: None,
         }
@@ -218,9 +248,34 @@ pub struct RateControl {
     applied: u64,
     last: Option<Instant>,
     dropped_at: Option<Instant>,
-    /// The target the last drop came from: where the link pushed back.
+    /// The target the last drop on a queue came from: where the link
+    /// pushed back.
     pushed_back: Option<f64>,
+    /// Where the loss span under way started.
+    span: Option<LossSpan>,
+    /// The share of packets the last finished span lost.
+    loss: f64,
     tuning: Tuning,
+}
+
+/// The start of a loss span: when, the running counts then, and their path.
+#[derive(Debug, Clone, Copy)]
+struct LossSpan {
+    at: Instant,
+    sent: u64,
+    lost: u64,
+    path_generation: u64,
+}
+
+impl LossSpan {
+    fn at(now: Instant, link: &Link) -> Self {
+        Self {
+            at: now,
+            sent: link.sent_packets,
+            lost: link.lost_packets,
+            path_generation: link.path_generation,
+        }
+    }
 }
 
 impl RateControl {
@@ -235,6 +290,8 @@ impl RateControl {
             last: None,
             dropped_at: None,
             pushed_back: None,
+            span: None,
+            loss: 0.0,
             tuning: Tuning::default(),
         }
     }
@@ -267,7 +324,8 @@ impl RateControl {
             }
             _ => Duration::ZERO,
         };
-        let loss = link.loss.unwrap_or(0.0);
+        let lossy = self.span_loss(now, &link).filter(|loss| *loss >= LOSSY);
+        let loss = self.loss;
         let since_drop = self.dropped_at.map(|at| now.saturating_duration_since(at));
         // A threshold, raised to `share` of the scaled round-trip variation.
         let jittered = |threshold: Duration, share: f64| {
@@ -276,22 +334,25 @@ impl RateControl {
                 _ => threshold,
             }
         };
-        let overuse = if loss >= LOSSY {
-            Some("loss")
-        } else if queue >= jittered(t.overuse, 1.0) {
-            Some("queue")
-        } else {
-            None
-        };
-        if let Some(reason) = overuse {
+        let queued = queue >= jittered(t.overuse, 1.0);
+        if queued || lossy.is_some() {
             if since_drop.is_some_and(|since| since < t.drop_gap) {
                 return None;
             }
-            self.pushed_back = Some(self.target);
             let backoff = if queue >= t.severe {
                 t.severe_backoff
-            } else {
+            } else if queued {
                 t.backoff
+            } else {
+                1.0
+            };
+            // Half the share lost, once per span.
+            let backoff = backoff.min(lossy.map_or(1.0, |loss| 1.0 - loss / 2.0));
+            let reason = if queued {
+                self.pushed_back = Some(self.target);
+                "queue"
+            } else {
+                "loss"
             };
             let mut target = self.target * backoff;
             if let (Some(fraction), Some(video)) = (t.sent_backoff, link.video) {
@@ -329,6 +390,29 @@ impl RateControl {
         let grown = self.target * (1.0 + climb * elapsed.as_secs_f64());
         self.target = grown.min(cap).min(self.ceiling);
         self.report("clear", queue, loss, false)
+    }
+
+    /// The share of packets lost over the span that `link` closes, if it
+    /// closes one: [`LOSS_SPAN`] long, with [`LOSS_MIN_PACKETS`] sent. A new
+    /// path, or a sent count that went back, starts a new span. The lost
+    /// count may go back: a loss acknowledged after all comes off it.
+    fn span_loss(&mut self, now: Instant, link: &Link) -> Option<f64> {
+        let next = LossSpan::at(now, link);
+        let Some(span) = self.span else {
+            self.span = Some(next);
+            return None;
+        };
+        if span.path_generation != link.path_generation || link.sent_packets < span.sent {
+            self.span = Some(next);
+            return None;
+        }
+        let sent = link.sent_packets - span.sent;
+        if now.saturating_duration_since(span.at) < LOSS_SPAN || sent < LOSS_MIN_PACKETS {
+            return None;
+        }
+        self.span = Some(next);
+        self.loss = (link.lost_packets.saturating_sub(span.lost) as f64 / sent as f64).min(1.0);
+        Some(self.loss)
     }
 
     fn report(
@@ -435,7 +519,6 @@ mod tests {
         Link {
             rtt: Some(MS * (20 + queue_ms as u32)),
             min_rtt: Some(MS * 20),
-            loss: Some(0.0),
             video: Some(sent),
             ..Link::default()
         }
@@ -521,18 +604,81 @@ mod tests {
         );
     }
 
+    /// Feeds `link` every tick for `seconds` with 100 packets sent a second,
+    /// `lost(tick)` of each tick's 20 lost; returns the changes.
+    fn run_lossy(
+        control: &mut RateControl,
+        from: Instant,
+        seconds: f64,
+        link: Link,
+        lost: impl Fn(u32) -> u64,
+    ) -> Vec<Change> {
+        let ticks = (seconds / TICK.as_secs_f64()).round() as u32;
+        let mut counts = (0, 0);
+        (1..=ticks)
+            .filter_map(|tick| {
+                counts = (counts.0 + 20, counts.1 + lost(tick));
+                let link = Link { sent_packets: counts.0, lost_packets: counts.1, ..link };
+                control.sample(from + TICK * tick, link)
+            })
+            .collect()
+    }
+
     #[test]
-    fn loss_drops_the_target() {
+    fn loss_drops_the_target_by_half_the_share_lost() {
         let t0 = Instant::now();
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
-        let lossy = Link {
-            loss: Some(0.15),
-            ..link(0, 700_000)
+        // 4 of every 20 lost: 20%, a 10% drop every span. (A middling
+        // queue: neither a climb nor a drop of its own.)
+        let drops = run_lossy(&mut control, t0, 4.2, link(20, 700_000), |_| 4);
+        let drops: Vec<_> = drops.iter().map(|change| (change.reason, change.bps)).collect();
+        assert_eq!(drops, [("loss", 630_000), ("loss", 567_000)]);
+    }
+
+    /// A burst counts once, however many ticks it spans: the real LAN call
+    /// (2026-12-04) dropped three times for one burst of under half a second.
+    #[test]
+    fn a_loss_burst_drops_the_target_once() {
+        let t0 = Instant::now();
+        let mut control = RateControl::new(450_000, FLOOR_BPS, 2_000_000);
+        // Two ticks lose 16 and 14 of their 20; the span of 200 lost 15%.
+        let burst = |tick: u32| match tick {
+            2 => 16,
+            3 => 14,
+            _ => 0,
         };
-        assert_eq!(
-            control.sample(t0, lossy).map(|change| change.reason),
-            Some("loss")
-        );
+        let changes = run_lossy(&mut control, t0, 3.0, link(20, 450_000), burst);
+        let drops: Vec<_> = changes.iter().filter(|change| change.reason == "loss").collect();
+        assert_eq!(drops.len(), 1, "{changes:?}");
+        assert_eq!(drops[0].bps, 416_250);
+    }
+
+    /// A drop on loss alone leaves the climb at its full pace: a burst says
+    /// nothing about what the path carries.
+    #[test]
+    fn after_a_drop_on_loss_the_climb_is_not_slowed() {
+        let t0 = Instant::now();
+        let mut control = RateControl::new(450_000, FLOOR_BPS, 2_000_000);
+        let burst = |tick: u32| if tick == 3 { 20 } else { 0 };
+        run_lossy(&mut control, t0, 2.2, link(20, 900_000), burst);
+        assert_eq!(control.applied(), 427_500);
+        // Past the hold, 8% a second, not the 2% near a push-back.
+        run_lossy(&mut control, t0 + TICK * 11, 3.0, link(0, 900_000), |_| 0);
+        assert!(control.applied() > 480_000, "{}", control.applied());
+    }
+
+    /// A new path's counts start a new span: no loss is read across paths.
+    #[test]
+    fn a_new_path_starts_a_new_loss_span() {
+        let t0 = Instant::now();
+        let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        run_lossy(&mut control, t0, 0.6, link(20, 700_000), |_| 0);
+        // The new path's counts start at zero with losses already in them.
+        let moved = Link { path_generation: 1, sent_packets: 20, lost_packets: 10, ..link(20, 700_000) };
+        assert_eq!(control.sample(t0 + TICK * 4, moved), None);
+        let later = Link { path_generation: 1, sent_packets: 220, lost_packets: 10, ..link(20, 700_000) };
+        assert_eq!(control.sample(t0 + TICK * 14, later), None);
+        assert_eq!(control.applied(), 700_000);
     }
 
     #[test]

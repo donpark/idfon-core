@@ -55,6 +55,8 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
     let mut following: Option<(iroh::EndpointId, RateControl)> = None;
     let mut standing_down = None;
     let mut sent = SentMeter::default();
+    // The connection and path the media last rode, for the path log.
+    let mut media_path = None;
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -101,10 +103,10 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
         };
         // Two phones that dial each other at once can keep a session each
         // way; the media rides the busier.
-        let Some(sample) = sessions
+        let Some((session, sample)) = sessions
             .iter()
-            .map(|session| session.sample())
-            .max_by_key(|sample| sample.send_rate.unwrap_or(0))
+            .map(|session| (session, session.sample()))
+            .max_by_key(|(_, sample)| sample.send_rate.unwrap_or(0))
         else {
             continue;
         };
@@ -119,7 +121,12 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
         let link = Link {
             video,
             forward,
-            ..Link::from(&crate::video::link_sample(&sample))
+            ..with_path_counts(
+                Link::from(&crate::video::link_sample(&sample)),
+                session.connection(),
+                call,
+                &mut media_path,
+            )
         };
         let Some(change) = control.sample(now, link) else {
             continue;
@@ -205,4 +212,44 @@ fn retune(
             tracing::debug!(target: "idfon.media", rung = %name, error = %err, "video retune refused");
         }
     }
+}
+
+/// `link` with the running counts of the path the media rides: packets sent
+/// and lost, less MTU probes, and less the losses acknowledged after all
+/// (packets that came late or out of order: our noq fork's
+/// `spurious_lost_packets`). A new selected path is a new path, and is logged
+/// by its kind, never its address: so a call's loss can be matched to path
+/// changes (docs/media-adaptation.md item 21) while logs keep no peer's IP.
+fn with_path_counts(
+    mut link: Link,
+    connection: &iroh::endpoint::Connection,
+    call: u64,
+    last: &mut Option<(usize, iroh::endpoint::PathId)>,
+) -> Link {
+    use std::hash::{Hash as _, Hasher as _};
+    let paths = connection.paths();
+    let Some(path) = paths.iter().find(|path| path.is_selected()) else {
+        return link;
+    };
+    let current = (connection.stable_id(), path.id());
+    if *last != Some(current) {
+        *last = Some(current);
+        let kind = match path.remote_addr() {
+            iroh::TransportAddr::Ip(addr) if addr.is_ipv6() => "ipv6",
+            iroh::TransportAddr::Ip(_) => "ipv4",
+            iroh::TransportAddr::Relay(_) => "relay",
+            _ => "other",
+        };
+        tracing::info!(target: "quality", call, path = ?path.id(), kind, open = paths.len(), "video rate: media path");
+    }
+    let stats = path.stats();
+    link.sent_packets = stats.sent_packets.saturating_sub(stats.sent_plpmtud_probes);
+    link.lost_packets = stats
+        .lost_packets
+        .saturating_sub(stats.lost_plpmtud_probes)
+        .saturating_sub(stats.spurious_lost_packets);
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (link.path_generation, path.id()).hash(&mut key);
+    link.path_generation = key.finish();
+    link
 }

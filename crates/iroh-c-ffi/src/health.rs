@@ -22,7 +22,7 @@ use safer_ffi::prelude::*;
 use tokio::sync::watch;
 
 use idfon_media::health::{
-    decimate, AudioArrival, CallRecord, Context, Leg, NetPoint, PathSwitch, Progress, Report,
+    decimate, AudioArrival, CallRecord, Context, Leg, NetPoint, PacketCounts, PathSwitch, Progress, Report,
     Sample, TIMELINE_CAP,
 };
 
@@ -473,7 +473,33 @@ fn build_record(call: &CallSampler) -> CallRecord {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone(),
+        packets: CONN
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map(packet_counts),
     }
+}
+
+/// What this side sent and lost on `conn`: over every path, and on the one
+/// selected now.
+fn packet_counts(conn: &Connection) -> PacketCounts {
+    let stats = conn.stats();
+    let mut counts = PacketCounts {
+        sent: stats.sent_packets,
+        lost: stats.lost_packets,
+        ..PacketCounts::default()
+    };
+    let paths = conn.paths();
+    counts.open_paths = paths.iter().count() as u32;
+    if let Some(path) = paths.iter().find(|path| path.is_selected()) {
+        let path = path.stats();
+        counts.path_sent = path.sent_packets;
+        counts.path_lost = path.lost_packets;
+        counts.path_spurious = path.spurious_lost_packets;
+        counts.path_mtu_probes = path.lost_plpmtud_probes;
+    }
+    counts
 }
 
 /// Produce the per-call quality record at call `call`'s hangup: fold the
