@@ -478,7 +478,42 @@ fn build_record(call: &CallSampler) -> CallRecord {
             .unwrap_or_else(|poison| poison.into_inner())
             .as_ref()
             .map(packet_counts),
+        tags: tags(context),
     }
+}
+
+/// The record's badges ([`CallRecord::tags`]): the key exchange of the
+/// attached connection, then the owning call's received codecs.
+fn tags(context: Context) -> Vec<String> {
+    let conn = CONN.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    let post_quantum = conn
+        .as_ref()
+        .and_then(idfon_core::tls::negotiated_group)
+        .is_some_and(idfon_core::tls::is_post_quantum);
+    let owner = *OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
+    let (audio, video) = crate::media::incoming_codecs(owner);
+    badges(post_quantum, audio.as_deref(), video.as_deref(), context)
+}
+
+/// The badges for a call: `PQC`, the video codec on a video call (catalog
+/// strings: `avc1.`/`avc3.` H.264, `hev1.`/`hvc1.` HEVC), the audio codec,
+/// `Stereo`. Codecs it does not name get no badge.
+fn badges(post_quantum: bool, audio: Option<&str>, video: Option<&str>, context: Context) -> Vec<String> {
+    let video = video.filter(|_| context.video_on).and_then(|codec| match codec.get(..4) {
+        Some("hev1" | "hvc1") => Some("HEVC"),
+        Some("avc1" | "avc3") => Some("H.264"),
+        _ => None,
+    });
+    let audio = audio.and_then(|codec| match codec {
+        "liquid" => Some("Liquid"),
+        "opus" => Some("Opus"),
+        _ => None,
+    });
+    [post_quantum.then_some("PQC"), video, audio, context.stereo.then_some("Stereo")]
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
+        .collect()
 }
 
 /// What this side sent and lost on `conn`: over every path, and on the one
@@ -716,4 +751,19 @@ fn run_check(
         emit(&Progress::Done { report: Box::new(report) });
     });
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badges_name_the_key_exchange_and_received_codecs() {
+        let video = Context { video_on: true, stereo: true };
+        assert_eq!(badges(true, Some("liquid"), Some("hev1.1.6.L93.B0"), video), ["PQC", "HEVC", "Liquid", "Stereo"]);
+        let audio_only = Context { video_on: false, stereo: false };
+        assert_eq!(badges(false, Some("opus"), Some("avc1.64001f"), audio_only), ["Opus"]);
+        assert_eq!(badges(false, Some("pcm"), Some("vp8"), video), ["Stereo"]);
+        assert!(badges(false, None, None, audio_only).is_empty());
+    }
 }

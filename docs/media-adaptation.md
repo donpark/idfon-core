@@ -646,7 +646,11 @@ Measure first — everything below needs the same instrumentation to prove out.
    re-subscribes, folds at `media_live_stop(call)` (for the call health
    follows: the newest one; per-call health is a follow-up), is read-and-clear as JSON via
    `media_health_last_report`, and both shells ship it to `Diag` ("call"
-   event) at hangup. Not built yet: the capture controls below and video
+   event) at hangup. Since 2026-12-04 it also carries `tags`: `PQC` when
+   the connection's key exchange was post-quantum, the received video codec
+   (`HEVC`/`H.264`) on a video call, the received audio codec
+   (`Liquid`/`Opus`), and `Stereo`; the health cards draw them as badges.
+   Not built yet: the capture controls below and video
    freeze/rendition-switch events.
    **Capture controls** (required, not an afterthought): the record is
    switchable at three levels — a global on/off default, a per-identity

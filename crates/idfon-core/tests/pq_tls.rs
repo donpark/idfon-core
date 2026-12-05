@@ -8,12 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use idfon_core::tls::{builder_with, KeyExchange};
+use idfon_core::tls::{builder_with, is_post_quantum, negotiated_group, KeyExchange};
 use iroh::{
     endpoint::{presets, Builder, ConnectError, Connection},
     Endpoint, EndpointAddr, RelayMode,
 };
-use noq_proto::crypto::rustls::HandshakeData;
 use rustls::NamedGroup;
 
 const ALPN: &[u8] = b"idfon-test/pq-tls/0";
@@ -41,7 +40,9 @@ fn ring_only() -> Builder {
 }
 
 fn group(conn: &Connection) -> Option<NamedGroup> {
-    conn.handshake_data()?.downcast::<HandshakeData>().ok()?.negotiated_key_exchange_group
+    let group = negotiated_group(conn)?;
+    assert_eq!(is_post_quantum(group), group == NamedGroup::X25519MLKEM768, "{group:?}");
+    Some(group)
 }
 
 fn addr(server: &Endpoint) -> EndpointAddr {

@@ -147,6 +147,28 @@ pub fn builder_with(key_exchange: KeyExchange) -> Builder {
         .relay_map_only(true)
 }
 
+/// The key exchange group `conn`'s handshake settled on; `None` before the
+/// handshake completes.
+pub fn negotiated_group(conn: &iroh::endpoint::Connection) -> Option<rustls::NamedGroup> {
+    conn.handshake_data()?
+        .downcast::<noq_proto::crypto::rustls::HandshakeData>()
+        .ok()?
+        .negotiated_key_exchange_group
+}
+
+/// Whether `group` uses ML-KEM, alone or in a hybrid.
+pub fn is_post_quantum(group: rustls::NamedGroup) -> bool {
+    use rustls::NamedGroup;
+    matches!(
+        group,
+        NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::MLKEM512
+            | NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use rustls::NamedGroup;

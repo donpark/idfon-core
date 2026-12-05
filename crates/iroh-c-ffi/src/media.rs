@@ -788,6 +788,16 @@ fn calls() -> MutexGuard<'static, BTreeMap<u64, Arc<MediaCall>>> {
     lock(&CALLS)
 }
 
+/// The codecs call `handle` is receiving, audio then video, for the call
+/// record's tags; `None` for an unknown call or a track not yet decoded.
+pub(crate) fn incoming_codecs(handle: u64) -> (Option<String>, Option<String>) {
+    let Some(call) = lookup(handle) else {
+        return (None, None);
+    };
+    let audio = lock(&call.incoming_codec).clone();
+    (audio, crate::video::incoming_codec(&call.video))
+}
+
 /// The open call `handle` names.
 pub(crate) fn lookup(handle: u64) -> Option<Arc<MediaCall>> {
     calls().get(&handle).cloned()
