@@ -788,12 +788,12 @@ fn calls() -> MutexGuard<'static, BTreeMap<u64, Arc<MediaCall>>> {
     lock(&CALLS)
 }
 
-/// The codecs call `handle` is receiving, audio then video, for the call
-/// record's tags; `None` for an unknown call or a track not yet decoded.
-pub(crate) fn incoming_codecs(handle: u64) -> (Option<String>, Option<String>) {
-    let Some(call) = lookup(handle) else {
-        return (None, None);
-    };
+/// A call's received codecs, audio then video; `None` for a track not yet
+/// decoded.
+pub(crate) type Codecs = (Option<String>, Option<String>);
+
+/// The codecs `call` is receiving, for the call record's tags.
+pub(crate) fn incoming_codecs(call: &MediaCall) -> Codecs {
     let audio = lock(&call.incoming_codec).clone();
     (audio, crate::video::incoming_codec(&call.video))
 }
@@ -1683,7 +1683,7 @@ pub fn media_live_stop(call: u64) {
 
 fn stop_live(call: &MediaCall) {
     // Fold the per-call report before the counters reset (health §B2.2).
-    crate::health::finish_call_sampling(call.id);
+    crate::health::finish_call_sampling(call);
     crate::abr::stop(call.id);
     crate::video_rate::stop(call.id);
     let capture = &call.capture;
