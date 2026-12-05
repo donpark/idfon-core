@@ -244,6 +244,16 @@ pub trait LocalRoute: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + '_>>;
 }
 
+/// HTML for error responses a browser asked for. When a request's `Accept`
+/// names `text/html` and the response is a plain-text error (the gateway's own,
+/// or a local route's), the body is swapped for [`ErrorPage::html`]; status and
+/// other headers stay. Apps, the CLI and scripts don't send `Accept:
+/// text/html`, so they keep the plain-text body.
+pub trait ErrorPage: Send + Sync + 'static {
+    /// The page for `status`, or `None` to keep the plain-text body.
+    fn html(&self, status: StatusCode) -> Option<String>;
+}
+
 /// The loopback gateway's shared-secret bearer token.
 pub struct StaticToken(String);
 
@@ -380,6 +390,9 @@ pub struct Config {
     pub security_headers: bool,
     /// Routes served by the process itself (not proxied). See [`LocalRoute`].
     pub local_routes: Vec<Arc<dyn LocalRoute>>,
+    /// Browser-facing pages for errors. See [`ErrorPage`]. `None` keeps every
+    /// error plain text.
+    pub error_page: Option<Arc<dyn ErrorPage>>,
 }
 
 impl Default for Config {
@@ -395,6 +408,7 @@ impl Default for Config {
             observer: None,
             security_headers: true,
             local_routes: Vec::new(),
+            error_page: None,
         }
     }
 }
@@ -467,6 +481,7 @@ where
         observer: config.observer,
         security_headers: config.security_headers,
         local_routes: config.local_routes,
+        error_page: config.error_page,
         tls: config.tls.is_some(),
     });
     let task = tokio::spawn(async move {
@@ -501,6 +516,7 @@ struct Shared<B, A> {
     observer: Option<Arc<dyn RequestObserver>>,
     security_headers: bool,
     local_routes: Vec<Arc<dyn LocalRoute>>,
+    error_page: Option<Arc<dyn ErrorPage>>,
     tls: bool,
 }
 
@@ -669,7 +685,12 @@ async fn handle<B: Backend, A: Authorizer>(
         .map(str::to_owned);
     let probe = shared.health_path.as_deref() == Some(uri.path())
         || shared.metrics_path.as_deref() == Some(uri.path());
+    let wants_html = accepts_html(request.headers());
     let (response, caller, account) = handle_inner(shared.clone(), request, &uri).await;
+    let response = match shared.error_page.as_deref() {
+        Some(pages) if wants_html => browser_error(pages, response),
+        _ => response,
+    };
     if !probe {
         if let Some(observer) = shared.observer.as_deref() {
             observer.observe(&RequestEvent {
@@ -831,6 +852,43 @@ fn plain_metrics(body: &str) -> Response<ResponseBody> {
         )
         .body(bytes_body(body.to_owned()))
         .expect("static response builds")
+}
+
+fn accepts_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+/// Swaps a plain-text error's body for the [`ErrorPage`] HTML, keeping the
+/// status and every other header (e.g. `Retry-After`).
+fn browser_error(
+    pages: &dyn ErrorPage,
+    response: Response<ResponseBody>,
+) -> Response<ResponseBody> {
+    let status = response.status();
+    let plain_text = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain"));
+    if !(status.is_client_error() || status.is_server_error()) || !plain_text {
+        return response;
+    }
+    let Some(html) = pages.html(status) else {
+        return response;
+    };
+    let (mut parts, _) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    parts
+        .headers
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Response::from_parts(parts, bytes_body(html))
 }
 
 fn plain(status: StatusCode, body: &str) -> Response<ResponseBody> {
@@ -1438,6 +1496,88 @@ mod tests {
         // Traversal.
         let (status, _) = get(addr, "/acct/../secret", "127.0.0.1", token, None).await;
         assert_eq!(status, 400);
+
+        handle.shutdown();
+    }
+
+    struct Pages;
+
+    impl ErrorPage for Pages {
+        fn html(&self, status: StatusCode) -> Option<String> {
+            (status != StatusCode::FORBIDDEN).then(|| format!("<h1>{}</h1>", status.as_u16()))
+        }
+    }
+
+    async fn get_accepting(
+        addr: SocketAddr,
+        path: &str,
+        host: &str,
+        token: Option<&str>,
+        accept: &str,
+    ) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mut request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\nConnection: close\r\n"
+        );
+        if let Some(token) = token {
+            request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.expect("read");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    #[tokio::test]
+    async fn browsers_get_the_error_page_and_clients_keep_plain_text() {
+        let mut map = HashMap::new();
+        map.insert(("acct".to_owned(), "/public/x".to_owned()), b"x".to_vec());
+        let handle = serve(
+            Config {
+                auth: Some(Arc::new(StaticToken::new("s3cret"))),
+                error_page: Some(Arc::new(Pages)),
+                ..Config::default()
+            },
+            Static(map),
+            PublicOnly,
+        )
+        .await
+        .expect("gateway binds");
+        let addr = handle.local_addr();
+        let browser = "text/html,application/xhtml+xml,*/*;q=0.8";
+
+        let (status, raw) = get_accepting(addr, "/public/x", "acct.localhost", None, browser).await;
+        assert_eq!(status, 401);
+        assert!(raw.contains("<h1>401</h1>"), "{raw}");
+        assert!(
+            raw.to_ascii_lowercase().contains("content-type: text/html"),
+            "{raw}"
+        );
+        assert!(!raw.contains("missing or invalid credentials"), "{raw}");
+
+        // Not a browser: the plain-text body stays.
+        let (status, raw) = get_accepting(addr, "/public/x", "acct.localhost", None, "*/*").await;
+        assert_eq!(status, 401);
+        assert!(raw.ends_with("missing or invalid credentials"), "{raw}");
+
+        // The page may decline a status (here 403): plain text stays.
+        let (status, raw) =
+            get_accepting(addr, "/private", "acct.localhost", Some("s3cret"), browser).await;
+        assert_eq!(status, 403);
+        assert!(raw.ends_with("not authorized"), "{raw}");
+
+        // Success responses are never touched.
+        let (status, raw) =
+            get_accepting(addr, "/public/x", "acct.localhost", Some("s3cret"), browser).await;
+        assert_eq!(status, 200);
+        assert!(raw.ends_with("\r\n\r\nx"), "{raw}");
 
         handle.shutdown();
     }
