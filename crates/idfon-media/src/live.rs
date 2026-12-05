@@ -233,9 +233,10 @@ pub(crate) async fn build_endpoint(relay: bool) -> anyhow::Result<Endpoint> {
             }
         }
     };
-    // BBR3 for media, as iroh-live's `MoqPreset` sets.
+    // CUBIC, as every idfon endpoint uses (`idfon_core::transport` says why
+    // not iroh-live's BBR3).
     Ok(builder
-        .transport_config(iroh_live::Congestion::default().transport_config())
+        .transport_config(iroh_live::Congestion::Cubic.transport_config())
         .bind()
         .await?)
 }

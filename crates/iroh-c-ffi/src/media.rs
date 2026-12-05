@@ -1035,10 +1035,11 @@ fn apply_media_paths() {
 }
 
 /// The call endpoint: idfon's relay selection (docs/relay-config.md) with
-/// iroh-live's media congestion control (BBR3).
+/// CUBIC, as the identity endpoint uses (`idfon_core::transport`, which says
+/// why not iroh-live's BBR3).
 async fn bind_call_endpoint() -> anyhow::Result<Endpoint> {
     Ok(idfon_core::relay::endpoint_builder()?
-        .transport_config(iroh_live::Congestion::default().transport_config())
+        .transport_config(iroh_live::Congestion::Cubic.transport_config())
         .bind()
         .await?)
 }

@@ -7,7 +7,7 @@
 //!     --cond <name> [--relay-only] [--switch-at SECS] [--seconds N]
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
-//!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--ping]
+//!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--ping] [--no-camera]
 //! ```
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
@@ -89,6 +89,8 @@ struct Args {
     fade_seed: Option<u16>,
     /// Each side pings the other every 20 ms through the lab (`ping-<side>.out`).
     ping: bool,
+    /// Both cameras stay off: an audio-only call.
+    no_camera: bool,
 }
 
 fn args() -> Result<Args> {
@@ -113,6 +115,7 @@ fn args() -> Result<Args> {
         dual_stack: false,
         fade_seed: None,
         ping: false,
+        no_camera: false,
     };
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -121,6 +124,7 @@ fn args() -> Result<Args> {
             "--tls" => args.tls = true,
             "--dual-stack" => args.dual_stack = true,
             "--ping" => args.ping = true,
+            "--no-camera" => args.no_camera = true,
             _ => {
                 let value = it.next().with_context(|| format!("{flag} needs a value"))?;
                 match flag.as_str() {
@@ -320,6 +324,7 @@ async fn run(args: Args) -> Result<()> {
             "dual_stack": args.dual_stack,
             "fade_seed": args.fade_seed,
             "ping": args.ping,
+            "no_camera": args.no_camera,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
@@ -383,6 +388,7 @@ async fn run(args: Args) -> Result<()> {
     }
 
     let seconds = args.seconds.to_string();
+    let camera_never = (args.seconds + 60).to_string();
     let mut sides = Vec::new();
     for (name, dev) in [("a", &a), ("b", &b)] {
         let home = out.join(format!("home-{name}"));
@@ -404,6 +410,10 @@ async fn run(args: Args) -> Result<()> {
         }
         if let Some(audio) = &args.audio {
             pair_args.extend(["--audio", audio.as_str()]);
+        }
+        if args.no_camera {
+            // The camera turns on after the call ends.
+            pair_args.extend(["--camera-at", &camera_never]);
         }
         sides.push(spawn(dev, &args.pair, &pair_args, &env, &out, name)?);
     }
