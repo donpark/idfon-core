@@ -236,6 +236,8 @@ pub enum ErrorCode {
     /// Too many messages from this sender for now; retry later.
     RateLimited,
     Timeout,
+    /// The caller stopped it (`blob.cancel`).
+    Cancelled,
     Internal,
 }
 
