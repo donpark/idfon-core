@@ -1646,16 +1646,29 @@ fn operation_resume(
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
-    let target = request_text(&request.params, "target").map(|target| {
+    // A peer first; else a room's id or name resumes what waits for each of
+    // its members (a durable `room.send` queues one send per member).
+    let targets: Option<Vec<String>> = request_text(&request.params, "target").map(|target| {
         let state = store.lock().expect("store mutex poisoned");
-        state
+        if let Some(peer) = state
             .peers
             .iter()
             .find(|peer| peer.id == target || peer.name == target || peer.aliases.iter().any(|alias| alias == &target))
-            .map(|peer| peer.id.clone())
-            .unwrap_or(target)
+        {
+            return vec![peer.id.clone()];
+        }
+        match state.rooms.iter().find(|room| room_matches(room, &target)) {
+            Some(room) => room.members.clone(),
+            None => vec![target],
+        }
     });
-    let resumed = resume_queued(store, transport, target.as_deref(), false, 2);
+    let resumed = match targets {
+        Some(targets) => targets
+            .iter()
+            .map(|target| resume_queued(store, transport, Some(target), false, 2))
+            .sum(),
+        None => resume_queued(store, transport, None, false, 2),
+    };
     success(request, serde_json::json!({"resumed": resumed}))
 }
 
@@ -4048,13 +4061,19 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     success(request, serde_json::json!({ "removed": removed }))
 }
 
-/// `room.send { room, text, idempotency_key, capability_ticket?, retries? }`
+/// `room.send { room, text, idempotency_key, capability_ticket?, retries?, durable? }`
 ///
 /// Fan-out: one ordinary `message.send` per member carrying the same
 /// `conversation`, so grants, tickets, retries and operations behave exactly as
 /// they do for a 1:1 send. The per-member idempotency key is derived
 /// deterministically from the caller's base key (`{base}:{member}`), so a
 /// retried `room.send` dedupes per recipient instead of all-or-nothing.
+/// `durable` makes each member's send an outbox item, as for 1:1: a member
+/// who can't be reached stays `queued` (not sent yet) and gets it when they
+/// next message us or on `operation.resume` (the room, or that member).
+/// `deliveries` names each member's operation, so the apps can follow each
+/// one and ring the doorbell of a member who stays unreachable. Room call
+/// controls never set it: they are time-bound.
 fn room_send(
     request: &Request,
     store: &Arc<Mutex<Store>>,
@@ -4107,7 +4126,9 @@ fn room_send(
     let capability_ticket = request.params.get("capability_ticket").cloned();
     let delivery = request.params.get("delivery").cloned();
     let retries = request.params.get("retries").cloned();
+    let durable = request.params.get("durable").cloned();
     let mut operation_ids: Vec<String> = Vec::new();
+    let mut deliveries: Vec<serde_json::Value> = Vec::new();
     let mut failures: Vec<serde_json::Value> = Vec::new();
     for member in &room.members {
         let mut params = serde_json::json!({
@@ -4126,6 +4147,9 @@ fn room_send(
         if let Some(retries) = &retries {
             params["retries"] = retries.clone();
         }
+        if let Some(durable) = &durable {
+            params["durable"] = durable.clone();
+        }
         let sub_request = Request {
             version: PROTOCOL_VERSION,
             id: format!("{}-{member}", request.id),
@@ -4139,6 +4163,7 @@ fn room_send(
                     .and_then(serde_json::Value::as_str)
                 {
                     operation_ids.push(operation_id.to_owned());
+                    deliveries.push(serde_json::json!({"peer": member, "operation_id": operation_id}));
                 }
             }
             ResponseBody::Failure { error, .. } => failures.push(serde_json::json!({
@@ -4153,6 +4178,7 @@ fn room_send(
         serde_json::json!({
             "room": room.id,
             "operation_ids": operation_ids,
+            "deliveries": deliveries,
             "failures": failures,
         }),
     )
@@ -12332,6 +12358,106 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A durable group message is an outbox item per member: an unreachable
+    /// member's send waits (Queued) instead of failing, `deliveries` names it
+    /// so the app can ring that member's doorbell, and resuming the room
+    /// delivers it once the member is reachable, exactly once.
+    #[test]
+    fn durable_room_sends_wait_per_member_until_reachable() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+        let dir = temp_dir("room-outbox");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let fake = FakeTransport::default();
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        // Bob: a real endpoint id, but no address yet, so every dial fails.
+        let bob_dir = temp_dir("room-outbox-bob");
+        let (bob, bob_endpoint) = {
+            let bob_store = Store::load(&bob_dir).unwrap();
+            let endpoint_key = bob_store.endpoint_key("default").unwrap();
+            let endpoint = iroh::SecretKey::from_bytes(&endpoint_key.to_bytes()).public();
+            (bob_store.identity_key("default").unwrap().peer_id(), endpoint)
+        };
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(idfon_protocol::Peer {
+                doorbell_key: None,
+                id: bob.clone(),
+                identity: "default".into(),
+                name: "bob".into(),
+                endpoint_id: None,
+                endpoint_addr: None,
+                devices: Vec::new(),
+                aliases: Vec::new(),
+                ring_score: None,
+                call_mode: None,
+                pinned: false,
+                instant_call: false,
+                tags: Vec::new(),
+                visibility: None,
+                introduced_by: None,
+                share: None,
+            });
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageSend,
+                identity: "default".into(),
+                subject: bob.clone(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        let rpc = |method: &str, params: serde_json::Value| -> serde_json::Value {
+            let response = dispatch_with_transport(
+                Request { version: PROTOCOL_VERSION, id: method.into(), method: method.into(), params },
+                &store,
+                Some(&transport),
+            );
+            match response.body {
+                ResponseBody::Success { result, .. } => result,
+                ResponseBody::Failure { error, .. } => panic!("{method} failed: {}", error.message),
+            }
+        };
+        let status = |operation_id: &str| -> idfon_protocol::OperationStatus {
+            let state = store.lock().unwrap();
+            state.operations.iter().find(|op| op.operation_id == operation_id).unwrap().status.clone()
+        };
+        rpc("room.create", serde_json::json!({"id": "r_crew", "name": "crew", "members": ["bob"]}));
+
+        let sent = rpc("room.send", serde_json::json!({
+            "room": "r_crew", "text": "climbing at 7?", "idempotency_key": "k-room", "durable": true, "retries": 0}));
+        let plain = rpc("room.send", serde_json::json!({
+            "room": "r_crew", "text": "ping", "idempotency_key": "k-room-plain", "retries": 0}));
+        assert_eq!(sent["deliveries"][0]["peer"], bob.as_str(), "each member's operation is named");
+        let waiting_id = sent["deliveries"][0]["operation_id"].as_str().unwrap().to_owned();
+        assert_eq!(sent["operation_ids"][0], waiting_id.as_str());
+        let plain_id = plain["operation_ids"][0].as_str().unwrap().to_owned();
+        settle();
+        assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Queued, "durable: not sent yet");
+        assert_eq!(status(&plain_id), idfon_protocol::OperationStatus::Failed, "plain: fails as before");
+
+        // Bob becomes reachable; resuming the room (by name) delivers it once.
+        {
+            let mut state = store.lock().unwrap();
+            state.peers[0].endpoint_id = Some(bob_endpoint.to_string());
+            state.peers[0].endpoint_addr =
+                Some(serde_json::to_string(&EndpointAddr::new(bob_endpoint)).unwrap());
+        }
+        assert_eq!(rpc("operation.resume", serde_json::json!({"target": "crew"})), serde_json::json!({"resumed": 1}));
+        assert_eq!(rpc("operation.resume", serde_json::json!({"target": "r_crew"})), serde_json::json!({"resumed": 0}), "claimed once");
+        settle();
+        assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Delivered);
+        let delivered = fake.messages();
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(&delivered[0].content, idfon_protocol::MessageContent::Text { text } if text == "climbing at 7?"));
+        assert_eq!(delivered[0].conversation.as_deref(), Some("r_crew"));
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(bob_dir).ok();
+    }
+
     /// The outbox: a durable send to an unreachable peer is "not sent yet"
     /// (Queued), not Failed; `operation.resume` delivers it once the peer is
     /// reachable, exactly once. A plain send still fails as before.
@@ -12752,9 +12878,9 @@ mod tests {
             }))
         };
 
-        join(0);
+        assert_eq!(join(0)["started"], true, "a starts the call");
         route();
-        join(1);
+        assert_eq!(join(1)["started"], false, "b joins a's call");
         route();
         join(2);
         route();

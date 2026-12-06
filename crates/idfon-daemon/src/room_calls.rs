@@ -309,14 +309,19 @@ pub(super) fn join(
         let call = call_for(&mut state, &identity, &room);
         call.room_auto_close = room.call_auto_close();
         let before = call_json(call, false);
+        let had_call = call.call_id.is_some();
         let effects = call.join(local, now_ms(), new_call_id);
         let call = call.clone();
         apply(&mut state, &identity, &call, effects, Some(before));
         state.save_or_warn();
-        call
+        (call, !had_call)
     };
+    let (call, started) = call;
     flush(store, transport);
-    success(request, serde_json::json!({ "call": call_json(&call, false) }))
+    // `started`: this join began the room's call (no call was known), so the
+    // app tells the room ("Sam started a call", a durable room message the
+    // members' phones get even asleep; idfon-home docs/ux-ranking.md R6).
+    success(request, serde_json::json!({ "call": call_json(&call, false), "started": started }))
 }
 
 /// `room.call.leave { room }`: leave the room's call. The session goes on for

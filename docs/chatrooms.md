@@ -158,7 +158,7 @@ Shell surface (v1, additive; unknown fields stay ignorable):
 | `room.create` | `{ id?, name?, members? }` | `{ room }` — generates a random id when omitted |
 | `room.join` | `{ room, name?, members? }` | `{ room }` — imports a copied room id into local state |
 | `room.list` | — | `{ rooms: [Room] }` |
-| `room.send` | `{ room, text, idempotency_key }` | `{ operation_ids: [...] }` — direct path returns one per member; gossip returns one room operation |
+| `room.send` | `{ room, text, idempotency_key, durable? }` | `{ operation_ids: [...], deliveries: [{ peer, operation_id }], failures }` — direct path returns one per member; gossip returns one room operation. `durable: true` (chat messages; never call controls) makes each member's send an outbox item, as for 1:1: an unreachable member's waits `queued` and goes when they next message us or on `operation.resume` (the room or the member). `deliveries` names each member's operation so the apps can ring the doorbell of a member who stays unreachable |
 | `room.update` | `{ room, name?, members?, icon?, repo?, kind? }` | `{ room }` — replaces the given fields (`members` replaces the list); local only, re-joins gossip when members change. Apps announce changes to the other members themselves (the iOS app's `IDFON-GROUP/1` invite) |
 | `room.leave` | `{ room }` | `{}` — local only |
 
@@ -221,6 +221,9 @@ daemon runs one `RoomCall` state machine per (identity, room)
 `crates/idfon-protocol/src/room_call.rs`): `IDFON-LIVE/1` controls with `room=`
 ride the room's channel, members join and leave with `room.call.join` /
 `room.call.leave`, and every roster change is published as `room.call.updated`.
+`room.call.join` answers `{ call, started }`: `started` when this join began the
+room's call (none was known), so the app tells the room with a durable
+`room.send` that a call started (members' phones get it even asleep).
 Media is the app's: it subscribes to and drops members from that roster and
 mixes them (`iroh-c-ffi/src/mixer.rs`); 1:1 calls bypass the mixer. A call holds
 at most 12 members, chosen deterministically by (join time, peer id). Group
