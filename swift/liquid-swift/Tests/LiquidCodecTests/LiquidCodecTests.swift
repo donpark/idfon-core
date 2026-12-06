@@ -101,6 +101,69 @@ final class LiquidModelStoreTests: XCTestCase {
     }
 }
 
+final class LiquidRemoveTests: XCTestCase {
+    private func tempRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("liquid-remove-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    private func touch(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: url)
+    }
+
+    /// The pack, a staged download and a retired tree all go; a neighbour that only shares a prefix stays.
+    func testRemoveDeletesThePackAndWhatAnInstallLeftBeside() throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        for file in LiquidModelStore.files { try touch(dir.appendingPathComponent(file)) }
+        try touch(root.appendingPathComponent("LiquidCodec.partial-123/synth_head.f32.bin"))
+        try touch(root.appendingPathComponent("LiquidCodec.old-ABC/pack.json"))
+        try touch(root.appendingPathComponent("LiquidCodecOther/keep"))
+        XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+
+        try LiquidModelStore.remove(at: dir)
+
+        let left = try FileManager.default.contentsOfDirectory(atPath: root.path).sorted()
+        XCTAssertEqual(left, ["LiquidCodecOther"])
+        XCTAssertFalse(LiquidModelStore.isInstalled(at: dir))
+        XCTAssertNoThrow(try LiquidModelStore.remove(at: dir), "nothing there is not an error")
+    }
+
+    /// The service deletes the pack and reports `.absent`.
+    func testServiceRemoveGoesBackToAbsent() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        for file in LiquidModelStore.files { try touch(dir.appendingPathComponent(file)) }
+        let states = StateLog()
+        let service = LiquidCodecService(
+            base: URL(string: "https://invalid.example/")!, directory: dir, onReady: { _ in },
+            onState: { states.append($0) })
+        try await service.remove()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+        let state = await service.state
+        XCTAssertEqual(state, .absent)
+        XCTAssertEqual(states.all, [.absent])
+    }
+
+    /// Cancelling an install stops it before it fetches anything more.
+    func testInstallStopsWhenCancelled() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let task = Task { try await LiquidModelStore.install(from: URL(string: "https://invalid.example/")!, to: dir) }
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("a cancelled install must not finish")
+        } catch {}
+        XCTAssertFalse(LiquidModelStore.isInstalled(at: dir))
+    }
+}
+
 final class StateLog: @unchecked Sendable {
     private let lock = NSLock()
     private var states: [LiquidCodecService.State] = []

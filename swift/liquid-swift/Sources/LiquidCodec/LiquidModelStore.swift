@@ -10,7 +10,8 @@ public enum LiquidModelStore {
     /// The BunnyCDN-fronted pack (`https://idfon.net/models/liquidcodec/` is the origin).
     public static let defaultPackURL = URL(string: "https://files.idfon.net/models/liquidcodec/")!
 
-    /// Application Support/LiquidCodec.
+    /// Application Support/LiquidCodec: inside the app's container on iOS, so deleting the app deletes it. An app
+    /// whose Application Support is shared (the unsandboxed mac app) passes its own directory instead.
     public static var defaultDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LiquidCodec", isDirectory: true)
@@ -39,7 +40,8 @@ public enum LiquidModelStore {
     /// Install (or update) the pack `base` serves at `directory`. Already current → returns at once. Otherwise each
     /// file is fetched by hash, its size and SHA-256 verified, and the finished tree swapped in whole, so a crash or
     /// a failed fetch never leaves a half pack where `LiquidModels` would load it. Offline with a complete install
-    /// is not an error. `progress` gets the fraction of bytes in hand (0...1).
+    /// is not an error. `progress` gets the fraction of bytes in hand (0...1). Cancelling the calling task stops it
+    /// between files or mid-fetch; what it fetched stays staged for the next attempt, or for `remove`.
     public static func install(
         from base: URL = defaultPackURL, to directory: URL = defaultDirectory,
         progress: @Sendable (Double) -> Void = { _ in }
@@ -64,6 +66,7 @@ public enum LiquidModelStore {
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         var done = 0
         for file in want.files {
+            try Task.checkCancellation()
             let dest = staging.appendingPathComponent(file.path)
             // A staged file from an interrupted attempt counts when it verifies.
             if !(try matches(dest, file)) {
@@ -81,6 +84,7 @@ public enum LiquidModelStore {
             done += file.size
             progress(Double(done) / Double(max(want.totalBytes, 1)))
         }
+        try Task.checkCancellation()
         try JSONEncoder().encode(want).write(to: staging.appendingPathComponent("pack.json"))
 
         // Swap: the old tree (if any) moves aside first, so `directory` is always either complete or absent.
@@ -89,6 +93,20 @@ public enum LiquidModelStore {
         if fm.fileExists(atPath: directory.path) { try fm.moveItem(at: directory, to: retired) }
         try fm.moveItem(at: staging, to: directory)
         try? fm.removeItem(at: retired)
+    }
+
+    /// Delete the pack at `directory` and what an install leaves beside it (a staged `.partial-*` tree from an
+    /// interrupted download, a retired `.old-*` tree). Nothing there is not an error. Call it only when no install
+    /// is running into `directory` (`LiquidCodecService.remove` stops its own first).
+    public static func remove(at directory: URL = defaultDirectory) throws {
+        let fm = FileManager.default
+        let parent = directory.deletingLastPathComponent()
+        let name = directory.lastPathComponent
+        let siblings = (try? fm.contentsOfDirectory(atPath: parent.path)) ?? []
+        for sibling in siblings where sibling.hasPrefix("\(name).partial-") || sibling.hasPrefix("\(name).old-") {
+            try fm.removeItem(at: parent.appendingPathComponent(sibling, isDirectory: true))
+        }
+        if fm.fileExists(atPath: directory.path) { try fm.removeItem(at: directory) }
     }
 
     public static func installedManifest(at directory: URL = defaultDirectory) -> Manifest? {
