@@ -12878,9 +12878,9 @@ mod tests {
             }))
         };
 
-        join(0);
+        assert_eq!(join(0)["started"], true, "a starts the call");
         route();
-        join(1);
+        assert_eq!(join(1)["started"], false, "b joins a's call");
         route();
         join(2);
         route();

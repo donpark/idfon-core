@@ -221,6 +221,9 @@ daemon runs one `RoomCall` state machine per (identity, room)
 `crates/idfon-protocol/src/room_call.rs`): `IDFON-LIVE/1` controls with `room=`
 ride the room's channel, members join and leave with `room.call.join` /
 `room.call.leave`, and every roster change is published as `room.call.updated`.
+`room.call.join` answers `{ call, started }`: `started` when this join began the
+room's call (none was known), so the app tells the room with a durable
+`room.send` that a call started (members' phones get it even asleep).
 Media is the app's: it subscribes to and drops members from that roster and
 mixes them (`iroh-c-ffi/src/mixer.rs`); 1:1 calls bypass the mixer. A call holds
 at most 12 members, chosen deterministically by (join time, peer id). Group
