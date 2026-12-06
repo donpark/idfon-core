@@ -158,7 +158,7 @@ Shell surface (v1, additive; unknown fields stay ignorable):
 | `room.create` | `{ id?, name?, members? }` | `{ room }` — generates a random id when omitted |
 | `room.join` | `{ room, name?, members? }` | `{ room }` — imports a copied room id into local state |
 | `room.list` | — | `{ rooms: [Room] }` |
-| `room.send` | `{ room, text, idempotency_key }` | `{ operation_ids: [...] }` — direct path returns one per member; gossip returns one room operation |
+| `room.send` | `{ room, text, idempotency_key, durable? }` | `{ operation_ids: [...], deliveries: [{ peer, operation_id }], failures }` — direct path returns one per member; gossip returns one room operation. `durable: true` (chat messages; never call controls) makes each member's send an outbox item, as for 1:1: an unreachable member's waits `queued` and goes when they next message us or on `operation.resume` (the room or the member). `deliveries` names each member's operation so the apps can ring the doorbell of a member who stays unreachable |
 | `room.update` | `{ room, name?, members?, icon?, repo?, kind? }` | `{ room }` — replaces the given fields (`members` replaces the list); local only, re-joins gossip when members change. Apps announce changes to the other members themselves (the iOS app's `IDFON-GROUP/1` invite) |
 | `room.leave` | `{ room }` | `{}` — local only |
 
