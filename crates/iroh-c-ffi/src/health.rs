@@ -212,10 +212,10 @@ fn audio_arrival_snapshot() -> Option<AudioArrival> {
     Some(snapshot)
 }
 
-fn audio_window_counts(before: Option<AudioArrival>) -> (u64, u64) {
+fn audio_window_counts(before: Option<AudioArrival>) -> (u64, u64, u64) {
     match (before, audio_arrival_snapshot()) {
         (Some(before), Some(after)) => after.window_counts_since(&before),
-        _ => (0, 0),
+        _ => (0, 0, 0),
     }
 }
 
@@ -459,6 +459,7 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
         audio.missing_frames,
         video_frames,
     );
+    leg.audio_starvations = audio.starvations;
     leg.video_rendition = crate::video::current_rendition();
     leg.video_frame_age_ms = crate::video::last_frame_age_ms();
     let report = Report::one_sided(leg, context);
@@ -629,8 +630,9 @@ async fn sample_leg(window: Duration) -> Leg {
     }
     let underruns = crate::media::underruns().saturating_sub(underruns_at_start);
     let video_frames = crate::video::frames_presented().saturating_sub(video_frames_at_start);
-    let (stalls, missing) = audio_window_counts(audio_at_start);
+    let (stalls, missing, starvations) = audio_window_counts(audio_at_start);
     let mut leg = Leg::fold_with_media(&samples, underruns, stalls, missing, video_frames);
+    leg.audio_starvations = starvations;
     leg.video_rendition = crate::video::current_rendition();
     leg.video_frame_age_ms = crate::video::last_frame_age_ms();
     leg
@@ -736,8 +738,9 @@ fn run_check(
         }
         let underruns = crate::media::underruns().saturating_sub(underruns_at_start);
         let video_frames = crate::video::frames_presented().saturating_sub(video_frames_at_start);
-        let (stalls, missing) = audio_window_counts(audio_at_start);
+        let (stalls, missing, starvations) = audio_window_counts(audio_at_start);
         let mut local = Leg::fold_with_media(&samples, underruns, stalls, missing, video_frames);
+        local.audio_starvations = starvations;
         local.video_rendition = crate::video::current_rendition();
         local.video_frame_age_ms = crate::video::last_frame_age_ms();
         let context = Context {

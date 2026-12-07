@@ -536,9 +536,26 @@ rangement name, the `media_video_set_photo_mode` receiver idle-hold, and the
 
 The health telemetry built for that gate is kept: `delivery_bps_mean`,
 `video_frames_received`, `video_rendition`, `video_frame_age_ms`,
-`audio_stalls_over_100ms`, and `audio_missing_frames`, plus audio gaps folded
-into the health verdict. It is read-only observability for diagnosis; nothing
-gates video on it now.
+`audio_stalls_over_100ms`, and `audio_missing_frames`. It is read-only
+observability for diagnosis; nothing gates video on it now.
+
+**2026-12-06 — the verdict hears dropouts.** Three calls between two phones on
+one home Wi-Fi (direct IPv6, 10 ms round trip, loss under 0.2% on the media
+path) read poor on 5 of 6 legs. The verdict made a leg poor on any arrival
+gap over 100 ms, and LiquidCodec frames arrive every 80 ms: ordinary jitter
+made 17–27 such gaps in a 30 s video call that played out with one 163 ms
+dropout. The verdict and the turn-off-video tip now read playout dropouts
+(`Leg::audio_starvations`): one or two make a leg fair, three poor. The
+arrival-gap counter keeps its definition, so harness numbers stay comparable.
+
+The same calls counted 210–313 missing frames, and a clean loopback harness
+call 133, against no lost packets. After a declared pause the decode path
+hands over a short tail on the old timeline (2.75 ms in the harness) before
+the resumed frame carrying the pts jump. The tail used up the pause, so every
+pause counted its whole length as missing. The fold now leaves the jump out
+on either of the two frames after a pause, and reports the lost media in
+milliseconds (`audio.missing_ms`): the iOS card turned frames into seconds at
+20 ms a frame, a quarter of LiquidCodec's.
 
 **Continuation:** [epic #208](https://github.com/donpark/idfon-legacy/issues/208)
 tracks what remains: two-phone validation of the rung ladder, rung/threshold
