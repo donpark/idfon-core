@@ -1,10 +1,11 @@
 # Chat envelopes
 
 The small messages the apps exchange around a conversation: typing, read
-receipts, reactions, edits, unsends, presence, profile photos, doorbell keys, "free to
+receipts, reactions, edits, unsends, link previews, presence, profile photos, doorbell keys, "free to
 talk?" knocks, cards, group invites, mentions, introduction notices and
 sharing preferences. Each one is a whole message by itself (never mixed with
-text), except a mention, which rides after the text it belongs to. They are
+text), except a mention and a link preview, which ride after the text they
+belong to. They are
 sent with `message.send`, or `room.send` in a group. They are `IDFON-*/1` text envelopes like the others (`reply-blocks.md`):
 a first line naming the envelope, then `key=value` lines. A client that does not
 know one shows it as text, so an app that sends them must also read them.
@@ -318,6 +319,37 @@ it was written as.
 - A receiver named in it (`id` is its account id) is alerted even when the
   group's alerts are hidden.
 - Agents get the text without it (`eve-idfon`).
+
+### Link preview — `IDFON-LINK/1`
+
+```
+look at this https://example.com/a
+IDFON-LINK/1
+url=https://example.com/a
+title=<base64 of the UTF-8 title>
+image=<base64 of a JPEG>
+```
+
+A preview of the first web link in the text, fetched by the **sender**. It
+follows the text like a mention (both may follow the same text), so the
+receiver shows it without fetching anything, and the site never learns who
+received the link.
+
+- `url` is the text's first web link, as a link detector reads it (a bare
+  `example.com/a` gets the scheme the system gives it). A receiver keeps the
+  preview only when `url` is the first web link of the text (of a reply's own
+  words, not its quote), comparing without the scheme; otherwise it drops it.
+- The receiver names the site by the link's own host, never by anything in
+  the envelope: the title and the picture are the sender's word, the domain
+  is not.
+- `title` is required, one line, at most 200 characters.
+- `image` is optional: a JPEG of at most 40 KB (the iPhone app sends at most
+  600 px on the longest side). A larger one, or one that isn't a JPEG, is
+  dropped and the preview shows without it.
+- Edits don't carry one; a receiver hides a preview once an edit removes its
+  link. The iPhone app's You → Privacy → Link Previews stops it fetching.
+- Agents get the text without it (`eve-idfon`); the Mac app shows only the
+  text for now.
 
 ### Introduction notice — `IDFON-INTRO/1`
 
