@@ -400,7 +400,9 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
   `message.receive` result), so their outbox marks the message delivered.
 - Only **plain text** is held. A message that is an `IDFON-*/N` envelope (a
   file, call, receipt, card, typing…) is refused as before (`unauthorized`,
-  "sender is not a persisted peer").
+  "sender is not a persisted peer"). Only the first line decides: text with
+  envelopes after it (the sender's name `IDFON-FROM/1`, a mention, a link
+  preview; `chat-envelopes.md`) is held whole, and the app splits them off.
 - One request per sender per receiving identity, persisted with the rest of
   the state. Later messages append to it.
 - Bounds: at most 20 messages per sender and 8 KiB of text per message (past

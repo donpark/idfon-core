@@ -351,6 +351,29 @@ received the link.
 - Agents get the text without it (`eve-idfon`); the Mac app shows only the
   text for now.
 
+### Sender's name — `IDFON-FROM/1`
+
+```
+Hi, it's Maya from the climbing gym
+IDFON-FROM/1
+name=<base64 of the UTF-8 name>
+```
+
+The sender's name, for someone who may not have them in People yet: the
+person who added you from your card and writes first reaches you as a
+message request (protocol.md "Contact requests"), and without it the request
+could only show a short id. It follows the text of a 1:1 text message like a
+mention, while the sender has received nothing from that person; once
+they've written back, it stops.
+
+- `name` is the name on the sender's card for that chat (their identity's
+  name), one line, at most 60 characters.
+- It is the sender's word. A receiver uses it only for a message request: the
+  request shows it with the short id beside it, and Add to People starts
+  with it. A contact keeps the name you gave them; a later `name` changes
+  nothing.
+- Agents get the text without it (`eve-idfon`).
+
 ### Introduction notice — `IDFON-INTRO/1`
 
 ```
