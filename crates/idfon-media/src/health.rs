@@ -43,6 +43,9 @@ pub struct Leg {
     pub audio_stalls_over_100ms: u64,
     /// Audio frames inferred missing from PTS discontinuities in the window.
     pub audio_missing_frames: u64,
+    /// Times playout ran dry outside a declared pause during the window: the
+    /// dropouts the listener heard. The verdict reads these, not arrival gaps.
+    pub audio_starvations: u64,
     /// Video frames actually presented during the window.
     pub video_frames_received: u64,
     /// Rendition currently presented, when the shell reports one.
@@ -218,6 +221,10 @@ pub struct AudioStats {
     pub stalls_over_100ms: u64,
     /// Frames missing from pts discontinuities, declared pauses left out.
     pub missing_frames: u64,
+    /// The media those frames held (ms), whatever the codec's frame length:
+    /// a shell reads this, not `missing_frames` times a guessed frame.
+    #[serde(default)]
+    pub missing_ms: u64,
     /// Pauses the sender declared: a voice encode withholds silence, so a
     /// silent talker sends nothing. The quiet each leaves is not a stall.
     #[serde(default)]
@@ -278,10 +285,16 @@ pub struct AudioArrival {
     max_gap_us: u64,
     stalls_over_100ms: u64,
     missing_frames: u64,
+    missing_us: u64,
     /// Arrival gaps folded into the jitter (declared pauses are not).
     gaps: u64,
-    /// A declared pause is on: the next frame's gap and pts jump are its quiet.
+    /// A declared pause is on: the next frame's arrival gap is its quiet.
     paused: bool,
+    /// Frames after a declared pause whose pts jump may still be its quiet.
+    /// The decode path can hand over a short tail on the old timeline first
+    /// (2.75 ms in the harness), and the frame after it carries the jump:
+    /// on 2026-12-06 that counted every pause as 10-19 missing frames.
+    pause_frames_left: u8,
     pauses: u64,
     last_arrival_us: u64,
     last_pts_us: u64,
@@ -309,8 +322,10 @@ impl AudioArrival {
             max_gap_us: 0,
             stalls_over_100ms: 0,
             missing_frames: 0,
+            missing_us: 0,
             gaps: 0,
             paused: false,
+            pause_frames_left: 0,
             pauses: 0,
             last_arrival_us: 0,
             last_pts_us: 0,
@@ -361,6 +376,7 @@ impl AudioArrival {
     pub fn record_pause(&mut self) {
         if !self.paused && self.frames > 0 {
             self.paused = true;
+            self.pause_frames_left = PAUSE_TAIL_FRAMES;
             self.pauses += 1;
         }
     }
@@ -377,11 +393,13 @@ impl AudioArrival {
         self.late_emits += count;
     }
 
-    /// Counts accrued since a prior snapshot, for a bounded health-check window.
-    pub fn window_counts_since(&self, prior: &Self) -> (u64, u64) {
+    /// Counts accrued since a prior snapshot, for a bounded health-check
+    /// window: arrival stalls, missing frames, and starvations.
+    pub fn window_counts_since(&self, prior: &Self) -> (u64, u64, u64) {
         (
             self.stalls_over_100ms.saturating_sub(prior.stalls_over_100ms),
             self.missing_frames.saturating_sub(prior.missing_frames),
+            self.starvations.saturating_sub(prior.starvations),
         )
     }
 
@@ -390,25 +408,37 @@ impl AudioArrival {
     pub fn record(&mut self, arrival_us: u64, pts_us: u64, pts_gap_us: u64) {
         if self.frames == 0 {
             self.startup_us = arrival_us;
-        } else if self.paused {
-            // The quiet of a declared pause: neither a stall nor lost media.
-            self.paused = false;
         } else {
-            let gap = arrival_us.saturating_sub(self.last_arrival_us);
-            self.gaps += 1;
-            self.gap_sum_us += gap as u128;
-            self.gap_sq_sum += (gap as f64) * (gap as f64);
-            self.max_gap_us = self.max_gap_us.max(gap);
-            if gap > 100_000 {
-                self.stalls_over_100ms += 1;
+            if self.paused {
+                // The quiet of a declared pause is not a stall.
+                self.paused = false;
+            } else {
+                let gap = arrival_us.saturating_sub(self.last_arrival_us);
+                self.gaps += 1;
+                self.gap_sum_us += gap as u128;
+                self.gap_sq_sum += (gap as f64) * (gap as f64);
+                self.max_gap_us = self.max_gap_us.max(gap);
+                if gap > 100_000 {
+                    self.stalls_over_100ms += 1;
+                }
             }
             // A pts jump beyond the frame's own duration is lost media,
-            // counted in whole frames. The longer of the two frames divides:
-            // the first frame after a pause is short (~13.5 ms), and dividing
-            // by it counted ~1.5 frames for every one missing.
+            // counted in whole frames, unless it is a pause's withheld quiet.
+            // The longer of the two frames divides: the first frame after a
+            // pause is short (~13.5 ms), and dividing by it counted ~1.5
+            // frames for every one missing.
             let expected = self.last_pts_us + self.last_pts_gap_us;
-            let frame_us = self.last_pts_gap_us.max(pts_gap_us).max(1);
-            self.missing_frames += pts_us.saturating_sub(expected) / frame_us;
+            let jump_us = pts_us.saturating_sub(expected);
+            if self.pause_frames_left > 0 {
+                self.pause_frames_left = if jump_us > 0 { 0 } else { self.pause_frames_left - 1 };
+            } else {
+                let frame_us = self.last_pts_gap_us.max(pts_gap_us).max(1);
+                let frames = jump_us / frame_us;
+                self.missing_frames += frames;
+                if frames > 0 {
+                    self.missing_us += jump_us;
+                }
+            }
         }
         self.frames += 1;
         self.media_us += pts_gap_us;
@@ -438,6 +468,7 @@ impl AudioArrival {
             max_gap_ms: self.max_gap_us / 1_000,
             stalls_over_100ms: self.stalls_over_100ms,
             missing_frames: self.missing_frames,
+            missing_ms: self.missing_us / 1_000,
             pauses: self.pauses,
             underrun_samples,
             recovered_packets: self.recovered_packets,
@@ -493,6 +524,14 @@ pub struct CallRecord {
 /// real call (2026-12-04) showed loss bursts of 16-21% on a clean 9 ms LAN
 /// path, and its record could not tell loss on the media's path from loss on
 /// paths that opened and closed, or real loss from reordering.
+///
+/// `sent - path_sent` is mostly not media. Every path the connection ever had
+/// counts, including the dialer's hole-punch paths to the peer's addresses
+/// that never answer (a phone offers its cellular IPv6 addresses and
+/// 192.0.0.2 while on Wi-Fi); a path dropped with packets in flight declares
+/// them lost. Only the dialing side punches, again at most every 5 s while
+/// candidates stay unanswered. A 2026-12-06 group call: 348 of 411 such
+/// packets lost on the side that dialed, 4 lost on the media's path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct PacketCounts {
     /// Packets sent over every path, MTU probes included.
@@ -543,6 +582,14 @@ const QUEUE_MIN_MS: u64 = 150;
 /// Underruns above this many samples (about 100 ms at 48 kHz) mean the
 /// listener heard a dropout.
 const UNDERRUN_AUDIBLE: u64 = 4_800;
+/// Playout dropouts in one leg that make it poor; one or two make it fair.
+/// Arrival gaps over 100 ms no longer count (2026-12-06): LiquidCodec frames
+/// arrive every 80 ms, so ordinary Wi-Fi jitter made 17-27 of them in a 30 s
+/// call that played out with one 163 ms dropout, and every call read poor.
+const STARVATIONS_POOR: u64 = 3;
+/// Frames after a declared pause that may carry its pts jump
+/// ([`AudioArrival::record`]).
+const PAUSE_TAIL_FRAMES: u8 = 2;
 
 impl Report {
     /// A one-sided check: local measurements only.
@@ -572,7 +619,7 @@ impl Report {
             if context.video_on
                 && (leg.loss_pct_mean >= LOSS_VIDEO_OFF_PCT
                     || leg.audio_underrun_samples > UNDERRUN_AUDIBLE
-                    || leg.audio_stalls_over_100ms > 0
+                    || leg.audio_starvations > 0
                     || leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_CRITICAL_KBPS))
             {
                 tips.push(Tip {
@@ -610,10 +657,14 @@ impl Report {
 fn leg_verdict(leg: &Leg) -> Verdict {
     if leg.loss_pct_mean >= LOSS_POOR_PCT
         || leg.audio_underrun_samples > UNDERRUN_AUDIBLE
-        || leg.audio_stalls_over_100ms > 0
+        || leg.audio_starvations >= STARVATIONS_POOR
     {
         Verdict::Poor
-    } else if leg.loss_pct_mean >= LOSS_FAIR_PCT || leg.audio_underrun_samples > 0 || queues(leg) {
+    } else if leg.loss_pct_mean >= LOSS_FAIR_PCT
+        || leg.audio_underrun_samples > 0
+        || leg.audio_starvations > 0
+        || queues(leg)
+    {
         Verdict::Fair
     } else {
         Verdict::Good
@@ -693,7 +744,28 @@ mod tests {
         assert_eq!(leg.video_frames_received, 3);
         assert_eq!(leg.video_rendition, None);
         assert_eq!(leg.video_frame_age_ms, None);
-        assert_eq!(Report::one_sided(leg, Context::default()).verdict, Verdict::Poor);
+        // Fair from the 12 padded mic samples; the arrival stall alone is not
+        // heard, so it no longer makes the leg poor.
+        assert_eq!(Report::one_sided(leg, Context::default()).verdict, Verdict::Fair);
+    }
+
+    /// 2026-12-06: a 30 s LiquidCodec call (frames every 80 ms) had 17-27
+    /// arrival gaps over 100 ms from Wi-Fi jitter and one 163 ms dropout, and
+    /// read poor. The listener hears dropouts: one or two are fair, three poor.
+    #[test]
+    fn dropouts_set_the_verdict_and_arrival_stalls_do_not() {
+        let jittery = Leg { audio_stalls_over_100ms: 27, ..Leg::fold(&[sample(10, 0.0)], 0) };
+        assert_eq!(Report::one_sided(jittery.clone(), Context::default()).verdict, Verdict::Good);
+        let video = Context { video_on: true, stereo: false };
+        assert!(Report::one_sided(jittery.clone(), video).tips.is_empty());
+
+        let one = Leg { audio_starvations: 1, ..jittery.clone() };
+        let report = Report::one_sided(one, video);
+        assert_eq!(report.verdict, Verdict::Fair);
+        assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
+
+        let three = Leg { audio_starvations: 3, ..jittery };
+        assert_eq!(Report::one_sided(three, Context::default()).verdict, Verdict::Poor);
     }
 
     #[test]
@@ -713,7 +785,8 @@ mod tests {
         let before = arrival;
         arrival.record(150_000, 140_000, 20_000);
         arrival.record(160_000, 160_000, 20_000);
-        assert_eq!(arrival.window_counts_since(&before), (1, 6));
+        arrival.record_starvation(90_000);
+        assert_eq!(arrival.window_counts_since(&before), (1, 6, 1));
     }
 
     #[test]
@@ -725,6 +798,7 @@ mod tests {
         assert_eq!(leg.delivery_bps_mean, None);
         assert_eq!(leg.audio_stalls_over_100ms, 0);
         assert_eq!(leg.audio_missing_frames, 0);
+        assert_eq!(leg.audio_starvations, 0);
         assert_eq!(leg.video_frames_received, 0);
         assert_eq!(leg.video_rendition, None);
         assert_eq!(leg.video_frame_age_ms, None);
@@ -792,7 +866,7 @@ mod tests {
             keys(&json["audio"]),
             [
                 "arrival_jitter_ms", "concealed_packets", "duration_ms", "frames", "late_emits",
-                "longest_starved_ms", "max_gap_ms", "missing_frames", "pauses", "playout_max_ms",
+                "longest_starved_ms", "max_gap_ms", "missing_frames", "missing_ms", "pauses", "playout_max_ms",
                 "playout_p50_ms", "playout_p90_ms", "recovered_packets", "stalls_over_100ms",
                 "startup_ms", "starvations", "starved_ms", "unbridged_gaps", "underrun_samples",
             ]
@@ -803,7 +877,7 @@ mod tests {
         );
         assert_eq!(
             keys(&json["report"]["local"]),
-            ["audio_missing_frames", "audio_stalls_over_100ms", "audio_underrun_samples", "delivery_bps_mean", "goodput_kbps_mean", "loss_pct_mean", "rtt_ms_max", "rtt_ms_min", "video_frame_age_ms", "video_frames_received", "video_rendition"]
+            ["audio_missing_frames", "audio_stalls_over_100ms", "audio_starvations", "audio_underrun_samples", "delivery_bps_mean", "goodput_kbps_mean", "loss_pct_mean", "rtt_ms_max", "rtt_ms_min", "video_frame_age_ms", "video_frames_received", "video_rendition"]
         );
         assert_eq!(json["report"]["verdict"], "good", "verdict is a snake_case string");
         assert_eq!(
@@ -855,6 +929,29 @@ mod tests {
         // A real stall after the pause still counts.
         arrival.record(2_253_500, 2_073_500, 20_000);
         assert_eq!(arrival.stats(0).stalls_over_100ms, 1);
+    }
+
+    /// 2026-12-06: after a pause the decode path handed over a 2.75 ms tail
+    /// on the old timeline, then the resumed frame with the pts jump. The
+    /// tail used up the pause, so every pause counted as 10-19 missing frames.
+    #[test]
+    fn audio_arrival_leaves_a_pause_out_when_a_tail_frame_comes_first() {
+        let mut arrival = AudioArrival::new();
+        arrival.record(0, 0, 80_000);
+        arrival.record(80_000, 80_000, 80_000);
+        arrival.record_pause();
+        // 1.2 s later: the tail, contiguous with the speech before the pause...
+        arrival.record(1_280_000, 160_000, 2_750);
+        // ...then the resumed speech, 1.14 s on.
+        arrival.record(1_280_240, 1_302_750, 57_250);
+        arrival.record(1_360_000, 1_360_000, 80_000);
+        let stats = arrival.stats(0);
+        assert_eq!((stats.missing_frames, stats.missing_ms), (0, 0));
+        assert_eq!(stats.stalls_over_100ms, 0);
+        // Media lost after that is counted, and its length kept.
+        arrival.record(1_600_000, 1_600_000, 80_000);
+        let stats = arrival.stats(0);
+        assert_eq!((stats.missing_frames, stats.missing_ms), (2, 160));
     }
 
     #[test]
