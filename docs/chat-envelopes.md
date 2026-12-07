@@ -1,7 +1,7 @@
 # Chat envelopes
 
 The small messages the apps exchange around a conversation: typing, read
-receipts, reactions, edits, presence, profile photos, doorbell keys, "free to
+receipts, reactions, edits, unsends, presence, profile photos, doorbell keys, "free to
 talk?" knocks, cards, group invites, mentions, introduction notices and
 sharing preferences. Each one is a whole message by itself (never mixed with
 text), except a mention, which rides after the text it belongs to. They are
@@ -11,7 +11,7 @@ know one shows it as text, so an app that sends them must also read them.
 
 ## Naming a message
 
-Reactions, edits and receipts point at an earlier message by its **key**: the
+Reactions, edits, unsends and receipts point at an earlier message by its **key**: the
 sender's `idempotency_key` up to the first `:`. The receiver finds it in the
 `message.received` event (`data.idempotency_key`); the sender knows it because it
 chose it. `message_id` can't be used for this: a room send creates one message
@@ -71,6 +71,22 @@ Replaces the text of the sender's own earlier message (base64 so the new text
 can never look like an envelope). The receiver applies it only when the
 referenced message's author is the envelope's sender, and marks the message
 "Edited". Durable (outbox).
+
+### Unsend — `IDFON-UNSEND/1`
+
+```
+IDFON-UNSEND/1
+ref=<key>
+```
+
+Takes back the sender's own earlier message ("Undo Send"; the iPhone app
+offers it for two minutes after sending). The receiver applies it only when
+the referenced message's author is the envelope's sender: the message's
+content and reactions go, and a line ("Sam unsent a message") takes its
+place, which never counts as unread. The sender withdraws any sends of the
+message still queued before sending this. A receiver that already read or
+saved the message keeps what it read: unsend is a courtesy, not a recall.
+Durable (outbox).
 
 ### Presence — `IDFON-PRESENCE/1`
 
