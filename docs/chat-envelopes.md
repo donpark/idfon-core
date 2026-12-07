@@ -2,10 +2,10 @@
 
 The small messages the apps exchange around a conversation: typing, read
 receipts, reactions, edits, presence, profile photos, doorbell keys, "free to
-talk?" knocks, cards, group invites, introduction notices and sharing
-preferences. Each one is a whole message by
-itself (never mixed with text), sent with `message.send`, or `room.send` in a
-group. They are `IDFON-*/1` text envelopes like the others (`reply-blocks.md`):
+talk?" knocks, cards, group invites, mentions, introduction notices and
+sharing preferences. Each one is a whole message by itself (never mixed with
+text), except a mention, which rides after the text it belongs to. They are
+sent with `message.send`, or `room.send` in a group. They are `IDFON-*/1` text envelopes like the others (`reply-blocks.md`):
 a first line naming the envelope, then `key=value` lines. A client that does not
 know one shows it as text, so an app that sends them must also read them.
 
@@ -261,7 +261,8 @@ members who are not each other's contacts can still be told. Durable.
   "kind": "group",
   "members": [
     {"id": "<account id>", "name": "Ann", "endpointId": "<endpoint id>", "endpointAddr": "<address JSON>"}
-  ]
+  ],
+  "photo": "<base64 of a square JPEG, 192 px>"
 }
 ```
 
@@ -274,6 +275,33 @@ members who are not each other's contacts can still be told. Durable.
   scoped to that room (`access.grant` with `conversation`), and is not shown as
   a contact.
 - `kind` is `group`, or `project` when the group has an icon or repository.
+- `photo` is the group photo, `""` when the group has none. A sender that
+  doesn't carry photos leaves it out, and the receiver keeps the photo it has.
+  The iPhone app refuses one over 100 KB or that isn't a picture.
+
+### Mention — `IDFON-MENTION/1`
+
+```
+@Ann Lee lunch at 1?
+IDFON-MENTION/1
+payload=<base64 of JSON>
+```
+
+Who a group message names. It follows the message text in the same message
+(the text, then a line break, then the envelope), so a client that splits off
+envelopes still shows the text, and the text keeps each mention as the `@Name`
+it was written as.
+
+```json
+[{"id": "<member id, as in IDFON-GROUP/1>", "name": "Ann Lee"}]
+```
+
+- `name` is the name as written after `@`, a whole word: `@Ann` is not in
+  `@Anna`.
+- The sender lists only the members still written in the text.
+- A receiver named in it (`id` is its account id) is alerted even when the
+  group's alerts are hidden.
+- Agents get the text without it (`eve-idfon`).
 
 ### Introduction notice — `IDFON-INTRO/1`
 
