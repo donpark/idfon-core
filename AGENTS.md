@@ -45,8 +45,10 @@ reach, design the authorization first and add a negative test.
   every peer with subscribe-anything, and on iOS the call rides the identity
   endpoint, whose id is on every contact card. So the call publication in
   `iroh-c-ffi` must use `Audience::Peers(CallState::audience)`, one per call,
-  kept in sync with that call's own listen legs (a member of one call never
-  sees another call's media); never `LiveLayout::publish` or
+  kept in sync with that call's own listen legs plus the peers it admitted
+  (`media_live_admit`: only the sender of the answer to the call being
+  dialed, a peer the invite already gave the ticket); a member of one call
+  never sees another call's media. Never `LiveLayout::publish` or
   `Audience::Granted` for a call, and never a fixed broadcast name. Test:
   `only_call_members_can_subscribe_to_the_call` (re-run it on every iroh-live
   pin move).

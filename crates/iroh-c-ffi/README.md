@@ -54,6 +54,8 @@ uint8_t media_live_state(uint64_t call);
 char *  media_live_last_error(uint64_t call);
 char *  media_live_endpoint_addr(uint64_t call);
 uint8_t media_live_subscribe_with_addrs(uint64_t call, char const *ticket, char const *addrs);
+uint8_t media_live_preconnect(uint64_t call, char const *ticket, char const *addrs);
+uint8_t media_live_admit(uint64_t call, char const *peer);
 void    media_live_unsubscribe(uint64_t call);
 uint8_t media_live_add_member(uint64_t call, char const *ticket, char const *addrs);
 uint8_t media_live_remove_member(uint64_t call, char const *peer);
@@ -84,6 +86,12 @@ char *  media_video_settled_start(uint64_t call);
 
 - `media_live_subscribe_with_addrs` is the 1:1 entry: its leg replaces this
   call's legs. Other calls keep theirs.
+- `media_live_preconnect` is the ringing callee's warm-up: it dials the
+  caller's media endpoint without subscribing, so the connection has the ring
+  to find a direct path. The call holds the session until it closes.
+- `media_live_admit` lets a peer read this call's publication before the call
+  listens to it. Admit only the sender of the answer to the call you are
+  dialing (`action=answered`); everyone else waits for a listen leg.
 - `media_live_unsubscribe` stops this call's legs and clears its audio
   preference. Set the preference again before a new subscribe.
 - For a stale handle: a returned string is empty, a returned `uint8_t` is 1
