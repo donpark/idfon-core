@@ -34,6 +34,20 @@ use thiserror::Error;
 const EXCHANGE_ATTEMPTS: u32 = 3;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a message connection stays open after its last exchange, for the
+/// next message to the same remote. Each message used to dial its own: a
+/// hybrid post-quantum handshake and iroh's path discovery per message, and in
+/// a group call every member messages every other one each 10 s (room-call
+/// refresh), which also churned paths enough to leak memory in noq. Longer
+/// than that refresh, so a room keeps one connection per member; short,
+/// because iroh keeps an open connection alive with a ping every 5 s.
+const MESSAGE_IDLE: Duration = Duration::from_secs(30);
+
+/// A bound on one exchange over a kept connection. A dead one (the remote
+/// restarted, the path went away) falls back to fresh dials, as a hung dial
+/// does; a healthy exchange is well under a second.
+const KEPT_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn connect_attempts<T, F, Fut>(
     attempts: u32,
     per_try: Duration,
@@ -244,6 +258,17 @@ pub struct IrohTransport {
     /// path (e.g. MoQ sessions for 1:1 live calls).
     side_channels: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<Connection>>>>,
     gossip: Arc<Mutex<Option<Arc<GossipService>>>>,
+    /// Message connections kept for the next send to the same remote, each
+    /// closed after [`MESSAGE_IDLE`] without one.
+    kept: Arc<Mutex<HashMap<EndpointId, Kept>>>,
+    /// [`MESSAGE_IDLE`], shorter in tests.
+    idle: Duration,
+}
+
+/// A message connection kept open, and when it last carried an exchange.
+struct Kept {
+    connection: Connection,
+    used: tokio::time::Instant,
 }
 
 impl IrohTransport {
@@ -335,7 +360,101 @@ impl IrohTransport {
             alpn: MESSAGE_ALPN.to_vec(),
             side_channels: Arc::new(Mutex::new(HashMap::new())),
             gossip: Arc::new(Mutex::new(None)),
+            kept: Arc::new(Mutex::new(HashMap::new())),
+            idle: MESSAGE_IDLE,
         })
+    }
+
+    /// The open connection kept for `remote`, if any.
+    fn kept(&self, remote: EndpointId) -> Option<Connection> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        match kept.get(&remote) {
+            Some(entry) if entry.connection.close_reason().is_none() => {
+                Some(entry.connection.clone())
+            }
+            Some(_) => {
+                kept.remove(&remote);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Keep `connection` for the next message to its remote, after an
+    /// exchange on it. One per remote: when another is kept already, this one
+    /// closes, as every connection did before (no in-flight exchange on the
+    /// kept one is cut).
+    fn keep(&self, connection: Connection) {
+        let remote = connection.remote_id();
+        let now = tokio::time::Instant::now();
+        {
+            let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            match kept.get_mut(&remote) {
+                Some(entry) if entry.connection.stable_id() == connection.stable_id() => {
+                    entry.used = now;
+                    return;
+                }
+                Some(entry) if entry.connection.close_reason().is_none() => {
+                    connection.close(0u8.into(), b"message sent");
+                    return;
+                }
+                _ => {
+                    kept.insert(
+                        remote,
+                        Kept {
+                            connection: connection.clone(),
+                            used: now,
+                        },
+                    );
+                }
+            }
+        }
+        // Close it once idle, and forget it once closed. Weak: a dropped
+        // transport takes its connections down with its endpoint.
+        let kept = Arc::downgrade(&self.kept);
+        let idle = self.idle;
+        let id = connection.stable_id();
+        tokio::spawn(async move {
+            loop {
+                let due = {
+                    let Some(kept) = kept.upgrade() else { return };
+                    let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                    match kept.get(&remote) {
+                        Some(entry) if entry.connection.stable_id() == id => entry.used + idle,
+                        _ => return,
+                    }
+                };
+                let closed = tokio::select! {
+                    _ = tokio::time::sleep_until(due) => false,
+                    _ = connection.closed() => true,
+                };
+                let Some(kept) = kept.upgrade() else { return };
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(entry) = kept
+                    .get(&remote)
+                    .filter(|entry| entry.connection.stable_id() == id)
+                else {
+                    return;
+                };
+                if closed || entry.used + idle <= tokio::time::Instant::now() {
+                    kept.remove(&remote);
+                    connection.close(0u8.into(), b"idle");
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Forget a kept connection an exchange failed on, and close it.
+    fn drop_kept(&self, connection: &Connection) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept
+            .get(&connection.remote_id())
+            .is_some_and(|entry| entry.connection.stable_id() == connection.stable_id())
+        {
+            kept.remove(&connection.remote_id());
+        }
+        connection.close(0u8.into(), b"exchange failed");
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -489,43 +608,58 @@ impl IrohTransport {
                     }
                     return;
                 }
-                let result = async {
-                    if connection.alpn() != alpn {
-                        return Err(TransportError::Failed("ALPN mismatch".into()));
-                    }
-                    let (mut send, mut recv) = connection
-                        .accept_bi()
-                        .await
-                        .map_err(|error| TransportError::Failed(error.to_string()))?;
-                    let frame = recv
-                        .read_to_end(MAX_FRAME_BYTES + 4)
-                        .await
-                        .map_err(|error| TransportError::Failed(error.to_string()))?;
-                    let message: MessageEnvelope = decode_frame(&frame).map_err(|error| {
-                        TransportError::Failed(format!("invalid message: {error}"))
-                    })?;
-                    let ack = handler(message, remote_id).await?;
-                    if let AckStatus::Rejected(error) = &ack.status {
-                        tracing::info!(target: "idfon.core", remote = %remote_id, code = ?error.code, reason = %error.message, "message rejected");
-                    }
-                    let ack_frame =
-                        encode_frame(&ack).map_err(|_| TransportError::MessageTooLarge)?;
-                    send.write_all(&ack_frame)
-                        .await
-                        .map_err(|error| TransportError::Failed(error.to_string()))?;
-                    send.finish()
-                        .map_err(|error| TransportError::Failed(error.to_string()))?;
-                    connection.closed().await;
-                    Ok::<(), TransportError>(())
-                }
-                .await;
-                if let Err(error) = result {
-                    tracing::warn!(target: "idfon.core", error = %error, "message protocol failed");
+                if connection.alpn() != alpn {
+                    tracing::warn!(target: "idfon.core", "message protocol failed: ALPN mismatch");
                     connection.close(1u8.into(), b"message rejected");
+                    return;
+                }
+                // One message per stream, as many streams as the sender opens:
+                // a sender keeps its connection for its next message (see
+                // `IrohTransport::kept`). Each message is authorized on its own
+                // by `handler`, keyed on the connection's authenticated remote.
+                while let Ok((send, recv)) = connection.accept_bi().await {
+                    let handler = handler.clone();
+                    let connection = connection.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_stream(send, recv, remote_id, handler).await {
+                            tracing::warn!(target: "idfon.core", error = %error, "message protocol failed");
+                            connection.close(1u8.into(), b"message rejected");
+                        }
+                    });
                 }
             });
         }
     }
+}
+
+/// One message on one stream: read it, hand it to `handler`, answer with
+/// its acknowledgment.
+async fn serve_stream<F, Fut>(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    remote_id: EndpointId,
+    handler: F,
+) -> Result<(), TransportError>
+where
+    F: Fn(MessageEnvelope, EndpointId) -> Fut,
+    Fut: Future<Output = Result<MessageAck, TransportError>>,
+{
+    let frame = recv
+        .read_to_end(MAX_FRAME_BYTES + 4)
+        .await
+        .map_err(|error| TransportError::Failed(error.to_string()))?;
+    let message: MessageEnvelope = decode_frame(&frame)
+        .map_err(|error| TransportError::Failed(format!("invalid message: {error}")))?;
+    let ack = handler(message, remote_id).await?;
+    if let AckStatus::Rejected(error) = &ack.status {
+        tracing::info!(target: "idfon.core", remote = %remote_id, code = ?error.code, reason = %error.message, "message rejected");
+    }
+    let ack_frame = encode_frame(&ack).map_err(|_| TransportError::MessageTooLarge)?;
+    send.write_all(&ack_frame)
+        .await
+        .map_err(|error| TransportError::Failed(error.to_string()))?;
+    send.finish()
+        .map_err(|error| TransportError::Failed(error.to_string()))
 }
 
 impl IrohTransport {
@@ -828,6 +962,31 @@ impl MessageTransport for IrohTransport {
     ) -> SendFuture<'a> {
         Box::pin(async move {
             let frame = encode_frame(message).map_err(|_| TransportError::MessageTooLarge)?;
+            if let Some(connection) = self.kept(target.id) {
+                let started = std::time::Instant::now();
+                match tokio::time::timeout(KEPT_TIMEOUT, exchange(&connection, &frame, message))
+                    .await
+                {
+                    Ok(result @ (Ok(_) | Err(TransportError::Rejected(_)))) => {
+                        tracing::debug!(
+                            target: "idfon.core",
+                            message_id = %message.message_id,
+                            total_ms = started.elapsed().as_millis() as u64,
+                            "message exchange on a kept connection"
+                        );
+                        self.keep(connection);
+                        return result;
+                    }
+                    failed => {
+                        let error = match failed {
+                            Ok(Err(error)) => error.to_string(),
+                            _ => "timed out".into(),
+                        };
+                        tracing::debug!(target: "idfon.core", error = %error, "kept connection failed; dialing fresh");
+                        self.drop_kept(&connection);
+                    }
+                }
+            }
             // One bounded attempt = connect + open + write + ack read (see
             // [`connect_attempts`] for why a bare attempt is unsafe).
             connect_attempts(EXCHANGE_ATTEMPTS, EXCHANGE_TIMEOUT, || async {
@@ -838,46 +997,58 @@ impl MessageTransport for IrohTransport {
                     .await
                     .map_err(|error| TransportError::Failed(error.to_string()))?;
                 let connect_ms = started.elapsed().as_millis() as u64;
-                let (mut send, mut recv) = connection
-                    .open_bi()
-                    .await
-                    .map_err(|error| TransportError::Failed(error.to_string()))?;
-                send.write_all(&frame)
-                    .await
-                    .map_err(|error| TransportError::Failed(error.to_string()))?;
-                send.finish()
-                    .map_err(|error| TransportError::Failed(error.to_string()))?;
-                let write_ms = started.elapsed().as_millis() as u64;
-                let ack_frame = recv
-                    .read_to_end(MAX_FRAME_BYTES)
-                    .await
-                    .map_err(|error| TransportError::Failed(error.to_string()))?;
-                let ack: MessageAck = decode_frame(&ack_frame).map_err(|error| {
-                    TransportError::Failed(format!("invalid acknowledgment: {error}"))
-                })?;
-                if ack.message_id != message.message_id {
-                    return Err(TransportError::Failed(
-                        "acknowledgment message ID mismatch".into(),
-                    ));
+                let result = exchange(&connection, &frame, message).await;
+                match &result {
+                    // The receiver answered, refused or not: the connection
+                    // serves the next message.
+                    Ok(_) | Err(TransportError::Rejected(_)) => {
+                        tracing::debug!(
+                            target: "idfon.core",
+                            message_id = %message.message_id,
+                            connect_ms,
+                            total_ms = started.elapsed().as_millis() as u64,
+                            "message exchange timings"
+                        );
+                        self.keep(connection);
+                    }
+                    Err(_) => connection.close(0u8.into(), b"exchange failed"),
                 }
-                if let AckStatus::Rejected(error) = ack.status {
-                    connection.close(0u8.into(), b"message rejected");
-                    return Err(TransportError::Rejected(error));
-                }
-                let total_ms = started.elapsed().as_millis() as u64;
-                tracing::debug!(
-                    target: "idfon.core",
-                    message_id = %message.message_id,
-                    connect_ms,
-                    write_ms,
-                    total_ms,
-                    "message exchange timings"
-                );
-                connection.close(0u8.into(), b"message sent");
-                Ok(ack)
+                result
             })
             .await
         })
+    }
+}
+
+/// One message on a new stream of `connection`, and its acknowledgment.
+async fn exchange(
+    connection: &Connection,
+    frame: &[u8],
+    message: &MessageEnvelope,
+) -> Result<MessageAck, TransportError> {
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(|error| TransportError::Failed(error.to_string()))?;
+    send.write_all(frame)
+        .await
+        .map_err(|error| TransportError::Failed(error.to_string()))?;
+    send.finish()
+        .map_err(|error| TransportError::Failed(error.to_string()))?;
+    let ack_frame = recv
+        .read_to_end(MAX_FRAME_BYTES)
+        .await
+        .map_err(|error| TransportError::Failed(error.to_string()))?;
+    let ack: MessageAck = decode_frame(&ack_frame)
+        .map_err(|error| TransportError::Failed(format!("invalid acknowledgment: {error}")))?;
+    if ack.message_id != message.message_id {
+        return Err(TransportError::Failed(
+            "acknowledgment message ID mismatch".into(),
+        ));
+    }
+    match ack.status {
+        AckStatus::Rejected(error) => Err(TransportError::Rejected(error)),
+        _ => Ok(ack),
     }
 }
 
@@ -1053,6 +1224,142 @@ mod tests {
             let _ = task.await;
             sender.endpoint().close().await;
             receiver.endpoint().close().await;
+        });
+    }
+
+    fn text_message(id: &str) -> MessageEnvelope {
+        MessageEnvelope {
+            message_id: id.into(),
+            sender: PeerAuth {
+                peer_id: "peer".into(),
+                endpoint_id: "endpoint".into(),
+                signature: "sig".into(),
+            },
+            content: MessageContent::Text {
+                text: "hello".into(),
+            },
+            idempotency_key: format!("key-{id}"),
+            capability_ticket: None,
+            conversation: None,
+            trace: None,
+            telemetry: None,
+            context: None,
+            introduction: None,
+        }
+    }
+
+    /// Serve `receiver`, accepting every message.
+    fn accept_all(
+        receiver: &Arc<IrohTransport>,
+    ) -> tokio::task::JoinHandle<Result<(), TransportError>> {
+        let receiver = Arc::clone(receiver);
+        tokio::spawn(async move {
+            receiver
+                .serve(|message| async move {
+                    Ok(MessageAck {
+                        message_id: message.message_id,
+                        status: AckStatus::Accepted,
+                    })
+                })
+                .await
+        })
+    }
+
+    /// The next message to the same remote rides the connection the last one
+    /// opened, as a new stream the receiver serves: no handshake per message.
+    #[test]
+    fn iroh_transport_keeps_its_connection_for_the_next_message() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let sender = IrohTransport::builder().bind().await.unwrap();
+            let task = accept_all(&receiver);
+            let (addr, remote) = (receiver.endpoint().addr(), receiver.endpoint().id());
+            sender.send(&addr, &text_message("one")).await.unwrap();
+            let first = sender.kept(remote).expect("kept").stable_id();
+            for id in ["two", "three"] {
+                let ack = sender.send(&addr, &text_message(id)).await.unwrap();
+                assert_eq!(ack.message_id, id);
+                assert_eq!(sender.kept(remote).expect("kept").stable_id(), first);
+            }
+            task.abort();
+            sender.endpoint().close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// A kept connection closes once idle: iroh pings an open one every 5 s.
+    #[test]
+    fn a_kept_connection_closes_when_idle() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let mut sender = IrohTransport::builder().bind().await.unwrap();
+            sender.idle = Duration::from_millis(200);
+            let task = accept_all(&receiver);
+            let remote = receiver.endpoint().id();
+            sender
+                .send(&receiver.endpoint().addr(), &text_message("one"))
+                .await
+                .unwrap();
+            let connection = sender.kept(remote).expect("kept");
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(sender.kept(remote).is_none(), "forgotten");
+            assert!(connection.close_reason().is_some(), "and closed");
+            task.abort();
+            sender.endpoint().close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// A kept connection whose remote went away (here it restarted, same
+    /// key) gives way to a fresh dial: the message still goes through.
+    #[test]
+    fn a_dead_kept_connection_falls_back_to_a_fresh_dial() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let key = [7u8; 32];
+            let first = Arc::new(
+                IrohTransport::builder()
+                    .secret_key(key)
+                    .bind()
+                    .await
+                    .unwrap(),
+            );
+            let sender = IrohTransport::builder().bind().await.unwrap();
+            let task = accept_all(&first);
+            let remote = first.endpoint().id();
+            sender
+                .send(&first.endpoint().addr(), &text_message("one"))
+                .await
+                .unwrap();
+            let kept = sender.kept(remote).expect("kept").stable_id();
+            task.abort();
+            first.endpoint().close().await;
+
+            let second = Arc::new(
+                IrohTransport::builder()
+                    .secret_key(key)
+                    .bind()
+                    .await
+                    .unwrap(),
+            );
+            let task = accept_all(&second);
+            let ack = tokio::time::timeout(
+                Duration::from_secs(20),
+                sender.send(&second.endpoint().addr(), &text_message("two")),
+            )
+            .await
+            .expect("no stall")
+            .unwrap();
+            assert_eq!(ack.message_id, "two");
+            assert_ne!(sender.kept(remote).expect("kept").stable_id(), kept);
+            task.abort();
+            sender.endpoint().close().await;
+            second.endpoint().close().await;
         });
     }
 
