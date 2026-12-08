@@ -325,8 +325,11 @@ struct Store {
     operations: Vec<idfon_protocol::Operation>,
     #[serde(default)]
     events: Vec<idfon_protocol::Event>,
+    /// The receive path's duplicate index, newest last, capped by
+    /// `trim_history`. Older stores kept whole envelopes under `messages`;
+    /// that field is dropped on the next save.
     #[serde(default)]
-    messages: Vec<idfon_protocol::MessageEnvelope>,
+    received: Vec<ReceivedKey>,
     #[serde(default)]
     grants: Vec<idfon_protocol::CapabilityGrant>,
     /// Local rooms (topic id + member list); see `docs/chatrooms.md`.
@@ -387,6 +390,10 @@ struct Store {
     /// `ring_score` once (see `ensure_ring_scores`).
     #[serde(default)]
     ring_score_v1: bool,
+    /// The last local message number (`msg_<n>`). Time-bound sends take
+    /// numbers but leave no operation, so ids can't come from the count.
+    #[serde(default)]
+    message_counter: u64,
     #[serde(skip)]
     data_dir: PathBuf,
     /// Group-call sessions (G1): runtime only, rebuilt as members re-announce.
@@ -415,6 +422,50 @@ struct BlockedSender {
     identity: String,
     peer_id: String,
     blocked_at: String,
+}
+
+/// Finished operations, and duplicate-index entries, kept before the oldest
+/// go. Pending sends (the outbox) always stay, and nothing younger than
+/// `HISTORY_FLOOR_SECS` goes, so a sender's retries (about 12 s) still meet
+/// their first copy.
+const HISTORY_KEEP: usize = 1000;
+const HISTORY_FLOOR_SECS: u64 = 15;
+
+/// What the receive path remembers of a message to drop repeats.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ReceivedKey {
+    peer_id: String,
+    idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
+    message_id: String,
+    /// BLAKE3 of the text: a repeat must say the same thing.
+    content: String,
+    /// When it arrived (Unix seconds).
+    at: u64,
+}
+
+impl ReceivedKey {
+    fn new(peer_id: &str, idempotency_key: &str, conversation: Option<&str>, message_id: &str, text: &str) -> Self {
+        Self {
+            peer_id: peer_id.into(),
+            idempotency_key: idempotency_key.into(),
+            conversation: conversation.map(str::to_owned),
+            message_id: message_id.into(),
+            content: content_hash(text),
+            at: now_secs(),
+        }
+    }
+}
+
+fn content_hash(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+/// Done: no longer in the outbox.
+fn is_finished(operation: &idfon_protocol::Operation) -> bool {
+    use idfon_protocol::OperationStatus::{Cancelled, Delivered, Expired, Failed, RemoteAck};
+    matches!(operation.status, Delivered | RemoteAck | Failed | Expired | Cancelled)
 }
 
 impl Store {
@@ -476,7 +527,7 @@ impl Store {
                     peers: Vec::new(),
                     operations: Vec::new(),
                     events: Vec::new(),
-                    messages: Vec::new(),
+                    received: Vec::new(),
                     grants: Vec::new(),
                     rooms: Vec::new(),
                     policies: Vec::new(),
@@ -495,6 +546,7 @@ impl Store {
                     // A fresh store has no legacy implicit `bar` to clear.
                     call_mode_auto_v1: true,
                     ring_score_v1: true,
+                    message_counter: 0,
                     data_dir: data_dir.to_path_buf(),
                     room_calls: Default::default(),
                     #[cfg(feature = "relay-gate")]
@@ -752,6 +804,42 @@ impl Store {
         if let Err(error) = self.save(&self.data_dir) {
             tracing::warn!(target: "idfon.daemon", error = %error, "saving state failed");
         }
+    }
+
+    /// Keeps the newest `HISTORY_KEEP` finished operations and duplicate-index
+    /// entries. Older ones go, except any younger than `HISTORY_FLOOR_SECS`.
+    /// Pending operations always stay.
+    fn trim_history(&mut self) {
+        let now = now_secs();
+        let young = |at: u64| now.saturating_sub(at) < HISTORY_FLOOR_SECS;
+        let finished = self.operations.iter().filter(|operation| is_finished(operation)).count();
+        let mut excess = finished.saturating_sub(HISTORY_KEEP);
+        if excess > 0 {
+            self.operations.retain(|operation| {
+                if excess == 0 || !is_finished(operation) || young(operation.updated_at.parse().unwrap_or(0)) {
+                    return true;
+                }
+                excess -= 1;
+                false
+            });
+        }
+        let mut excess = self.received.len().saturating_sub(HISTORY_KEEP);
+        if excess > 0 {
+            self.received.retain(|key| {
+                if excess == 0 || young(key.at) {
+                    return true;
+                }
+                excess -= 1;
+                false
+            });
+        }
+    }
+
+    /// The next local message id. Never below the operation count, so a
+    /// store saved before the counter existed doesn't reuse an id.
+    fn next_message_id(&mut self) -> String {
+        self.message_counter = self.message_counter.max(self.operations.len() as u64) + 1;
+        format!("msg_{}", self.message_counter)
     }
 
     /// Index of the identity `reference` names: its id or its display name.
@@ -3623,6 +3711,7 @@ fn gossip_room_send(
     let room_ref = request_text(&request.params, "room")?;
     let text = request_text(&request.params, "text")?;
     let key = request_text(&request.params, "idempotency_key")?;
+    let time_bound = is_time_bound(&text);
     if tokio::runtime::Handle::try_current().is_err() {
         return None;
     }
@@ -3673,17 +3762,22 @@ fn gossip_room_send(
         }
         let fingerprint =
             serde_json::to_string(&serde_json::json!({"room": room.id, "text": text})).ok()?;
-        if let Some(existing) = state.operations.iter().find(|operation| {
-            operation.target.as_deref() == Some(room.id.as_str())
-                && operation.idempotency_key.as_deref() == Some(&key)
-        }) {
+        let existing = if time_bound {
+            None
+        } else {
+            state.operations.iter().find(|operation| {
+                operation.target.as_deref() == Some(room.id.as_str())
+                    && operation.idempotency_key.as_deref() == Some(&key)
+            })
+        };
+        if let Some(existing) = existing {
             return Some(success(
                 request,
                 serde_json::json!({"room": room.id, "operation_ids": [existing.operation_id], "transport": "gossip", "status": existing.status}),
             ));
         }
         let signing_key = state.identity_key(&identity.id).ok()?;
-        let message_id = format!("msg_{}", state.operations.len() + 1);
+        let message_id = state.next_message_id();
         let mut envelope = idfon_core::sign_message_with_ticket(
             &signing_key,
             identity.endpoint_id.unwrap_or_default(),
@@ -3712,8 +3806,11 @@ fn gossip_room_send(
             delivery: None,
             durable: false,
         };
-        state.operations.push(operation.clone());
-        state.save_or_warn();
+        if !time_bound {
+            state.operations.push(operation.clone());
+            state.trim_history();
+            state.save_or_warn();
+        }
         (operation, envelope, room.members)
     };
     let operation_id = operation.operation_id.clone();
@@ -3750,10 +3847,12 @@ fn gossip_room_send(
                 _ => idfon_protocol::OperationStatus::Failed,
             }
         };
-        let _ = tokio::task::spawn_blocking(move || {
-            update_operation(&worker_store, &operation_id, &identity, status)
-        })
-        .await;
+        if !time_bound {
+            let _ = tokio::task::spawn_blocking(move || {
+                update_operation(&worker_store, &operation_id, &identity, status)
+            })
+            .await;
+        }
     });
     Some(success(
         request,
@@ -4061,6 +4160,18 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     success(request, serde_json::json!({ "removed": removed }))
 }
 
+/// A time-bound send: a group-call control (`IDFON-LIVE/1` with `room=`).
+/// The next refresh replaces it within 10 s, and a member unheard for 35 s
+/// is dropped, so it skips what a chat message needs. Sent: no idempotency
+/// lookup, no operation, no events, no saves. Received: no duplicate index,
+/// operation, event or save (the room's call drops stale and repeated
+/// controls by sequence number). Each 10 s refresh used to be stored on
+/// both ends and saved up to four times, so a long group call grew the state
+/// until saving it stalled the daemon.
+fn is_time_bound(text: &str) -> bool {
+    idfon_protocol::room_call::is_room_call_control(text)
+}
+
 /// `room.send { room, text, idempotency_key, capability_ticket?, retries?, durable? }`
 ///
 /// Fan-out: one ordinary `message.send` per member carrying the same
@@ -4253,6 +4364,7 @@ fn send_message(
     let to = to.unwrap();
     let text = text.unwrap();
     let key = key.unwrap();
+    let time_bound = is_time_bound(&text);
     let fingerprint = serde_json::to_string(
         &serde_json::json!({"to": to, "text": text, "conversation": conversation}),
     )
@@ -4338,6 +4450,7 @@ fn send_message(
         );
     }
     // A successful send also establishes the local receive side of the reply path.
+    let mut grant_added = false;
     if !state.grants.iter().any(|grant| {
         grant.identity == identity.id
             && grant.subject == peer.id
@@ -4353,11 +4466,18 @@ fn send_message(
             revision: 1,
             revoked_at: None,
         });
+        grant_added = true;
     }
-    if let Some(existing) = state.operations.iter().find(|operation| {
-        operation.target.as_deref() == Some(peer.id.as_str())
-            && operation.idempotency_key.as_deref() == Some(&key)
-    }) {
+    // A time-bound send has a fresh key every time: nothing to look up.
+    let existing = if time_bound {
+        None
+    } else {
+        state.operations.iter().find(|operation| {
+            operation.target.as_deref() == Some(peer.id.as_str())
+                && operation.idempotency_key.as_deref() == Some(&key)
+        })
+    };
+    if let Some(existing) = existing {
         if existing.request_fingerprint.as_deref() != Some(fingerprint.as_str()) {
             // Log it: clients reuse keys after restarts and a silent conflict
             // looks like a vanished message (found via a stuck video call).
@@ -4387,7 +4507,7 @@ fn send_message(
             )
         }
     };
-    let message_id = format!("msg_{}", state.operations.len() + 1);
+    let message_id = state.next_message_id();
     let mut envelope = match idfon_core::sign_message_with_ticket(
         &signing_key,
         identity.endpoint_id.unwrap_or_default(),
@@ -4438,8 +4558,16 @@ fn send_message(
         delivery: delivery_policy.clone(),
         durable,
     };
-    state.operations.push(operation.clone());
-    let result = state.save(&state.data_dir);
+    // A time-bound send leaves no operation, and saves only a new grant.
+    let result = if !time_bound {
+        state.operations.push(operation.clone());
+        state.trim_history();
+        state.save(&state.data_dir)
+    } else if grant_added {
+        state.save(&state.data_dir)
+    } else {
+        Ok(())
+    };
     drop(state);
     if let Err(error) = result {
         return error_response(
@@ -4468,27 +4596,29 @@ fn send_message(
     let worker_policy = delivery_policy.clone();
     let worker_identity = identity.id.clone();
     tokio::spawn(async move {
-        let transition = tokio::task::spawn_blocking({
-            let store = Arc::clone(&worker_store);
-            let operation_id = operation_id.clone();
-            let identity = worker_identity.clone();
-            move || {
-                update_operation(
-                    &store,
-                    &operation_id,
-                    &identity,
-                    idfon_protocol::OperationStatus::Transmitting,
-                )
+        if !time_bound {
+            let transition = tokio::task::spawn_blocking({
+                let store = Arc::clone(&worker_store);
+                let operation_id = operation_id.clone();
+                let identity = worker_identity.clone();
+                move || {
+                    update_operation(
+                        &store,
+                        &operation_id,
+                        &identity,
+                        idfon_protocol::OperationStatus::Transmitting,
+                    )
+                }
+            })
+            .await;
+            if transition.is_err() || transition.ok().and_then(Result::err).is_some() {
+                return;
             }
-        })
-        .await;
-        if transition.is_err() || transition.ok().and_then(Result::err).is_some() {
-            return;
         }
         let mut delivery = Err(io::Error::other("no transport attempt"));
         for attempt in 0..=retries {
             tracing::info!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, attempt, "message send transport attempt");
-            if is_cancelled(&worker_store, &operation_id, &worker_identity) {
+            if !time_bound && is_cancelled(&worker_store, &operation_id, &worker_identity) {
                 let _ = update_operation(
                     &worker_store,
                     &operation_id,
@@ -4542,11 +4672,13 @@ fn send_message(
             // Delivered: the next wait for them may ring their doorbell again.
             doorbell::delivered(&worker_identity, &worker_peer.id);
         }
-        let identity = worker_identity.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            update_operation(&worker_store, &operation_id, &identity, status)
-        })
-        .await;
+        if !time_bound {
+            let identity = worker_identity.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                update_operation(&worker_store, &operation_id, &identity, status)
+            })
+            .await;
+        }
     });
     success(
         request,
@@ -4809,6 +4941,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         "message receive accepted"
     );
     let mut state = store.lock().expect("store mutex poisoned");
+    let grants_before = state.grants.len();
     // A message from them: they know who we are, so stop attaching the
     // introduction (persisted now, since a duplicate returns early).
     if introductions::clear_pending(&mut state, &receiving_identity, &envelope.sender.peer_id) {
@@ -4863,12 +4996,33 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             }
         }
     }
-    if let Some(existing) = state.messages.iter().find(|message| {
-        message.sender.peer_id == envelope.sender.peer_id
-            && message.idempotency_key == envelope.idempotency_key
-            && message.conversation == envelope.conversation
+    // A group-call control is time-bound (`is_time_bound`): only the room's
+    // call sees it, and it is saved only for a grant it brought.
+    let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+    if is_time_bound(text) {
+        room_calls::on_received(
+            &mut state,
+            &receiving_identity,
+            &envelope.sender.peer_id,
+            envelope.conversation.as_deref(),
+            text,
+        );
+        if state.grants.len() != grants_before {
+            state.save_or_warn();
+        }
+        drop(state);
+        room_calls::flush_live(store);
+        return success(
+            request,
+            serde_json::json!({"message_id": envelope.message_id, "status": "delivered"}),
+        );
+    }
+    if let Some(existing) = state.received.iter().find(|known| {
+        known.peer_id == envelope.sender.peer_id
+            && known.idempotency_key == envelope.idempotency_key
+            && known.conversation == envelope.conversation
     }) {
-        if existing.content != envelope.content {
+        if existing.content != content_hash(text) {
             tracing::warn!(target: "idfon.daemon", identity = %receiving_identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, "message receive rejected: duplicate key with different content");
             return error_response(
                 request.id.clone(),
@@ -4910,8 +5064,15 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         delivery: None,
         durable: false,
     };
-    state.messages.push(envelope.clone());
+    state.received.push(ReceivedKey::new(
+        &envelope.sender.peer_id,
+        &envelope.idempotency_key,
+        envelope.conversation.as_deref(),
+        &envelope.message_id,
+        text,
+    ));
     state.operations.push(operation.clone());
+    state.trim_history();
     let cursor = format!("cur_{:020}", next_event_number(&state.events));
     let identity = request_text(&request.params, "identity").unwrap_or_else(|| {
         state
@@ -4937,22 +5098,10 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         let excess = state.events.len() - EVENT_RETENTION;
         state.events.drain(..excess);
     }
-    // Group-call signaling (G1): room controls update the room's call.
-    let idfon_protocol::MessageContent::Text { text } = &envelope.content;
-    let room_control = room_calls::on_received(
-        &mut state,
-        &receiving_identity,
-        &envelope.sender.peer_id,
-        envelope.conversation.as_deref(),
-        text,
-    );
     // Their doorbell key (`IDFON-DOORBELL/2`): kept for `peer.doorbell`.
     doorbell::on_received(&mut state, &receiving_identity, &envelope.sender.peer_id, text);
     let result = state.save(&state.data_dir);
     drop(state);
-    if room_control {
-        room_calls::flush_live(store);
-    }
     if let Err(error) = result {
         return error_response(
             request.id.clone(),
@@ -5395,33 +5544,23 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     for message in held.messages.iter().filter(|message| {
         conversation.is_none() || message.conversation == conversation
     }) {
-        if state.messages.iter().any(|known| {
-            known.sender.peer_id == held.peer_id
+        if state.received.iter().any(|known| {
+            known.peer_id == held.peer_id
                 && known.idempotency_key == message.idempotency_key
                 && known.conversation == message.conversation
         }) {
             continue;
         }
-        // `messages` is the receive dedup index; the signature was verified
-        // when the message was held.
-        state.messages.push(idfon_protocol::MessageEnvelope {
-            message_id: message.message_id.clone(),
-            sender: idfon_protocol::PeerAuth {
-                peer_id: held.peer_id.clone(),
-                endpoint_id: held.endpoint_id.clone(),
-                signature: String::new(),
-            },
-            content: idfon_protocol::MessageContent::Text {
-                text: message.text.clone(),
-            },
-            idempotency_key: message.idempotency_key.clone(),
-            capability_ticket: None,
-            conversation: message.conversation.clone(),
-            trace: None,
-            telemetry: None,
-            context: None,
-            introduction: None,
-        });
+        // Into the receive path's duplicate index; the signature was
+        // verified when the message was held.
+        state.received.push(ReceivedKey::new(
+            &held.peer_id,
+            &message.idempotency_key,
+            message.conversation.as_deref(),
+            &message.message_id,
+            &message.text,
+        ));
+        state.trim_history();
         push_event(
             &mut state,
             &identity,
@@ -8436,12 +8575,12 @@ fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn now() -> String {
+    now_secs().to_string()
+}
+
+fn now_secs() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .to_string()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 fn next_event_number(events: &[idfon_protocol::Event]) -> u64 {
@@ -10781,7 +10920,7 @@ mod tests {
             }
         ));
         let reloaded = Store::load(&dir).unwrap();
-        assert_eq!(reloaded.messages.len(), 2);
+        assert_eq!(reloaded.received.len(), 2);
         assert_eq!(reloaded.events.len(), 2);
         assert_eq!(reloaded.operations.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
@@ -12878,6 +13017,20 @@ mod tests {
             }))
         };
 
+        // Signaling is time-bound: it leaves no operations, messages or
+        // delivery events on any node (each refresh used to be stored).
+        route();
+        let footprint = |me: usize| {
+            let state = nodes[me].store.lock().unwrap();
+            let events = state
+                .events
+                .iter()
+                .filter(|event| event.r#type == "message.received" || event.r#type == "operation.state_changed")
+                .count();
+            (state.operations.len(), state.received.len(), events)
+        };
+        let before: Vec<_> = (0..4).map(footprint).collect();
+
         assert_eq!(join(0)["started"], true, "a starts the call");
         route();
         assert_eq!(join(1)["started"], false, "b joins a's call");
@@ -12915,11 +13068,95 @@ mod tests {
         for me in 0..3 {
             assert!(status(me)["call_id"].is_null(), "node {me}: session closed");
         }
+        let after: Vec<_> = (0..4).map(footprint).collect();
+        assert_eq!(after, before, "group-call signaling left records behind");
         for node in nodes {
             let _ = std::fs::remove_dir_all(node.dir);
         }
     }
 
+
+    /// Time-bound sends take message numbers but leave no operation, so ids
+    /// come from a counter that never falls below the operation count.
+    #[test]
+    fn message_ids_never_repeat() {
+        let dir = temp_dir("message-ids");
+        let mut state = Store::load(&dir).unwrap();
+        state.operations.push(idfon_protocol::Operation {
+            identity: "default".into(),
+            operation_id: "op_msg_1".into(),
+            method: "message.send".into(),
+            status: idfon_protocol::OperationStatus::Delivered,
+            target: None,
+            request_fingerprint: None,
+            created_at: "0".into(),
+            updated_at: "0".into(),
+            idempotency_key: None,
+            message_id: Some("msg_1".into()),
+            outbound: None,
+            delivery: None,
+            durable: false,
+        });
+        // A store saved before the counter existed: continue past its operations.
+        assert_eq!(state.next_message_id(), "msg_2");
+        assert_eq!(state.next_message_id(), "msg_3");
+        state.operations.clear();
+        assert_eq!(state.next_message_id(), "msg_4");
+        state.save(&dir).unwrap();
+        let mut reloaded = Store::load(&dir).unwrap();
+        assert_eq!(reloaded.next_message_id(), "msg_5");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The history cap keeps the newest finished operations and duplicate
+    /// keys, never anything younger than the floor, and never the outbox.
+    #[test]
+    fn history_keeps_the_newest_and_the_outbox() {
+        use idfon_protocol::OperationStatus::{Delivered, Queued};
+        let dir = temp_dir("history-cap");
+        let mut state = Store::load(&dir).unwrap();
+        let old = now_secs() - 60;
+        let operation = |n: usize, status, at: u64| idfon_protocol::Operation {
+            identity: "default".into(),
+            operation_id: format!("op_{n}"),
+            method: "message.send".into(),
+            status,
+            target: None,
+            request_fingerprint: None,
+            created_at: at.to_string(),
+            updated_at: at.to_string(),
+            idempotency_key: None,
+            message_id: None,
+            outbound: None,
+            delivery: None,
+            durable: true,
+        };
+        let key = |n: usize, at: u64| ReceivedKey { at, ..ReceivedKey::new("p", &format!("k{n}"), None, "m", "hi") };
+        state.operations.push(operation(0, Queued, old));
+        for n in 1..=HISTORY_KEEP + 10 {
+            state.operations.push(operation(n, Delivered, old));
+            state.received.push(key(n, old));
+        }
+        state.trim_history();
+        assert_eq!(state.operations[0].operation_id, "op_0", "a pending send stays");
+        assert_eq!(state.operations.len(), HISTORY_KEEP + 1);
+        assert_eq!(state.operations[1].operation_id, "op_11", "the oldest finished went");
+        assert_eq!(state.received.len(), HISTORY_KEEP);
+        assert_eq!(state.received[0].idempotency_key, "k11");
+
+        // Over the cap but all young: nothing goes yet.
+        state.operations.clear();
+        state.received.clear();
+        let fresh = now_secs();
+        for n in 0..HISTORY_KEEP + 5 {
+            state.operations.push(operation(n, Delivered, fresh));
+            state.received.push(key(n, fresh));
+        }
+        state.trim_history();
+        assert_eq!(state.operations.len(), HISTORY_KEEP + 5);
+        assert_eq!(state.received.len(), HISTORY_KEEP + 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// Security review H10 (`relay-gate`): cards carry the relay URL only.
     /// Our own card keeps our IPs only when asked (`direct`, for Nearby), and

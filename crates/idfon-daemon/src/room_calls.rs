@@ -6,7 +6,9 @@
 //! - this member's own `room.call.join` / `room.call.leave` RPCs.
 //!
 //! The state machine's sends go out as ordinary room or direct messages with
-//! `conversation` = the room id. Received controls arrive on a path that has no
+//! `conversation` = the room id, but time-bound (`is_time_bound` in lib.rs):
+//! neither end stores, saves or announces them, since each refresh replaces
+//! the last within 10 s. Received controls arrive on a path that has no
 //! transport (the receiver dispatches over a fake one), so their replies wait
 //! in an outbox that drains on the live transport, recorded when the identity
 //! comes online. Media is the app's: every change is published as a
