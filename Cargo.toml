@@ -39,7 +39,8 @@ strip = "symbols"
 #   mDNS via iroh-mdns-address-lookup (iroh-mdns-peer-lookup declares no license),
 #   iroh 1.5 (upstream is on 1.4.1), StreamPaths (stream affinity), loss counted on the
 #   media's path, less its MTU probes.
-# - iroh + noq: donpark/iroh and donpark/noq branch relay-gate-1.6, on the 1.6.0 releases.
+# - iroh + noq: donpark/iroh branch idfon-1.6-5e70436 and donpark/noq branch
+#   idfon-1.6-4257960, on upstream main after the 1.6.0 releases (2026-12-08).
 #   Nat traversal gate: an endpoint with hooks keeps strangers on the relay until it
 #   allows direct paths (n0-computer/iroh#3535; idfon-home docs/ip-exposure.md).
 #   Without hooks, behaves as 1.6.0. Used by the `relay-gate` feature of idfon-core.
@@ -57,9 +58,11 @@ strip = "symbols"
 #   `--switch-at 15 --tls` calls (item 20) before moving off this fork. noq also counts
 #   a path's spurious losses (`PathStats::spurious_lost_packets`): the video rate takes
 #   them out of its loss rate (docs/media-adaptation.md item 21), and stock noq does not
-#   build with core. Branch idfon-path-cids: the endpoint forgets a discarded path's
-#   local CIDs (upstream keeps every path a connection ever had: ~75 KB/min in a
-#   4-member room's daemon).
+#   build with core. The endpoint forgets a discarded path's local CIDs (upstream
+#   keeps every path a connection ever had: ~75 KB/min in a 4-member room's daemon).
+#   iroh keeps its QAD connection's first report, so a net report (every 20-26 s)
+#   reuses the connection instead of handshaking with the relay again
+#   (n0-computer/iroh#4589; ~9.7 KB/min per idle endpoint before, idfon-home #128).
 # - netwatch (donpark/net-tools, branch idfon-0.20 on netwatch 0.20.3): a handover's new
 #   interface state is read 100 ms into the burst of network messages instead of 250 ms
 #   after it stops (docs/media-adaptation.md item 20). WARNING: Regression Zone. Stock
@@ -67,13 +70,13 @@ strip = "symbols"
 # Keep idfon-sdk's and idfon-edge's [patch] on the same revs: they build these
 # crates by path.
 [patch.crates-io]
-iroh = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408559b8390293eee9a5" }
-iroh-base = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408559b8390293eee9a5" }
-iroh-dns = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408559b8390293eee9a5" }
-iroh-relay = { git = "https://github.com/donpark/iroh", rev = "66bcb0f2a322228f1af7408559b8390293eee9a5" }
-noq = { git = "https://github.com/donpark/noq", rev = "bed6d96fed88424f3dfb8720dcc02f54326cac39" }
-noq-proto = { git = "https://github.com/donpark/noq", rev = "bed6d96fed88424f3dfb8720dcc02f54326cac39" }
-noq-udp = { git = "https://github.com/donpark/noq", rev = "bed6d96fed88424f3dfb8720dcc02f54326cac39" }
+iroh = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
+noq = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
+noq-proto = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
+noq-udp = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
 netwatch = { git = "https://github.com/donpark/net-tools", rev = "759bc5c5bd966e7c3d8eeb5ac428e07ca8be3a65" }
 
 [patch."https://github.com/moq-dev/moq"]
