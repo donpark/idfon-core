@@ -9,12 +9,30 @@
 //!
 //! ```text
 //! group_member --idfon <cli> --socket <sock> --room <room> --hz 440 \
-//!   --seconds 12 --expect 660,990 [--leave-after 6]
+//!   --seconds 12 --expect 660,990 [--leave-after 6] \
+//!   [--report-every 60] [--log <trace file>] [--until <unix secs>]
 //! ```
 //!
-//! Prints one JSON line: `{"heard": {...}, "members_max": n, ...}`; exits 1
-//! when an expected tone is missing from the last two seconds of the mix (or,
-//! with `--expect-absent`, a tone that should have left is still there).
+//! `--hz 0` publishes silence: the voice encoder pauses, as for a muted or
+//! quiet member. The mix is judged in 250 ms windows as it plays (memory
+//! stays flat over a long run): once a tone has been heard, each window
+//! without it counts as a gap. `--report-every` prints the gaps so far as a
+//! JSON line (`scripts/group-call-soak.sh` in idfon-sdk); `--log` writes the
+//! FFI's tracing (redials, stalls) to a file. `--until` replaces `--seconds`
+//! with a shared deadline, so members started apart end together; each
+//! judges at the deadline and stays two more seconds before leaving, so no
+//! one's verdict sees another leave.
+//!
+//! Ends with one JSON line: `{"heard": {...}, "members_max": n, "gaps": {...},
+//! ...}`; exits 1 when an expected tone is missing from the last two seconds
+//! of the mix (or, with `--expect-absent`, a tone that should have left is
+//! still there).
+//!
+//! `--codec liquid`: the real LiquidCodec is the apps' (a Core ML model in
+//! Swift), so a stand-in is registered. It sends each 80 ms frame as one
+//! byte naming this member's tone and plays that tone back, so Liquid's own
+//! path runs (its frames, its rendition, the voice pause after a 320 ms
+//! hangover) with only the model faked.
 
 use std::ffi::CString;
 use std::process::Command;
@@ -25,6 +43,61 @@ use std::time::{Duration, Instant};
 use iroh_c_ffi::media;
 
 static MIX: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+/// The stand-in LiquidCodec (`--codec liquid`).
+mod liquid_stand_in {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// This member's tone, in Hz.
+    pub static HZ: AtomicU32 = AtomicU32::new(0);
+    /// One Liquid frame: 80 ms at 24 kHz.
+    const FRAME: usize = 1920;
+
+    unsafe extern "C" fn new(_: *const c_void) -> *const c_void {
+        Box::into_raw(Box::new(0f32)) as *const c_void
+    }
+    unsafe extern "C" fn free(handle: *const c_void) {
+        drop(unsafe { Box::from_raw(handle as *mut f32) });
+    }
+    /// The frame becomes one byte: the tone in tens of Hz (the input's
+    /// silence is judged before this, by the voice pause).
+    unsafe extern "C" fn encode(_: *const c_void, _: *const f32, _: usize, out: *mut u8, cap: usize) -> i32 {
+        if cap == 0 {
+            return -1;
+        }
+        unsafe { *out = (HZ.load(Ordering::Relaxed) / 10) as u8 };
+        1
+    }
+    /// The byte becomes 80 ms of its tone, phase-continuous per decoder.
+    unsafe extern "C" fn decode(handle: *const c_void, data: *const u8, len: usize, out: *mut f32, cap: usize) -> i32 {
+        if cap < FRAME {
+            return -1;
+        }
+        let hz = if len > 0 { f32::from(unsafe { *data }) * 10.0 } else { 0.0 };
+        let phase = unsafe { &mut *(handle as *mut f32) };
+        let out = unsafe { std::slice::from_raw_parts_mut(out, FRAME) };
+        let step = 2.0 * std::f32::consts::PI * hz / 24_000.0;
+        for sample in out.iter_mut() {
+            *sample = phase.sin() * 0.25;
+            *phase = (*phase + step) % (2.0 * std::f32::consts::PI);
+        }
+        FRAME as i32
+    }
+    /// A lost frame plays as silence: a gap the judge should see.
+    unsafe extern "C" fn recover(_: *const c_void, _: *const u8, _: usize, _: u32, out: *mut f32, cap: usize) -> i32 {
+        if cap < FRAME {
+            return -1;
+        }
+        unsafe { std::slice::from_raw_parts_mut(out, FRAME) }.fill(0.0);
+        FRAME as i32
+    }
+
+    pub fn register(hz: f32) {
+        HZ.store(hz as u32, Ordering::Relaxed);
+        iroh_c_ffi::liquid::media_liquid_register(std::ptr::null(), new, encode, free, new, decode, recover, free, 400);
+    }
+}
 
 unsafe extern "C" fn collect(
     _: *const std::ffi::c_void,
@@ -41,6 +114,62 @@ unsafe extern "C" fn collect(
     // Fold to mono for the tone check.
     let width = channels.max(1) as usize;
     mix.extend(samples.chunks_exact(width).map(|f| f.iter().sum::<f32>() / width as f32));
+}
+
+/// One judged slice of the mix: 250 ms at 48 kHz.
+const WINDOW: usize = 12_000;
+/// What the end judges: the last two seconds.
+const TAIL: usize = 96_000;
+
+/// Gaps per expected tone, judged window by window as the mix arrives.
+#[derive(Default)]
+struct Judge {
+    /// Mix not yet judged (less than a window).
+    pending: Vec<f32>,
+    /// The last `TAIL` samples, for the final verdict.
+    tail: Vec<f32>,
+    samples: u64,
+    /// Per tone: heard at least once, windows missing since, longest run, total gaps.
+    armed: std::collections::BTreeMap<String, bool>,
+    run: std::collections::BTreeMap<String, u64>,
+    longest: std::collections::BTreeMap<String, u64>,
+    gaps: std::collections::BTreeMap<String, u64>,
+}
+
+impl Judge {
+    fn take(&mut self, expect: &[f32]) {
+        let fresh = std::mem::take(&mut *MIX.lock().unwrap());
+        self.samples += fresh.len() as u64;
+        self.pending.extend(fresh);
+        while self.pending.len() >= WINDOW {
+            let window: Vec<f32> = self.pending.drain(..WINDOW).collect();
+            for hz in expect {
+                let key = format!("{hz}");
+                if tone_power(&window, *hz) > 1e-4 {
+                    self.armed.insert(key.clone(), true);
+                    self.run.insert(key, 0);
+                } else if self.armed.get(&key).copied().unwrap_or(false) {
+                    *self.gaps.entry(key.clone()).or_default() += 1;
+                    let run = self.run.entry(key.clone()).or_default();
+                    *run += 1;
+                    let run = *run;
+                    let longest = self.longest.entry(key).or_default();
+                    *longest = (*longest).max(run);
+                }
+            }
+            self.tail.extend(window);
+            let excess = self.tail.len().saturating_sub(TAIL);
+            self.tail.drain(..excess);
+        }
+    }
+
+    /// Total and longest gap per tone, in ms.
+    fn report(&self) -> serde_json::Value {
+        let ms = |counts: &std::collections::BTreeMap<String, u64>| -> std::collections::BTreeMap<String, u64> {
+            counts.iter().map(|(hz, n)| (hz.clone(), n * (WINDOW as u64 * 1_000 / 48_000))).collect()
+        };
+        serde_json::json!({ "gap_ms": ms(&self.gaps), "longest_gap_ms": ms(&self.longest) })
+    }
 }
 
 /// Power of `hz` in mono 48 kHz `samples` (Goertzel), normalized by length.
@@ -67,6 +196,12 @@ struct Args {
     codec: String,
     /// The roster size the member must end with (members it plays).
     expect_members: Option<usize>,
+    /// Seconds between progress lines (0: none).
+    report_every: u64,
+    /// Where the FFI's tracing goes.
+    log: Option<String>,
+    /// A shared deadline (Unix seconds) in place of `seconds`.
+    until: Option<u64>,
 }
 
 fn args() -> Args {
@@ -82,6 +217,9 @@ fn args() -> Args {
         leave_after: None,
         codec: "opus".into(),
         expect_members: None,
+        report_every: 0,
+        log: None,
+        until: None,
     };
     let list = |v: String| v.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
     while let Some(flag) = it.next() {
@@ -97,6 +235,9 @@ fn args() -> Args {
             "--leave-after" => args.leave_after = Some(value.parse().unwrap()),
             "--codec" => args.codec = value,
             "--expect-members" => args.expect_members = Some(value.parse().unwrap()),
+            "--report-every" => args.report_every = value.parse().unwrap(),
+            "--log" => args.log = Some(value),
+            "--until" => args.until = Some(value.parse().unwrap()),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -119,7 +260,13 @@ fn take_string(ptr: safer_ffi::prelude::char_p::Box) -> String {
 
 fn main() {
     let args = args();
+    if let Some(log) = &args.log {
+        iroh_c_ffi::util::init_tracing(log.into());
+    }
     media::media_audio_set_playback_cb(std::ptr::null(), collect);
+    if args.codec == "liquid" {
+        liquid_stand_in::register(args.hz);
+    }
     // The room call's media handle: every per-call entry below takes it.
     let call_id = CString::new(format!("group-{}", args.room)).unwrap();
     let media_call = media::media_call_open(call_id.as_c_str().into());
@@ -169,9 +316,26 @@ fn main() {
     let mut playing: std::collections::BTreeMap<String, String> = Default::default();
     let mut members_max = 0usize;
     let started = Instant::now();
+    let deadline = match args.until {
+        Some(until) => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            started + Duration::from_secs(until.saturating_sub(now))
+        }
+        None => started + Duration::from_secs(args.seconds),
+    };
     let mut left = false;
     let mut rejoins = 0usize;
-    while started.elapsed() < Duration::from_secs(args.seconds) {
+    let mut judge = Judge::default();
+    let mut last_report = Instant::now();
+    while Instant::now() < deadline {
+        judge.take(&args.expect);
+        if args.report_every > 0 && last_report.elapsed() >= Duration::from_secs(args.report_every) {
+            last_report = Instant::now();
+            let mut line = judge.report();
+            line["t"] = started.elapsed().as_secs().into();
+            line["members"] = playing.len().into();
+            println!("{line}");
+        }
         if let Some(after) = args.leave_after {
             if !left && started.elapsed() >= Duration::from_secs(after) {
                 cli(&args, &["room", "call", "leave", &args.room]);
@@ -235,8 +399,8 @@ fn main() {
     }
 
     // Judge the last two seconds of the mix.
-    let mix = MIX.lock().unwrap().clone();
-    let tail = &mix[mix.len().saturating_sub(96_000)..];
+    judge.take(&args.expect);
+    let tail = &judge.tail;
     let heard = |hz: f32| tone_power(tail, hz) > 1e-4;
     let mut report = serde_json::Map::new();
     for hz in args.expect.iter().chain(&args.expect_absent) {
@@ -246,13 +410,18 @@ fn main() {
     let ok = args.expect.iter().all(|hz| heard(*hz))
         && args.expect_absent.iter().all(|hz| !heard(*hz))
         && args.expect_members.is_none_or(|n| n == members_final);
-    println!(
-        "{}",
-        serde_json::json!({
-            "hz": args.hz, "heard": report, "members_max": members_max, "members_final": members_final, "rejoins": rejoins,
-            "mix_samples": mix.len(), "left": left, "ok": ok,
-        })
-    );
+    let mut line = serde_json::json!({
+        "hz": args.hz, "heard": report, "members_max": members_max, "members_final": members_final, "rejoins": rejoins,
+        "mix_samples": judge.samples, "left": left, "ok": ok,
+    });
+    if let serde_json::Value::Object(gaps) = judge.report() {
+        line.as_object_mut().unwrap().extend(gaps);
+    }
+    println!("{line}");
+    if args.until.is_some() {
+        // The others judge at the same deadline: stay until they have.
+        std::thread::sleep(Duration::from_secs(2));
+    }
     if !left {
         cli(&args, &["room", "call", "leave", &args.room]);
         media::media_call_close(media_call);

@@ -292,6 +292,8 @@ fn start_call_sampling() {
     let thread_video = video_seen.clone();
     let started = Instant::now();
     std::thread::spawn(move || {
+        // Every `stride`-th tick is kept (`thin`).
+        let (mut tick, mut stride) = (0u64, 1u64);
         while !thread_stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
             // Sources are re-read each tick: a return-leg re-invite swaps the
@@ -315,31 +317,34 @@ fn start_call_sampling() {
             if let Some(path) = path {
                 let mut last = thread_last_path.lock().unwrap_or_else(|p| p.into_inner());
                 if last.as_ref() != Some(&path) {
-                    thread_switches
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(PathSwitch {
-                            t_ms,
-                            path: path.0.clone(),
-                            relay: path.1,
-                            local_addr: path.2.clone(),
-                            remote_addr: path.3.clone(),
-                        });
+                    let mut switches = thread_switches.lock().unwrap_or_else(|p| p.into_inner());
+                    switches.push(PathSwitch {
+                        t_ms,
+                        path: path.0.clone(),
+                        relay: path.1,
+                        local_addr: path.2.clone(),
+                        remote_addr: path.3.clone(),
+                    });
+                    let excess = switches.len().saturating_sub(SWITCHES_KEEP);
+                    switches.drain(..excess);
                     *last = Some(path);
                 }
             }
-            thread_timeline
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .push(NetPoint {
-                    t_ms,
-                    rtt_ms: sample.rtt_ms,
-                    min_rtt_ms: sample.min_rtt_ms,
-                    loss_pct: sample.loss_pct,
-                    goodput_kbps: sample.goodput_kbps,
-                    delivery_bps: sample.delivery_bps,
-                    relay,
-                });
+            tick += 1;
+            if tick % stride != 0 {
+                continue;
+            }
+            let mut timeline = thread_timeline.lock().unwrap_or_else(|poison| poison.into_inner());
+            timeline.push(NetPoint {
+                t_ms,
+                rtt_ms: sample.rtt_ms,
+                min_rtt_ms: sample.min_rtt_ms,
+                loss_pct: sample.loss_pct,
+                goodput_kbps: sample.goodput_kbps,
+                delivery_bps: sample.delivery_bps,
+                relay,
+            });
+            thin(&mut timeline, &mut stride);
         }
     });
     *slot = Some(CallSampler {
@@ -419,6 +424,25 @@ fn with_audio(f: impl FnOnce(&mut AudioArrival)) {
     let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(call) = call.as_ref() {
         f(&mut call.audio.lock().unwrap_or_else(|poison| poison.into_inner()));
+    }
+}
+
+/// Points a running call keeps. Past this, every other point goes and the
+/// sampling stride doubles, so the timeline stays uniform and bounded (the
+/// record decimates to `TIMELINE_CAP` anyway). Unbounded, a 10 h group call
+/// held ~72k points and cloned them for every report.
+const TIMELINE_KEEP: usize = 4 * TIMELINE_CAP;
+/// Path switches a running call keeps: the newest.
+const SWITCHES_KEEP: usize = 256;
+
+fn thin(timeline: &mut Vec<NetPoint>, stride: &mut u64) {
+    if timeline.len() > TIMELINE_KEEP {
+        let mut keep = false;
+        timeline.retain(|_| {
+            keep = !keep;
+            keep
+        });
+        *stride *= 2;
     }
 }
 
@@ -768,5 +792,34 @@ mod tests {
         assert_eq!(badges(false, Some("opus"), Some("avc1.64001f"), audio_only), ["Opus"]);
         assert_eq!(badges(false, Some("pcm"), Some("vp8"), video), ["Stereo"]);
         assert!(badges(false, None, None, audio_only).is_empty());
+    }
+
+    /// Ten hours at the sampler's 2 Hz: the timeline stays bounded, spans
+    /// the whole call and keeps an even spacing.
+    #[test]
+    fn a_long_call_keeps_a_bounded_even_timeline() {
+        let (mut timeline, mut stride) = (Vec::new(), 1u64);
+        let ticks = 10 * 3_600 * 2;
+        for tick in 1..=ticks {
+            if tick % stride != 0 {
+                continue;
+            }
+            timeline.push(NetPoint {
+                t_ms: tick * 500,
+                rtt_ms: 0,
+                min_rtt_ms: 0,
+                loss_pct: 0.0,
+                goodput_kbps: None,
+                delivery_bps: None,
+                relay: false,
+            });
+            thin(&mut timeline, &mut stride);
+        }
+        assert!(timeline.len() <= TIMELINE_KEEP && timeline.len() > TIMELINE_KEEP / 2, "{}", timeline.len());
+        assert!(timeline[0].t_ms <= 64_000, "starts near the call's start");
+        assert!(timeline.last().unwrap().t_ms > (ticks - stride) * 500, "ends near now");
+        let gaps: Vec<u64> = timeline.windows(2).map(|w| w[1].t_ms - w[0].t_ms).collect();
+        let (min, max) = (gaps.iter().min().unwrap(), gaps.iter().max().unwrap());
+        assert!(max <= &(2 * min), "even spacing: {min}..{max} ms");
     }
 }

@@ -1799,6 +1799,36 @@ const SETUP_WINDOW: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(8)
 };
 
+/// What a listening leg carries from one subscribe attempt to the next.
+#[derive(Debug, Default)]
+pub(crate) struct LegRetry {
+    /// Stalls since audio or a declared pause last arrived. The first
+    /// resubscribes on the same connection; a second in a row redials.
+    pub(crate) stalls_in_row: u32,
+    /// The talker was in a declared pause when the last attempt ended. The
+    /// next attempt waits for it as a pause (the backstop), not a stall: once
+    /// the publisher's cache drops the group, a fresh subscription may never
+    /// see the pause marker again.
+    pub(crate) paused: bool,
+}
+
+impl LegRetry {
+    /// A stall ended the attempt: whether the retry redials. A pause past the
+    /// backstop with the link up (a path, an open connection) only
+    /// resubscribes, in case the subscription died quietly, and never counts
+    /// toward a redial. Both call directions share the connection, so closing
+    /// it cut the silent member's own leg at every backstop: a muted member
+    /// heard the talker drop out every 30 s (long-room soak, 2026-12-07).
+    fn stalled(&mut self, paused: bool, no_path: bool, conn_closed: bool) -> bool {
+        let link_up = !no_path && !conn_closed;
+        if !(paused && link_up) {
+            self.stalls_in_row += 1;
+        }
+        self.paused = paused;
+        !link_up || self.stalls_in_row >= 2
+    }
+}
+
 /// A setup step outlasted [`SETUP_WINDOW`]. It counts as a stall; returns
 /// whether the retry redials (the session is closed, or it is the second
 /// stall in a row), as the read loop's stall does.
@@ -1992,9 +2022,8 @@ fn start_listen_leg(
             let mut decoded_total = 0usize;
             let capture_started = std::time::Instant::now();
             let mut attempt = 0u32;
-            // Stalls since the last attempt that delivered audio. The first
-            // resubscribes on the same connection; a second in a row redials.
-            let mut stalls_in_row = 0u32;
+            // Stalls and a declared pause, carried across attempts.
+            let mut leg = LegRetry::default();
             let result: anyhow::Result<()>;
             loop {
                 if thread_stop.load(Ordering::Relaxed) {
@@ -2017,7 +2046,7 @@ fn start_listen_leg(
                     capture_started,
                     attempt,
                     &mut decoded_channels,
-                    &mut stalls_in_row,
+                    &mut leg,
                 )
                 .await;
                 match res {
@@ -2205,7 +2234,7 @@ async fn subscribe_decode_once(
     capture_started: std::time::Instant,
     attempt: u32,
     channels_out: &mut u32,
-    stalls_in_row: &mut u32,
+    leg: &mut LegRetry,
 ) -> anyhow::Result<bool> {
     // The endpoint is the session's, not the attempt's: a retry after a path
     // change dials from a warm endpoint instead of bootstrapping one
@@ -2254,7 +2283,7 @@ async fn subscribe_decode_once(
             subscription = subscribe => subscription?,
             _ = wait_for_stop(stop) => return Ok(true),
             _ = tokio::time::sleep_until(setup_deadline) => {
-                redial = setup_stalled(attempt, stalls_in_row, used_session.as_ref(), "subscribe");
+                redial = setup_stalled(attempt, &mut leg.stalls_in_row, used_session.as_ref(), "subscribe");
                 call.set_sub_state(SUB_RECONNECTING);
                 return Err(anyhow::anyhow!(SubscribeEndError::Transient));
             }
@@ -2325,7 +2354,7 @@ async fn subscribe_decode_once(
                 return Ok(true);
             }
             if tokio::time::Instant::now() >= setup_deadline {
-                redial = setup_stalled(attempt, stalls_in_row, used_session.as_ref(), "catalog");
+                redial = setup_stalled(attempt, &mut leg.stalls_in_row, used_session.as_ref(), "catalog");
                 call.set_sub_state(SUB_RECONNECTING);
                 return Err(anyhow::anyhow!(SubscribeEndError::Transient));
             }
@@ -2407,7 +2436,7 @@ async fn subscribe_decode_once(
         )
         .await;
         let Ok(consumer) = consumer else {
-            redial = setup_stalled(attempt, stalls_in_row, used_session.as_ref(), "audio track");
+            redial = setup_stalled(attempt, &mut leg.stalls_in_row, used_session.as_ref(), "audio track");
             call.set_sub_state(SUB_RECONNECTING);
             return Err(anyhow::anyhow!(SubscribeEndError::Transient));
         };
@@ -2505,8 +2534,13 @@ async fn subscribe_decode_once(
         let mut last_frame = std::time::Instant::now();
         // The publisher declared a pause (a voice encode's discontinuous
         // transmission: a silent talker sends nothing): the quiet that follows
-        // is not a stall. Cleared by the next frame.
-        let mut paused = false;
+        // is not a stall. Cleared by the next frame. Carried from the last
+        // attempt, whose pause a fresh subscription may not hear again.
+        let mut paused = leg.paused;
+        if paused {
+            // Playout running dry is that silence, not a dropout.
+            playback.set_paused(true);
+        }
         let mut first_frame_seen = false;
         let mut last_choice = std::time::Instant::now();
         type PendingSwitch = std::pin::Pin<
@@ -2550,16 +2584,16 @@ async fn subscribe_decode_once(
                 stall_window(call, relay).max(normal_stall_window(relay))
             };
             if last_frame.elapsed() >= window {
-                *stalls_in_row += 1;
                 let no_path = path_down.load(Ordering::Relaxed);
                 let conn_closed = peer_conn.as_ref().is_some_and(|conn| conn.close_reason().is_some());
-                redial = no_path || conn_closed || *stalls_in_row >= 2;
+                redial = leg.stalled(paused, no_path, conn_closed);
                 tracing::warn!(
                     attempt,
                     decoded = *decoded_total,
                     media_secs = media_samples as f64 / (48_000.0 * input.channels as f64),
                     stall_secs = last_frame.elapsed().as_secs_f64(),
-                    stalls_in_row = *stalls_in_row,
+                    stalls_in_row = leg.stalls_in_row,
+                    paused,
                     no_path,
                     conn_closed,
                     redial,
@@ -2677,6 +2711,9 @@ async fn subscribe_decode_once(
                             crate::health::note_pause();
                         }
                         paused = true;
+                        // A declared pause: the link delivers.
+                        leg.paused = true;
+                        leg.stalls_in_row = 0;
                         last_frame = std::time::Instant::now();
                         continue;
                     }
@@ -2685,6 +2722,7 @@ async fn subscribe_decode_once(
                             playback.set_paused(false);
                         }
                         paused = false;
+                        leg.paused = false;
                         Some(frame)
                     }
                     Ok(Ok(None)) => None,
@@ -2708,7 +2746,7 @@ async fn subscribe_decode_once(
             last_frame = std::time::Instant::now();
             if !first_frame_seen {
                 first_frame_seen = true;
-                *stalls_in_row = 0;
+                leg.stalls_in_row = 0;
                 tracing::info!(
                     target: "idfon.media",
                     attempt,
@@ -3323,6 +3361,25 @@ mod tests {
         })
     }
 
+    /// A long pause never redials while the link is up (it cut the silent
+    /// member's own leg every 30 s); a dead link or a second real stall does.
+    #[test]
+    fn a_pause_never_redials_while_the_link_is_up() {
+        let mut leg = super::LegRetry::default();
+        for _ in 0..10 {
+            assert!(!leg.stalled(true, false, false), "a pause backstop only resubscribes");
+        }
+        assert_eq!(leg.stalls_in_row, 0);
+        assert!(leg.paused, "the next attempt waits for the pause");
+        assert!(leg.stalled(true, false, true), "a closed connection redials");
+        let mut leg = super::LegRetry::default();
+        assert!(leg.stalled(true, true, false), "no path redials");
+        let mut leg = super::LegRetry::default();
+        assert!(!leg.stalled(false, false, false), "the first real stall resubscribes");
+        assert!(!leg.stalled(true, false, false), "a pause between doesn't count");
+        assert!(leg.stalled(false, false, false), "the second real stall redials");
+    }
+
     /// Security review 2026-11-26 C2: the node admits every peer, so a call's
     /// publication must be visible only to its members. A peer outside the
     /// audience waits on the path; admitted, it gets it; dropped, it loses it.
@@ -3921,7 +3978,7 @@ mod tests {
                 std::time::Instant::now(),
                 1,
                 &mut channels,
-                &mut 0u32,
+                &mut super::LegRetry::default(),
             )
             .await
         });
@@ -4121,7 +4178,7 @@ mod tests {
                 std::time::Instant::now(),
                 1,
                 &mut channels,
-                &mut 0u32,
+                &mut super::LegRetry::default(),
             )
             .await
         });
@@ -4324,7 +4381,7 @@ mod tests {
             (Vec::new(), String::new(), 0, 0u32);
         let mut codec_seen = Vec::new();
         let ended = super::tokio_executor(async {
-            let mut stalls = 0u32;
+            let mut stalls = super::LegRetry::default();
             let decode = super::subscribe_decode_once(
                 &call.call,
                 listener.clone(),
@@ -4521,7 +4578,7 @@ mod tests {
             std::time::Instant::now(),
             1,
             &mut channels,
-            &mut 0u32,
+            &mut super::LegRetry::default(),
         ));
         let codec = call.call.incoming_codec.lock().unwrap().clone();
         pusher.join().unwrap();
@@ -4630,7 +4687,7 @@ mod tests {
                         std::time::Instant::now(),
                         attempt,
                         &mut channels,
-                        &mut 0u32,
+                        &mut super::LegRetry::default(),
                     )
                     .await
                     {
@@ -4677,7 +4734,7 @@ mod tests {
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut stalls_in_row = 0u32;
+        let mut leg = super::LegRetry::default();
         let mut ended = Vec::new();
         for attempt in 1..=2 {
             let started = std::time::Instant::now();
@@ -4693,7 +4750,7 @@ mod tests {
                 std::time::Instant::now(),
                 attempt,
                 &mut 0u32,
-                &mut stalls_in_row,
+                &mut leg,
             ));
             let err = result.expect_err("an unanswered subscribe ends the attempt");
             assert!(
@@ -4713,7 +4770,7 @@ mod tests {
                 "ended after {elapsed:?}"
             );
         }
-        assert_eq!(stalls_in_row, 2, "each counts as a stall");
+        assert_eq!(leg.stalls_in_row, 2, "each counts as a stall");
     }
 
 
@@ -4983,7 +5040,7 @@ mod tests {
             })
         };
         let (mut samples, mut timing, mut decoded_total, mut channels, mut stalls) =
-            (Vec::new(), String::new(), 0, 0u32, 0u32);
+            (Vec::new(), String::new(), 0, 0u32, super::LegRetry::default());
         let ended = super::tokio_executor(super::subscribe_decode_once(
             &call.call,
             listener.clone(),
@@ -5010,10 +5067,10 @@ mod tests {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
         });
-        eprintln!("DIAG {codec:?} ended={ended:?} stalls={stalls} during_silence={during} resumed_frames={resumed} decoded_total={decoded_total}");
+        eprintln!("DIAG {codec:?} ended={ended:?} stalls={} during_silence={during} resumed_frames={resumed} decoded_total={decoded_total}", stalls.stalls_in_row);
         assert!(during <= 2, "nothing is sent through the silence: {during} frames");
         assert!(matches!(ended, Ok(true)), "one attempt, ended by stop: {ended:?}");
-        assert_eq!(stalls, 0, "the silence was not a stall");
+        assert_eq!(stalls.stalls_in_row, 0, "the silence was not a stall");
         assert!(resumed > 5, "audio after the silence played: {resumed} frames");
     }
 
