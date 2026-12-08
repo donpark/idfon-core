@@ -67,6 +67,9 @@ fn two_independent_daemons_start_with_distinct_iroh_identities() {
             first_data.to_str().unwrap(),
             "--transport",
             "iroh",
+            // No relay: none is built in, and the daemon refuses to start without one.
+            "--relay-urls",
+            "none",
         ])
         .spawn()
         .unwrap();
@@ -78,6 +81,9 @@ fn two_independent_daemons_start_with_distinct_iroh_identities() {
             second_data.to_str().unwrap(),
             "--transport",
             "iroh",
+            // No relay: none is built in, and the daemon refuses to start without one.
+            "--relay-urls",
+            "none",
         ])
         .spawn()
         .unwrap();
