@@ -264,7 +264,16 @@ queue draining — which is why the delay was so exactly 30 s.
 Defense in depth: each connect+open+write+ack exchange is bounded (10 s × 3
 attempts, fresh connection per attempt — a bare attempt can hang far longer
 than the old 30 s ack timeout). Per-message phase timings log at debug:
-`message exchange timings … connect_ms/write_ms/total_ms`.
+`message exchange timings … connect_ms/total_ms`.
+
+Since 2026-12-07 a sender keeps the connection a message opened for its next
+message to the same remote, as a new stream (`MESSAGE_IDLE`, 30 s; a group
+call messages every member each 10 s, and a handshake per message cost
+battery and churned paths enough to leak memory in noq). An exchange on a
+kept connection is bounded at 5 s; a failure drops it and falls back to the
+fresh attempts above (`kept connection failed; dialing fresh` at debug).
+A receiver from before then answers only a connection's first stream, so a
+second message to one within 30 s waits out those 5 s.
 
 **Diagnosis recipe.** `scripts/relay-bench.sh` (msg p95 / stalls columns), or
 a loop of `idfon --json send <peer> --text …` + `operation wait` against two
