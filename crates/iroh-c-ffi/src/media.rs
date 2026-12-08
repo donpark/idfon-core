@@ -561,10 +561,11 @@ pub(crate) struct MediaCall {
     pub(crate) forward: crate::forward::Forward,
     /// The call's incoming video (crate::video).
     pub(crate) video: crate::video::CallVideo,
-    /// Tests read a call from an in-process listener node that the call never
-    /// subscribes back to, so they admit it here (`tests::remote_listener`).
-    #[cfg(test)]
-    test_listeners: Mutex<BTreeSet<EndpointId>>,
+    /// The media plane a ringing callee's warm-up dial holds
+    /// (`media_live_preconnect`): the plane, and with it the dialed session,
+    /// would otherwise shut down as soon as the dial returned. Released when
+    /// the call closes.
+    warm_plane: Mutex<Option<Arc<MediaPlane>>>,
 }
 
 /// What a call runs on the media plane, under one lock.
@@ -582,6 +583,11 @@ struct CallState {
     /// the set includes it; a removed member loses the path at once. Each
     /// call has its own set, so a member of one call cannot read another.
     audience: n0_watcher::Watchable<BTreeSet<EndpointId>>,
+    /// Peers in the audience without a listen leg: the callee that answered
+    /// this call's invite, admitted before our leg to its return ticket
+    /// exists (`media_live_admit`). Tests admit their in-process listeners
+    /// here too.
+    admitted: BTreeSet<EndpointId>,
 }
 
 /// What a call's send pumps share with the capture pushes: the send switches,
@@ -711,6 +717,7 @@ impl MediaCall {
                 publication: None,
                 subscribers: HashMap::new(),
                 audience: n0_watcher::Watchable::new(BTreeSet::new()),
+                admitted: BTreeSet::new(),
             }),
             capture: Arc::new(Capture::new()),
             broadcast_name: format!("idfon-live-{:016x}", rand::random::<u64>()),
@@ -725,8 +732,7 @@ impl MediaCall {
             audio_dry: Arc::new(AtomicU64::new(0)),
             forward: crate::forward::Forward::default(),
             video: crate::video::CallVideo::new(),
-            #[cfg(test)]
-            test_listeners: Mutex::new(BTreeSet::new()),
+            warm_plane: Mutex::new(None),
         }
     }
 
@@ -742,12 +748,11 @@ impl MediaCall {
         self.capture.focused.load(Ordering::Relaxed)
     }
 
-    /// Sets the audience to the members this call listens to.
+    /// Sets the audience to the members this call listens to, plus the peers
+    /// it admitted (`CallState::admitted`).
     fn sync_audience(&self, state: &CallState) {
-        #[cfg_attr(not(test), allow(unused_mut))]
         let mut members: BTreeSet<EndpointId> = state.subscribers.keys().copied().collect();
-        #[cfg(test)]
-        members.extend(lock(&self.test_listeners).iter());
+        members.extend(state.admitted.iter());
         let _ = state.audience.set(members);
     }
 
@@ -768,16 +773,18 @@ impl MediaCall {
     }
 }
 
+/// Tests read a call from an in-process listener node that the call never
+/// subscribes back to, so they admit it (`tests::remote_listener`), and take
+/// it out again to check that a removed member loses the publication.
 #[cfg(test)]
 fn admit_test_listener(call: &MediaCall, id: EndpointId, admit: bool) {
-    let mut listeners = lock(&call.test_listeners);
+    let mut state = call.state();
     if admit {
-        listeners.insert(id);
+        state.admitted.insert(id);
     } else {
-        listeners.remove(&id);
+        state.admitted.remove(&id);
     }
-    drop(listeners);
-    call.sync_audience(&call.state());
+    call.sync_audience(&state);
 }
 
 /// Every open call by handle; handles grow, so the last is the newest.
@@ -831,6 +838,7 @@ pub fn media_call_close(call: u64) {
     crate::video::stop(&call);
     stop_live(&call);
     unsubscribe(&call);
+    lock(&call.warm_plane).take();
     tracing::info!(target: "idfon.media", call = call.id, call_id = %call.call_id, "media call closed");
 }
 
@@ -1833,6 +1841,85 @@ fn stall_window(call: &MediaCall, relay: bool) -> std::time::Duration {
 fn known_addr(ticket: &BroadcastTicket, addrs_json: &str) -> Option<EndpointAddr> {
     let addr = serde_json::from_str::<EndpointAddr>(addrs_json).ok()?;
     (addr.id == ticket.peer() && !addr.addrs.is_empty()).then_some(addr)
+}
+
+/// Let `peer` (an endpoint id) read this call's publication before the call
+/// listens to it. The caller admits the callee that answered its invite
+/// (`action=answered`, C23): the callee's subscribe otherwise waits until our
+/// leg to its return ticket exists, 0.25-0.7 s of silence after Accept
+/// (call-ux runs, 2026-12-07). The shell admits only the sender of the answer
+/// to the call it is dialing (idfon-apple `CallLifecycle`'s `.admit`), a peer
+/// the invite already gave the ticket. The peer stays admitted until the call
+/// closes. Returns 0, or 1 for an unknown call or an id that does not parse.
+#[ffi_export]
+pub fn media_live_admit(call: u64, peer: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    let Ok(peer) = peer.to_str().parse::<EndpointId>() else {
+        call.set_error(Some("admitted peer id does not parse".into()));
+        return 1;
+    };
+    let mut state = call.state();
+    if state.admitted.insert(peer) {
+        call.sync_audience(&state);
+        tracing::info!(target: "idfon.media", call = call.id, peer = %peer.fmt_short(), "admitted to the call's audience");
+    }
+    0
+}
+
+/// Dial `ticket`'s publisher (at `addrs`, the invite's `addr=`, as for
+/// `media_live_subscribe_with_addrs`) without subscribing: the ringing
+/// callee's warm-up. The ring then gives the connection time to find a direct
+/// path; dialed at Accept after a push wake, the call started on the relay and
+/// moved to a direct path 0.4-2 s in (call-ux runs, 2026-12-07). Nothing is
+/// read: the caller admits us only once we answer. The call holds the media
+/// plane, and so the session, until it closes. Returns 0 at once (the dial
+/// runs in the background), or 1 for an unknown call or a bad ticket.
+#[ffi_export]
+pub fn media_live_preconnect(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    let Ok(ticket) = ticket.to_str().parse::<BroadcastTicket>() else {
+        call.set_error(Some("live ticket does not parse".into()));
+        return 1;
+    };
+    let addrs = addrs.to_str();
+    let addr = (!addrs.is_empty())
+        .then(|| known_addr(&ticket, addrs))
+        .flatten()
+        .unwrap_or_else(|| EndpointAddr::from(ticket.peer()));
+    crate::util::TOKIO_EXECUTOR.spawn(async move {
+        let started = std::time::Instant::now();
+        let plane = match plane().await {
+            Ok(plane) => plane,
+            Err(err) => {
+                tracing::warn!(target: "idfon.media", call = call.id, "preconnect: no media plane: {err:#}");
+                return;
+            }
+        };
+        *lock(&call.warm_plane) = Some(plane.clone());
+        // Closed meanwhile: `media_call_close` may have released the plane
+        // before this took it.
+        if call.closed() {
+            lock(&call.warm_plane).take();
+            return;
+        }
+        let peer = addr.id.fmt_short();
+        match tokio::time::timeout(std::time::Duration::from_secs(8), plane.node.connect(addr)).await {
+            Ok(Ok(_session)) => tracing::info!(
+                target: "idfon.media",
+                call = call.id,
+                %peer,
+                ms = started.elapsed().as_millis() as u64,
+                "preconnected"
+            ),
+            Ok(Err(err)) => tracing::info!(target: "idfon.media", call = call.id, %peer, "preconnect failed: {err:#}"),
+            Err(_) => tracing::info!(target: "idfon.media", call = call.id, %peer, "preconnect timed out"),
+        }
+    });
+    0
 }
 
 /// Listen to `ticket`'s publisher in this call, with the peer's known
@@ -3267,7 +3354,10 @@ mod tests {
             subscribe_within(&stranger, &addr, &ticket_a, 3).is_err(),
             "a peer outside the call must not see the broadcast"
         );
-        super::admit_test_listener(&a.call, stranger.endpoint.id(), true);
+        // How a caller admits the callee that answered its invite.
+        assert_eq!(super::media_live_admit(a.handle, c"not an id".into()), 1, "garbage admits no one");
+        let stranger_id = std::ffi::CString::new(stranger.endpoint.id().to_string()).expect("id");
+        assert_eq!(super::media_live_admit(a.handle, stranger_id.as_c_str().into()), 0);
         let subscription = subscribe_within(&stranger, &addr, &ticket_a, 15)
             .expect("an admitted member sees the broadcast")
             .expect("subscribe");
@@ -4683,6 +4773,47 @@ mod tests {
         })
     }
 
+    /// A ringing callee dials the caller's media endpoint without subscribing
+    /// (`media_live_preconnect`), so the call's connection has had the ring to
+    /// find a direct path by Accept. The call holds that session until it
+    /// closes; nothing is subscribed meanwhile.
+    #[test]
+    fn preconnect_dials_the_caller_and_holds_the_session_until_close() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let caller = tone_publisher(440.0);
+        let call = TestCall::open();
+        assert_eq!(super::media_live_preconnect(call.handle, c"not a ticket".into(), c"".into()), 1);
+        let ticket = std::ffi::CString::new(caller.ticket.clone()).expect("ticket");
+        let addr = std::ffi::CString::new(caller.addr.clone()).expect("addr");
+        assert_eq!(super::media_live_preconnect(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()), 0);
+        let mut sessions = caller.node.sessions();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let session = loop {
+            use iroh::Watcher;
+            let accepted = sessions.get().into_iter().find(|session| session.direction() == iroh_live::node::Direction::Accepted);
+            if accepted.is_some() || std::time::Instant::now() >= deadline {
+                break accepted;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        .expect("the callee's warm-up dial reached the caller");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(session.connection().close_reason().is_none(), "the call holds the warm-up's session");
+        assert_eq!(call.members(), 0, "a warm-up subscribes to nothing");
+        assert_eq!(super::media_live_state(call.handle), super::SUB_IDLE);
+        drop(call);
+        let closed = super::tokio_executor(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), session.closed()).await
+        });
+        assert!(closed.is_ok(), "closing the call releases the warm-up's session");
+        super::tokio_executor(async move {
+            caller.router.shutdown().await.ok();
+            caller.node.shutdown().await;
+        });
+    }
+
     /// G0: three remote members in one call. Every member is heard in the one mixed
     /// stream the shell gets, and a member removed mid-call leaves the mix while the
     /// others keep playing.
@@ -5183,6 +5314,8 @@ mod tests {
             assert_eq!(super::media_live_state(handle), super::SUB_IDLE);
             assert!(super::media_live_endpoint_addr(handle).to_str().is_empty());
             assert_eq!(super::media_live_subscribe_with_addrs(handle, c"x".into(), c"".into()), 1);
+            assert_eq!(super::media_live_preconnect(handle, c"x".into(), c"".into()), 1);
+            assert_eq!(super::media_live_admit(handle, c"x".into()), 1);
             super::media_live_unsubscribe(handle);
             assert_eq!(super::media_live_add_member(handle, c"x".into(), c"".into()), 1);
             assert_eq!(super::media_live_remove_member(handle, c"x".into()), 1);
