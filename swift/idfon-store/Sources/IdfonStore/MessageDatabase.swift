@@ -97,6 +97,7 @@ public final class MessageDatabase {
             );
             CREATE INDEX IF NOT EXISTS messages_seq ON messages(seq);
             CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat, ts);
+            CREATE INDEX IF NOT EXISTS messages_chat_seq ON messages(chat, seq);
             CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
                 INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
             END;
@@ -190,13 +191,92 @@ public final class MessageDatabase {
             """)
     }
 
-    /// Chats with more than `count` rows: the window holds only part of them.
-    public func chats(over count: Int) -> Set<String> {
-        guard let statement = prepare("SELECT chat FROM messages GROUP BY chat HAVING COUNT(*) > \(count)") else { return [] }
+    /// For each chat with more rows than `window(perChat:)` holds, the `seq`
+    /// of its oldest row there: its older history is the rows below it
+    /// (`page`).
+    public func floors(perChat: Int) -> [String: Int64] {
+        guard let statement = prepare("""
+            SELECT chat, MIN(CASE WHEN rank <= \(perChat) THEN seq END) FROM (
+                SELECT chat, seq, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY seq DESC) AS rank FROM messages)
+            GROUP BY chat HAVING MAX(rank) > \(perChat)
+            """) else { return [:] }
         defer { sqlite3_finalize(statement) }
-        var chats = Set<String>()
-        while sqlite3_step(statement) == SQLITE_ROW { chats.insert(String(cString: sqlite3_column_text(statement, 0))) }
-        return chats
+        var floors: [String: Int64] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            floors[String(cString: sqlite3_column_text(statement, 0))] = sqlite3_column_int64(statement, 1)
+        }
+        return floors
+    }
+
+    /// Part of a chat's history, in log order, and where the rest starts.
+    public struct Page: Sendable {
+        public let rows: [Row]
+        /// The `seq` of the oldest row here while older rows remain (the
+        /// next page is below it); nil once this reaches the chat's start.
+        public let floor: Int64?
+    }
+
+    /// The newest `limit` rows of `chat` below `seq` (`.max`: all of them).
+    public func page(ofChat chat: String, before seq: Int64, limit: Int) -> Page {
+        var found = sequencedRows(
+            "SELECT id, chat, ts, body, text, seq FROM messages WHERE chat = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT \(limit == .max ? -1 : limit + 1)",
+            bind: [chat, seq])
+        let more = found.count > limit
+        if more { found.removeLast() }
+        return Page(rows: found.reversed().map(\.row), floor: more ? found.last?.seq : nil)
+    }
+
+    /// `chat`'s rows from row `id` up to (not including) `seq`: the history
+    /// down to a message the chat opens at. Nil when `id` isn't in `chat`;
+    /// nothing, with `seq` still the floor, when `id` is at or above it.
+    public func page(ofChat chat: String, from id: String, before seq: Int64) -> Page? {
+        guard let start = self.seq(of: id, inChat: chat) else { return nil }
+        guard start < seq else { return Page(rows: [], floor: seq) }
+        let found = rows("SELECT id, chat, ts, body, text FROM messages WHERE chat = ?1 AND seq >= ?2 AND seq < ?3 ORDER BY seq",
+                         bind: [chat, start, seq])
+        let older = count("SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE chat = ?1 AND seq < ?2 LIMIT 1)",
+                          bind: [chat, start]) > 0
+        return Page(rows: found, floor: older ? start : nil)
+    }
+
+    /// The row stored as `id`, if there is one.
+    public func row(id: String) -> Row? {
+        rows("SELECT id, chat, ts, body, text FROM messages WHERE id = ?1", bind: [id]).first
+    }
+
+    /// The row's place in the log; nil if it isn't stored (or isn't in
+    /// `chat`, when given).
+    public func seq(of id: String, inChat chat: String? = nil) -> Int64? {
+        let sql = chat == nil ? "SELECT seq FROM messages WHERE id = ?1" : "SELECT seq FROM messages WHERE id = ?1 AND chat = ?2"
+        guard let statement = prepare(sql) else { return nil }
+        defer { sqlite3_finalize(statement) }
+        bind(statement, [id] + (chat.map { [$0] } ?? []))
+        return sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : nil
+    }
+
+    /// The newest row of `chat` below `seq` that `match` accepts, read
+    /// newest first and stopping there: a message named by something only
+    /// its body holds, found without loading the chat.
+    public func lastRow(inChat chat: String, before seq: Int64 = .max, where match: (Row) -> Bool) -> Row? {
+        guard let statement = prepare(
+            "SELECT id, chat, ts, body, text FROM messages WHERE chat = ?1 AND seq < ?2 ORDER BY seq DESC"
+        ) else { return nil }
+        defer { sqlite3_finalize(statement) }
+        bind(statement, [chat, seq])
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let row = Self.row(statement)
+            if match(row) { return row }
+        }
+        return nil
+    }
+
+    /// Removes every row of `chat`.
+    @discardableResult
+    public func deleteChat(_ chat: String) -> Bool {
+        guard let statement = prepare("DELETE FROM messages WHERE chat = ?1") else { return false }
+        defer { sqlite3_finalize(statement) }
+        bind(statement, [chat])
+        return sqlite3_step(statement) == SQLITE_DONE
     }
 
     /// Every row's key and the event ids folded into it, without bodies.
@@ -227,26 +307,36 @@ public final class MessageDatabase {
     /// trigram index; shorter phrases (many Korean words are two) scan the
     /// text column, still without decoding a message.
     public func search(_ phrase: String, inChat chat: String? = nil, limit: Int = 100) -> [Row] {
+        let match = Self.matching(phrase)
         let chatClause = chat == nil ? "" : " AND m.chat = ?2"
-        let sql: String
-        let pattern: String
-        if phrase.count >= 3 {
-            sql = "SELECT m.id, m.chat, m.ts, m.body, m.text FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid WHERE messages_fts MATCH ?1\(chatClause) ORDER BY m.ts DESC LIMIT \(limit)"
-            pattern = "\"" + phrase.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-        } else {
-            sql = "SELECT m.id, m.chat, m.ts, m.body, m.text FROM messages m WHERE m.text LIKE ?1 ESCAPE '\\'\(chatClause) ORDER BY m.ts DESC LIMIT \(limit)"
-            let escaped = phrase.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
-            pattern = "%" + escaped + "%"
-        }
-        return rows(sql, bind: [pattern] + (chat.map { [$0] } ?? []))
+        return rows("SELECT m.id, m.chat, m.ts, m.body, m.text \(match.from)\(chatClause) ORDER BY m.ts DESC LIMIT \(limit)",
+                    bind: [match.pattern] + (chat.map { [$0] } ?? []))
     }
 
-    public var count: Int {
-        guard let statement = prepare("SELECT COUNT(*) FROM messages") else { return 0 }
+    /// Every chat with a row whose text contains `phrase`, as `search` finds
+    /// them: a chat list filtered by what was said, past what is in memory.
+    public func chats(matching phrase: String) -> Set<String> {
+        let match = Self.matching(phrase)
+        guard let statement = prepare("SELECT DISTINCT m.chat \(match.from)") else { return [] }
         defer { sqlite3_finalize(statement) }
-        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+        bind(statement, [match.pattern])
+        var chats = Set<String>()
+        while sqlite3_step(statement) == SQLITE_ROW { chats.insert(String(cString: sqlite3_column_text(statement, 0))) }
+        return chats
     }
+
+    /// The FROM and WHERE that find `phrase` in rows `m`, bound as ?1.
+    private static func matching(_ phrase: String) -> (from: String, pattern: String) {
+        if phrase.count >= 3 {
+            return ("FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid WHERE messages_fts MATCH ?1",
+                    "\"" + phrase.replacingOccurrences(of: "\"", with: "\"\"") + "\"")
+        }
+        let escaped = phrase.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
+        return ("FROM messages m WHERE m.text LIKE ?1 ESCAPE '\\'", "%" + escaped + "%")
+    }
+
+    public var count: Int { count("SELECT COUNT(*) FROM messages") }
 
     // MARK: - SQLite plumbing
 
@@ -281,21 +371,55 @@ public final class MessageDatabase {
         return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
     }
 
-    private func rows(_ sql: String, bind values: [String] = []) -> [Row] {
+    /// Binds `values` to ?1, ?2, … in order: Strings as text, Int64s as
+    /// integers.
+    private func bind(_ statement: OpaquePointer?, _ values: [any Sendable]) {
+        for (index, value) in values.enumerated() {
+            let slot = Int32(index + 1)
+            switch value {
+            case let text as String: sqlite3_bind_text(statement, slot, text, -1, Self.transient)
+            case let number as Int64: sqlite3_bind_int64(statement, slot, number)
+            default: preconditionFailure("MessageDatabase can't bind \(type(of: value))")
+            }
+        }
+    }
+
+    private func count(_ sql: String, bind values: [any Sendable] = []) -> Int {
+        guard let statement = prepare(sql) else { return 0 }
+        defer { sqlite3_finalize(statement) }
+        bind(statement, values)
+        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+    }
+
+    /// The row at the statement's current step: columns id, chat, ts, body,
+    /// text.
+    private static func row(_ statement: OpaquePointer?) -> Row {
+        let id = String(cString: sqlite3_column_text(statement, 0))
+        let chat = String(cString: sqlite3_column_text(statement, 1))
+        let ts = sqlite3_column_double(statement, 2)
+        let count = Int(sqlite3_column_bytes(statement, 3))
+        let body = sqlite3_column_blob(statement, 3).map { Data(bytes: $0, count: count) } ?? Data()
+        let text = sqlite3_column_text(statement, 4).map { String(cString: $0) }
+        return Row(id: id, chat: chat, timestamp: Date(timeIntervalSince1970: ts), body: body, text: text)
+    }
+
+    private func rows(_ sql: String, bind values: [any Sendable] = []) -> [Row] {
         guard let statement = prepare(sql) else { return [] }
         defer { sqlite3_finalize(statement) }
-        for (index, value) in values.enumerated() {
-            sqlite3_bind_text(statement, Int32(index + 1), value, -1, Self.transient)
-        }
+        bind(statement, values)
         var result: [Row] = []
+        while sqlite3_step(statement) == SQLITE_ROW { result.append(Self.row(statement)) }
+        return result
+    }
+
+    /// `rows`, each with its seq (the sixth column).
+    private func sequencedRows(_ sql: String, bind values: [any Sendable]) -> [(seq: Int64, row: Row)] {
+        guard let statement = prepare(sql) else { return [] }
+        defer { sqlite3_finalize(statement) }
+        bind(statement, values)
+        var result: [(seq: Int64, row: Row)] = []
         while sqlite3_step(statement) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(statement, 0))
-            let chat = String(cString: sqlite3_column_text(statement, 1))
-            let ts = sqlite3_column_double(statement, 2)
-            let count = Int(sqlite3_column_bytes(statement, 3))
-            let body = sqlite3_column_blob(statement, 3).map { Data(bytes: $0, count: count) } ?? Data()
-            let text = sqlite3_column_text(statement, 4).map { String(cString: $0) }
-            result.append(Row(id: id, chat: chat, timestamp: Date(timeIntervalSince1970: ts), body: body, text: text))
+            result.append((sqlite3_column_int64(statement, 5), Self.row(statement)))
         }
         return result
     }
