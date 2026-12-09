@@ -13,13 +13,26 @@ use std::time::{Duration, Instant};
 use iroh::protocol::{ProtocolHandler as _, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_live::layout::LiveLayout;
-use iroh_live::media::{audio_encoding, LocalBroadcast, RemoteBroadcast, SubscriptionExt as _};
+use iroh_live::media::{AudioEncoding, LocalBroadcast, RemoteBroadcast, SubscriptionExt as _};
 use iroh_live::{Audience, BroadcastTicket, Node, Reach};
 use moq_audio::decode::{Consumer as AudioConsumer, Options as AudioDecodeOptions, Read as AudioRead};
 use moq_audio::Format;
 
 use crate::seam::AudioCapture;
 use crate::seam::FileAudioCapture;
+
+/// How much audio one moq group carries on our call tracks: one 20 ms Opus
+/// frame. Each group is its own stream, and a loss stalls the rest of its
+/// group, so a single frame per group keeps a loss to one packet (which FEC
+/// and the decoder's recovery can rebuild). moq-audio's default went to
+/// 100 ms (moq-dev/moq#9561); we keep 20 ms.
+pub const AUDIO_GROUP_SPAN: Duration = Duration::from_millis(20);
+
+/// Opus voice at 32 kbit/s in 20 ms frames, one frame per group
+/// ([`AUDIO_GROUP_SPAN`]).
+pub fn voice_encoding() -> AudioEncoding {
+    AudioEncoding::voice().with_group_span(AUDIO_GROUP_SPAN)
+}
 
 /// Broadcast name a 1:1 call publishes under the caller's layout root
 /// (`live/<caller id>/call`), the same convention as `iroh_live::calls`.
@@ -137,7 +150,7 @@ impl LivePublisher {
                 Err(err) => return fail(format!("audio file source: {err:#}")),
             };
             if let Err(err) =
-                broadcast.set_audio(Box::new(capture).into_source(), audio_encoding::voice())
+                broadcast.set_audio(Box::new(capture).into_source(), voice_encoding())
             {
                 return fail(format!("set audio: {err:#}"));
             }
@@ -315,7 +328,7 @@ async fn stream_peer(
         LocalBroadcast::try_from(producer.clone())
     })?;
     let capture = FileAudioCapture::open(path_arg, loop_playback).await?;
-    broadcast.set_audio(Box::new(capture).into_source(), audio_encoding::voice())?;
+    broadcast.set_audio(Box::new(capture).into_source(), voice_encoding())?;
     let session = node
         .connect(addr)
         .await

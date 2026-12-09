@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use iroh_live::layout::LiveLayout;
-use iroh_live::media::{EncodedVideo, LocalBroadcast, MediaFile, SubscriptionExt as _};
+use iroh_live::media::{EncodedVideo, FileEnd, LocalBroadcast, MediaSpec, SubscriptionExt as _};
 use iroh_live::{Audience, BroadcastTicket, Node, NodeConfig, Reach};
 use moq_video::encode::{Config as EncodeConfig, Encoder};
 
@@ -84,7 +84,7 @@ impl VideoPublisher {
                     _ => moq_mux::import::ContainerFormat::Flv,
                 };
                 let init = moq_mux::import::ContainerInit::new(format, data[..first_chunk_len].to_vec());
-                let mut container = moq_mux::import::Container::new(raw, reserve, &init)?;
+                let mut container = moq_mux::import::Demuxer::new(raw, reserve, &init)?;
                 let ticket = live.ticket(&name)?;
                 let import_task = tokio::spawn(async move {
                     for chunk in data[first_chunk_len..].chunks(256 * 1024) {
@@ -195,7 +195,7 @@ pub fn dial_to_peer(
 async fn set_file_video(broadcast: &LocalBroadcast, path: &Path) -> anyhow::Result<()> {
     let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
     if matches!(extension.as_str(), "mp4" | "m4v" | "mov" | "cmfv") {
-        broadcast.set_encoded_file(&MediaFile::open(path).await?)?;
+        broadcast.set_media(MediaSpec::file(path, FileEnd::Stop)).await?;
     } else {
         broadcast.set_encoded_video(EncodedVideo::AnnexB(FileVideoCapture::annexb(path)?.into_annexb_stream()))?;
     }
