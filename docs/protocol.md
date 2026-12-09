@@ -506,6 +506,12 @@ content-addressed URL is the artifact; the free tier is `blob.put`
 then `IDFON_EDGE_TOKEN`. The edge verifies the body against the hash, so the
 URL is also the integrity check.
 
+### Pages
+
+| method | params | result |
+|---|---|---|
+| `markdown.render` | `{ text, base }` (`base` = the page's absolute URL; text up to 5 MB) | `{ html, title, description }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; `title` from front matter, else the first `#` heading, else the URL's last path part (idfon-home `docs/markdown-web.md` §5.4, §6) |
+
 ### Policy
 
 | method | params | result |
