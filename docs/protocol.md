@@ -11,7 +11,7 @@ Call signaling between peers rides messages and has its own page:
 ## Transport
 
 Unix domain socket (path ≤ ~104 bytes: device sandbox paths fit without the
-longer `/tmp` fallback). Framing: 4-byte little-endian length prefix +
+longer `/tmp` fallback). Framing: 4-byte big-endian length prefix +
 JSON body; one request frame expects one response frame (the daemon may send
 multiple response frames for `event.list` with `follow: true` and for `event.wait`
 while it holds the request until a match or timeout).
