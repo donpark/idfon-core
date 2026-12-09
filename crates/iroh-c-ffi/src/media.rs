@@ -408,7 +408,7 @@ fn call_renditions(
 /// The catalog lists renditions in a map keyed by name, so the publisher's order (its chosen codec
 /// first) survives only in the names; a subscriber sorts by name to recover it.
 fn rendition_name(index: usize, options: &AudioOptions) -> String {
-    let codec = iroh_live::media::AudioRendition::from_config(options.clone()).name;
+    let codec = iroh_live::media::AudioRendition::from_encoding(options.clone()).name;
     format!("{index}.{codec}")
 }
 
@@ -419,7 +419,10 @@ fn audio_renditions_of(
         .into_iter()
         .enumerate()
         .map(|(index, options)| {
-            iroh_live::media::AudioRendition::new(rendition_name(index, &options), options)
+            let name = rendition_name(index, &options);
+            let encoding = iroh_live::media::AudioEncoding::from(options)
+                .with_group_span(idfon_media::live::AUDIO_GROUP_SPAN);
+            iroh_live::media::AudioRendition::new(name, encoding)
         })
         .collect()
 }
@@ -1139,7 +1142,7 @@ fn audio_stream(
         let pts = media_pts_us(epoch, now);
         let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
         Some((
-            AudioFrame::new(bytes::Bytes::from(bytes), timestamp),
+            AudioFrame::new(timestamp, bytes::Bytes::from(bytes)),
             (capture, queue, ticker),
         ))
     }))
@@ -1160,7 +1163,7 @@ fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
             let size = Size { width, height };
             let surface = Surface::rgba(&pixels, size).ok()?;
             let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
-            return Some((VideoFrame::new(surface, timestamp), capture));
+            return Some((VideoFrame::new(timestamp, surface), capture));
         }
     }))
 }

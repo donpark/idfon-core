@@ -148,16 +148,12 @@ impl Forward {
     }
 }
 
-/// Create the report track on a call broadcast being published.
+/// Create the report track (milliseconds, the value track's default
+/// timescale) on a call broadcast being published.
 pub(crate) fn create_track(
     broadcast: &iroh_live::moq_net::broadcast::Producer,
-) -> Result<iroh_live::ValueWriter<Value>, iroh_live::moq_net::Error> {
-    let info = iroh_live::moq_net::track::Info::default()
-        .with_timescale(iroh_live::moq_net::Timescale::MILLI);
-    let track = broadcast
-        .create_track(TRACK, info)
-        .ok_or(iroh_live::moq_net::Error::Duplicate)?;
-    Ok(iroh_live::ValueWriter::new(track, Default::default()))
+) -> Result<iroh_live::ValueWriter<Value>, iroh_live::ValueError> {
+    iroh_live::ValueWriter::new(broadcast, TRACK)
 }
 
 /// Publish call `call`'s measurements and sending rate every [`PERIOD`] until

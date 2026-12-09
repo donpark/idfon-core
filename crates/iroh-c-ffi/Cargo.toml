@@ -25,7 +25,9 @@ iroh = "1.6"
 # so capture-camera/rusty-capture/v4l2r/nokhwa are compiled nowhere: the
 # v4l2r 0.0.7 bindgen also fails against Ubuntu 22.04 kernel headers
 # (missing AV1/VP9 stateless controls).
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd65c851afd681423371e93380b3ad65cd", default-features = false }
+# aws-lc-rs: the rustls provider idfon-core installs (tls.rs, hybrid PQ). With no
+# backend feature iroh-live selects rind, which panics without its patch.
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false, features = ["crypto-aws-lc-rs"] }
 # The call publication's audience set (`iroh_live::Audience::Peers`); the
 # version iroh-live uses, so the watchable is the same type.
 n0-watcher = "1.0.1"
@@ -35,13 +37,13 @@ safer-ffi = { version = "0.1.13" ,features = ["async-fn"]}
 tracing = "0.1"
 n0-future = "0.3.0"
 # The call-media path policy (`relay.media`, stream affinity): `StreamPaths`.
-moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd65c851afd681423371e93380b3ad65cd" }
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda", default-features = false, features = ["capture", "playback"] }
-moq-video = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
-moq-net = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
-moq-mux = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
+moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb" }
+moq-audio = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39", default-features = false, features = ["capture", "playback"] }
+moq-video = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
+moq-net = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
+moq-mux = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
 # moq-net's poll primitives (`kio::wait` bridges a send-estimate consumer to async).
-kio = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
+kio = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
 idfon-adapt = { path = "../idfon-adapt" }
 idfon-protocol = { path = "../idfon-protocol" }
 idfon-core = { path = "../idfon-core" }
@@ -59,7 +61,7 @@ idfon-telemetry = { path = "../idfon-telemetry" }
 # Target-gated because moq-media's `vaapi` feature pulls `cros-codecs`
 # unconditionally, which does not build on non-Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd65c851afd681423371e93380b3ad65cd", default-features = false }
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false }
 # P5 barge-in/echo filters for the mac shell (see src/voice.rs).
 idfon-voice = { path = "../idfon-voice" }
 
@@ -71,7 +73,7 @@ idfon-voice = { path = "../idfon-voice" }
 idfon-voice = { path = "../idfon-voice", features = ["apple-ffi"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd65c851afd681423371e93380b3ad65cd", default-features = false }
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false }
 
 # ponytail note: a 4f94b3e regression put tokio and the idfon-* deps inside
 # a not(linux) target section and silently broke the Linux dylib (tokio
