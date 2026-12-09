@@ -740,7 +740,7 @@ mod tests {
         assert!(ticket.expires_at().is_some());
         assert!(!ticket.bearer());
     }
-    use idfon_protocol::VoiceMode;
+    use idfon_protocol::{VoiceMode, VoiceVerb};
 
     #[test]
     fn endpoint_ref_round_trips_hex_and_z32() {
@@ -847,6 +847,7 @@ mod tests {
             delegate: None,
             stt: None,
             tts: None,
+            verb: Some(VoiceVerb::Talk),
         };
         let ticket = TicketSpec {
             subject: Some(subject.clone()),
