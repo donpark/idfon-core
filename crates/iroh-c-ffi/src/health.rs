@@ -515,15 +515,11 @@ fn tags(conn: Option<&Connection>, context: Context, (audio, video): crate::medi
     badges(post_quantum, audio.as_deref(), video.as_deref(), context)
 }
 
-/// The badges for a call: `PQC`, the video codec on a video call (catalog
-/// strings: `avc1.`/`avc3.` H.264, `hev1.`/`hvc1.` HEVC), the audio codec,
+/// The badges for a call: `PQC`, the video codec on a video call
+/// ([`crate::video::codec_name`]), the audio codec,
 /// `Stereo`. Codecs it does not name get no badge.
 fn badges(post_quantum: bool, audio: Option<&str>, video: Option<&str>, context: Context) -> Vec<String> {
-    let video = video.filter(|_| context.video_on).and_then(|codec| match codec.get(..4) {
-        Some("hev1" | "hvc1") => Some("HEVC"),
-        Some("avc1" | "avc3") => Some("H.264"),
-        _ => None,
-    });
+    let video = video.filter(|_| context.video_on).and_then(crate::video::codec_name);
     let audio = audio.and_then(|codec| match codec {
         "liquid" => Some("Liquid"),
         "opus" => Some("Opus"),

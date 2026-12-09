@@ -150,11 +150,23 @@ impl VideoInfo {
 /// Incoming video for the status line, while frames are arriving.
 pub(crate) struct IncomingVideo {
     pub rendition: Option<String>,
+    /// [`codec_name`] of the decoded codec; `None` for one it does not name.
+    pub codec: Option<&'static str>,
     pub width: u32,
     pub height: u32,
     pub fps: Option<f32>,
     pub hardware: Option<bool>,
     pub bitrate: Option<u64>,
+}
+
+/// A video codec's display name from its catalog string (`avc1.`/`avc3.`
+/// H.264, `hev1.`/`hvc1.` HEVC); `None` for codecs it does not name.
+pub(crate) fn codec_name(codec: &str) -> Option<&'static str> {
+    match codec.get(..4) {
+        Some("hev1" | "hvc1") => Some("HEVC"),
+        Some("avc1" | "avc3") => Some("H.264"),
+        _ => None,
+    }
 }
 
 /// The codec of the call's incoming video, once a frame has arrived.
@@ -171,6 +183,7 @@ pub(crate) fn incoming_video(video: &CallVideo) -> Option<IncomingVideo> {
     let (width, height) = info.size?;
     Some(IncomingVideo {
         rendition: info.rendition.clone(),
+        codec: info.codec.as_deref().and_then(codec_name),
         width,
         height,
         fps: info.fps,
