@@ -199,9 +199,15 @@ same way.
   are tier-approved over iroh. If a change would add a new party to the table,
   update that table first.
 - Rust: `cargo test -p <crate>`, `cargo check --workspace --all-targets`, and
-  `pnpm lint` (`cargo clippy --workspace --all-targets -- -D warnings`; `pnpm
-  test` runs it first). Fix a clippy warning rather than allowing it; a
-  targeted `#[allow(..., reason = "...")]` only where the fix is worse.
+  `pnpm lint` (`pnpm fmt --check`, then `cargo clippy --workspace --all-targets
+  -- -D warnings`; `pnpm test` runs it first). Fix a clippy warning rather than
+  allowing it; a targeted `#[allow(..., reason = "...")]` only where the fix is
+  worse.
+- Run `pnpm fmt` (rustfmt, `rustfmt.toml`, 120 columns) before every commit
+  that touches Rust. Bulk reformat commits go in `.git-blame-ignore-revs`;
+  run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once per
+  checkout. Logs from builds before cbd6575 carry the old line numbers:
+  read them against the build's own rev.
 - `scripts/mcp-e2e.sh`: the `idfon/mcp/1` wire binding through `idfon-mcp
   serve`/`connect`, no daemon (discover, tools, a relayed version error, a
   subscription, framing). Nothing else runs it; run it after changing

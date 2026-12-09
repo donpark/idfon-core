@@ -26,11 +26,21 @@ pub struct Setting {
 }
 
 const fn setting(env: &'static str, key: &'static str, help: &'static str) -> Setting {
-    Setting { env, key, help, secret: false }
+    Setting {
+        env,
+        key,
+        help,
+        secret: false,
+    }
 }
 
 const fn secret(env: &'static str, key: &'static str, help: &'static str) -> Setting {
-    Setting { env, key, help, secret: true }
+    Setting {
+        env,
+        key,
+        help,
+        secret: true,
+    }
 }
 
 /// Every setting read through this crate.
@@ -133,13 +143,9 @@ pub fn unset(name: &str) -> Result<std::path::PathBuf, String> {
     })
 }
 
-fn edit(
-    name: &str,
-    change: impl FnOnce(&mut toml_edit::Table, &str),
-) -> Result<std::path::PathBuf, String> {
-    let setting = find(name).ok_or_else(|| {
-        format!("unknown setting {name:?} (see `idfon config show` for the list)")
-    })?;
+fn edit(name: &str, change: impl FnOnce(&mut toml_edit::Table, &str)) -> Result<std::path::PathBuf, String> {
+    let setting =
+        find(name).ok_or_else(|| format!("unknown setting {name:?} (see `idfon config show` for the list)"))?;
     let path = paths::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut document = text
@@ -155,8 +161,7 @@ fn edit(
     if table.is_empty() {
         document.remove(section);
     }
-    write_private(&path, &document.to_string())
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    write_private(&path, &document.to_string()).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(path)
 }
 
@@ -176,11 +181,7 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
-fn resolve(
-    name: &str,
-    env: impl Fn(&str) -> Option<String>,
-    file: &toml::Table,
-) -> (Option<String>, Source) {
+fn resolve(name: &str, env: impl Fn(&str) -> Option<String>, file: &toml::Table) -> (Option<String>, Source) {
     if let Some(value) = env(name).filter(|value| !value.trim().is_empty()) {
         return (Some(value), Source::Env);
     }
@@ -309,7 +310,11 @@ mod tests {
     fn set_keeps_comments_and_types_values() {
         let home = std::env::temp_dir().join(format!("idfon-config-set-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("config.toml"), "# mine\n[edge]\n# the edge\nurl = \"https://old\"\n").unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "# mine\n[edge]\n# the edge\nurl = \"https://old\"\n",
+        )
+        .unwrap();
         // SAFETY: test-only; no other test reads IDFON_HOME concurrently.
         unsafe { std::env::set_var("IDFON_HOME", &home) };
         set("edge.url", "https://new").unwrap();
@@ -319,7 +324,10 @@ mod tests {
         let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(text.contains("# mine") && text.contains("# the edge"), "{text}");
         assert!(text.contains("url = \"https://new\""), "{text}");
-        assert!(text.contains("only = true") && text.contains("idle_exit_secs = 0"), "{text}");
+        assert!(
+            text.contains("only = true") && text.contains("idle_exit_secs = 0"),
+            "{text}"
+        );
         unset("relay.only").unwrap();
         let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(!text.contains("[relay]"), "{text}");

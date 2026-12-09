@@ -144,10 +144,7 @@ pub fn content_hash(bytes: &[u8]) -> String {
 /// The first 16 hex characters of [`content_hash`], for readable ids.
 pub fn short_hash(value: &str) -> String {
     let hash = content_hash(value.as_bytes());
-    hash.trim_start_matches("blake3:")
-        .chars()
-        .take(16)
-        .collect()
+    hash.trim_start_matches("blake3:").chars().take(16).collect()
 }
 
 /// The section names of a prompt, from its Markdown headings.
@@ -163,10 +160,7 @@ pub fn sections(prompt: &str) -> Vec<String> {
 /// RFC3339 UTC for `time`. A small clock helper, so the crate needs no date
 /// dependency.
 pub fn rfc3339(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let seconds = time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = (seconds / 86_400) as i64;
     let rem = seconds % 86_400;
     let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);

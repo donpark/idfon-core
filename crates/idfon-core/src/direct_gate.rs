@@ -19,8 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BeforeConnectOutcome, Builder, Connection, EndpointHooks,
-    WeakConnectionHandle,
+    AfterHandshakeOutcome, BeforeConnectOutcome, Builder, Connection, EndpointHooks, WeakConnectionHandle,
 };
 use iroh::{EndpointAddr, EndpointId};
 
@@ -60,11 +59,7 @@ impl DirectGate {
             let mut inner = self.lock();
             inner.allowed = allowed.into_iter().collect();
             let Inner { allowed, held } = &mut *inner;
-            let newly: Vec<EndpointId> = held
-                .keys()
-                .filter(|id| allowed.contains(*id))
-                .copied()
-                .collect();
+            let newly: Vec<EndpointId> = held.keys().filter(|id| allowed.contains(*id)).copied().collect();
             newly
                 .iter()
                 .filter_map(|id| held.remove(id))
@@ -88,11 +83,7 @@ impl DirectGate {
             return true;
         }
         let held = inner.held.entry(remote).or_default();
-        held.retain(|handle| {
-            handle
-                .upgrade()
-                .is_some_and(|conn| conn.close_reason().is_none())
-        });
+        held.retain(|handle| handle.upgrade().is_some_and(|conn| conn.close_reason().is_none()));
         held.push(conn.weak_handle());
         false
     }
@@ -106,11 +97,7 @@ impl DirectGate {
 struct DirectGateHook(Arc<DirectGate>);
 
 impl EndpointHooks for DirectGateHook {
-    async fn before_connect(
-        &self,
-        remote_addr: &EndpointAddr,
-        _alpn: &[u8],
-    ) -> BeforeConnectOutcome {
+    async fn before_connect(&self, remote_addr: &EndpointAddr, _alpn: &[u8]) -> BeforeConnectOutcome {
         if self.0.is_allowed(&remote_addr.id) {
             BeforeConnectOutcome::Accept
         } else {

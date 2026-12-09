@@ -68,7 +68,15 @@ struct Args {
 
 fn args() -> Args {
     let mut it = std::env::args().skip(1);
-    let mut args = Args { name: String::new(), dir: PathBuf::new(), seconds: 30, camera_at: 0, loopback: false, clip: None, liquid: false };
+    let mut args = Args {
+        name: String::new(),
+        dir: PathBuf::new(),
+        seconds: 30,
+        camera_at: 0,
+        loopback: false,
+        clip: None,
+        liquid: false,
+    };
     while let Some(flag) = it.next() {
         if flag == "--loopback" {
             args.loopback = true;
@@ -91,7 +99,10 @@ fn args() -> Args {
             other => panic!("unknown flag {other}"),
         }
     }
-    assert!(!args.name.is_empty() && !args.dir.as_os_str().is_empty(), "--name and --dir are required");
+    assert!(
+        !args.name.is_empty() && !args.dir.as_os_str().is_empty(),
+        "--name and --dir are required"
+    );
     args
 }
 
@@ -187,7 +198,13 @@ mod liquid_stand_in {
         drop(unsafe { Box::from_raw(stream as *mut u64) });
     }
 
-    unsafe extern "C" fn encode(stream: *const c_void, _pcm: *const f32, _frames: usize, out: *mut u8, cap: usize) -> i32 {
+    unsafe extern "C" fn encode(
+        stream: *const c_void,
+        _pcm: *const f32,
+        _frames: usize,
+        out: *mut u8,
+        cap: usize,
+    ) -> i32 {
         if cap < PACKET {
             return -1;
         }
@@ -199,7 +216,13 @@ mod liquid_stand_in {
         PACKET as i32
     }
 
-    unsafe extern "C" fn decode(stream: *const c_void, _packet: *const u8, _len: usize, out: *mut f32, cap: usize) -> i32 {
+    unsafe extern "C" fn decode(
+        stream: *const c_void,
+        _packet: *const u8,
+        _len: usize,
+        out: *mut f32,
+        cap: usize,
+    ) -> i32 {
         unsafe { tone(stream, out, cap) }
     }
 
@@ -242,7 +265,11 @@ fn main() {
     if args.liquid {
         liquid_stand_in::register();
     }
-    let (codec, rate) = if args.liquid { ("liquid", 24_000) } else { ("opus", 48_000) };
+    let (codec, rate) = if args.liquid {
+        ("liquid", 24_000)
+    } else {
+        ("opus", 48_000)
+    };
     let codec = CString::new(codec).unwrap();
     let published_wall_ms = wall_ms();
     let ticket = take(media::media_live_start_with_profile(
@@ -254,7 +281,11 @@ fn main() {
         rate,
         1,
     ));
-    assert!(!ticket.is_empty(), "publish failed: {}", take(media::media_live_last_error(call)));
+    assert!(
+        !ticket.is_empty(),
+        "publish failed: {}",
+        take(media::media_live_last_error(call))
+    );
     if args.camera_at > 0 {
         // A video publish starts with the camera on; this side turns it on later.
         media::media_live_set_video_enabled(call, 0);
@@ -378,10 +409,15 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    let subscribed = media::media_live_subscribe_with_addrs(call, peer_ticket.as_c_str().into(), peer_addr.as_c_str().into());
+    let subscribed =
+        media::media_live_subscribe_with_addrs(call, peer_ticket.as_c_str().into(), peer_addr.as_c_str().into());
     video::media_video_set_render_cb(call, std::ptr::null(), render);
     let watching = take(video::media_video_start(call, peer_ticket.as_c_str().into()));
-    assert!(!watching.is_empty(), "video watch failed: {}", take(video::media_video_last_error(call)));
+    assert!(
+        !watching.is_empty(),
+        "video watch failed: {}",
+        take(video::media_video_last_error(call))
+    );
     let watch_started = wall_ms();
     eprintln!("[video_pair {}] watching {other}, subscribe={subscribed}", args.name);
 

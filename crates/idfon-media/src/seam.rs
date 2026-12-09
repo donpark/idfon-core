@@ -282,7 +282,8 @@ impl PacedPlayback {
                     }
                     // The target adapts on the write side; re-read it each wait so
                     // a grown prebuffer takes effect at the next (re)prebuffer.
-                    let target = (shared.target_us.load(std::sync::atomic::Ordering::Relaxed) as usize * bytes_per_ms) / 1000;
+                    let target =
+                        (shared.target_us.load(std::sync::atomic::Ordering::Relaxed) as usize * bytes_per_ms) / 1000;
                     if queue.len() >= target {
                         break;
                     }
@@ -357,19 +358,13 @@ impl PlayoutHandle {
     /// much audio playout holds before it runs dry. The decoder's wait for a
     /// lost packet must end inside it.
     pub fn target(&self) -> Duration {
-        Duration::from_micros(
-            self.0
-                .target_us
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
+        Duration::from_micros(self.0.target_us.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Same as [`PacedPlayback::set_target_floor`]; `Duration::ZERO` removes the floor.
     pub fn set_floor(&self, floor: Duration) {
         let floor_us = floor.as_micros().min(u128::from(u64::MAX)) as u64;
-        self.0
-            .floor_us
-            .store(floor_us, std::sync::atomic::Ordering::Relaxed);
+        self.0.floor_us.store(floor_us, std::sync::atomic::Ordering::Relaxed);
         self.0
             .target_us
             .fetch_max(floor_us, std::sync::atomic::Ordering::Relaxed);
@@ -384,9 +379,7 @@ impl Drop for PacedPlayback {
         // as a hung test, 2026-12-03).
         {
             let _queue = self.shared.queue.lock().unwrap_or_else(|poison| poison.into_inner());
-            self.shared
-                .done
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.shared.done.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.shared.wake.notify_all();
         if let Some(thread) = self.thread.take() {
@@ -404,11 +397,8 @@ impl AudioPlayback for PacedPlayback {
         {
             let mut jitter = self.shared.jitter.lock().unwrap();
             jitter.record(std::time::Instant::now(), pts_us);
-            let target = (jitter.target().as_micros() as u64).max(
-                self.shared
-                    .floor_us
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
+            let target = (jitter.target().as_micros() as u64)
+                .max(self.shared.floor_us.load(std::sync::atomic::Ordering::Relaxed));
             self.shared
                 .target_us
                 .store(target, std::sync::atomic::Ordering::Relaxed);
@@ -548,8 +538,7 @@ pub struct FileVideoCapture {
 
 impl FileVideoCapture {
     pub fn annexb(path: &Path) -> anyhow::Result<Self> {
-        let data = std::fs::read(path)
-            .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?;
+        let data = std::fs::read(path).map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?;
         if !data.windows(4).any(|w| w == [0, 0, 0, 1]) {
             anyhow::bail!("video source must be Annex-B H.264 or a supported container");
         }
@@ -663,13 +652,7 @@ mod tests {
         );
         sink.set_volume(0.5);
         // 100 ms of 1.0 samples.
-        let pcm: Vec<u8> = 1.0f32
-            .to_le_bytes()
-            .iter()
-            .copied()
-            .cycle()
-            .take(38_400 / 2)
-            .collect();
+        let pcm: Vec<u8> = 1.0f32.to_le_bytes().iter().copied().cycle().take(38_400 / 2).collect();
         sink.write(&pcm, 0).unwrap();
         std::thread::sleep(Duration::from_millis(600));
         let out = emitted.lock().unwrap();
@@ -696,7 +679,10 @@ mod tests {
         let trouble = sink.take_trouble();
         assert_eq!(trouble.starvations.len(), 1, "{trouble:?}");
         let quiet = trouble.starvations[0].1;
-        assert!(quiet >= Duration::from_millis(250) && quiet <= Duration::from_millis(400), "{quiet:?}");
+        assert!(
+            quiet >= Duration::from_millis(250) && quiet <= Duration::from_millis(400),
+            "{quiet:?}"
+        );
         assert_eq!(dry.load(std::sync::atomic::Ordering::Relaxed), 1, "told as it ran dry");
         // Taken: the next call starts empty.
         assert_eq!(sink.take_trouble(), PlayoutTrouble::default());

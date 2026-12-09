@@ -25,9 +25,7 @@ use std::sync::OnceLock;
 
 use anyhow::{anyhow, Result};
 
-use crate::{
-    AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine,
-};
+use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 
 pub type TtsFn = unsafe extern "C" fn(*const c_char, *mut u32, *mut usize) -> *mut u8;
 pub type SttFn = unsafe extern "C" fn(*const u8, usize, u32, *mut *mut c_char) -> i32;
@@ -74,10 +72,7 @@ impl VoiceEngine for AppleVoiceEngine {
 
     fn stt(&self, format: AudioFormat) -> Result<Box<dyn SttSession>> {
         Ok(Box::new(AppleStt {
-            format: AudioFormat {
-                channels: 1,
-                ..format
-            },
+            format: AudioFormat { channels: 1, ..format },
             pcm: Vec::new(),
         }))
     }
@@ -163,24 +158,14 @@ impl AppleStt {
         if self.pcm.is_empty() {
             return Ok(None);
         }
-        let bytes =
-            unsafe { slice::from_raw_parts(self.pcm.as_ptr() as *const u8, self.pcm.len() * 2) };
+        let bytes = unsafe { slice::from_raw_parts(self.pcm.as_ptr() as *const u8, self.pcm.len() * 2) };
         let bindings = bindings()?;
         let mut out: *mut c_char = std::ptr::null_mut();
-        let status = unsafe {
-            (bindings.stt)(
-                bytes.as_ptr(),
-                bytes.len(),
-                self.format.sample_rate,
-                &mut out,
-            )
-        };
+        let status = unsafe { (bindings.stt)(bytes.as_ptr(), bytes.len(), self.format.sample_rate, &mut out) };
         if status != 0 || out.is_null() {
             return Err(anyhow!("apple stt failed with status {status}"));
         }
-        let text = unsafe { CStr::from_ptr(out) }
-            .to_string_lossy()
-            .into_owned();
+        let text = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
         unsafe { (bindings.free_text)(out) };
         self.pcm.clear();
         Ok((!text.trim().is_empty()).then_some(text))

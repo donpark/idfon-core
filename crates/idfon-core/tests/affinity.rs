@@ -37,7 +37,9 @@ async fn relay_pair(map: &RelayMap) -> (Endpoint, Endpoint, Connection, Connecti
             .bind()
     };
     let (client, server) = (bind().await.unwrap(), bind().await.unwrap());
-    tokio::time::timeout(Duration::from_secs(10), server.online()).await.expect("relay online");
+    tokio::time::timeout(Duration::from_secs(10), server.online())
+        .await
+        .expect("relay online");
     let addr = server.addr();
     assert!(addr.ip_addrs().next().is_none(), "relay-only: no direct address");
     connect(client, server, addr).await
@@ -74,7 +76,10 @@ async fn relay_paths_follow_the_excluded_list() {
     // Listed as excluded (as n0's relays are under auto), it is not.
     assert_eq!(affinity::pick(&conn, &except(&url)), None);
     assert_eq!(affinity::pick(&conn, &Paths::Direct), None);
-    assert_eq!(affinity::wait(&conn, &Paths::Direct, Duration::from_millis(300)).await, None);
+    assert_eq!(
+        affinity::wait(&conn, &Paths::Direct, Duration::from_millis(300)).await,
+        None
+    );
 }
 
 #[test]
@@ -82,7 +87,10 @@ fn shared_relays_are_ours_and_the_n0_defaults() {
     let shared = affinity::shared_relays();
     assert_eq!(shared[0].as_str(), "https://relay.idfon.net:8443/");
     assert!(shared.len() >= 5, "{shared:?}");
-    assert!(shared[1..].iter().all(|url| url.as_str().contains(".n0.iroh.link")), "{shared:?}");
+    assert!(
+        shared[1..].iter().all(|url| url.as_str().contains(".n0.iroh.link")),
+        "{shared:?}"
+    );
 }
 
 /// A stream attached with no allowed path is refused, untouched; the
@@ -100,7 +108,10 @@ async fn attach_without_an_allowed_path_is_refused() {
     send.reset(NO_ALLOWED_PATH).unwrap();
     let mut recv = accepted.accept_uni().await.unwrap();
     let error = recv.read_to_end(16).await.unwrap_err();
-    assert!(error.to_string().contains(&format!("{}", NO_ALLOWED_PATH.into_inner())), "{error}");
+    assert!(
+        error.to_string().contains(&format!("{}", NO_ALLOWED_PATH.into_inner())),
+        "{error}"
+    );
 }
 
 /// An attached stream on an allowed path delivers all its data.

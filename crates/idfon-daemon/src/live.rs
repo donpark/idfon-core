@@ -43,13 +43,7 @@ fn publishers() -> &'static Mutex<HashMap<String, Running>> {
 }
 
 fn error(id: &str, method: &str, message: impl Into<String>) -> Response {
-    crate::error_response(
-        id.to_string(),
-        method,
-        ErrorCode::InvalidRequest,
-        message.into(),
-        false,
-    )
+    crate::error_response(id.to_string(), method, ErrorCode::InvalidRequest, message.into(), false)
 }
 
 /// `media.live.publish` — publish a media file as a live broadcast.
@@ -65,11 +59,7 @@ pub fn live_publish(request: &Request) -> Response {
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
     else {
-        return error(
-            &request.id,
-            method,
-            "file is required (mic source not supported yet)",
-        );
+        return error(&request.id, method, "file is required (mic source not supported yet)");
     };
     let loop_playback = request
         .params
@@ -121,18 +111,15 @@ pub fn live_publish(request: &Request) -> Response {
         }
     };
     let id = format!("live-{}", name.trim_start_matches("idfon-live-"));
-    publishers()
-        .lock()
-        .expect("live publishers poisoned")
-        .insert(
-            id.clone(),
-            Running {
-                publisher,
-                ticket: ticket.to_string(),
-                kind,
-                file: serde_json::json!(file),
-            },
-        );
+    publishers().lock().expect("live publishers poisoned").insert(
+        id.clone(),
+        Running {
+            publisher,
+            ticket: ticket.to_string(),
+            kind,
+            file: serde_json::json!(file),
+        },
+    );
     ok(
         &request.id,
         serde_json::json!({"id": id, "name": name, "ticket": ticket, "file": file, "kind": kind,
@@ -143,11 +130,7 @@ pub fn live_publish(request: &Request) -> Response {
 /// Parses the optional video quality ladder (`presets: ["180p", ...]`).
 fn video_presets(request: &Request) -> Result<Vec<idfon_media::video::VideoPreset>, String> {
     use std::str::FromStr;
-    match request
-        .params
-        .get("presets")
-        .and_then(serde_json::Value::as_array)
-    {
+    match request.params.get("presets").and_then(serde_json::Value::as_array) {
         None => Ok(vec![
             idfon_media::video::VideoPreset::P180,
             idfon_media::video::VideoPreset::P360,
@@ -160,9 +143,8 @@ fn video_presets(request: &Request) -> Result<Vec<idfon_media::video::VideoPrese
                     .as_str()
                     .ok_or_else(|| "presets must be strings".to_string())
                     .and_then(|s| {
-                        idfon_media::video::VideoPreset::from_str(s).map_err(|_| {
-                            format!("unknown preset '{s}' (expected 180p, 360p, 720p, 1080p)")
-                        })
+                        idfon_media::video::VideoPreset::from_str(s)
+                            .map_err(|_| format!("unknown preset '{s}' (expected 180p, 360p, 720p, 1080p)"))
                     })
             })
             .collect(),
@@ -174,11 +156,7 @@ pub fn live_stop(request: &Request) -> Response {
     let Some(id) = request.params.get("id").and_then(serde_json::Value::as_str) else {
         return error(&request.id, &request.method, "id is required");
     };
-    match publishers()
-        .lock()
-        .expect("live publishers poisoned")
-        .remove(id)
-    {
+    match publishers().lock().expect("live publishers poisoned").remove(id) {
         Some(running) => running.publisher.stop(),
         None => {
             return crate::error_response(
@@ -251,9 +229,7 @@ pub fn live_subscribe(request: &Request) -> Response {
                 "mid" | "medium" => Ok(idfon_media::video::Quality::Mid),
                 "high" => Ok(idfon_media::video::Quality::High),
                 "highest" => Ok(idfon_media::video::Quality::Highest),
-                other => Err(format!(
-                    "unknown quality '{other}' (expected low, mid, high, highest)"
-                )),
+                other => Err(format!("unknown quality '{other}' (expected low, mid, high, highest)")),
             })
             .transpose();
         let quality = match quality {
@@ -272,11 +248,7 @@ pub fn live_subscribe(request: &Request) -> Response {
                     "subscribe_ms": stats.subscribe_ms,
                 }),
             ),
-            Err(err) => error(
-                &request.id,
-                &request.method,
-                format!("live subscribe failed: {err:#}"),
-            ),
+            Err(err) => error(&request.id, &request.method, format!("live subscribe failed: {err:#}")),
         }
     } else {
         match listen_to_wav(ticket, &out, seconds, relay) {
@@ -296,11 +268,7 @@ pub fn live_subscribe(request: &Request) -> Response {
                     "prebuffer_ms": stats.prebuffer_ms,
                 }),
             ),
-            Err(err) => error(
-                &request.id,
-                &request.method,
-                format!("live subscribe failed: {err:#}"),
-            ),
+            Err(err) => error(&request.id, &request.method, format!("live subscribe failed: {err:#}")),
         }
     }
 }
@@ -330,10 +298,7 @@ pub fn live_dial(
         .get("loop")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let seconds = request
-        .params
-        .get("seconds")
-        .and_then(serde_json::Value::as_u64);
+    let seconds = request.params.get("seconds").and_then(serde_json::Value::as_u64);
     let path = PathBuf::from(file);
     if !path.is_file() {
         return error(&request.id, method, format!("file not found: {file}"));
@@ -429,18 +394,14 @@ pub fn live_answer(
                 "mid" | "medium" => Ok(idfon_media::video::Quality::Mid),
                 "high" => Ok(idfon_media::video::Quality::High),
                 "highest" => Ok(idfon_media::video::Quality::Highest),
-                other => Err(format!(
-                    "unknown quality '{other}' (expected low, mid, high, highest)"
-                )),
+                other => Err(format!("unknown quality '{other}' (expected low, mid, high, highest)")),
             })
             .transpose();
         let quality = match quality {
             Ok(quality) => quality,
             Err(message) => return error(&request.id, method, message),
         };
-        return match idfon_media::video::answer_to_h264(
-            transport, &out, seconds, wait, &callers, quality,
-        ) {
+        return match idfon_media::video::answer_to_h264(transport, &out, seconds, wait, &callers, quality) {
             Ok(stats) => ok(
                 &request.id,
                 serde_json::json!({

@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Lint first: clippy must stay clean (warnings are errors).
+# Lint first: formatted (rustfmt.toml), and clippy clean (warnings are errors).
+sh ./scripts/fmt.sh --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p idfon-adapt --features sim --all-targets -- -D warnings
 

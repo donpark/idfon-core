@@ -123,11 +123,7 @@ impl ArtifactSelector {
                 }
             }
             ArtifactSelector::Region {
-                x,
-                y,
-                width,
-                height,
-                ..
+                x, y, width, height, ..
             } => {
                 let unit = |value: f64| (0.0..=1.0).contains(&value);
                 let inside = *x + *width <= 1.0 + f64::EPSILON && *y + *height <= 1.0 + f64::EPSILON;
@@ -178,9 +174,7 @@ pub struct ArtifactRef {
 impl ArtifactRef {
     pub fn validate(&self) -> Result<(), ArtifactError> {
         if self.artifact_id.trim().is_empty() {
-            return Err(ArtifactError::InvalidSelector(
-                "artifact id is empty".into(),
-            ));
+            return Err(ArtifactError::InvalidSelector("artifact id is empty".into()));
         }
         self.selector.validate()
     }
@@ -232,16 +226,14 @@ pub fn decode_artifact(text: &str) -> Result<Artifact, ArtifactError> {
     let body = text
         .strip_prefix(ARTIFACT_PREFIX)
         .ok_or_else(|| ArtifactError::Malformed("not an artifact envelope".into()))?;
-    let artifact: Artifact =
-        serde_json::from_str(body).map_err(|e| ArtifactError::Malformed(e.to_string()))?;
+    let artifact: Artifact = serde_json::from_str(body).map_err(|e| ArtifactError::Malformed(e.to_string()))?;
     artifact.validate()?;
     Ok(artifact)
 }
 
 pub fn encode_reference(reference: &MessageReference) -> Result<String, ArtifactError> {
     reference.validate()?;
-    let body =
-        serde_json::to_string(reference).map_err(|e| ArtifactError::Malformed(e.to_string()))?;
+    let body = serde_json::to_string(reference).map_err(|e| ArtifactError::Malformed(e.to_string()))?;
     Ok(format!("{REFERENCE_PREFIX}{body}"))
 }
 
@@ -363,20 +355,15 @@ mod tests {
         }
         .validate()
         .is_err());
-        assert!(ArtifactSelector::TimeRange {
-            start_ms: 5,
-            end_ms: 5
-        }
-        .validate()
-        .is_err());
+        assert!(ArtifactSelector::TimeRange { start_ms: 5, end_ms: 5 }
+            .validate()
+            .is_err());
         assert!(ArtifactSelector::JsonPointer {
             pointer: "rows/3".into()
         }
         .validate()
         .is_err());
-        assert!(ArtifactSelector::Element { path: String::new() }
-            .validate()
-            .is_err());
+        assert!(ArtifactSelector::Element { path: String::new() }.validate().is_err());
     }
 
     #[test]

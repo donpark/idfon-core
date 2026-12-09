@@ -140,8 +140,7 @@ impl Introduction {
     pub fn from_value(value: &serde_json::Value) -> Result<Self, IntroError> {
         match value {
             serde_json::Value::String(text) => Self::from_json(text),
-            other => serde_json::from_value(other.clone())
-                .map_err(|error| IntroError::Json(error.to_string())),
+            other => serde_json::from_value(other.clone()).map_err(|error| IntroError::Json(error.to_string())),
         }
     }
 

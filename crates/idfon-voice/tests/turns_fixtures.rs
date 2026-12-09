@@ -87,17 +87,14 @@ fn fixtures_match_the_python_rules() {
                 let left = hop.frames.len() - 1 - i;
                 let (events, fin, reset) = sess.on_frame(&hop.mode, out.clone().try_into().unwrap(), *act_db, left);
                 let rec = &exp["frame_records"][h][i];
-                assert_eq!(reset, rec["reset"].as_bool().unwrap(), "{} hop {h} frame {i} reset", case.name);
-                let got: Vec<String> = events
-                    .iter()
-                    .map(|e| norm(&serde_json::to_value(e).unwrap()))
-                    .collect();
-                let want: Vec<String> = rec["events"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(norm)
-                    .collect();
+                assert_eq!(
+                    reset,
+                    rec["reset"].as_bool().unwrap(),
+                    "{} hop {h} frame {i} reset",
+                    case.name
+                );
+                let got: Vec<String> = events.iter().map(|e| norm(&serde_json::to_value(e).unwrap())).collect();
+                let want: Vec<String> = rec["events"].as_array().unwrap().iter().map(norm).collect();
                 assert_eq!(got, want, "{} hop {h} frame {i} events", case.name);
                 if let Some((_ev, audio)) = &fin {
                     assert_eq!(
@@ -107,7 +104,11 @@ fn fixtures_match_the_python_rules() {
                         case.name
                     );
                 } else {
-                    assert!(rec["final_turn_len"].is_null(), "{} hop {h} frame {i}: unexpected final", case.name);
+                    assert!(
+                        rec["final_turn_len"].is_null(),
+                        "{} hop {h} frame {i}: unexpected final",
+                        case.name
+                    );
                 }
             }
         }

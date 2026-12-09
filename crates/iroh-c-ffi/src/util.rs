@@ -67,14 +67,15 @@ fn tracing_dir() -> PathBuf {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn prune_runs(dir: &std::path::Path, current: u32, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut runs: std::collections::HashMap<u32, (Vec<PathBuf>, std::time::SystemTime)> =
-        Default::default();
+    let mut runs: std::collections::HashMap<u32, (Vec<PathBuf>, std::time::SystemTime)> = Default::default();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(stem) = name.strip_prefix("idfon-").and_then(|s| s.strip_suffix(".log")) else {
             continue;
         };
-        let Ok(pid) = stem.rsplit('-').next().unwrap_or(stem).parse::<u32>() else { continue };
+        let Ok(pid) = stem.rsplit('-').next().unwrap_or(stem).parse::<u32>() else {
+            continue;
+        };
         if pid == current {
             continue;
         }
@@ -82,7 +83,9 @@ fn prune_runs(dir: &std::path::Path, current: u32, keep: usize) {
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let run = runs.entry(pid).or_insert((Vec::new(), std::time::SystemTime::UNIX_EPOCH));
+        let run = runs
+            .entry(pid)
+            .or_insert((Vec::new(), std::time::SystemTime::UNIX_EPOCH));
         run.0.push(entry.path());
         run.1 = run.1.max(modified);
     }
@@ -107,7 +110,8 @@ mod tests {
             for name in [format!("idfon-{pid}.log"), format!("idfon-audio-{pid}.log")] {
                 let path = dir.join(name);
                 let file = std::fs::File::create(&path).unwrap();
-                file.set_modified(base + std::time::Duration::from_secs(pid as u64)).unwrap();
+                file.set_modified(base + std::time::Duration::from_secs(pid as u64))
+                    .unwrap();
             }
         }
         std::fs::write(dir.join("notes.log"), b"x").unwrap();
@@ -121,9 +125,19 @@ mod tests {
         assert_eq!(
             left,
             [
-                "idfon-1.log", "idfon-4.log", "idfon-5.log", "idfon-6.log", "idfon-7.log",
-                "idfon-8.log", "idfon-audio-1.log", "idfon-audio-4.log", "idfon-audio-5.log",
-                "idfon-audio-6.log", "idfon-audio-7.log", "idfon-audio-8.log", "notes.log",
+                "idfon-1.log",
+                "idfon-4.log",
+                "idfon-5.log",
+                "idfon-6.log",
+                "idfon-7.log",
+                "idfon-8.log",
+                "idfon-audio-1.log",
+                "idfon-audio-4.log",
+                "idfon-audio-5.log",
+                "idfon-audio-6.log",
+                "idfon-audio-7.log",
+                "idfon-audio-8.log",
+                "notes.log",
             ]
         );
         std::fs::remove_dir_all(&dir).unwrap();

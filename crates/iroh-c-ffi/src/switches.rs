@@ -43,7 +43,8 @@ struct Switches {
 
 impl Switches {
     fn hevc(&self, now: Instant) -> bool {
-        self.hevc_yes_at.is_some_and(|at| now.saturating_duration_since(at) < VALID)
+        self.hevc_yes_at
+            .is_some_and(|at| now.saturating_duration_since(at) < VALID)
     }
 
     fn due(&self, now: Instant) -> bool {
@@ -63,11 +64,13 @@ impl Switches {
     }
 }
 
-static SWITCHES: Mutex<Switches> =
-    Mutex::new(Switches { hevc_yes_at: None, next_check: None, in_flight: false });
+static SWITCHES: Mutex<Switches> = Mutex::new(Switches {
+    hevc_yes_at: None,
+    next_check: None,
+    in_flight: false,
+});
 /// Whether the process's first lookup has finished, answered or not.
-static SETTLED: LazyLock<tokio::sync::watch::Sender<bool>> =
-    LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+static SETTLED: LazyLock<tokio::sync::watch::Sender<bool>> = LazyLock::new(|| tokio::sync::watch::Sender::new(false));
 
 fn switches() -> std::sync::MutexGuard<'static, Switches> {
     SWITCHES.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -181,7 +184,10 @@ mod tests {
     #[test]
     fn lookups_recheck_hourly_and_retry_a_failure_sooner() {
         let now = Instant::now();
-        let mut switches = Switches { in_flight: true, ..Switches::default() };
+        let mut switches = Switches {
+            in_flight: true,
+            ..Switches::default()
+        };
         assert!(!switches.due(now), "one lookup at a time");
         switches.record(now, Some(true));
         assert!(!switches.due(now + RECHECK - Duration::from_secs(1)));

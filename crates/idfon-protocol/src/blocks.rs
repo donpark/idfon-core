@@ -24,8 +24,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::artifacts::{
-    decode_artifact, decode_reference, encode_artifact, encode_reference, Artifact, ArtifactError,
-    ArtifactSelector, MessageReference,
+    decode_artifact, decode_reference, encode_artifact, encode_reference, Artifact, ArtifactError, ArtifactSelector,
+    MessageReference,
 };
 
 /// The headers a reply can be split on. Keep in step with the shells.
@@ -123,9 +123,7 @@ impl BlockBody {
 
 impl Block {
     pub fn new(body: BlockBody, index: usize) -> Self {
-        let id = body
-            .declared_id()
-            .unwrap_or_else(|| derive_id(&body, index));
+        let id = body.declared_id().unwrap_or_else(|| derive_id(&body, index));
         Self { id, body }
     }
 }
@@ -229,9 +227,7 @@ fn decode_envelope(envelope: &str, index: usize) -> Block {
     }
     if envelope.starts_with("IDFON-REF/1\n") {
         return match decode_reference(envelope) {
-            Ok(reference) if reference.validate().is_ok() => {
-                Block::new(BlockBody::Reference { reference }, index)
-            }
+            Ok(reference) if reference.validate().is_ok() => Block::new(BlockBody::Reference { reference }, index),
             _ => unparsed(),
         };
     }
@@ -547,10 +543,7 @@ mod tests {
                 "created_at": "2026-10-11T00:00:00Z",
             })
         );
-        assert!(matches!(
-            &parse(&no_ticket)[0].body,
-            BlockBody::Unparsed { .. }
-        ));
+        assert!(matches!(&parse(&no_ticket)[0].body, BlockBody::Unparsed { .. }));
         // A render spec must be a spec.
         for bad in [
             serde_json::json!({"spec": {"elements": {}}}),

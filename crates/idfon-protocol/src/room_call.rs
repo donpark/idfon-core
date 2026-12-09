@@ -141,7 +141,10 @@ impl RoomCallControl {
             RoomCallAction::Leave => "leave",
             RoomCallAction::Full => "full",
         };
-        let mut text = format!("{LIVE_PREFIX}action={action}\nroom={}\ncall_id={}", self.room, self.call_id);
+        let mut text = format!(
+            "{LIVE_PREFIX}action={action}\nroom={}\ncall_id={}",
+            self.room, self.call_id
+        );
         if self.inc != 0 {
             text.push_str(&format!("\ninc={}", self.inc));
         }
@@ -367,7 +370,10 @@ impl RoomCall {
     fn stamp(&mut self, now_ms: u64) -> u64 {
         if self.inc == 0 {
             // Mixed with the peer id so two members starting in the same ms differ.
-            let salt = self.me.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+            let salt = self
+                .me
+                .bytes()
+                .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
             self.inc = (now_ms ^ salt.rotate_left(17)).max(1);
         }
         self.next_seq = (self.next_seq + 1).max(now_ms.saturating_mul(1_000));
@@ -393,7 +399,10 @@ impl RoomCall {
 
     fn control(&mut self, action: RoomCallAction, call_id: &str, now_ms: u64) -> RoomCallControl {
         let seq = self.stamp(now_ms);
-        RoomCallControl { inc: self.inc, ..RoomCallControl::bare(action, &self.room, call_id, seq) }
+        RoomCallControl {
+            inc: self.inc,
+            ..RoomCallControl::bare(action, &self.room, call_id, seq)
+        }
     }
 
     /// This side joins at `now_ms`, starting a session with `new_call_id` if
@@ -443,7 +452,9 @@ impl RoomCall {
         self.lost.clear();
         let mut effects: Vec<Effect> = self.members.keys().cloned().map(Effect::Unsubscribe).collect();
         if let Some(call_id) = self.call_id.clone() {
-            effects.push(Effect::SendRoom(self.control(RoomCallAction::Leave, &call_id, now_ms).encode()));
+            effects.push(Effect::SendRoom(
+                self.control(RoomCallAction::Leave, &call_id, now_ms).encode(),
+            ));
         }
         effects
     }
@@ -466,7 +477,10 @@ impl RoomCall {
     /// A direct join to `peer`, as an announcement: a member that hears it answers.
     fn probe(&mut self, peer: &str, now_ms: u64) -> Option<Effect> {
         let join = self.join_control(false, now_ms)?;
-        Some(Effect::SendDirect { peer: peer.to_string(), text: join.encode() })
+        Some(Effect::SendDirect {
+            peer: peer.to_string(),
+            text: join.encode(),
+        })
     }
 
     /// What this member's clock asks it to announce now: `Some(false)` for a
@@ -509,7 +523,9 @@ impl RoomCall {
             if let Some(local) = self.waiting.take() {
                 let call_id = self.call_id.clone();
                 let me = self.me.clone();
-                effects.extend(self.join(local, now_ms, move || call_id.unwrap_or_else(|| format!("call-{me}-{now_ms}"))));
+                effects.extend(self.join(local, now_ms, move || {
+                    call_id.unwrap_or_else(|| format!("call-{me}-{now_ms}"))
+                }));
             }
         }
         if self.joined.is_some() {
@@ -522,7 +538,8 @@ impl RoomCall {
             }
         }
         // Probe the members lost by media: forget them once probing ran out.
-        self.lost.retain(|_, (lost_at, _)| now_ms.saturating_sub(*lost_at) <= EXPIRE_MS);
+        self.lost
+            .retain(|_, (lost_at, _)| now_ms.saturating_sub(*lost_at) <= EXPIRE_MS);
         let due: Vec<String> = self
             .lost
             .iter()
@@ -601,7 +618,15 @@ impl RoomCall {
         } else {
             known.map_or((0, 0), |seen| (seen.inc, seen.seq))
         };
-        self.seen.insert(sender.to_string(), Seen { inc, seq, at_ms: now_ms, heard });
+        self.seen.insert(
+            sender.to_string(),
+            Seen {
+                inc,
+                seq,
+                at_ms: now_ms,
+                heard,
+            },
+        );
         // Heard from: no longer probed (a join re-adds it, a leave ends it).
         self.lost.remove(sender);
         match control.action {
@@ -699,8 +724,11 @@ impl RoomCall {
     /// Keep only the first 12 people by (join time, peer id). This side
     /// withdraws if ranked out; members ranked out are dropped and told.
     fn enforce_cap(&mut self, now_ms: u64) -> Vec<Effect> {
-        let mut order: Vec<(u64, String)> =
-            self.members.values().map(|member| (member.since, member.peer.clone())).collect();
+        let mut order: Vec<(u64, String)> = self
+            .members
+            .values()
+            .map(|member| (member.since, member.peer.clone()))
+            .collect();
         if self.joined.is_some() {
             order.push((self.since, self.me.clone()));
         }
@@ -721,7 +749,10 @@ impl RoomCall {
             if self.joined.is_some() {
                 if let Some(call_id) = self.call_id.clone() {
                     let full = self.control(RoomCallAction::Full, &call_id, now_ms);
-                    effects.push(Effect::SendDirect { peer, text: full.encode() });
+                    effects.push(Effect::SendDirect {
+                        peer,
+                        text: full.encode(),
+                    });
                 }
             }
         }
@@ -764,11 +795,18 @@ mod tests {
         assert!(!is_room_call_control(one_to_one));
         assert_eq!(RoomCallControl::decode(one_to_one), None);
         // A join without a ticket is malformed.
-        assert_eq!(RoomCallControl::decode("IDFON-LIVE/1\naction=join\nroom=r\ncall_id=c"), None);
+        assert_eq!(
+            RoomCallControl::decode("IDFON-LIVE/1\naction=join\nroom=r\ncall_id=c"),
+            None
+        );
     }
 
     fn local(name: &str) -> LocalJoin {
-        LocalJoin { ticket: format!("ilv1:{name}"), addr: None, audio_codec: None }
+        LocalJoin {
+            ticket: format!("ilv1:{name}"),
+            addr: None,
+            audio_codec: None,
+        }
     }
 
     fn sent(effects: &[Effect]) -> RoomCallControl {
@@ -804,7 +842,11 @@ mod tests {
         b.receive("a", &refresh, REFRESH_MS + 10);
         let heard = b.heard();
         assert_eq!(heard.len(), 1);
-        assert_eq!((heard[0].controls, heard[0].last_ms), (2, REFRESH_MS + 10), "the repeated join isn't counted");
+        assert_eq!(
+            (heard[0].controls, heard[0].last_ms),
+            (2, REFRESH_MS + 10),
+            "the repeated join isn't counted"
+        );
         assert_eq!(a.refreshes(), (1, REFRESH_MS));
         b.tick(REFRESH_MS + 20);
         assert_eq!(b.refreshes().0, 1, "b refreshed once too");
@@ -852,7 +894,14 @@ mod tests {
         }
         assert_eq!(
             sends,
-            [(10_000, false), (30_000, false), (60_000, false), (180_000, true), (300_000, true), (420_000, true)],
+            [
+                (10_000, false),
+                (30_000, false),
+                (60_000, false),
+                (180_000, true),
+                (300_000, true),
+                (420_000, true)
+            ],
             "announced (answered by all) in the first minute, then a refresh every {REFRESH_MS} ms"
         );
         assert_eq!(a.refreshes().0, 6);
@@ -875,7 +924,9 @@ mod tests {
         // a is alive (the loss was b's): it answers and is back.
         let answer = direct(&a.receive("b", &probe, 1_100), "b").expect("a answers the probe");
         let effects = b.receive("a", &answer, 1_200);
-        assert!(effects.iter().any(|effect| matches!(effect, Effect::Subscribe(member) if member.peer == "a")));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Subscribe(member) if member.peer == "a")));
         assert!(b.members.contains_key("a"));
         assert_eq!(b.lost().count(), 0, "heard from: no longer probed");
     }
@@ -892,7 +943,11 @@ mod tests {
         for now in (2_000..=1_000 + EXPIRE_MS + 60_000).step_by(1_000) {
             probes += usize::from(direct(&b.tick(now), "a").is_some());
         }
-        assert_eq!(probes as u64, EXPIRE_MS / PROBE_MS + 1, "one at the loss, then every {PROBE_MS} ms");
+        assert_eq!(
+            probes as u64,
+            EXPIRE_MS / PROBE_MS + 1,
+            "one at the loss, then every {PROBE_MS} ms"
+        );
         assert_eq!(b.lost().count(), 0, "forgotten after {EXPIRE_MS} ms");
         // A loss reported for someone not on the roster probes nobody.
         assert!(direct(&b.peer_lost("x", 400_000), "x").is_none());

@@ -122,8 +122,7 @@ fn add_link_from_json(bytes: &[u8]) -> Result<AddLink, String> {
         Some(contact) => (contact.clone(), value.get("intro").cloned()),
         None => (value, None),
     };
-    let contact = serde_json::from_value(contact)
-        .map_err(|error| format!("invalid contact ticket: {error}"))?;
+    let contact = serde_json::from_value(contact).map_err(|error| format!("invalid contact ticket: {error}"))?;
     let intro = intro
         .filter(|intro| !intro.is_null())
         .and_then(|intro| Introduction::from_value(&intro).ok());
@@ -184,8 +183,9 @@ pub fn vcard_add_links(text: &str) -> Result<Vec<AddLink>, String> {
                 intro: from_url.and_then(|link| link.intro),
             },
             None => match url_json(&lines) {
-                Some(json) => add_link_from_json(json.as_bytes())
-                    .map_err(|error| format!("invalid X-IDFON-TICKET: {error}"))?,
+                Some(json) => {
+                    add_link_from_json(json.as_bytes()).map_err(|error| format!("invalid X-IDFON-TICKET: {error}"))?
+                }
                 None => continue,
             },
         };
@@ -243,7 +243,6 @@ fn property(lines: &[String], name: &str) -> Option<String> {
     lines.iter().find_map(|line| {
         let (key, value) = line.split_once(':')?;
         let key = key.split(';').next().unwrap_or_default();
-        key.eq_ignore_ascii_case(name)
-            .then(|| value.to_string())
+        key.eq_ignore_ascii_case(name).then(|| value.to_string())
     })
 }

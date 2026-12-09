@@ -79,8 +79,7 @@ fn lease_days() -> u64 {
 /// warn on every tick).
 fn normalize_endpoint(value: &str) -> Option<String> {
     let lowered = value.trim().to_lowercase();
-    (lowered.len() == 64 && lowered.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then_some(lowered)
+    (lowered.len() == 64 && lowered.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(lowered)
 }
 
 /// Every endpoint id the daemon wants admitted: local identities' transport
@@ -104,10 +103,7 @@ fn desired_endpoints(identities: &[Identity], peers: &[Peer]) -> BTreeMap<String
             add(endpoint, &peer.name);
         }
         for device in &peer.devices {
-            add(
-                &device.endpoint_id,
-                device.label.as_deref().unwrap_or(&peer.name),
-            );
+            add(&device.endpoint_id, device.label.as_deref().unwrap_or(&peer.name));
         }
     }
     out
@@ -215,13 +211,8 @@ impl Client {
         // The proof names the origin this daemon is talking to, so a relay
         // only accepts a signature made for it.
         let origin = auth_origin(&self.base)?;
-        let signature = idfon_core::sign_relay_owner_proof(
-            &signer.key,
-            &signer.identity,
-            &signer.endpoint,
-            nonce,
-            &origin,
-        );
+        let signature =
+            idfon_core::sign_relay_owner_proof(&signer.key, &signer.identity, &signer.endpoint, nonce, &origin);
         let enroll = serde_json::json!({
             "identity": signer.identity,
             "endpoint_id": signer.endpoint,
@@ -269,12 +260,7 @@ impl Client {
         loop {
             let token = self.owner_token(signer).await?;
             let (status, value) = self
-                .call(
-                    reqwest::Method::POST,
-                    "/owner/entries",
-                    Some(&body),
-                    Some(&token),
-                )
+                .call(reqwest::Method::POST, "/owner/entries", Some(&body), Some(&token))
                 .await?;
             if status.is_success() {
                 return Ok(());
@@ -408,11 +394,7 @@ fn persist_admitted(store: &Arc<Mutex<Store>>, admitted: &BTreeSet<String>) -> R
         .map_err(|error| anyhow!("save relay_admitted: {error}"))
 }
 
-async fn reconcile(
-    client: &Client,
-    store: &Arc<Mutex<Store>>,
-    owner: &mut Option<Signer>,
-) -> Result<()> {
+async fn reconcile(client: &Client, store: &Arc<Mutex<Store>>, owner: &mut Option<Signer>) -> Result<()> {
     let snapshot = snapshot(store);
     if snapshot.signers.is_empty() {
         return Ok(());
@@ -451,10 +433,7 @@ async fn reconcile(
             admitted.insert(endpoint.clone());
             continue;
         }
-        if leases
-            .get(endpoint)
-            .is_some_and(|expires| *expires > top_up_below)
-        {
+        if leases.get(endpoint).is_some_and(|expires| *expires > top_up_below) {
             admitted.insert(endpoint.clone());
             continue;
         }
@@ -522,9 +501,18 @@ mod tests {
 
     #[test]
     fn auth_origin_matches_url_origin() {
-        assert_eq!(super::auth_origin("https://Relay.Example.com:9443/").unwrap(), "https://relay.example.com:9443");
-        assert_eq!(super::auth_origin("https://relay.example.com:443").unwrap(), "https://relay.example.com");
-        assert_eq!(super::auth_origin("http://127.0.0.1:9090").unwrap(), "http://127.0.0.1:9090");
+        assert_eq!(
+            super::auth_origin("https://Relay.Example.com:9443/").unwrap(),
+            "https://relay.example.com:9443"
+        );
+        assert_eq!(
+            super::auth_origin("https://relay.example.com:443").unwrap(),
+            "https://relay.example.com"
+        );
+        assert_eq!(
+            super::auth_origin("http://127.0.0.1:9090").unwrap(),
+            "http://127.0.0.1:9090"
+        );
     }
     use super::*;
     use std::io::{Read, Write};
@@ -604,8 +592,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            desired
-                ["cc33333333333333333333333333333333333333333333333333333333333333"],
+            desired["cc33333333333333333333333333333333333333333333333333333333333333"],
             "iPad"
         );
     }
@@ -708,7 +695,10 @@ mod tests {
                 200,
                 format!(r#"{{"token":"tok.abc","expires":{far},"endpoint_id":"x"}}"#),
             ),
-            (200, r#"{"nonce":"00112233445566778899aabbccddeeff","expires":0}"#.to_owned()),
+            (
+                200,
+                r#"{"nonce":"00112233445566778899aabbccddeeff","expires":0}"#.to_owned(),
+            ),
         ]);
         let client = Client::new(base, 30).expect("client");
         let signer = signer();
@@ -720,7 +710,10 @@ mod tests {
             let captured = captured.lock().expect("captured");
             // Compare parsed bodies: key order depends on serde_json's
             // `preserve_order`, which any crate in the build can turn on.
-            assert_eq!((captured[0].0.as_str(), captured[0].1.as_str()), ("POST", "/owner/challenge"));
+            assert_eq!(
+                (captured[0].0.as_str(), captured[0].1.as_str()),
+                ("POST", "/owner/challenge")
+            );
             let challenge: serde_json::Value = serde_json::from_str(&captured[0].2).expect("json");
             assert_eq!(
                 challenge,
@@ -738,8 +731,7 @@ mod tests {
                 &auth_origin(&client.base).expect("origin"),
             );
             let raw = hex::decode(enroll["signature"].as_str().expect("signature")).expect("hex");
-            let signature =
-                Signature::from_bytes(<&[u8; 64]>::try_from(raw.as_slice()).expect("64 bytes"));
+            let signature = Signature::from_bytes(<&[u8; 64]>::try_from(raw.as_slice()).expect("64 bytes"));
             signer
                 .key
                 .verifying_key()
@@ -760,11 +752,10 @@ mod tests {
             assert_eq!(body["endpoint_id"], endpoint);
             assert_eq!(body["label"], "phone");
             assert_eq!(body["lease_days"], 30);
-            assert_eq!(captured[3], (
-                "DELETE".into(),
-                format!("/owner/entries/{endpoint}"),
-                String::new(),
-            ));
+            assert_eq!(
+                captured[3],
+                ("DELETE".into(), format!("/owner/entries/{endpoint}"), String::new(),)
+            );
         }
     }
 
@@ -776,13 +767,19 @@ mod tests {
             (200, r#"{"endpoint_id":"x","lease_expires":1}"#.to_owned()),
             (
                 200,
-                format!(r#"{{"token":"tok.new","expires":{},"endpoint_id":"x"}}"#, now_ms() + 60_000),
+                format!(
+                    r#"{{"token":"tok.new","expires":{},"endpoint_id":"x"}}"#,
+                    now_ms() + 60_000
+                ),
             ),
             (200, r#"{"nonce":"aabb","expires":0}"#.to_owned()),
             (403, r#"{"error":"owner token required"}"#.to_owned()),
             (
                 200,
-                format!(r#"{{"token":"tok.old","expires":{},"endpoint_id":"x"}}"#, now_ms() + 60_000),
+                format!(
+                    r#"{{"token":"tok.old","expires":{},"endpoint_id":"x"}}"#,
+                    now_ms() + 60_000
+                ),
             ),
             (200, r#"{"nonce":"0011","expires":0}"#.to_owned()),
         ]);

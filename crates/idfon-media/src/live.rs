@@ -105,28 +105,18 @@ impl LivePublisher {
     /// `relay` set, the endpoint uses the configured relays as a fallback
     /// transport; without it, subscribers must reach the endpoint directly
     /// (loopback/LAN) and no relay traffic is generated at all.
-    pub fn start(
-        path: &Path,
-        loop_playback: bool,
-        name: &str,
-        relay: bool,
-    ) -> anyhow::Result<(Self, String)> {
+    pub fn start(path: &Path, loop_playback: bool, name: &str, relay: bool) -> anyhow::Result<(Self, String)> {
         // The daemon dispatches on tokio workers; runtime creation and
         // block_on must happen on a fresh thread (see blob.rs).
         let path = path.to_path_buf();
         let name = name.to_string();
-        let handle = std::thread::spawn(move || {
-            Self::start_blocking(path, loop_playback, name, relay)
-        });
-        handle.join().map_err(|_| anyhow::anyhow!("publisher thread panicked"))?
+        let handle = std::thread::spawn(move || Self::start_blocking(path, loop_playback, name, relay));
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("publisher thread panicked"))?
     }
 
-    fn start_blocking(
-        path: PathBuf,
-        loop_playback: bool,
-        name: String,
-        relay: bool,
-    ) -> anyhow::Result<(Self, String)> {
+    fn start_blocking(path: PathBuf, loop_playback: bool, name: String, relay: bool) -> anyhow::Result<(Self, String)> {
         let runtime = tokio::runtime::Runtime::new()?;
         let (tx, rx) = std::sync::mpsc::channel();
         // The task owns the node AND LocalBroadcast and holds them across the
@@ -149,9 +139,7 @@ impl LivePublisher {
                 Ok(capture) => capture,
                 Err(err) => return fail(format!("audio file source: {err:#}")),
             };
-            if let Err(err) =
-                broadcast.set_audio(Box::new(capture).into_source(), voice_encoding())
-            {
+            if let Err(err) = broadcast.set_audio(Box::new(capture).into_source(), voice_encoding()) {
                 return fail(format!("set audio: {err:#}"));
             }
             let ticket = match live.ticket(&name) {
@@ -181,7 +169,6 @@ impl LivePublisher {
         .join();
     }
 }
-
 
 /// Result of a [`listen_to_wav`] capture.
 #[derive(Debug, Clone)]
@@ -233,11 +220,9 @@ pub(crate) async fn build_endpoint(relay: bool) -> anyhow::Result<Endpoint> {
         idfon_core::relay::endpoint_builder()?
     } else {
         let key = iroh::SecretKey::generate();
-        let builder = idfon_core::relay::apply(
-            idfon_core::tls::builder(),
-            &idfon_core::relay::RelayConfig::disabled(),
-        )?
-        .secret_key(key.clone());
+        let builder =
+            idfon_core::relay::apply(idfon_core::tls::builder(), &idfon_core::relay::RelayConfig::disabled())?
+                .secret_key(key.clone());
         match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(key.public()) {
             Ok(mdns) => builder.address_lookup(mdns),
             Err(error) => {
@@ -257,12 +242,7 @@ pub(crate) async fn build_endpoint(relay: bool) -> anyhow::Result<Endpoint> {
 /// Subscribes to a live ticket and records up to `seconds` of audio to a
 /// 16-bit PCM mono 48 kHz WAV. Retries the initial subscribe: the publisher
 /// may not have announced its catalog yet.
-pub fn listen_to_wav(
-    ticket: &str,
-    out: &Path,
-    seconds: u64,
-    relay: bool,
-) -> anyhow::Result<ListenStats> {
+pub fn listen_to_wav(ticket: &str, out: &Path, seconds: u64, relay: bool) -> anyhow::Result<ListenStats> {
     let ticket = ticket.to_string();
     let out = out.to_path_buf();
     let handle = std::thread::spawn(move || {
@@ -317,8 +297,8 @@ async fn stream_peer(
     peer_addr: &str,
     seconds: Option<u64>,
 ) -> anyhow::Result<u64> {
-    let addr: EndpointAddr = serde_json::from_str(peer_addr)
-        .map_err(|err| anyhow::anyhow!("invalid peer endpoint address: {err}"))?;
+    let addr: EndpointAddr =
+        serde_json::from_str(peer_addr).map_err(|err| anyhow::anyhow!("invalid peer endpoint address: {err}"))?;
     let peer = addr.id;
     let (node, layout) = identity_node(transport);
     // The session is the capability: the call broadcast is visible to the
@@ -376,9 +356,15 @@ pub fn answer_to_wav(
 /// The endpoints an answer accepts. Empty is an error: answering must name
 /// who may call (a contact, or `--from`).
 pub(crate) fn parse_callers(ids: &[String]) -> anyhow::Result<Vec<EndpointId>> {
-    anyhow::ensure!(!ids.is_empty(), "no caller to accept: add the caller as a contact or pass --from");
+    anyhow::ensure!(
+        !ids.is_empty(),
+        "no caller to accept: add the caller as a contact or pass --from"
+    );
     ids.iter()
-        .map(|id| id.parse().map_err(|err| anyhow::anyhow!("invalid caller endpoint id {id}: {err}")))
+        .map(|id| {
+            id.parse()
+                .map_err(|err| anyhow::anyhow!("invalid caller endpoint id {id}: {err}"))
+        })
         .collect()
 }
 
@@ -410,13 +396,10 @@ async fn answer_wav(
     .map_err(|_| anyhow::anyhow!("no incoming call within {wait}s"))??;
     let caller = session.peer();
     let path = layout.path(caller, CALL_NAME)?;
-    let subscription = tokio::time::timeout(
-        Duration::from_secs(10),
-        node.subscribe(path, Reach::Direct(caller)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("caller never published its call broadcast"))?
-    .map_err(|err| anyhow::anyhow!("accept call: {err}"))?;
+    let subscription = tokio::time::timeout(Duration::from_secs(10), node.subscribe(path, Reach::Direct(caller)))
+        .await
+        .map_err(|_| anyhow::anyhow!("caller never published its call broadcast"))?
+        .map_err(|err| anyhow::anyhow!("accept call: {err}"))?;
     let remote = subscription.remote_broadcast();
     let stats = record_remote(&remote, &subscription.broadcast(), out, seconds, 0, true).await;
     drop(subscription);
@@ -491,12 +474,7 @@ async fn record_remote(
     let intervals: Vec<u128> = arrivals.windows(2).map(|w| w[1] - w[0]).collect();
     let jitter = if intervals.len() > 1 {
         let mean = intervals.iter().sum::<u128>() as f64 / intervals.len() as f64;
-        (intervals
-            .iter()
-            .map(|i| (*i as f64 - mean).powi(2))
-            .sum::<f64>()
-            / intervals.len() as f64)
-            .sqrt()
+        (intervals.iter().map(|i| (*i as f64 - mean).powi(2)).sum::<f64>() / intervals.len() as f64).sqrt()
     } else {
         0.0
     };
@@ -536,7 +514,11 @@ async fn record_remote(
         arrival_jitter_ms: (jitter * 10.0).round() / 10.0,
         wall_ms,
         subscribe_ms,
-        startup_ms: arrivals.first().copied().unwrap_or(0).saturating_sub(subscribe_ms as u128) as u64,
+        startup_ms: arrivals
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(subscribe_ms as u128) as u64,
         max_gap_ms,
         stalls_over_100ms: stalls,
         missing_packets: missing,
@@ -544,12 +526,7 @@ async fn record_remote(
     })
 }
 
-async fn listen_wav(
-    ticket: &str,
-    out: &Path,
-    seconds: u64,
-    relay: bool,
-) -> anyhow::Result<ListenStats> {
+async fn listen_wav(ticket: &str, out: &Path, seconds: u64, relay: bool) -> anyhow::Result<ListenStats> {
     let parsed: BroadcastTicket = ticket.parse()?;
     let local_endpoint = build_endpoint(relay).await?;
     // A viewer only dials: no router, no layout.
@@ -564,9 +541,7 @@ async fn listen_wav(
     let sub = {
         let mut result = None;
         for _attempt in 0..SUBSCRIBE_ATTEMPTS {
-            match tokio::time::timeout(SUBSCRIBE_TIMEOUT, live.subscribe_ticket(&parsed))
-            .await
-            {
+            match tokio::time::timeout(SUBSCRIBE_TIMEOUT, live.subscribe_ticket(&parsed)).await {
                 Ok(Ok(sub)) => {
                     result = Some(sub);
                     break;
@@ -575,8 +550,7 @@ async fn listen_wav(
                     last_err = format!("{e:#}");
                 }
                 Err(_) => {
-                    last_err =
-                        "timed out waiting for the broadcast to be announced".into();
+                    last_err = "timed out waiting for the broadcast to be announced".into();
                 }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -654,12 +628,8 @@ mod tests {
         let arrivals = [0u128, 20, 40, 60];
         let intervals: Vec<u128> = arrivals.windows(2).map(|w| w[1] - w[0]).collect();
         let mean = intervals.iter().sum::<u128>() as f64 / intervals.len() as f64;
-        let jitter = (intervals
-            .iter()
-            .map(|i| (*i as f64 - mean).powi(2))
-            .sum::<f64>()
-            / intervals.len() as f64)
-            .sqrt();
+        let jitter =
+            (intervals.iter().map(|i| (*i as f64 - mean).powi(2)).sum::<f64>() / intervals.len() as f64).sqrt();
         assert!(jitter.abs() < 1e-9);
     }
 }

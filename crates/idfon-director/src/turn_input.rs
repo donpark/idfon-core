@@ -15,8 +15,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -130,9 +130,7 @@ impl TurnInput {
                         data.push("[camera] not granted".to_string());
                     }
                 }
-                Attachment::Text { name, content } => {
-                    data.push(format!("[file] {name}\n{}", bounded_text(content)))
-                }
+                Attachment::Text { name, content } => data.push(format!("[file] {name}\n{}", bounded_text(content))),
                 Attachment::Image { name, mime, data: b64 } => match decode_image(mime, b64) {
                     Some(bytes) => data.push(format!("[image] {name} ({mime}, {} bytes)", bytes.len())),
                     None => data.push(format!(

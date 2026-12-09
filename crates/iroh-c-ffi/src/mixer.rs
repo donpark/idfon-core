@@ -179,11 +179,7 @@ impl MemberInput {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .unwrap_or(1);
-        let mut members = self
-            .inner
-            .members
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
         let heard = members.values().filter(|member| member.audible()).count();
         let Some(member) = members.get_mut(&self.id) else {
             return;
@@ -234,9 +230,7 @@ impl MemberInput {
                     member.queue.push_back(frame[0]);
                 }
                 // Down to mono: average the channels.
-                (_, 1) => member
-                    .queue
-                    .push_back(frame.iter().sum::<f32>() / channels as f32),
+                (_, 1) => member.queue.push_back(frame.iter().sum::<f32>() / channels as f32),
                 // More than stereo in: keep the first two.
                 _ => member.queue.extend(frame[..2].iter().copied()),
             }
@@ -281,11 +275,7 @@ fn run(inner: Arc<Inner>) {
         if Instant::now() > next + TICK * 5 {
             next = Instant::now() + TICK;
         }
-        let Some(channels) = *inner
-            .channels
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-        else {
+        let Some(channels) = *inner.channels.lock().unwrap_or_else(|poison| poison.into_inner()) else {
             continue;
         };
         let width = channels as usize;
@@ -293,10 +283,7 @@ fn run(inner: Arc<Inner>) {
         mix.resize(TICK_FRAMES * width, 0.0);
         let mut any = false;
         {
-            let mut members = inner
-                .members
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut members = inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
             // One audible member passes through on its own thread (see `push`).
             if members.values().filter(|member| member.audible()).count() < 2 {
                 continue;
@@ -324,7 +311,11 @@ fn run(inner: Arc<Inner>) {
         if any {
             let peak = mix.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             let target = if peak > CEILING { CEILING / peak } else { 1.0 };
-            gain = if target < gain { target } else { gain + (target - gain) * RELEASE };
+            gain = if target < gain {
+                target
+            } else {
+                gain + (target - gain) * RELEASE
+            };
             for sample in mix.iter_mut() {
                 *sample *= gain;
                 // Backstop: a residual overshoot must not wrap.
@@ -350,9 +341,7 @@ mod tests {
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink_out = out.clone();
         (
-            Box::new(move |pcm: &[f32], _channels: u32| {
-                sink_out.lock().unwrap().extend_from_slice(pcm)
-            }),
+            Box::new(move |pcm: &[f32], _channels: u32| sink_out.lock().unwrap().extend_from_slice(pcm)),
             out,
         )
     }
@@ -419,7 +408,10 @@ mod tests {
         quiet.push(&[0.05; 960], 1);
         let levels = mixer.levels(1);
         assert_eq!(levels[0].0, "loud");
-        assert!((levels[0].1 - 0.5).abs() < 1e-3 && (levels[1].1 - 0.05).abs() < 1e-3, "{levels:?}");
+        assert!(
+            (levels[0].1 - 0.5).abs() < 1e-3 && (levels[1].1 - 0.05).abs() < 1e-3,
+            "{levels:?}"
+        );
         for _ in 0..10 {
             loud.push(&[0.0; 960], 1);
         }

@@ -74,11 +74,7 @@ impl EchoSuppressor {
         if self.spoken.is_empty() {
             return heard.to_string();
         }
-        let spoken_tokens: Vec<String> = self
-            .spoken
-            .split_whitespace()
-            .map(normalize)
-            .collect();
+        let spoken_tokens: Vec<String> = self.spoken.split_whitespace().map(normalize).collect();
         let mut kept: Vec<String> = heard.split_whitespace().map(str::to_string).collect();
         loop {
             let normalized: Vec<String> = kept.iter().map(|token| normalize(token)).collect();

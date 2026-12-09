@@ -328,11 +328,9 @@ impl RateControl {
         let loss = self.loss;
         let since_drop = self.dropped_at.map(|at| now.saturating_duration_since(at));
         // A threshold, raised to `share` of the scaled round-trip variation.
-        let jittered = |threshold: Duration, share: f64| {
-            match (t.jitter_scaled, link.rtt_var) {
-                (Some(k), Some(var)) => threshold.max(var.mul_f64(k * share)),
-                _ => threshold,
-            }
+        let jittered = |threshold: Duration, share: f64| match (t.jitter_scaled, link.rtt_var) {
+            (Some(k), Some(var)) => threshold.max(var.mul_f64(k * share)),
+            _ => threshold,
         };
         let queued = queue >= jittered(t.overuse, 1.0);
         if queued || lossy.is_some() {
@@ -415,13 +413,7 @@ impl RateControl {
         Some(self.loss)
     }
 
-    fn report(
-        &mut self,
-        reason: &'static str,
-        queue: Duration,
-        loss: f64,
-        drop: bool,
-    ) -> Option<Change> {
+    fn report(&mut self, reason: &'static str, queue: Duration, loss: f64, drop: bool) -> Option<Change> {
         let bps = self.target.round() as u64;
         if bps == self.applied {
             return None;
@@ -472,16 +464,26 @@ pub struct RateMemory {
 
 impl RateMemory {
     pub const fn new() -> Self {
-        Self { samples: std::collections::VecDeque::new() }
+        Self {
+            samples: std::collections::VecDeque::new(),
+        }
     }
 
     /// The rate was `bps` at `now`.
     pub fn record(&mut self, now: Instant, bps: u64) {
-        if self.samples.back().is_some_and(|(at, _)| now.saturating_duration_since(*at) < MEMORY_EVERY) {
+        if self
+            .samples
+            .back()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < MEMORY_EVERY)
+        {
             return;
         }
         self.samples.push_back((now, bps));
-        while self.samples.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > MEMORY_SPAN + MEMORY_TAIL) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > MEMORY_SPAN + MEMORY_TAIL)
+        {
             self.samples.pop_front();
         }
     }
@@ -534,18 +536,9 @@ mod tests {
 
     #[test]
     fn the_start_is_clamped_to_the_band() {
-        assert_eq!(
-            RateControl::new(700_000, FLOOR_BPS, 2_000_000).applied(),
-            700_000
-        );
-        assert_eq!(
-            RateControl::new(50_000, FLOOR_BPS, 2_000_000).applied(),
-            FLOOR_BPS
-        );
-        assert_eq!(
-            RateControl::new(3_000_000, FLOOR_BPS, 2_000_000).applied(),
-            2_000_000
-        );
+        assert_eq!(RateControl::new(700_000, FLOOR_BPS, 2_000_000).applied(), 700_000);
+        assert_eq!(RateControl::new(50_000, FLOOR_BPS, 2_000_000).applied(), FLOOR_BPS);
+        assert_eq!(RateControl::new(3_000_000, FLOOR_BPS, 2_000_000).applied(), 2_000_000);
     }
 
     #[test]
@@ -558,11 +551,7 @@ mod tests {
             .expect("a queue drops the target");
         assert_eq!(change.bps, 595_000, "85% of the target");
         assert_eq!(change.reason, "queue");
-        assert_eq!(
-            control.sample(t0 + TICK * 2, link(40, 500_000)),
-            None,
-            "inside the gap"
-        );
+        assert_eq!(control.sample(t0 + TICK * 2, link(40, 500_000)), None, "inside the gap");
         let again = control
             .sample(t0 + TICK + DROP_GAP, link(40, 500_000))
             .expect("past the gap");
@@ -597,9 +586,7 @@ mod tests {
         let t0 = Instant::now();
         let mut control = RateControl::new(1_000_000, FLOOR_BPS, 2_000_000);
         assert_eq!(
-            control
-                .sample(t0, link(150, 900_000))
-                .map(|change| change.bps),
+            control.sample(t0, link(150, 900_000)).map(|change| change.bps),
             Some(600_000)
         );
     }
@@ -618,7 +605,11 @@ mod tests {
         (1..=ticks)
             .filter_map(|tick| {
                 counts = (counts.0 + 20, counts.1 + lost(tick));
-                let link = Link { sent_packets: counts.0, lost_packets: counts.1, ..link };
+                let link = Link {
+                    sent_packets: counts.0,
+                    lost_packets: counts.1,
+                    ..link
+                };
                 control.sample(from + TICK * tick, link)
             })
             .collect()
@@ -674,9 +665,19 @@ mod tests {
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
         run_lossy(&mut control, t0, 0.6, link(20, 700_000), |_| 0);
         // The new path's counts start at zero with losses already in them.
-        let moved = Link { path_generation: 1, sent_packets: 20, lost_packets: 10, ..link(20, 700_000) };
+        let moved = Link {
+            path_generation: 1,
+            sent_packets: 20,
+            lost_packets: 10,
+            ..link(20, 700_000)
+        };
         assert_eq!(control.sample(t0 + TICK * 4, moved), None);
-        let later = Link { path_generation: 1, sent_packets: 220, lost_packets: 10, ..link(20, 700_000) };
+        let later = Link {
+            path_generation: 1,
+            sent_packets: 220,
+            lost_packets: 10,
+            ..link(20, 700_000)
+        };
         assert_eq!(control.sample(t0 + TICK * 14, later), None);
         assert_eq!(control.applied(), 700_000);
     }
@@ -747,9 +748,7 @@ mod tests {
             ..link(40, 0)
         };
         assert_eq!(
-            control
-                .sample(t0 + TICK * 60, queued)
-                .map(|change| change.bps),
+            control.sample(t0 + TICK * 60, queued).map(|change| change.bps),
             Some(595_000)
         );
     }
@@ -765,11 +764,7 @@ mod tests {
 
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
         let dropped = control.sample(t0, link(40, 700_000)).expect("a drop").bps;
-        assert_eq!(
-            control.sample(t0 + HOLD - MS, link(0, 10_000_000)),
-            None,
-            "held"
-        );
+        assert_eq!(control.sample(t0 + HOLD - MS, link(0, 10_000_000)), None, "held");
         let climbed = run(&mut control, t0 + HOLD, 3.0, link(0, 10_000_000));
         assert!(
             climbed.last().is_some_and(|change| change.bps > dropped),
@@ -781,9 +776,7 @@ mod tests {
     fn near_the_last_push_back_the_climb_slows() {
         let t0 = Instant::now();
         let mut control = RateControl::new(1_000_000, FLOOR_BPS, 2_000_000);
-        control
-            .sample(t0, link(40, 1_000_000))
-            .expect("a drop to 850k");
+        control.sample(t0, link(40, 1_000_000)).expect("a drop to 850k");
         // From 850k the climb is fast until 900k (90% of the 1 Mbps it was
         // pushed back at), then slow.
         let start = t0 + HOLD;

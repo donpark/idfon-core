@@ -179,6 +179,9 @@ mod tests {
         let (held, focused) = (Clock::new(), Clock::new());
         held.anchor_audio(1_000, Duration::from_millis(100));
         assert!(matches!(held.decide(1_000), Decision::Wait(_)));
-        assert!(matches!(focused.decide(1_000), Decision::Present), "another call's anchor is not this one's");
+        assert!(
+            matches!(focused.decide(1_000), Decision::Present),
+            "another call's anchor is not this one's"
+        );
     }
 }

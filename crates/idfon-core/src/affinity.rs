@@ -65,8 +65,7 @@ impl Paths {
             Self::Any => true,
             Self::Direct => path.is_ip(),
             Self::DirectOrRelayExcept(excluded) => {
-                path.is_ip()
-                    || matches!(path.remote_addr(), TransportAddr::Relay(url) if !excluded.contains(url))
+                path.is_ip() || matches!(path.remote_addr(), TransportAddr::Relay(url) if !excluded.contains(url))
             }
         }
     }
@@ -178,10 +177,13 @@ impl Pin {
     /// [`attach`](Pin::attach) is a no-op.
     pub fn new(conn: Connection, paths: Paths, grace: Duration) -> Self {
         let state = Arc::new(Mutex::new(PinState::default()));
-        let task = (!paths.is_any()).then(|| {
-            tokio::spawn(watch(conn.clone(), paths.clone(), state.clone(), grace))
-        });
-        Self { conn, paths, state, task }
+        let task = (!paths.is_any()).then(|| tokio::spawn(watch(conn.clone(), paths.clone(), state.clone(), grace)));
+        Self {
+            conn,
+            paths,
+            state,
+            task,
+        }
     }
 
     /// Sticks `stream` to the best allowed path, waiting up to `hold` for one,
@@ -254,9 +256,7 @@ async fn watch(conn: Connection, paths: Paths, state: Arc<Mutex<PinState>>, grac
             state.current = next;
             state.apply();
             deadline = match next {
-                None if !state.streams.is_empty() => {
-                    Some(tokio::time::Instant::now() + grace)
-                }
+                None if !state.streams.is_empty() => Some(tokio::time::Instant::now() + grace),
                 _ => None,
             };
         }

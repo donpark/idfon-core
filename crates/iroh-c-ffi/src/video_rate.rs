@@ -13,9 +13,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use idfon_adapt::video_rate::{
-    start_from, Link, RateControl, FIRST_START_BPS, FLOOR_BPS, SENT_SPAN, TICK,
-};
+use idfon_adapt::video_rate::{start_from, Link, RateControl, FIRST_START_BPS, FLOOR_BPS, SENT_SPAN, TICK};
 use iroh::Watcher as _;
 use moq_net::bandwidth::Rate;
 
@@ -83,10 +81,7 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             continue;
         };
         standing_down = None;
-        if following
-            .as_ref()
-            .is_none_or(|(followed, _)| followed != peer)
-        {
+        if following.as_ref().is_none_or(|(followed, _)| followed != peer) {
             // Under where the last call with them on this network settled,
             // when the shell kept it (`media_video_set_start`).
             let start = crate::media::lookup(call)
@@ -167,12 +162,7 @@ impl SentMeter {
     /// Fold in the publisher's stats, returning the encoding rung's average
     /// once it has encoded for [`SENT_SPAN`]. Two rungs encode at once only
     /// while a viewer moves between them; the busier counts.
-    fn sample(
-        &mut self,
-        now: Instant,
-        stats: &iroh_live::media::PublishStats,
-        rungs: &[(String, u64)],
-    ) -> Option<u64> {
+    fn sample(&mut self, now: Instant, stats: &iroh_live::media::PublishStats, rungs: &[(String, u64)]) -> Option<u64> {
         let encoding = rungs
             .iter()
             .filter_map(|(name, _)| Some((name, stats.renditions.get(name)?.bitrate?.as_bps())))
@@ -201,11 +191,7 @@ impl SentMeter {
 
 /// Retune every rung to `target`, capped at its configured rate, or back to
 /// its configured rate.
-fn retune(
-    broadcast: &iroh_live::media::LocalBroadcast,
-    rungs: &[(String, u64)],
-    target: Option<u64>,
-) {
+fn retune(broadcast: &iroh_live::media::LocalBroadcast, rungs: &[(String, u64)], target: Option<u64>) {
     for (name, configured) in rungs {
         let bps = target.map_or(*configured, |target| target.min(*configured));
         if let Err(err) = broadcast.set_video_bitrate(name, Rate::from_bps(bps)) {

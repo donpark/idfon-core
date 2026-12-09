@@ -99,8 +99,7 @@ impl Authority {
 
     /// Tool calls left under the cap, or `None` when uncapped.
     pub fn remaining(&self) -> Option<u32> {
-        self.cap
-            .map(|cap| cap.saturating_sub(self.ledger.lock().unwrap().used))
+        self.cap.map(|cap| cap.saturating_sub(self.ledger.lock().unwrap().used))
     }
 
     /// How many calls the grant has authorized so far.
@@ -125,10 +124,7 @@ impl Authority {
     /// Judge one call: grant, budget, then the optional decider.
     async fn judge(&self, call: &ToolCallRequest<'_>) -> ToolDecision {
         if !self.allow.iter().any(|t| t == call.tool_name) {
-            return self.refuse(
-                call.tool_name,
-                format!("no capability grant for `{}`", call.tool_name),
-            );
+            return self.refuse(call.tool_name, format!("no capability grant for `{}`", call.tool_name));
         }
         let exhausted = {
             let mut ledger = self.ledger.lock().unwrap();

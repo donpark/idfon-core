@@ -66,7 +66,10 @@ fn a_call_from_the_callers_identity_endpoint_is_answered() {
         .port();
     let callee_addr = iroh::EndpointAddr::from_parts(
         callee_endpoint.id(),
-        [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))],
+        [iroh::TransportAddr::Ip(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            port,
+        )))],
     );
     let callee_addr = serde_json::to_string(&callee_addr).unwrap();
     let caller_id = caller.transport().endpoint().id().to_string();

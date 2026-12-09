@@ -43,29 +43,14 @@ fn card(endpoint: &Endpoint) -> EndpointAddr {
     addr
 }
 
-async fn connect(
-    client: &Endpoint,
-    server: &Endpoint,
-    addr: EndpointAddr,
-) -> (Connection, Connection) {
-    let accept = async {
-        server
-            .accept()
-            .await
-            .expect("incoming")
-            .await
-            .expect("accepted")
-    };
+async fn connect(client: &Endpoint, server: &Endpoint, addr: EndpointAddr) -> (Connection, Connection) {
+    let accept = async { server.accept().await.expect("incoming").await.expect("accepted") };
     let (dialed, accepted) = tokio::join!(client.connect(addr, ALPN), accept);
     (dialed.expect("connected"), accepted)
 }
 
 async fn assert_relayed(conns: [&Connection; 2], why: &str) {
-    assert_eq!(
-        affinity::wait(conns[0], &Paths::Direct, OBSERVE).await,
-        None,
-        "{why}"
-    );
+    assert_eq!(affinity::wait(conns[0], &Paths::Direct, OBSERVE).await, None, "{why}");
     for conn in conns {
         assert!(conn.paths().iter().all(|path| !path.is_ip()), "{why}");
     }
@@ -80,11 +65,7 @@ async fn a_stranger_stays_on_the_relay() {
     let stranger = endpoint(&map, None).await;
     let (dialed, accepted) = connect(&stranger, &me, card(&me)).await;
     assert!(accepted.is_relay_only());
-    assert_relayed(
-        [&dialed, &accepted],
-        "a stranger who dialed us got a direct path",
-    )
-    .await;
+    assert_relayed([&dialed, &accepted], "a stranger who dialed us got a direct path").await;
 }
 
 #[tokio::test]
@@ -95,17 +76,10 @@ async fn we_dial_a_stranger_through_the_relay_only() {
     let stranger = endpoint(&map, None).await;
     // The stranger's full address, IPs included: we must not send to them.
     let addr = stranger.addr();
-    assert!(
-        addr.ip_addrs().next().is_some(),
-        "stranger has IP addresses"
-    );
+    assert!(addr.ip_addrs().next().is_some(), "stranger has IP addresses");
     let (dialed, accepted) = connect(&me, &stranger, addr).await;
     assert!(dialed.is_relay_only());
-    assert_relayed(
-        [&dialed, &accepted],
-        "a stranger we dialed got a direct path",
-    )
-    .await;
+    assert_relayed([&dialed, &accepted], "a stranger we dialed got a direct path").await;
 }
 
 #[tokio::test]
@@ -119,9 +93,7 @@ async fn mutual_contacts_go_direct() {
     let (dialed, _accepted) = connect(&bob, &alice, card(&alice)).await;
     assert!(!dialed.is_relay_only());
     assert!(
-        affinity::wait(&dialed, &Paths::Direct, UPGRADE)
-            .await
-            .is_some(),
+        affinity::wait(&dialed, &Paths::Direct, UPGRADE).await.is_some(),
         "mutual contacts stayed on the relay"
     );
 }
@@ -135,18 +107,12 @@ async fn allowing_a_remote_mid_connection_goes_direct() {
     // Bob added Alice; Alice hasn't accepted Bob yet.
     bob_gate.set_allowed([alice.id()]);
     let (dialed, accepted) = connect(&bob, &alice, card(&alice)).await;
-    assert_relayed(
-        [&dialed, &accepted],
-        "direct path before Alice accepted Bob",
-    )
-    .await;
+    assert_relayed([&dialed, &accepted], "direct path before Alice accepted Bob").await;
 
     alice_gate.set_allowed([bob.id()]);
     assert!(!accepted.is_relay_only());
     assert!(
-        affinity::wait(&dialed, &Paths::Direct, UPGRADE)
-            .await
-            .is_some(),
+        affinity::wait(&dialed, &Paths::Direct, UPGRADE).await.is_some(),
         "accepting mid-connection did not go direct"
     );
 }

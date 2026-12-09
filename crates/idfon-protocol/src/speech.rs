@@ -150,23 +150,44 @@ fn json_text_prefix(body: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => {
-                match bytes[i + 1] {
-                    b'"' => { out.push('"'); i += 2; }
-                    b'\\' => { out.push('\\'); i += 2; }
-                    b'/' => { out.push('/'); i += 2; }
-                    b'n' => { out.push('\n'); i += 2; }
-                    b't' => { out.push('\t'); i += 2; }
-                    b'r' => { out.push('\r'); i += 2; }
-                    b'u' if i + 6 <= bytes.len() => {
-                        if let Some(c) = u32::from_str_radix(&rest[i + 2..i + 6], 16).ok().and_then(char::from_u32) {
-                            out.push(c);
-                        }
-                        i += 6;
-                    }
-                    _ => { i += 1; }
+            b'\\' if i + 1 < bytes.len() => match bytes[i + 1] {
+                b'"' => {
+                    out.push('"');
+                    i += 2;
                 }
-            }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b'u' if i + 6 <= bytes.len() => {
+                    if let Some(c) = u32::from_str_radix(&rest[i + 2..i + 6], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        out.push(c);
+                    }
+                    i += 6;
+                }
+                _ => {
+                    i += 1;
+                }
+            },
             b'"' => break,
             _ => {
                 let ch = rest[i..].chars().next()?;
@@ -184,8 +205,14 @@ mod tests {
 
     #[test]
     fn speaks_the_speak_envelope_else_the_prose() {
-        assert_eq!(speak_text("Hi.\nIDFON-SPEAK/1\n{\"text\":\"Hello there.\"}"), "Hello there.");
-        assert_eq!(speak_text("Here you go.\nIDFON-DATA/1\nticket=x\nsize=1"), "Here you go.");
+        assert_eq!(
+            speak_text("Hi.\nIDFON-SPEAK/1\n{\"text\":\"Hello there.\"}"),
+            "Hello there."
+        );
+        assert_eq!(
+            speak_text("Here you go.\nIDFON-DATA/1\nticket=x\nsize=1"),
+            "Here you go."
+        );
         // Unknown envelope kinds are never read aloud either.
         assert_eq!(strip_envelopes("Done.\nIDFON-FUTURE-THING/1\n{}"), "Done.");
     }

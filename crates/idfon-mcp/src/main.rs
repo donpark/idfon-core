@@ -21,10 +21,7 @@ use tokio::{
 const MCP_ALPN: &[u8] = idfon_core::alpn::MCP;
 
 #[derive(Parser)]
-#[command(
-    name = "idfon-mcp",
-    about = "MCP over iroh transport bridge (idfon/mcp/1)"
-)]
+#[command(name = "idfon-mcp", about = "MCP over iroh transport bridge (idfon/mcp/1)")]
 struct Cli {
     /// Hex Ed25519 key (64 hex chars). `IDFON_MCP_KEY` is used if unset.
     #[arg(long, global = true, value_name = "FILE")]
@@ -118,10 +115,7 @@ fn main() -> Result<()> {
 /// caller's responsibility.
 fn load_key(key_file: Option<&Path>) -> Result<[u8; 32]> {
     let value = match key_file {
-        Some(path) => Some(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read key file {}", path.display()))?,
-        ),
+        Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read key file {}", path.display()))?),
         None => std::env::var("IDFON_MCP_KEY").ok(),
     };
     match value.filter(|value| !value.trim().is_empty()) {
@@ -144,7 +138,10 @@ fn load_key(key_file: Option<&Path>) -> Result<[u8; 32]> {
 /// requires the two together); `None` prints the bare endpoint ticket.
 async fn serve(key: [u8; 32], mcp_command: String, contact_account: Option<String>) -> Result<()> {
     let transport = std::sync::Arc::new(
-        IrohTransport::builder().secret_key(key).port_from_config().bind()
+        IrohTransport::builder()
+            .secret_key(key)
+            .port_from_config()
+            .bind()
             .await
             .context("bind iroh endpoint")?,
     );
@@ -159,9 +156,7 @@ async fn serve(key: [u8; 32], mcp_command: String, contact_account: Option<Strin
     tokio::spawn(async move {
         let result = accept_loop
             .serve(|_| async {
-                Err::<_, TransportError>(TransportError::Failed(
-                    "idfon-mcp carries only idfon/mcp/1".into(),
-                ))
+                Err::<_, TransportError>(TransportError::Failed("idfon-mcp carries only idfon/mcp/1".into()))
             })
             .await;
         if let Err(error) = result {
@@ -240,11 +235,7 @@ async fn serve_connection(connection: Connection, mcp_command: String) -> Result
     Ok(())
 }
 
-async fn connect(
-    key: [u8; 32],
-    peer: Option<String>,
-    uds: Option<std::path::PathBuf>,
-) -> Result<()> {
+async fn connect(key: [u8; 32], peer: Option<String>, uds: Option<std::path::PathBuf>) -> Result<()> {
     // Daemon-relay shim: the daemon owns the peer stream and exposes a local
     // socket; this process only bridges stdio to it.
     if let Some(path) = uds {
@@ -252,17 +243,17 @@ async fn connect(
             .await
             .with_context(|| format!("connect {}", path.display()))?;
         let (read, write) = stream.into_split();
-        let (up, down) = tokio::join!(
-            pump(tokio::io::stdin(), write),
-            pump(read, tokio::io::stdout()),
-        );
+        let (up, down) = tokio::join!(pump(tokio::io::stdin(), write), pump(read, tokio::io::stdout()),);
         up.context("stdin -> daemon")?;
         down.context("daemon -> stdout")?;
         return Ok(());
     }
     let peer = peer.ok_or_else(|| anyhow!("--peer or --uds is required"))?;
     let target = parse_peer(&peer)?;
-    let transport = IrohTransport::builder().secret_key(key).port_from_config().bind()
+    let transport = IrohTransport::builder()
+        .secret_key(key)
+        .port_from_config()
+        .bind()
         .await
         .context("bind iroh endpoint")?;
     let (connection, send, recv) = transport
@@ -271,10 +262,7 @@ async fn connect(
         .with_context(|| format!("dial {} on idfon/mcp/1", target.id))?;
 
     // Both directions run until EOF; the MCP host closes stdin when done.
-    let (up, down) = tokio::join!(
-        pump(tokio::io::stdin(), send),
-        pump(recv, tokio::io::stdout()),
-    );
+    let (up, down) = tokio::join!(pump(tokio::io::stdin(), send), pump(recv, tokio::io::stdout()),);
     up.context("stdin -> peer")?;
     down.context("peer -> stdout")?;
     connection.close(0u32.into(), b"client done");
@@ -288,7 +276,10 @@ async fn connect(
 // account → `access.check`) when exposing daemon-owned resources.
 async fn expose(key: [u8; 32], root: std::path::PathBuf, account: String) -> Result<()> {
     let transport = std::sync::Arc::new(
-        IrohTransport::builder().secret_key(key).port_from_config().bind()
+        IrohTransport::builder()
+            .secret_key(key)
+            .port_from_config()
+            .bind()
             .await
             .context("bind iroh endpoint")?,
     );
@@ -357,20 +348,12 @@ async fn probe_discover(mcp_command: &str) -> Result<McpDiscover> {
     stdin.flush().await?;
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
-    let read = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        reader.read_line(&mut line),
-    )
-    .await;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), reader.read_line(&mut line)).await;
     let _ = child.start_kill();
     let _ = child.wait().await;
     read.map_err(|_| anyhow!("server/discover timed out"))??;
-    let value: serde_json::Value =
-        serde_json::from_str(line.trim()).context("parse server/discover")?;
-    let result = value
-        .get("result")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
+    let value: serde_json::Value = serde_json::from_str(line.trim()).context("parse server/discover")?;
+    let result = value.get("result").cloned().unwrap_or(serde_json::Value::Null);
     let cached_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs().to_string())
@@ -379,17 +362,9 @@ async fn probe_discover(mcp_command: &str) -> Result<McpDiscover> {
         supported_versions: result
             .get("supportedVersions")
             .and_then(|versions| versions.as_array())
-            .map(|versions| {
-                versions
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
+            .map(|versions| versions.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_default(),
-        capabilities: result
-            .get("capabilities")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
+        capabilities: result.get("capabilities").cloned().unwrap_or(serde_json::Value::Null),
         server_info: result
             .get("_meta")
             .and_then(|meta| meta.get("io.modelcontextprotocol/serverInfo"))

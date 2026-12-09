@@ -11,10 +11,7 @@ use std::{
 fn temp_root() -> PathBuf {
     env::temp_dir().join(format!(
         "idfond-process-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
     ))
 }
 
@@ -34,9 +31,7 @@ fn request(socket: &PathBuf, method: &str) -> serde_json::Value {
         "version": 2, "id": method, "method": method, "params": {}
     }))
     .unwrap();
-    stream
-        .write_all(&(body.len() as u32).to_be_bytes())
-        .unwrap();
+    stream.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
     stream.write_all(&body).unwrap();
     let mut header = [0; 4];
     stream.read_exact(&mut header).unwrap();
@@ -94,12 +89,8 @@ fn two_independent_daemons_start_with_distinct_iroh_identities() {
     let second_context = request(&second_socket, "context");
     assert!(first_context["ok"].as_bool().unwrap());
     assert!(second_context["ok"].as_bool().unwrap());
-    let first_id = first_context["result"]["identity"]["endpoint_id"]
-        .as_str()
-        .unwrap();
-    let second_id = second_context["result"]["identity"]["endpoint_id"]
-        .as_str()
-        .unwrap();
+    let first_id = first_context["result"]["identity"]["endpoint_id"].as_str().unwrap();
+    let second_id = second_context["result"]["identity"]["endpoint_id"].as_str().unwrap();
     assert_ne!(first_id, second_id);
     assert_eq!(request(&first_socket, "status")["result"]["ready"], true);
     assert_eq!(request(&second_socket, "status")["result"]["ready"], true);

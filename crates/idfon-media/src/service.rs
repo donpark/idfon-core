@@ -168,10 +168,7 @@ mod tests {
         assert!(handle.is_active());
         service.stop("session-1").unwrap();
         assert!(!handle.is_active());
-        assert_eq!(
-            service.stop("session-1"),
-            Err(MediaServiceError::AlreadyStopped)
-        );
+        assert_eq!(service.stop("session-1"), Err(MediaServiceError::AlreadyStopped));
     }
 
     #[test]
@@ -185,10 +182,7 @@ mod tests {
             idfon_protocol::Capability::RecordingRetain,
         );
         handle.start_recording().unwrap();
-        assert_eq!(
-            handle.start_recording(),
-            Err(MediaServiceError::AlreadyStarted)
-        );
+        assert_eq!(handle.start_recording(), Err(MediaServiceError::AlreadyStarted));
         handle.stop_recording().unwrap();
         handle.start_playback().unwrap();
         handle.stop().unwrap();

@@ -25,10 +25,9 @@
 use std::path::PathBuf;
 
 use opusic_sys::{
-    OpusDecoder, OpusEncoder, OPUS_APPLICATION_AUDIO, OPUS_OK,
+    opus_decode_float, opus_decoder_create, opus_decoder_destroy, opus_encode_float, opus_encoder_create,
+    opus_encoder_ctl, opus_encoder_destroy, OpusDecoder, OpusEncoder, OPUS_APPLICATION_AUDIO, OPUS_OK,
     OPUS_SET_BITRATE_REQUEST, OPUS_SET_INBAND_FEC_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST,
-    opus_decode_float, opus_decoder_create, opus_decoder_destroy, opus_encode_float,
-    opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
 };
 
 const RATE: i32 = 24_000;
@@ -41,9 +40,7 @@ const BITRATE: i32 = 32_000;
 fn fixture_path() -> PathBuf {
     std::env::var("IDFON_OPUS_FIXTURE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/opus-loss-fixture.wav")
-        })
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/opus-loss-fixture.wav"))
 }
 
 /// Minimal PCM16 WAV reader (skips unknown chunks), returned mono f32.
@@ -167,15 +164,8 @@ impl Enc {
         let mut packets = Vec::with_capacity(pcm.len() / FRAME);
         for chunk in pcm.as_chunks::<FRAME>().0 {
             let mut buf = [0u8; 1500];
-            let n = unsafe {
-                opus_encode_float(
-                    self.0,
-                    chunk.as_ptr(),
-                    FRAME as i32,
-                    buf.as_mut_ptr(),
-                    buf.len() as i32,
-                )
-            };
+            let n =
+                unsafe { opus_encode_float(self.0, chunk.as_ptr(), FRAME as i32, buf.as_mut_ptr(), buf.len() as i32) };
             assert!(n > 0, "opus_encode_float failed: {n}");
             packets.push(buf[..n as usize].to_vec());
         }
@@ -215,14 +205,7 @@ impl Dec {
                     FRAME as i32,
                     fec as i32,
                 ),
-                None => opus_decode_float(
-                    self.0,
-                    std::ptr::null(),
-                    0,
-                    out.as_mut_ptr(),
-                    FRAME as i32,
-                    0,
-                ),
+                None => opus_decode_float(self.0, std::ptr::null(), 0, out.as_mut_ptr(), FRAME as i32, 0),
             }
         };
         assert!(n > 0, "opus_decode_float failed: {n}");
@@ -373,11 +356,7 @@ fn seg_snr(reference: &[f32], out: &[f32]) -> f64 {
         if (energy / FRAME as f64).sqrt() < 0.01 {
             continue; // inactive frame
         }
-        let noise: f64 = r
-            .iter()
-            .zip(o)
-            .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
-            .sum();
+        let noise: f64 = r.iter().zip(o).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum();
         let snr = if noise <= 0.0 {
             45.0
         } else {
@@ -434,17 +413,11 @@ fn redundancy_levels_under_loss() {
 
     let ref_plain: Vec<f32> = {
         let mut dec = Dec::new();
-        plain
-            .iter()
-            .flat_map(|p| dec.decode(Some(p), false))
-            .collect()
+        plain.iter().flat_map(|p| dec.decode(Some(p), false)).collect()
     };
     let ref_fec: Vec<f32> = {
         let mut dec = Dec::new();
-        fec_packets
-            .iter()
-            .flat_map(|p| dec.decode(Some(p), false))
-            .collect()
+        fec_packets.iter().flat_map(|p| dec.decode(Some(p), false)).collect()
     };
 
     println!(

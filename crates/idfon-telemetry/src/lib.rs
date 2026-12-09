@@ -104,9 +104,8 @@ pub fn set_remote_parent(span: &tracing::Span, trace: Option<&str>) {
             }
         }
 
-        let context = opentelemetry::global::get_text_map_propagator(|propagator| {
-            propagator.extract(&Carrier(traceparent))
-        });
+        let context =
+            opentelemetry::global::get_text_map_propagator(|propagator| propagator.extract(&Carrier(traceparent)));
         let _ = span.set_parent(context);
     }
     #[cfg(not(feature = "otlp"))]
@@ -170,8 +169,7 @@ fn keep_tail(path: &Path, keep: u64) -> std::io::Result<()> {
     name.push(".cut");
     let cut = PathBuf::from(name);
     let written = (|| {
-        let mut out =
-            owner_only(std::fs::OpenOptions::new().create(true).write(true).truncate(true)).open(&cut)?;
+        let mut out = owner_only(std::fs::OpenOptions::new().create(true).write(true).truncate(true)).open(&cut)?;
         writeln!(out, "[idfon-telemetry] log reached {len} bytes: kept the newest {keep}")?;
         std::io::copy(&mut source, &mut out)?;
         std::fs::rename(&cut, path)
@@ -188,9 +186,10 @@ fn install(service: &str, sink: Sink, default_filter: &str) -> bool {
     let writer = move || -> Box<dyn Write + Send> {
         match &sink {
             Sink::Stderr => Box::new(std::io::stderr()),
-            Sink::File(path) => Box::new(open_log(path, LOG_CAP_BYTES, LOG_KEEP_BYTES).unwrap_or_else(|_| {
-                std::fs::File::create("/dev/null").expect("/dev/null unavailable")
-            })),
+            Sink::File(path) => Box::new(
+                open_log(path, LOG_CAP_BYTES, LOG_KEEP_BYTES)
+                    .unwrap_or_else(|_| std::fs::File::create("/dev/null").expect("/dev/null unavailable")),
+            ),
         }
     };
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -208,9 +207,7 @@ fn install(service: &str, sink: Sink, default_filter: &str) -> bool {
 }
 
 #[cfg(feature = "otlp")]
-fn otel_layer<S>(
-    service: &str,
-) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry::global::BoxedTracer>
+fn otel_layer<S>(service: &str) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry::global::BoxedTracer>
 where
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
 {
@@ -222,8 +219,7 @@ where
 }
 
 #[cfg(feature = "otlp")]
-static OTLP_PROVIDER: std::sync::OnceLock<opentelemetry_sdk::trace::SdkTracerProvider> =
-    std::sync::OnceLock::new();
+static OTLP_PROVIDER: std::sync::OnceLock<opentelemetry_sdk::trace::SdkTracerProvider> = std::sync::OnceLock::new();
 
 #[cfg(feature = "otlp")]
 fn init_otlp(service: &str, endpoint: &str) {
@@ -254,9 +250,7 @@ fn init_otlp(service: &str, endpoint: &str) {
         .unwrap_or(0.1)
         .clamp(0.0, 1.0);
     let name = std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| service.to_owned());
-    let resource = opentelemetry_sdk::Resource::builder()
-        .with_service_name(name)
-        .build();
+    let resource = opentelemetry_sdk::Resource::builder().with_service_name(name).build();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_batch_exporter(exporter)
         .with_resource(resource)
@@ -264,9 +258,7 @@ fn init_otlp(service: &str, endpoint: &str) {
             opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(ratio),
         )))
         .build();
-    opentelemetry::global::set_text_map_propagator(
-        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
-    );
+    opentelemetry::global::set_text_map_propagator(opentelemetry_sdk::propagation::TraceContextPropagator::new());
     opentelemetry::global::set_tracer_provider(provider.clone());
     // Keep the provider alive for the process lifetime; dropping it would stop
     // the batch exporter's background thread. Final spans on abrupt exit may be
@@ -285,16 +277,31 @@ mod tests {
         let path = dir.join("idfon-1.log");
         let _ = std::fs::remove_file(&path);
         for line in 0..300 {
-            writeln!(open_log(&path, 4000, 1000).unwrap(), "line {line:04} {}", "x".repeat(20)).unwrap();
+            writeln!(
+                open_log(&path, 4000, 1000).unwrap(),
+                "line {line:04} {}",
+                "x".repeat(20)
+            )
+            .unwrap();
         }
         let text = std::fs::read_to_string(&path).unwrap();
         // 31-byte lines: cut each time the file reaches 4000 bytes.
         assert!(text.len() < 4000 + 31, "capped: {} bytes", text.len());
         let first = text.lines().next().unwrap();
-        assert!(first.starts_with("[idfon-telemetry] log reached"), "says it was cut: {first}");
+        assert!(
+            first.starts_with("[idfon-telemetry] log reached"),
+            "says it was cut: {first}"
+        );
         let kept: Vec<&str> = text.lines().skip(1).collect();
-        assert!(kept.iter().all(|line| line.len() == 30 && line.starts_with("line ")), "whole lines only");
-        assert_eq!(*kept.last().unwrap(), format!("line 0299 {}", "x".repeat(20)), "newest kept");
+        assert!(
+            kept.iter().all(|line| line.len() == 30 && line.starts_with("line ")),
+            "whole lines only"
+        );
+        assert_eq!(
+            *kept.last().unwrap(),
+            format!("line 0299 {}", "x".repeat(20)),
+            "newest kept"
+        );
         assert!(!dir.join("idfon-1.log.cut").exists(), "no leftover");
         std::fs::remove_dir_all(&dir).unwrap();
     }

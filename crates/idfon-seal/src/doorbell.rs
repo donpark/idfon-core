@@ -105,7 +105,11 @@ pub fn open(secret: &[u8], sealed: &[u8], now: u64) -> Result<Doorbell, Error> {
     if sent_at > now.saturating_add(MAX_SKEW_SECS) || now.saturating_sub(sent_at) > MAX_AGE_SECS {
         return Err(Error("doorbell too old or from the future"));
     }
-    Ok(Doorbell { sender, name: name.to_owned(), sent_at })
+    Ok(Doorbell {
+        sender,
+        name: name.to_owned(),
+        sent_at,
+    })
 }
 
 /// The bytes the sender signs.
@@ -156,7 +160,14 @@ mod tests {
         let (secret, public) = crate::generate().unwrap();
         let mom = Account::new();
         let doorbell = open(&secret, &mom.ring(&public, "Mom", NOW), NOW + 60).unwrap();
-        assert_eq!(doorbell, Doorbell { sender: mom.id(), name: "Mom".into(), sent_at: NOW });
+        assert_eq!(
+            doorbell,
+            Doorbell {
+                sender: mom.id(),
+                name: "Mom".into(),
+                sent_at: NOW
+            }
+        );
         assert_eq!(doorbell.sender_id().len(), 64);
     }
 
@@ -181,7 +192,10 @@ mod tests {
         let plaintext = crate::open(&bob_secret, INFO, &to_bob).unwrap();
         let to_carol = crate::seal(&carol, INFO, &plaintext).unwrap();
         assert!(open(&carol_secret, &to_carol, NOW).is_err());
-        assert!(open(&carol_secret, &to_bob, NOW).is_err(), "and Bob's doesn't open for Carol");
+        assert!(
+            open(&carol_secret, &to_bob, NOW).is_err(),
+            "and Bob's doesn't open for Carol"
+        );
     }
 
     #[test]
@@ -202,10 +216,19 @@ mod tests {
         let (secret, public) = crate::generate().unwrap();
         let mom = Account::new();
         let sealed = mom.ring(&public, "Mom", NOW);
-        assert!(open(&secret, &sealed, NOW + MAX_AGE_SECS).is_ok(), "two days late still opens");
-        assert!(open(&secret, &sealed, NOW + MAX_AGE_SECS + 1).is_err(), "a replay after that doesn't");
+        assert!(
+            open(&secret, &sealed, NOW + MAX_AGE_SECS).is_ok(),
+            "two days late still opens"
+        );
+        assert!(
+            open(&secret, &sealed, NOW + MAX_AGE_SECS + 1).is_err(),
+            "a replay after that doesn't"
+        );
         assert!(open(&secret, &sealed, NOW - MAX_SKEW_SECS).is_ok());
-        assert!(open(&secret, &sealed, NOW - MAX_SKEW_SECS - 1).is_err(), "from the future");
+        assert!(
+            open(&secret, &sealed, NOW - MAX_SKEW_SECS - 1).is_err(),
+            "from the future"
+        );
     }
 
     #[test]

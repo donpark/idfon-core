@@ -190,9 +190,7 @@ fn b64(text: &str) -> String {
 }
 
 fn unb64(value: &str) -> Option<String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(value)
-        .ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(value).ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -382,10 +380,7 @@ mod tests {
         control.ticket = Some("ilv1:t".into());
         control.score = Some(80);
         let wire = control.encode();
-        assert_eq!(
-            wire,
-            "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nscore=80"
-        );
+        assert_eq!(wire, "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nscore=80");
         assert_eq!(LiveControl::decode(&wire), Some(control));
     }
 

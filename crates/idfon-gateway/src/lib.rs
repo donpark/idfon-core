@@ -18,9 +18,9 @@
 //! Safety defaults: loopback bind, a required bearer token for any non-loopback
 //! bind, `Host`/`Origin` validation (DNS-rebinding), and `..` rejection.
 
+use futures_util::FutureExt as _;
 use std::collections::HashMap;
 use std::future::Future;
-use futures_util::FutureExt as _;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -53,9 +53,7 @@ pub type ResponseBody = BoxBody<Bytes, std::io::Error>;
 
 /// A collected body, boxed for [`ResponseBody`].
 pub fn bytes_body(bytes: impl Into<Bytes>) -> ResponseBody {
-    Full::new(bytes.into())
-        .map_err(|never| match never {})
-        .boxed()
+    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
 }
 
 /// Collects a request body, refusing (413) at `limit` bytes. Local routes own
@@ -148,10 +146,7 @@ fn safe_resource_path(path: &str) -> bool {
         }
         let mut decoded = (*segment).to_owned();
         for _ in 0..8 {
-            if matches!(decoded.as_str(), "." | "..")
-                || decoded.contains('/')
-                || decoded.contains('\\')
-            {
+            if matches!(decoded.as_str(), "." | "..") || decoded.contains('/') || decoded.contains('\\') {
                 return false;
             }
             let next = percent_decode_path_segment(&decoded);
@@ -265,9 +260,7 @@ impl StaticToken {
 
 impl Authenticator for StaticToken {
     fn authenticate(&self, headers: &HeaderMap, uri: &Uri) -> Option<Caller> {
-        if bearer(headers)
-            .is_some_and(|presented| constant_time_eq(presented.as_bytes(), self.0.as_bytes()))
-        {
+        if bearer(headers).is_some_and(|presented| constant_time_eq(presented.as_bytes(), self.0.as_bytes())) {
             return Some(Caller {
                 subject: "local".to_owned(),
                 ticket: None,
@@ -286,12 +279,7 @@ impl Authenticator for StaticToken {
 
 /// Issues a short-lived credential that is valid only for one account and one
 /// resource directory. The gateway master token never needs to enter a page.
-pub fn issue_scoped_token(
-    secret: &str,
-    account: &str,
-    path_prefix: &str,
-    expires_at: u64,
-) -> Option<String> {
+pub fn issue_scoped_token(secret: &str, account: &str, path_prefix: &str, expires_at: u64) -> Option<String> {
     if account.is_empty() || !path_prefix.ends_with('/') || !safe_resource_path(path_prefix) {
         return None;
     }
@@ -329,10 +317,7 @@ fn verify_scoped_token(secret: &str, token: &str) -> Option<ResourceScope> {
     if account.is_empty() || !path_prefix.ends_with('/') || !safe_resource_path(&path_prefix) {
         return None;
     }
-    Some(ResourceScope {
-        account,
-        path_prefix,
-    })
+    Some(ResourceScope { account, path_prefix })
 }
 
 fn now_seconds() -> u64 {
@@ -439,11 +424,7 @@ impl Drop for GatewayHandle {
 }
 
 /// Binds the loopback listener and serves until the handle is dropped/aborted.
-pub async fn serve<B, A>(
-    config: Config,
-    backend: B,
-    authorizer: A,
-) -> std::io::Result<GatewayHandle>
+pub async fn serve<B, A>(config: Config, backend: B, authorizer: A) -> std::io::Result<GatewayHandle>
 where
     B: Backend,
     A: Authorizer,
@@ -462,14 +443,9 @@ where
         .map(load_tls)
         .transpose()?
         .map(|tls| TlsAcceptor::from(Arc::new(tls)));
-    let strict_origin = config.strict_origin.then_some((
-        addr.port(),
-        if config.tls.is_some() {
-            "https"
-        } else {
-            "http"
-        },
-    ));
+    let strict_origin = config
+        .strict_origin
+        .then_some((addr.port(), if config.tls.is_some() { "https" } else { "http" }));
     let shared = Arc::new(Shared {
         backend,
         authorizer,
@@ -550,14 +526,8 @@ where
 /// resource's own scripts/styles.
 fn add_security_headers(response: &mut Response<ResponseBody>, tls: bool) {
     let headers = response.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("frame-ancestors 'none'; base-uri 'self'; object-src 'none'"),
@@ -595,24 +565,15 @@ fn certified_key(config: &TlsConfig) -> std::io::Result<CertifiedKey> {
     let mut key_reader = BufReader::new(std::fs::File::open(&config.key)?);
     let key = rustls_pemfile::private_key(&mut key_reader)
         .map_err(std::io::Error::other)?
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "no private key in the TLS key file",
-            )
-        })?;
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no private key in the TLS key file"))?;
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     CertifiedKey::from_der(certs, key, &provider).map_err(std::io::Error::other)
 }
 
 /// The newest mtime of the cert/key files; the reload trigger.
 fn cert_modified_at(config: &TlsConfig) -> Option<SystemTime> {
-    let cert = std::fs::metadata(&config.cert)
-        .and_then(|m| m.modified())
-        .ok()?;
-    let key = std::fs::metadata(&config.key)
-        .and_then(|m| m.modified())
-        .ok()?;
+    let cert = std::fs::metadata(&config.cert).and_then(|m| m.modified()).ok()?;
+    let key = std::fs::metadata(&config.key).and_then(|m| m.modified()).ok()?;
     Some(cert.max(key))
 }
 
@@ -683,8 +644,7 @@ async fn handle<B: Backend, A: Authorizer>(
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let probe = shared.health_path.as_deref() == Some(uri.path())
-        || shared.metrics_path.as_deref() == Some(uri.path());
+    let probe = shared.health_path.as_deref() == Some(uri.path()) || shared.metrics_path.as_deref() == Some(uri.path());
     let wants_html = accepts_html(request.headers());
     let (response, caller, account) = handle_inner(shared.clone(), request, &uri).await;
     let response = match shared.error_page.as_deref() {
@@ -730,9 +690,14 @@ async fn handle_inner<B: Backend, A: Authorizer>(
             // an abort mid-request leaves the client with a bare -1005
             // "network connection was lost" and no access-log line (the C19
             // debugging trap). Catch it, 500, and log.
-            let response = match std::panic::AssertUnwindSafe(
-                route.handle(&method, &account, &path, &headers, uri, request.into_body()),
-            )
+            let response = match std::panic::AssertUnwindSafe(route.handle(
+                &method,
+                &account,
+                &path,
+                &headers,
+                uri,
+                request.into_body(),
+            ))
             .catch_unwind()
             .await
             {
@@ -748,21 +713,13 @@ async fn handle_inner<B: Backend, A: Authorizer>(
         }
     }
     if request.method() != http::Method::GET {
-        return (
-            plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
-            None,
-            None,
-        );
+        return (plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"), None, None);
     }
     let headers = request.headers();
     if shared.health_path.as_deref() == Some(uri.path()) {
         return (plain(StatusCode::OK, "ok"), None, None);
     }
-    if !hosts_allowed(
-        headers,
-        shared.origin_domain.as_deref(),
-        shared.strict_origin,
-    ) {
+    if !hosts_allowed(headers, shared.origin_domain.as_deref(), shared.strict_origin) {
         return (plain(StatusCode::FORBIDDEN, "host not allowed"), None, None);
     }
     let caller = match &shared.auth {
@@ -786,20 +743,12 @@ async fn handle_inner<B: Backend, A: Authorizer>(
             .and_then(|observer| observer.render_metrics());
         return match body {
             Some(text) => (plain_metrics(&text), Some(subject), None),
-            None => (
-                plain(StatusCode::NOT_FOUND, "not found"),
-                Some(subject),
-                None,
-            ),
+            None => (plain(StatusCode::NOT_FOUND, "not found"), Some(subject), None),
         };
     }
     let subject = caller.subject.clone();
     let Some((account, path)) = target(uri, headers, shared.origin_domain.as_deref()) else {
-        return (
-            plain(StatusCode::BAD_REQUEST, "missing account"),
-            Some(subject),
-            None,
-        );
+        return (plain(StatusCode::BAD_REQUEST, "missing account"), Some(subject), None);
     };
     if path.split('/').any(|segment| segment == "..") {
         return (
@@ -821,17 +770,13 @@ async fn handle_inner<B: Backend, A: Authorizer>(
             .header(header::CONTENT_TYPE, resource.content_type)
             .body(bytes_body(resource.body))
             .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "response error")),
-        Err(GatewayError::UnknownAccount(account)) => plain(
-            StatusCode::NOT_FOUND,
-            &format!("unknown account: {account}"),
-        ),
-        Err(GatewayError::NotFound(path)) => plain(
-            StatusCode::NOT_FOUND,
-            &format!("peer has no such resource: {path}"),
-        ),
-        Err(GatewayError::Forbidden(message)) => {
-            plain(StatusCode::FORBIDDEN, &format!("peer refused: {message}"))
+        Err(GatewayError::UnknownAccount(account)) => {
+            plain(StatusCode::NOT_FOUND, &format!("unknown account: {account}"))
         }
+        Err(GatewayError::NotFound(path)) => {
+            plain(StatusCode::NOT_FOUND, &format!("peer has no such resource: {path}"))
+        }
+        Err(GatewayError::Forbidden(message)) => plain(StatusCode::FORBIDDEN, &format!("peer refused: {message}")),
         Err(GatewayError::Backend(message)) => {
             // The detail (transport errors, peer statuses) is for the log,
             // not for whoever sent the request.
@@ -846,10 +791,7 @@ async fn handle_inner<B: Backend, A: Authorizer>(
 fn plain_metrics(body: &str) -> Response<ResponseBody> {
     Response::builder()
         .status(StatusCode::OK)
-        .header(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
         .body(bytes_body(body.to_owned()))
         .expect("static response builds")
 }
@@ -863,10 +805,7 @@ fn accepts_html(headers: &HeaderMap) -> bool {
 
 /// Swaps a plain-text error's body for the [`ErrorPage`] HTML, keeping the
 /// status and every other header (e.g. `Retry-After`).
-fn browser_error(
-    pages: &dyn ErrorPage,
-    response: Response<ResponseBody>,
-) -> Response<ResponseBody> {
+fn browser_error(pages: &dyn ErrorPage, response: Response<ResponseBody>) -> Response<ResponseBody> {
     let status = response.status();
     let plain_text = response
         .headers()
@@ -902,11 +841,7 @@ fn plain(status: StatusCode, body: &str) -> Response<ResponseBody> {
 /// True when `Host` (and, if present, `Origin`) names a loopback authority, a
 /// `*.localhost` name, or `*.<origin_domain>`. Blocks DNS-rebinding from a
 /// foreign web origin.
-fn hosts_allowed(
-    headers: &HeaderMap,
-    origin_domain: Option<&str>,
-    strict_origin: Option<(u16, &str)>,
-) -> bool {
+fn hosts_allowed(headers: &HeaderMap, origin_domain: Option<&str>, strict_origin: Option<(u16, &str)>) -> bool {
     let request_host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -1012,10 +947,7 @@ fn virtual_host_account(host: &str, origin_domain: Option<&str>) -> Option<Strin
         return Some(account.to_owned());
     }
     if let Some(domain) = origin_domain {
-        if let Some(account) = host
-            .strip_suffix(&format!(".{domain}"))
-            .filter(|a| !a.is_empty())
-        {
+        if let Some(account) = host.strip_suffix(&format!(".{domain}")).filter(|a| !a.is_empty()) {
             return Some(account.to_owned());
         }
     }
@@ -1040,15 +972,10 @@ fn query_token(uri: &Uri) -> Option<String> {
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key.trim() == name).then(|| value.trim().to_owned())
-        })
+    headers.get(header::COOKIE)?.to_str().ok()?.split(';').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key.trim() == name).then(|| value.trim().to_owned())
+    })
 }
 
 /// Length-independent comparison, so token checks don't leak length/prefix.
@@ -1088,13 +1015,9 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl IrohBackend {
-    pub fn new(
-        transport: &IrohTransport,
-        resolver: impl AccountResolver,
-    ) -> Result<Self, GatewayError> {
+    pub fn new(transport: &IrohTransport, resolver: impl AccountResolver) -> Result<Self, GatewayError> {
         Ok(Self {
-            client: H3Client::new(transport)
-                .map_err(|error| GatewayError::Backend(error.to_string()))?,
+            client: H3Client::new(transport).map_err(|error| GatewayError::Backend(error.to_string()))?,
             resolver: Arc::new(resolver),
             cache: ResolveCache::new(RESOLVE_TTL),
         })
@@ -1102,12 +1025,7 @@ impl IrohBackend {
 }
 
 impl Backend for IrohBackend {
-    async fn fetch(
-        &self,
-        caller: &Caller,
-        account: &str,
-        path: &str,
-    ) -> Result<Resource, GatewayError> {
+    async fn fetch(&self, caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
         // A peer that never finishes must not hold the request (and its task)
         // forever.
         tokio::time::timeout(FETCH_TIMEOUT, self.fetch_inner(caller, account, path))
@@ -1117,12 +1035,7 @@ impl Backend for IrohBackend {
 }
 
 impl IrohBackend {
-    async fn fetch_inner(
-        &self,
-        caller: &Caller,
-        account: &str,
-        path: &str,
-    ) -> Result<Resource, GatewayError> {
+    async fn fetch_inner(&self, caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
         let addr = self
             .cache
             .resolve(account, self.resolver.as_ref())
@@ -1146,10 +1059,7 @@ impl IrohBackend {
             return Err(GatewayError::Forbidden(path.to_owned()));
         }
         if !response.status.is_success() {
-            return Err(GatewayError::Backend(format!(
-                "peer returned {}",
-                response.status
-            )));
+            return Err(GatewayError::Backend(format!("peer returned {}", response.status)));
         }
         let content_type = response
             .headers
@@ -1219,22 +1129,13 @@ impl<P, S> FallbackBackend<P, S> {
 }
 
 impl<P: Backend, S: Backend> Backend for FallbackBackend<P, S> {
-    async fn fetch(
-        &self,
-        caller: &Caller,
-        account: &str,
-        path: &str,
-    ) -> Result<Resource, GatewayError> {
+    async fn fetch(&self, caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
         match self.primary.fetch(caller, account, path).await {
             Ok(resource) => Ok(resource),
-            Err(GatewayError::Backend(direct)) => {
-                match self.secondary.fetch(caller, account, path).await {
-                    Ok(resource) => Ok(resource),
-                    Err(secondary) => Err(GatewayError::Backend(format!(
-                        "direct: {direct}; edge: {secondary}"
-                    ))),
-                }
-            }
+            Err(GatewayError::Backend(direct)) => match self.secondary.fetch(caller, account, path).await {
+                Ok(resource) => Ok(resource),
+                Err(secondary) => Err(GatewayError::Backend(format!("direct: {direct}; edge: {secondary}"))),
+            },
             Err(other) => Err(other),
         }
     }
@@ -1250,21 +1151,14 @@ pub struct EdgeBackend {
 }
 
 impl EdgeBackend {
-    pub fn new(
-        base: impl Into<String>,
-        headers: Vec<(String, String)>,
-    ) -> Result<Self, GatewayError> {
+    pub fn new(base: impl Into<String>, headers: Vec<(String, String)>) -> Result<Self, GatewayError> {
         let client = reqwest::Client::builder()
             .build()
             .map_err(|error| GatewayError::Backend(error.to_string()))?;
         Ok(Self::with_client(base, headers, client))
     }
 
-    pub fn with_client(
-        base: impl Into<String>,
-        headers: Vec<(String, String)>,
-        client: reqwest::Client,
-    ) -> Self {
+    pub fn with_client(base: impl Into<String>, headers: Vec<(String, String)>, client: reqwest::Client) -> Self {
         Self {
             base: base.into().trim_end_matches('/').to_owned(),
             headers,
@@ -1274,12 +1168,7 @@ impl EdgeBackend {
 }
 
 impl Backend for EdgeBackend {
-    async fn fetch(
-        &self,
-        caller: &Caller,
-        account: &str,
-        path: &str,
-    ) -> Result<Resource, GatewayError> {
+    async fn fetch(&self, caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
         let url = format!("{}/{}{}", self.base, account, path);
         let mut request = self.client.get(&url);
         for (name, value) in &self.headers {
@@ -1299,10 +1188,7 @@ impl Backend for EdgeBackend {
             return Err(GatewayError::Forbidden(path.to_owned()));
         }
         if !response.status().is_success() {
-            return Err(GatewayError::Backend(format!(
-                "edge returned {}",
-                response.status()
-            )));
+            return Err(GatewayError::Backend(format!("edge returned {}", response.status())));
         }
         let content_type = response
             .headers()
@@ -1335,12 +1221,7 @@ mod tests {
     struct Static(HashMap<(String, String), Vec<u8>>);
 
     impl Backend for Static {
-        async fn fetch(
-            &self,
-            _caller: &Caller,
-            account: &str,
-            path: &str,
-        ) -> Result<Resource, GatewayError> {
+        async fn fetch(&self, _caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
             self.0
                 .get(&(account.to_owned(), path.to_owned()))
                 .map(|body| Resource {
@@ -1426,13 +1307,7 @@ mod tests {
     }
 
     /// Minimal HTTP/1.1 client: enough to assert status + body without a dep.
-    async fn get(
-        addr: SocketAddr,
-        path: &str,
-        host: &str,
-        token: Option<&str>,
-        origin: Option<&str>,
-    ) -> (u16, String) {
+    async fn get(addr: SocketAddr, path: &str, host: &str, token: Option<&str>, origin: Option<&str>) -> (u16, String) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
         if let Some(token) = token {
@@ -1516,9 +1391,7 @@ mod tests {
         accept: &str,
     ) -> (u16, String) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let mut request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\nConnection: close\r\n"
-        );
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\nConnection: close\r\n");
         if let Some(token) = token {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
@@ -1527,11 +1400,7 @@ mod tests {
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await.expect("read");
         let text = String::from_utf8_lossy(&raw).into_owned();
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(0);
+        let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         (status, text)
     }
 
@@ -1556,10 +1425,7 @@ mod tests {
         let (status, raw) = get_accepting(addr, "/public/x", "acct.localhost", None, browser).await;
         assert_eq!(status, 401);
         assert!(raw.contains("<h1>401</h1>"), "{raw}");
-        assert!(
-            raw.to_ascii_lowercase().contains("content-type: text/html"),
-            "{raw}"
-        );
+        assert!(raw.to_ascii_lowercase().contains("content-type: text/html"), "{raw}");
         assert!(!raw.contains("missing or invalid credentials"), "{raw}");
 
         // Not a browser: the plain-text body stays.
@@ -1568,14 +1434,12 @@ mod tests {
         assert!(raw.ends_with("missing or invalid credentials"), "{raw}");
 
         // The page may decline a status (here 403): plain text stays.
-        let (status, raw) =
-            get_accepting(addr, "/private", "acct.localhost", Some("s3cret"), browser).await;
+        let (status, raw) = get_accepting(addr, "/private", "acct.localhost", Some("s3cret"), browser).await;
         assert_eq!(status, 403);
         assert!(raw.ends_with("not authorized"), "{raw}");
 
         // Success responses are never touched.
-        let (status, raw) =
-            get_accepting(addr, "/public/x", "acct.localhost", Some("s3cret"), browser).await;
+        let (status, raw) = get_accepting(addr, "/public/x", "acct.localhost", Some("s3cret"), browser).await;
         assert_eq!(status, 200);
         assert!(raw.ends_with("\r\n\r\nx"), "{raw}");
 
@@ -1632,10 +1496,7 @@ mod tests {
     #[tokio::test]
     async fn observes_requests_and_serves_authenticated_metrics() {
         let mut map = HashMap::new();
-        map.insert(
-            ("acct".to_owned(), "/public/readme.txt".to_owned()),
-            b"hi".to_vec(),
-        );
+        map.insert(("acct".to_owned(), "/public/readme.txt".to_owned()), b"hi".to_vec());
         let observer = Arc::new(TestObserver::default());
         let handle = serve(
             Config {
@@ -1652,14 +1513,7 @@ mod tests {
         .expect("gateway binds");
         let addr = handle.local_addr();
 
-        let (status, body) = get(
-            addr,
-            "/acct/public/readme.txt",
-            "127.0.0.1",
-            Some("s3cret"),
-            None,
-        )
-        .await;
+        let (status, body) = get(addr, "/acct/public/readme.txt", "127.0.0.1", Some("s3cret"), None).await;
         assert_eq!((status, body.as_str()), (200, "hi"));
         let (status, _) = get(addr, "/acct/private/x", "127.0.0.1", Some("s3cret"), None).await;
         assert_eq!(status, 403);
@@ -1683,11 +1537,7 @@ mod tests {
         let (status, body) = get(addr, "/metrics", "127.0.0.1", Some("s3cret"), None).await;
         assert_eq!(status, 200);
         assert!(body.starts_with("idfon_test_total 1"));
-        assert_eq!(
-            observer.events.lock().unwrap().len(),
-            2,
-            "metrics not observed"
-        );
+        assert_eq!(observer.events.lock().unwrap().len(), 2, "metrics not observed");
 
         handle.shutdown();
     }
@@ -1697,10 +1547,7 @@ mod tests {
         let prefix = resource_scope_path("/fs/charts/index.html").unwrap();
         assert_eq!(prefix, "/fs/charts/");
         assert_eq!(resource_scope_path("/index.html").as_deref(), Some("/"));
-        assert_eq!(
-            resource_scope_path("/fs/charts/").as_deref(),
-            Some("/fs/charts/")
-        );
+        assert_eq!(resource_scope_path("/fs/charts/").as_deref(), Some("/fs/charts/"));
         assert!(resource_scope_path("/fs/../secret.html").is_none());
         assert!(resource_scope_path("/fs/%2e%2e/secret.html").is_none());
         assert!(resource_scope_path("/fs/%252e%252e/secret.html").is_none());
@@ -1711,9 +1558,7 @@ mod tests {
         let query_uri: Uri = "/?token=master".parse().unwrap();
         assert!(auth.authenticate(&HeaderMap::new(), &query_uri).is_none());
         let scoped_query: Uri = format!("/?token={token}").parse().unwrap();
-        assert!(auth
-            .authenticate(&HeaderMap::new(), &scoped_query)
-            .is_some());
+        assert!(auth.authenticate(&HeaderMap::new(), &scoped_query).is_some());
         let scope = verify_scoped_token("master", &token).unwrap();
         assert!(scope.allows("peer-a", "/fs/charts/index.html"));
         assert!(scope.allows("peer-a", "/fs/charts/data.json"));
@@ -1728,9 +1573,7 @@ mod tests {
         );
         assert!(verify_scoped_token("master", &tampered).is_none());
         assert!(verify_scoped_token("wrong", &token).is_none());
-        let expired =
-            issue_scoped_token("master", "peer-a", &prefix, now_seconds().saturating_sub(1))
-                .unwrap();
+        let expired = issue_scoped_token("master", "peer-a", &prefix, now_seconds().saturating_sub(1)).unwrap();
         assert!(verify_scoped_token("master", &expired).is_none());
     }
 
@@ -1787,10 +1630,7 @@ mod tests {
     #[tokio::test]
     async fn domain_edge_rejects_the_path_form() {
         let mut map = HashMap::new();
-        map.insert(
-            ("acct".to_owned(), "/public/readme.txt".to_owned()),
-            b"hi".to_vec(),
-        );
+        map.insert(("acct".to_owned(), "/public/readme.txt".to_owned()), b"hi".to_vec());
         let handle = serve(
             Config {
                 auth: Some(Arc::new(StaticToken::new("s3cret"))),
@@ -1818,10 +1658,7 @@ mod tests {
     #[tokio::test]
     async fn accepts_the_edge_origin_domain() {
         let mut map = HashMap::new();
-        map.insert(
-            ("acct".to_owned(), "/public/readme.txt".to_owned()),
-            b"hi".to_vec(),
-        );
+        map.insert(("acct".to_owned(), "/public/readme.txt".to_owned()), b"hi".to_vec());
         let handle = serve(
             Config {
                 auth: Some(Arc::new(StaticToken::new("s3cret"))),
@@ -1869,12 +1706,7 @@ mod tests {
     }
 
     /// HTTP GET with arbitrary extra headers.
-    async fn get_with(
-        addr: SocketAddr,
-        path: &str,
-        host: &str,
-        extra: &[(&str, &str)],
-    ) -> (u16, String) {
+    async fn get_with(addr: SocketAddr, path: &str, host: &str, extra: &[(&str, &str)]) -> (u16, String) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
         for (name, value) in extra {
@@ -1904,8 +1736,7 @@ mod tests {
 
     impl AccountResolver for CountingResolver {
         fn resolve(&self, account: &str) -> Option<EndpointAddr> {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (account == "acct").then(|| self.addr.clone())
         }
     }
@@ -1936,12 +1767,7 @@ mod tests {
     struct FailBackend;
 
     impl Backend for FailBackend {
-        async fn fetch(
-            &self,
-            _caller: &Caller,
-            _account: &str,
-            _path: &str,
-        ) -> Result<Resource, GatewayError> {
+        async fn fetch(&self, _caller: &Caller, _account: &str, _path: &str) -> Result<Resource, GatewayError> {
             Err(GatewayError::Backend("direct transport failed".to_owned()))
         }
     }
@@ -1956,22 +1782,14 @@ mod tests {
         // Primary succeeds: the secondary is never consulted.
         let backend = FallbackBackend::new(Static(primary), Static(HashMap::new()));
         assert_eq!(
-            backend
-                .fetch(&Caller::anonymous(), "acct", "/x")
-                .await
-                .unwrap()
-                .body,
+            backend.fetch(&Caller::anonymous(), "acct", "/x").await.unwrap().body,
             b"direct"
         );
 
         // Primary transport failure: the secondary serves.
         let backend = FallbackBackend::new(FailBackend, Static(secondary));
         assert_eq!(
-            backend
-                .fetch(&Caller::anonymous(), "acct", "/x")
-                .await
-                .unwrap()
-                .body,
+            backend.fetch(&Caller::anonymous(), "acct", "/x").await.unwrap().body,
             b"edge"
         );
 
@@ -2015,15 +1833,12 @@ mod tests {
         // A peer's explicit refusal stays a Forbidden, not a generic backend
         // error, so a client can tell "denied" from "transport failed".
         assert!(matches!(
-            backend
-                .fetch(&Caller::anonymous(), "acct", "/private/x")
-                .await,
+            backend.fetch(&Caller::anonymous(), "acct", "/private/x").await,
             Err(GatewayError::Forbidden(_))
         ));
 
         // The edge enforces its auth; a missing credential is a backend error.
-        let unauthenticated =
-            EdgeBackend::new(format!("http://{}", handle.local_addr()), vec![]).unwrap();
+        let unauthenticated = EdgeBackend::new(format!("http://{}", handle.local_addr()), vec![]).unwrap();
         assert!(matches!(
             unauthenticated
                 .fetch(&Caller::anonymous(), "acct", "/public/readme.txt")
@@ -2091,9 +1906,7 @@ mod tests {
         // Security headers ride every response; HSTS only over TLS.
         let headers = response.headers().clone();
         assert_eq!(
-            headers
-                .get("x-content-type-options")
-                .and_then(|v| v.to_str().ok()),
+            headers.get("x-content-type-options").and_then(|v| v.to_str().ok()),
             Some("nosniff")
         );
         assert!(headers.get("content-security-policy").is_some());
@@ -2108,14 +1921,7 @@ mod tests {
         assert_eq!(response.status(), 401);
 
         // Plain HTTP against the TLS port never gets an HTTP response.
-        let (status, _) = get(
-            addr,
-            "/acct/public/readme.txt",
-            "127.0.0.1",
-            Some("s3cret"),
-            None,
-        )
-        .await;
+        let (status, _) = get(addr, "/acct/public/readme.txt", "127.0.0.1", Some("s3cret"), None).await;
         assert_eq!(status, 0);
 
         handle.shutdown();
@@ -2150,10 +1956,7 @@ mod tests {
             .set_modified(later)
             .unwrap();
         let reloaded = resolver.load().expect("reloaded key");
-        assert!(
-            !Arc::ptr_eq(&first, &reloaded),
-            "mtime change invalidates the cache"
-        );
+        assert!(!Arc::ptr_eq(&first, &reloaded), "mtime change invalidates the cache");
 
         // A half-written rotated key must not drop TLS: keep the last good key.
         std::fs::write(&key, "-----BEGIN PRIVATE KEY-----\nnot a key\n").unwrap();

@@ -70,7 +70,9 @@ async fn dial(client: Builder, server: Builder) -> (Option<Result<Connection, Co
         }
     });
     let started = Instant::now();
-    let dialed = tokio::time::timeout(Duration::from_secs(20), client.connect(addr(&server), ALPN)).await.ok();
+    let dialed = tokio::time::timeout(Duration::from_secs(20), client.connect(addr(&server), ALPN))
+        .await
+        .ok();
     let took = started.elapsed();
     acceptor.abort();
     (dialed, took)

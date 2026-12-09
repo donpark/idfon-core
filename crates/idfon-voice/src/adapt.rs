@@ -141,7 +141,10 @@ mod tests {
             st.thresholds(&base());
         }
         assert_eq!(st.delta["ep_thr"], ADAPT_MAX);
-        assert_eq!(st.thresholds(&base())["ep_thr"], to_fixed_4(base()["ep_thr"] + ADAPT_MAX));
+        assert_eq!(
+            st.thresholds(&base())["ep_thr"],
+            to_fixed_4(base()["ep_thr"] + ADAPT_MAX)
+        );
     }
 
     #[test]

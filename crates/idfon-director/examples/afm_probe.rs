@@ -100,10 +100,7 @@ fn image_turn(path: &str, question: Option<&str>) {
     };
     // What the model is handed beyond the pixels: one line, so the probe shows
     // the prompt the image rides with.
-    println!(
-        "prompt: {}",
-        input.render(false).lines().next().unwrap_or("")
-    );
+    println!("prompt: {}", input.render(false).lines().next().unwrap_or(""));
     let t = std::time::Instant::now();
     let r = d.turn_input(&input);
     println!(

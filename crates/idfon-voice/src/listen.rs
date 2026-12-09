@@ -49,11 +49,7 @@ pub struct ListenSession {
 }
 
 impl ListenSession {
-    pub fn new(
-        engine: &dyn VoiceEngine,
-        format: AudioFormat,
-        authority: EndpointAuthority,
-    ) -> Result<Self> {
+    pub fn new(engine: &dyn VoiceEngine, format: AudioFormat, authority: EndpointAuthority) -> Result<Self> {
         Ok(Self {
             stt: engine.stt(format)?,
             endpointer: engine.endpointer(format)?,
@@ -187,15 +183,9 @@ mod tests {
         );
 
         let first = session.push(&[0; 480]).unwrap();
-        assert_eq!(
-            first.transcripts,
-            vec![TranscriptEvent::Partial("two".into())]
-        );
+        assert_eq!(first.transcripts, vec![TranscriptEvent::Partial("two".into())]);
         let second = session.push(&[0; 480]).unwrap();
-        assert_eq!(
-            second.transcripts,
-            vec![TranscriptEvent::Partial("two plus".into())]
-        );
+        assert_eq!(second.transcripts, vec![TranscriptEvent::Partial("two plus".into())]);
         let third = session.push(&[0; 480]).unwrap();
         assert_eq!(
             third.transcripts,

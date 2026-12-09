@@ -75,7 +75,11 @@ mod liquid_stand_in {
         if cap < FRAME {
             return -1;
         }
-        let hz = if len > 0 { f32::from(unsafe { *data }) * 10.0 } else { 0.0 };
+        let hz = if len > 0 {
+            f32::from(unsafe { *data }) * 10.0
+        } else {
+            0.0
+        };
         let phase = unsafe { &mut *(handle as *mut f32) };
         let out = unsafe { std::slice::from_raw_parts_mut(out, FRAME) };
         let step = 2.0 * std::f32::consts::PI * hz / 24_000.0;
@@ -109,12 +113,20 @@ unsafe extern "C" fn collect(
     _: u64,
 ) {
     let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
-    let samples: Vec<f32> =
-        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let samples: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
     let mut mix = MIX.lock().unwrap();
     // Fold to mono for the tone check.
     let width = channels.max(1) as usize;
-    mix.extend(samples.chunks_exact(width).map(|f| f.iter().sum::<f32>() / width as f32));
+    mix.extend(
+        samples
+            .chunks_exact(width)
+            .map(|f| f.iter().sum::<f32>() / width as f32),
+    );
 }
 
 /// One judged slice of the mix: 250 ms at 48 kHz.
@@ -167,7 +179,10 @@ impl Judge {
     /// Total and longest gap per tone, in ms.
     fn report(&self) -> serde_json::Value {
         let ms = |counts: &std::collections::BTreeMap<String, u64>| -> std::collections::BTreeMap<String, u64> {
-            counts.iter().map(|(hz, n)| (hz.clone(), n * (WINDOW as u64 * 1_000 / 48_000))).collect()
+            counts
+                .iter()
+                .map(|(hz, n)| (hz.clone(), n * (WINDOW as u64 * 1_000 / 48_000)))
+                .collect()
         };
         serde_json::json!({ "gap_ms": ms(&self.gaps), "longest_gap_ms": ms(&self.longest) })
     }
@@ -222,7 +237,12 @@ fn args() -> Args {
         log: None,
         until: None,
     };
-    let list = |v: String| v.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+    let list = |v: String| {
+        v.split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().unwrap())
+            .collect()
+    };
     while let Some(flag) = it.next() {
         let value = it.next().unwrap_or_default();
         match flag.as_str() {
@@ -284,7 +304,11 @@ fn main() {
         24_000,
         1,
     ));
-    assert!(!ticket.is_empty(), "publish failed: {}", take_string(media::media_live_last_error(media_call)));
+    assert!(
+        !ticket.is_empty(),
+        "publish failed: {}",
+        take_string(media::media_live_last_error(media_call))
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let pusher = {
         let stop = stop.clone();
@@ -309,9 +333,23 @@ fn main() {
     let addr = take_string(media::media_live_endpoint_addr(media_call));
     let joined = cli(
         &args,
-        &["room", "call", "join", &args.room, "--ticket", &ticket, "--addr", &addr, "--audio-codec", &args.codec],
+        &[
+            "room",
+            "call",
+            "join",
+            &args.room,
+            "--ticket",
+            &ticket,
+            "--addr",
+            &addr,
+            "--audio-codec",
+            &args.codec,
+        ],
     );
-    eprintln!("[group_member {}] joined: {}", args.hz, joined["result"]["call"]["people"]);
+    eprintln!(
+        "[group_member {}] joined: {}",
+        args.hz, joined["result"]["call"]["people"]
+    );
 
     // Follow the roster: add new members, drop ones that left.
     let mut playing: std::collections::BTreeMap<String, String> = Default::default();
@@ -319,7 +357,10 @@ fn main() {
     let started = Instant::now();
     let deadline = match args.until {
         Some(until) => {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
             started + Duration::from_secs(until.saturating_sub(now))
         }
         None => started + Duration::from_secs(args.seconds),
@@ -352,7 +393,9 @@ fn main() {
             let lost: Vec<String> =
                 serde_json::from_str(&take_string(media::media_live_take_lost_members(media_call))).unwrap_or_default();
             for ticket in lost {
-                let Some(peer) = playing.iter().find(|(_, t)| **t == ticket).map(|(p, _)| p.clone()) else { continue };
+                let Some(peer) = playing.iter().find(|(_, t)| **t == ticket).map(|(p, _)| p.clone()) else {
+                    continue;
+                };
                 eprintln!("[group_member {}] member lost {}", args.hz, &peer[..8]);
                 lost_reported += 1;
                 let params = serde_json::json!({"room": args.room, "peer": peer}).to_string();
@@ -364,11 +407,25 @@ fn main() {
             let call = &status["result"]["call"];
             let daemon_up = status["ok"].as_bool() == Some(true);
             if daemon_up && call["joined"].as_bool() != Some(true) && call["refused"].is_null() {
-                eprintln!("[group_member {}] daemon no longer has us in the call; re-joining", args.hz);
+                eprintln!(
+                    "[group_member {}] daemon no longer has us in the call; re-joining",
+                    args.hz
+                );
                 rejoins += 1;
                 cli(
                     &args,
-                    &["room", "call", "join", &args.room, "--ticket", &ticket, "--addr", &addr, "--audio-codec", &args.codec],
+                    &[
+                        "room",
+                        "call",
+                        "join",
+                        &args.room,
+                        "--ticket",
+                        &ticket,
+                        "--addr",
+                        &addr,
+                        "--audio-codec",
+                        &args.codec,
+                    ],
                 );
             }
             let roster: std::collections::BTreeMap<String, (String, String)> = status["result"]["call"]["members"]
@@ -379,7 +436,10 @@ fn main() {
                         .filter_map(|m| {
                             Some((
                                 m["peer"].as_str()?.to_string(),
-                                (m["ticket"].as_str()?.to_string(), m["addr"].as_str().unwrap_or("").to_string()),
+                                (
+                                    m["ticket"].as_str()?.to_string(),
+                                    m["addr"].as_str().unwrap_or("").to_string(),
+                                ),
                             ))
                         })
                         .collect()
@@ -401,7 +461,11 @@ fn main() {
                 let t = CString::new(ticket.clone()).unwrap();
                 let a = CString::new(addr.clone()).unwrap();
                 let result = media::media_live_add_member(media_call, t.as_c_str().into(), a.as_c_str().into());
-                eprintln!("[group_member {}] member joined {} result={result}", args.hz, &peer[..8]);
+                eprintln!(
+                    "[group_member {}] member joined {} result={result}",
+                    args.hz,
+                    &peer[..8]
+                );
                 if result == 0 || result == 2 {
                     playing.insert(peer.clone(), ticket.clone());
                 }

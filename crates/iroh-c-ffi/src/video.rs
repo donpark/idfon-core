@@ -23,9 +23,9 @@ use moq_video::Frame as VideoFrame;
 use crate::media::{lookup, MediaCall, STALE_HANDLE};
 use idfon_adapt::slide_down::SlideDown;
 use idfon_adapt::video_rate::RateMemory;
-use serde::{Deserialize, Serialize};
 use idfon_adapt::video_rung::{Rung, SlideUp, Step};
 use idfon_adapt::LinkSample;
+use serde::{Deserialize, Serialize};
 
 static VIDEO_FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
 /// The newest frame any call presented, and its rendition, for health.
@@ -177,7 +177,10 @@ pub(crate) fn incoming_codec(video: &CallVideo) -> Option<String> {
 /// The call's incoming video for its status line, while frames are arriving.
 pub(crate) fn incoming_video(video: &CallVideo) -> Option<IncomingVideo> {
     let info = lock(&video.info);
-    if info.last_frame_at.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+    if info
+        .last_frame_at
+        .is_none_or(|at| at.elapsed() > Duration::from_secs(2))
+    {
         return None;
     }
     let (width, height) = info.size?;
@@ -275,7 +278,8 @@ pub fn media_video_start(call: u64, ticket: char_p::Ref<'_>) -> char_p::Box {
     stop(&call);
     call.video.set_error(""); // a stale error from the previous watch must not fail this one
     let Some((ctx, cb)) = *lock(&call.video.render) else {
-        call.video.set_error("no video renderer: call media_video_set_render_cb first");
+        call.video
+            .set_error("no video renderer: call media_video_set_render_cb first");
         return not_started();
     };
     let ticket = match ticket.to_str().parse::<BroadcastTicket>() {
@@ -315,7 +319,11 @@ pub fn media_video_set_start(call: u64, start: char_p::Ref<'_>) -> u8 {
         return 1;
     };
     let text = start.to_str();
-    let parsed = if text.is_empty() { Ok(Start::default()) } else { serde_json::from_str(text) };
+    let parsed = if text.is_empty() {
+        Ok(Start::default())
+    } else {
+        serde_json::from_str(text)
+    };
     let (start, status) = match parsed {
         Ok(start) => (start, 0),
         Err(_) => (Start::default(), 2),
@@ -398,12 +406,7 @@ impl CallbackRender {
     }
 }
 
-async fn video_loop(
-    call: Arc<MediaCall>,
-    ticket: BroadcastTicket,
-    render: CallbackRender,
-    stop: Arc<AtomicBool>,
-) {
+async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: CallbackRender, stop: Arc<AtomicBool>) {
     // The shared media plane's node: the audio leg's subscription already
     // holds a session to this peer, so the video subscription rides it. The
     // loop holds the plane until it ends.
@@ -744,7 +747,10 @@ fn ladder(catalog: &Option<Arc<Catalog>>) -> Vec<Rung> {
             .video
             .renditions
             .iter()
-            .map(|(name, config)| Rung { name: name.clone(), bitrate: config.bitrate })
+            .map(|(name, config)| Rung {
+                name: name.clone(),
+                bitrate: config.bitrate,
+            })
             .collect()
     })
 }
@@ -779,7 +785,13 @@ mod tests {
         let settled = video.settled_start(start + Duration::from_secs(20)).expect("settled");
         let text = serde_json::to_string(&settled).expect("encodes");
         let back: Start = serde_json::from_str(&text).expect("decodes");
-        assert_eq!(back, Start { rung: Some("high".into()), bps: Some(600_000) });
+        assert_eq!(
+            back,
+            Start {
+                rung: Some("high".into()),
+                bps: Some(600_000)
+            }
+        );
         let rung_only: Start = serde_json::from_str(r#"{"rung":"low"}"#).expect("a rung alone");
         assert_eq!(rung_only.bps, None);
     }
@@ -799,11 +811,19 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         let call = crate::media::media_call_open(c"video".into());
         assert_eq!(media_video_start(call, c"not-a-ticket".into()).to_str(), "");
-        assert!(last_error(call).contains("media_video_set_render_cb"), "{}", last_error(call));
+        assert!(
+            last_error(call).contains("media_video_set_render_cb"),
+            "{}",
+            last_error(call)
+        );
 
         assert_eq!(media_video_set_render_cb(call, std::ptr::null(), ignore_frame), 0);
         assert_eq!(media_video_start(call, c"not-a-ticket".into()).to_str(), "");
-        assert!(last_error(call).starts_with("ticket parse failed"), "{}", last_error(call));
+        assert!(
+            last_error(call).starts_with("ticket parse failed"),
+            "{}",
+            last_error(call)
+        );
         media_video_clear_render_cb(call);
         let watch = lookup(call).expect("open call").video.watch.lock().unwrap().is_none();
         assert!(watch, "a refused start leaves no watch");

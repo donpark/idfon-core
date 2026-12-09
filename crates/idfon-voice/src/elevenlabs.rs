@@ -64,13 +64,7 @@ impl ElevenLabsTtsEngine {
 
     /// Streaming: POST the clause to `/stream` and forward PCM chunks to the
     /// sink as they arrive, so speech starts before synthesis completes.
-    async fn stream_speak(
-        &self,
-        voice: &str,
-        format: AudioFormat,
-        text: &str,
-        sink: &AudioSink,
-    ) -> Result<()> {
+    async fn stream_speak(&self, voice: &str, format: AudioFormat, text: &str, sink: &AudioSink) -> Result<()> {
         let voice_id = if voice.is_empty() || voice == "default" {
             self.voice.clone()
         } else {
@@ -167,12 +161,7 @@ impl VoiceEngine for ElevenLabsTtsEngine {
         }))
     }
 
-    fn tts_with_sink(
-        &self,
-        voice: &str,
-        format: AudioFormat,
-        sink: AudioSink,
-    ) -> Result<Box<dyn TtsSession>> {
+    fn tts_with_sink(&self, voice: &str, format: AudioFormat, sink: AudioSink) -> Result<Box<dyn TtsSession>> {
         Ok(Box::new(StreamingElevenLabsTts::new(
             self.clone(),
             format,
@@ -196,12 +185,7 @@ struct StreamingElevenLabsTts {
 }
 
 impl StreamingElevenLabsTts {
-    fn new(
-        engine: ElevenLabsTtsEngine,
-        format: AudioFormat,
-        voice: String,
-        sink: AudioSink,
-    ) -> Self {
+    fn new(engine: ElevenLabsTtsEngine, format: AudioFormat, voice: String, sink: AudioSink) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let worker = tokio::spawn(async move {
             while let Some(text) = rx.recv().await {

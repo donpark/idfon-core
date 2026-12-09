@@ -21,14 +21,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use idfon_protocol::room_call::{
-    is_room_call_control, Effect, LocalJoin, RoomCall, RoomCallControl,
-};
+use idfon_protocol::room_call::{is_room_call_control, Effect, LocalJoin, RoomCall, RoomCallControl};
 use idfon_protocol::{ErrorCode, Request, Response, PROTOCOL_VERSION};
 
 use super::{
-    error_response, identity_id_of, record_state_event, request_identity, request_text,
-    room_matches, room_send, send_message, success, transport_not_ready, Store, TransportMode,
+    error_response, identity_id_of, record_state_event, request_identity, request_text, room_matches, room_send,
+    send_message, success, transport_not_ready, Store, TransportMode,
 };
 
 /// A send the state machine asked for: (identity, room id, effect).
@@ -127,7 +125,10 @@ fn apply(state: &mut Store, identity: &str, call: &RoomCall, effects: Vec<Effect
     let ended = effects.contains(&Effect::Ended);
     for effect in effects {
         if matches!(effect, Effect::SendRoom(_) | Effect::SendDirect { .. }) {
-            state.room_calls.outbox.push((identity.to_string(), call.room.clone(), effect));
+            state
+                .room_calls
+                .outbox
+                .push((identity.to_string(), call.room.clone(), effect));
         }
     }
     let after = call_json(call, ended);
@@ -144,7 +145,9 @@ pub(super) fn tick_all(store: &Arc<Mutex<Store>>) {
         let keys: Vec<String> = state.room_calls.calls.keys().cloned().collect();
         let mut any = false;
         for key in keys {
-            let Some(call) = state.room_calls.calls.get_mut(&key) else { continue };
+            let Some(call) = state.room_calls.calls.get_mut(&key) else {
+                continue;
+            };
             let before = call_json(call, false);
             for gone in call.expiring(now) {
                 tracing::info!(
@@ -162,7 +165,10 @@ pub(super) fn tick_all(store: &Arc<Mutex<Store>>) {
             }
             any = true;
             let call = call.clone();
-            let identity = key.split_once(':').map(|(identity, _)| identity.to_string()).unwrap_or_default();
+            let identity = key
+                .split_once(':')
+                .map(|(identity, _)| identity.to_string())
+                .unwrap_or_default();
             apply(&mut state, &identity, &call, effects, Some(before));
         }
         any
@@ -223,8 +229,7 @@ pub(super) fn flush_live(store: &Arc<Mutex<Store>>) {
 
 /// Send what the outbox holds on `transport`. Call outside the store lock.
 pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
-    let pending: Vec<Outbound> =
-        std::mem::take(&mut store.lock().expect("store mutex poisoned").room_calls.outbox);
+    let pending: Vec<Outbound> = std::mem::take(&mut store.lock().expect("store mutex poisoned").room_calls.outbox);
     for (identity, room_id, effect) in pending {
         let (method, params) = match effect {
             Effect::SendRoom(text) => (
@@ -266,11 +271,11 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
 }
 
 /// Resolve the request's room for its identity: (identity id, room).
-#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
-fn find_room(
-    request: &Request,
-    state: &Store,
-) -> Result<(String, idfon_protocol::Room), Response> {
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the RPC Response the handler returns as is"
+)]
+fn find_room(request: &Request, state: &Store) -> Result<(String, idfon_protocol::Room), Response> {
     let identity_ref = request_identity(request);
     let identity_id = identity_id_of(state, &identity_ref);
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
@@ -294,11 +299,7 @@ fn find_room(
 /// `room.call.join { room, ticket, addr?, audio_codec? }`: join the room's call
 /// (starting one if none runs) with this member's published broadcast. Returns
 /// the call; `refused: "full"` when it already holds 12 people.
-pub(super) fn join(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+pub(super) fn join(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
@@ -337,16 +338,15 @@ pub(super) fn join(
     // `started`: this join began the room's call (no call was known), so the
     // app tells the room ("Sam started a call", a durable room message the
     // members' phones get even asleep; idfon-home docs/ux-ranking.md R6).
-    success(request, serde_json::json!({ "call": call_json(&call, false), "started": started }))
+    success(
+        request,
+        serde_json::json!({ "call": call_json(&call, false), "started": started }),
+    )
 }
 
 /// `room.call.leave { room }`: leave the room's call. The session goes on for
 /// the others (or ends, with auto-close, if this was the last member).
-pub(super) fn leave(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+pub(super) fn leave(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
@@ -367,7 +367,10 @@ pub(super) fn leave(
         call
     };
     flush(store, transport);
-    success(request, serde_json::json!({ "call": call_json(&call, call.call_id.is_none()) }))
+    success(
+        request,
+        serde_json::json!({ "call": call_json(&call, call.call_id.is_none()) }),
+    )
 }
 
 /// `room.call.peer_lost { room, peer }`: the app's media link to a member
@@ -407,7 +410,10 @@ pub(super) fn peer_lost(
         Some(transport) => flush(store, transport),
         None => flush_live(store),
     }
-    success(request, serde_json::json!({ "call": call_json(&call, call.call_id.is_none()) }))
+    success(
+        request,
+        serde_json::json!({ "call": call_json(&call, call.call_id.is_none()) }),
+    )
 }
 
 /// `room.call.status { room }`: the room's call as this member sees it, or null.
@@ -447,4 +453,3 @@ fn liveness_json(call: &RoomCall, now: u64) -> serde_json::Value {
         "probing": call.lost().collect::<Vec<_>>(),
     })
 }
-

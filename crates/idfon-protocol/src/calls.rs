@@ -115,7 +115,8 @@ mod tests {
     #[test]
     fn played_and_kind_are_optional_for_old_senders() {
         // An old sender's payload (no played_s/kind) still decodes.
-        let old = "IDFON-CALL/1\n{\"call_id\":\"c\",\"turn_id\":\"t\",\"role\":\"agent\",\"text\":\"Hi\",\"final\":true}";
+        let old =
+            "IDFON-CALL/1\n{\"call_id\":\"c\",\"turn_id\":\"t\",\"role\":\"agent\",\"text\":\"Hi\",\"final\":true}";
         let decoded = decode_call_transcript(old).expect("decode");
         assert_eq!(decoded.played_s, None);
         assert_eq!(decoded.kind, None);

@@ -46,8 +46,7 @@ impl BargeInMode {
 }
 
 const BACKCHANNEL: &[&str] = &[
-    "uh-huh", "uh huh", "mm-hmm", "mm hmm", "mhm", "hm", "hmm", "yeah", "yep", "okay", "ok",
-    "right",
+    "uh-huh", "uh huh", "mm-hmm", "mm hmm", "mhm", "hm", "hmm", "yeah", "yep", "okay", "ok", "right",
 ];
 
 /// Minimum characters for an utterance to count as a cancellation, not noise.
@@ -63,10 +62,7 @@ pub fn is_backchannel(text: &str) -> bool {
 /// `actions.requested → action.result` window, and never for a backchannel or
 /// a sub-minimum utterance (F6).
 pub fn is_cancellable(text: &str, playing: bool, in_tool_window: bool) -> bool {
-    playing
-        && !in_tool_window
-        && text.chars().count() >= MIN_UTTERANCE_CHARS
-        && !is_backchannel(text)
+    playing && !in_tool_window && text.chars().count() >= MIN_UTTERANCE_CHARS && !is_backchannel(text)
 }
 
 /// Counter-based barge-in state.
@@ -123,11 +119,7 @@ impl BargeInController {
             msg_id: msg_id.into(),
             heard_until: heard_until.into(),
         };
-        if !self
-            .truncated
-            .iter()
-            .any(|entry| entry.msg_id == truncated.msg_id)
-        {
+        if !self.truncated.iter().any(|entry| entry.msg_id == truncated.msg_id) {
             self.truncated.push(truncated);
         }
     }

@@ -68,7 +68,13 @@ impl Leg {
         audio_stalls_over_100ms: u64,
         audio_missing_frames: u64,
     ) -> Self {
-        Self::fold_with_media(samples, audio_underrun_samples, audio_stalls_over_100ms, audio_missing_frames, 0)
+        Self::fold_with_media(
+            samples,
+            audio_underrun_samples,
+            audio_stalls_over_100ms,
+            audio_missing_frames,
+            0,
+        )
     }
 
     /// Fold network, audio, and presented-video measurements for one window.
@@ -358,7 +364,11 @@ impl AudioArrival {
         let mut seen = 0;
         self.playout.iter().enumerate().find_map(|(i, &n)| {
             seen += n as u64;
-            let edge_us = if i == PLAYOUT_BUCKETS - 1 { u64::MAX } else { (i as u64 + 1) * PLAYOUT_BUCKET_US };
+            let edge_us = if i == PLAYOUT_BUCKETS - 1 {
+                u64::MAX
+            } else {
+                (i as u64 + 1) * PLAYOUT_BUCKET_US
+            };
             (seen >= want).then_some(edge_us.min(self.playout_max_us) / 1_000)
         })
     }
@@ -450,11 +460,7 @@ impl AudioArrival {
     /// The fold, with `underrun_samples` (the capture-side counter) attached.
     pub fn stats(&self, underrun_samples: u64) -> AudioStats {
         let n = self.gaps as f64;
-        let mean = if n > 0.0 {
-            self.gap_sum_us as f64 / n
-        } else {
-            0.0
-        };
+        let mean = if n > 0.0 { self.gap_sum_us as f64 / n } else { 0.0 };
         let var = if n > 0.0 {
             self.gap_sq_sum / n - mean * mean
         } else {
@@ -480,7 +486,11 @@ impl AudioArrival {
             late_emits: self.late_emits,
             playout_p50_ms: self.playout_ms(0.5),
             playout_p90_ms: self.playout_ms(0.9),
-            playout_max_ms: self.playout.iter().any(|&n| n > 0).then_some(self.playout_max_us / 1_000),
+            playout_max_ms: self
+                .playout
+                .iter()
+                .any(|&n| n > 0)
+                .then_some(self.playout_max_us / 1_000),
         }
     }
 }
@@ -626,18 +636,21 @@ impl Report {
                     action: Action::TurnOffVideo,
                     reason: format!("{who} leg: video carries the most bytes; the audio would stop breaking up"),
                 });
-            } else if context.video_on
-                && leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_LOW_KBPS)
-            {
+            } else if context.video_on && leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_LOW_KBPS) {
                 tips.push(Tip {
                     action: Action::LowerVideo,
-                    reason: format!("{who} leg: goodput is under {GOODPUT_LOW_KBPS} kbps; a lower video quality would hold"),
+                    reason: format!(
+                        "{who} leg: goodput is under {GOODPUT_LOW_KBPS} kbps; a lower video quality would hold"
+                    ),
                 });
             }
             if context.stereo && leg.loss_pct_mean >= LOSS_FAIR_PCT {
                 tips.push(Tip {
                     action: Action::TurnOffStereo,
-                    reason: format!("{who} leg: mono halves the audio bitrate and turns on loss recovery (FEC); loss is {:.1}%", leg.loss_pct_mean),
+                    reason: format!(
+                        "{who} leg: mono halves the audio bitrate and turns on loss recovery (FEC); loss is {:.1}%",
+                        leg.loss_pct_mean
+                    ),
                 });
             }
             if queues(leg) {
@@ -650,7 +663,12 @@ impl Report {
                 });
             }
         }
-        Self { local, remote, verdict, tips }
+        Self {
+            local,
+            remote,
+            verdict,
+            tips,
+        }
     }
 }
 
@@ -700,7 +718,13 @@ mod tests {
     #[test]
     fn a_healthy_link_verdicts_good_with_no_tips() {
         let leg = Leg::fold(&[sample(25, 0.0), sample(30, 0.1)], 0);
-        let report = Report::one_sided(leg, Context { video_on: true, stereo: true });
+        let report = Report::one_sided(
+            leg,
+            Context {
+                video_on: true,
+                stereo: true,
+            },
+        );
         assert_eq!(report.verdict, Verdict::Good);
         assert!(report.tips.is_empty());
     }
@@ -708,7 +732,13 @@ mod tests {
     #[test]
     fn loss_on_a_video_call_suggests_dropping_video() {
         let leg = Leg::fold(&[sample(60, 4.0)], 0);
-        let report = Report::one_sided(leg, Context { video_on: true, stereo: false });
+        let report = Report::one_sided(
+            leg,
+            Context {
+                video_on: true,
+                stereo: false,
+            },
+        );
         assert_eq!(report.verdict, Verdict::Fair);
         assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
     }
@@ -716,7 +746,13 @@ mod tests {
     #[test]
     fn stereo_on_a_lossy_link_suggests_mono() {
         let leg = Leg::fold(&[sample(60, 1.5)], 0);
-        let report = Report::one_sided(leg, Context { video_on: false, stereo: true });
+        let report = Report::one_sided(
+            leg,
+            Context {
+                video_on: false,
+                stereo: true,
+            },
+        );
         assert!(report.tips.iter().any(|t| t.action == Action::TurnOffStereo));
     }
 
@@ -754,17 +790,32 @@ mod tests {
     /// read poor. The listener hears dropouts: one or two are fair, three poor.
     #[test]
     fn dropouts_set_the_verdict_and_arrival_stalls_do_not() {
-        let jittery = Leg { audio_stalls_over_100ms: 27, ..Leg::fold(&[sample(10, 0.0)], 0) };
-        assert_eq!(Report::one_sided(jittery.clone(), Context::default()).verdict, Verdict::Good);
-        let video = Context { video_on: true, stereo: false };
+        let jittery = Leg {
+            audio_stalls_over_100ms: 27,
+            ..Leg::fold(&[sample(10, 0.0)], 0)
+        };
+        assert_eq!(
+            Report::one_sided(jittery.clone(), Context::default()).verdict,
+            Verdict::Good
+        );
+        let video = Context {
+            video_on: true,
+            stereo: false,
+        };
         assert!(Report::one_sided(jittery.clone(), video).tips.is_empty());
 
-        let one = Leg { audio_starvations: 1, ..jittery.clone() };
+        let one = Leg {
+            audio_starvations: 1,
+            ..jittery.clone()
+        };
         let report = Report::one_sided(one, video);
         assert_eq!(report.verdict, Verdict::Fair);
         assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
 
-        let three = Leg { audio_starvations: 3, ..jittery };
+        let three = Leg {
+            audio_starvations: 3,
+            ..jittery
+        };
         assert_eq!(Report::one_sided(three, Context::default()).verdict, Verdict::Poor);
     }
 
@@ -772,7 +823,14 @@ mod tests {
     fn a_merged_check_takes_the_worse_leg_and_tips_from_both() {
         let local = Leg::fold(&[sample(25, 0.0)], 0);
         let remote = Leg::fold(&[sample(60, 4.0)], 0);
-        let report = Report::merged(local, remote, Context { video_on: true, stereo: false });
+        let report = Report::merged(
+            local,
+            remote,
+            Context {
+                video_on: true,
+                stereo: false,
+            },
+        );
         assert_eq!(report.verdict, Verdict::Fair);
         assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
         assert!(report.remote.is_some());
@@ -839,7 +897,10 @@ mod tests {
         let record = CallRecord {
             started_ms: 1,
             duration_ms: 2,
-            context: Context { video_on: true, stereo: false },
+            context: Context {
+                video_on: true,
+                stereo: false,
+            },
             audio: AudioStats::default(),
             report: Report::one_sided(Leg::default(), Context::default()),
             timeline: vec![point(0)],
@@ -856,33 +917,85 @@ mod tests {
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
             keys(&json),
-            ["audio", "context", "duration_ms", "packets", "path_switches", "report", "started_ms", "tags", "timeline"]
+            [
+                "audio",
+                "context",
+                "duration_ms",
+                "packets",
+                "path_switches",
+                "report",
+                "started_ms",
+                "tags",
+                "timeline"
+            ]
         );
         assert_eq!(
             keys(&json["packets"]),
-            ["lost", "open_paths", "path_lost", "path_mtu_probes", "path_sent", "path_spurious", "sent"]
+            [
+                "lost",
+                "open_paths",
+                "path_lost",
+                "path_mtu_probes",
+                "path_sent",
+                "path_spurious",
+                "sent"
+            ]
         );
         assert_eq!(
             keys(&json["audio"]),
             [
-                "arrival_jitter_ms", "concealed_packets", "duration_ms", "frames", "late_emits",
-                "longest_starved_ms", "max_gap_ms", "missing_frames", "missing_ms", "pauses", "playout_max_ms",
-                "playout_p50_ms", "playout_p90_ms", "recovered_packets", "stalls_over_100ms",
-                "startup_ms", "starvations", "starved_ms", "unbridged_gaps", "underrun_samples",
+                "arrival_jitter_ms",
+                "concealed_packets",
+                "duration_ms",
+                "frames",
+                "late_emits",
+                "longest_starved_ms",
+                "max_gap_ms",
+                "missing_frames",
+                "missing_ms",
+                "pauses",
+                "playout_max_ms",
+                "playout_p50_ms",
+                "playout_p90_ms",
+                "recovered_packets",
+                "stalls_over_100ms",
+                "startup_ms",
+                "starvations",
+                "starved_ms",
+                "unbridged_gaps",
+                "underrun_samples",
             ]
         );
-        assert_eq!(
-            keys(&json["report"]),
-            ["local", "remote", "tips", "verdict"]
-        );
+        assert_eq!(keys(&json["report"]), ["local", "remote", "tips", "verdict"]);
         assert_eq!(
             keys(&json["report"]["local"]),
-            ["audio_missing_frames", "audio_stalls_over_100ms", "audio_starvations", "audio_underrun_samples", "delivery_bps_mean", "goodput_kbps_mean", "loss_pct_mean", "rtt_ms_max", "rtt_ms_min", "video_frame_age_ms", "video_frames_received", "video_rendition"]
+            [
+                "audio_missing_frames",
+                "audio_stalls_over_100ms",
+                "audio_starvations",
+                "audio_underrun_samples",
+                "delivery_bps_mean",
+                "goodput_kbps_mean",
+                "loss_pct_mean",
+                "rtt_ms_max",
+                "rtt_ms_min",
+                "video_frame_age_ms",
+                "video_frames_received",
+                "video_rendition"
+            ]
         );
         assert_eq!(json["report"]["verdict"], "good", "verdict is a snake_case string");
         assert_eq!(
             keys(&json["timeline"][0]),
-            ["delivery_bps", "goodput_kbps", "loss_pct", "min_rtt_ms", "relay", "rtt_ms", "t_ms"]
+            [
+                "delivery_bps",
+                "goodput_kbps",
+                "loss_pct",
+                "min_rtt_ms",
+                "relay",
+                "rtt_ms",
+                "t_ms"
+            ]
         );
         assert_eq!(
             keys(&json["path_switches"][0]),
@@ -917,7 +1030,7 @@ mod tests {
         arrival.record(20_000, 20_000, 20_000);
         arrival.record_pause();
         arrival.record_pause(); // one pause, however often it is said
-        // 2 s later the talker resumes with a short first frame.
+                                // 2 s later the talker resumes with a short first frame.
         arrival.record(2_040_000, 2_040_000, 13_500);
         arrival.record(2_053_500, 2_053_500, 20_000);
         let stats = arrival.stats(0);
@@ -971,9 +1084,15 @@ mod tests {
         arrival.record_late_emits(3);
         arrival.record_losses(1, 2, 1);
         let stats = arrival.stats(0);
-        assert_eq!((stats.starvations, stats.starved_ms, stats.longest_starved_ms), (2, 330, 250));
+        assert_eq!(
+            (stats.starvations, stats.starved_ms, stats.longest_starved_ms),
+            (2, 330, 250)
+        );
         assert_eq!(stats.late_emits, 3);
-        assert_eq!((stats.recovered_packets, stats.concealed_packets, stats.unbridged_gaps), (1, 2, 1));
+        assert_eq!(
+            (stats.recovered_packets, stats.concealed_packets, stats.unbridged_gaps),
+            (1, 2, 1)
+        );
     }
 
     #[test]
@@ -1009,7 +1128,10 @@ mod tests {
         assert_eq!(stats.frames, 0);
         assert_eq!(stats.arrival_jitter_ms, 0.0);
         assert_eq!(stats.underrun_samples, 7);
-        assert_eq!((stats.playout_p50_ms, stats.playout_p90_ms, stats.playout_max_ms), (None, None, None));
+        assert_eq!(
+            (stats.playout_p50_ms, stats.playout_p90_ms, stats.playout_max_ms),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -1031,7 +1153,9 @@ mod tests {
         assert_eq!(shallow.stats(0).playout_p50_ms, Some(93));
         // An old record without the fields still reads.
         let mut json = serde_json::to_value(stats).unwrap();
-        json.as_object_mut().unwrap().retain(|key, _| !key.starts_with("playout"));
+        json.as_object_mut()
+            .unwrap()
+            .retain(|key, _| !key.starts_with("playout"));
         let old: AudioStats = serde_json::from_value(json).unwrap();
         assert_eq!(old.playout_p50_ms, None);
     }

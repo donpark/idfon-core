@@ -49,10 +49,7 @@ fn a_turn_produces_a_contract_trace() {
         "outcome",
         "redaction",
     ] {
-        assert!(
-            record.get(key).is_some(),
-            "missing trace key {key}: {record}"
-        );
+        assert!(record.get(key).is_some(), "missing trace key {key}: {record}");
     }
 
     assert!(record["parent_id"].is_null());
@@ -60,20 +57,11 @@ fn a_turn_produces_a_contract_trace() {
     assert_eq!(record["input"]["text"], "say hi");
     assert_eq!(record["input"]["parts"][0], "text");
     assert_eq!(record["outcome"]["status"], "ok");
-    assert_eq!(
-        record["output"]["speak"],
-        "hello from the director scaffold"
-    );
+    assert_eq!(record["output"]["speak"], "hello from the director scaffold");
     assert_eq!(record["redaction"]["local_only"], true);
     assert_eq!(record["prompt"]["sections"][0], "Identity");
-    assert!(record["prompt"]["version"]
-        .as_str()
-        .unwrap()
-        .starts_with("blake3:"));
-    assert!(record["tools"]["hash"]
-        .as_str()
-        .unwrap()
-        .starts_with("blake3:"));
+    assert!(record["prompt"]["version"].as_str().unwrap().starts_with("blake3:"));
+    assert!(record["tools"]["hash"].as_str().unwrap().starts_with("blake3:"));
 
     let ts = record["ts"].as_str().unwrap();
     assert_eq!(ts.len(), 20, "RFC3339 seconds: {ts}");
@@ -130,10 +118,7 @@ fn prompt_and_tools_are_versioned_by_content() {
 
     assert_eq!(prompt_a, prompt_same, "same prompt, same version");
     assert_eq!(tools_a, tools_same, "same tools, same hash");
-    assert_ne!(
-        prompt_a, prompt_b,
-        "a different prompt has a different version"
-    );
+    assert_ne!(prompt_a, prompt_b, "a different prompt has a different version");
     assert_ne!(tools_a, tools_more, "an added tool changes the schema hash");
 }
 
@@ -150,9 +135,7 @@ fn the_same_turn_replays_the_same_ids() {
     assert_eq!(a.turn_id, b.turn_id);
     assert_eq!(a.prompt.version, b.prompt.version);
     assert_eq!(a.tools.hash, b.tools.hash);
-    let kinds = |record: &TraceRecord| -> Vec<String> {
-        record.steps.iter().map(|step| step.kind.clone()).collect()
-    };
+    let kinds = |record: &TraceRecord| -> Vec<String> { record.steps.iter().map(|step| step.kind.clone()).collect() };
     assert_eq!(kinds(&a), kinds(&b));
 }
 

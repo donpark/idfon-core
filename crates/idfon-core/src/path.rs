@@ -73,10 +73,7 @@ mod tests {
             safe_relative_path("session_1/chart/artifact.html"),
             Some(PathBuf::from("session_1/chart/artifact.html"))
         );
-        assert_eq!(
-            safe_relative_path("readme.txt"),
-            Some(PathBuf::from("readme.txt"))
-        );
+        assert_eq!(safe_relative_path("readme.txt"), Some(PathBuf::from("readme.txt")));
     }
 
     #[test]

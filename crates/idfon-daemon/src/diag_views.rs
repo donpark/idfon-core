@@ -42,9 +42,11 @@ pub fn record(data_dir: &Path, text: &str) {
     }
     let device = sanitize(&report.device);
     // The flat feed: one line per event, the monitor's shape.
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(
-        dir.join(format!("{device}.jsonl")),
-    ) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{device}.jsonl")))
+    {
         for event in &report.events {
             let line = serde_json::json!({
                 "ts_ms": event.ts_ms,
@@ -58,8 +60,7 @@ pub fn record(data_dir: &Path, text: &str) {
         let _ = file.flush();
     }
     // The per-call wake traces: events that name a call in `detail.call`.
-    let mut by_call: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
-        std::collections::BTreeMap::new();
+    let mut by_call: std::collections::BTreeMap<String, Vec<serde_json::Value>> = std::collections::BTreeMap::new();
     for event in &report.events {
         if let Some(call) = event.detail.get("call").and_then(|call| call.as_str()) {
             by_call.entry(call.to_owned()).or_default().push(serde_json::json!({
@@ -109,7 +110,11 @@ fn sanitize(device: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() { "device".to_owned() } else { cleaned }
+    if cleaned.is_empty() {
+        "device".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 #[cfg(test)]
@@ -145,8 +150,7 @@ mod tests {
         assert!(feed.contains("\"kind\":\"wake\""), "the feed keeps kinds");
 
         let trace: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join("diag/wake-C1.json")).expect("trace"))
-                .expect("trace json");
+            serde_json::from_slice(&std::fs::read(dir.join("diag/wake-C1.json")).expect("trace")).expect("trace json");
         assert_eq!(trace["call"], "C1");
         let stages = trace["stages"].as_array().expect("stages");
         assert_eq!(stages.len(), 2, "only the call's events group into the trace");
@@ -161,7 +165,12 @@ mod tests {
         record(&dir, "IDFON-LIVE/1\naction=start");
         record(&dir, "IDFON-DIAG/1\nnot json");
         record(&dir, "hello");
-        assert!(!dir.join("diag").exists() || std::fs::read_dir(dir.join("diag")).map(|d| d.count() == 0).unwrap_or(true));
+        assert!(
+            !dir.join("diag").exists()
+                || std::fs::read_dir(dir.join("diag"))
+                    .map(|d| d.count() == 0)
+                    .unwrap_or(true)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -387,7 +387,10 @@ pub mod ring {
         /// Clamps into range and keeps `notify <= call`.
         pub fn normalized(self) -> Self {
             let call = self.call.min(MAX);
-            Self { call, notify: self.notify.min(call) }
+            Self {
+                call,
+                notify: self.notify.min(call),
+            }
         }
 
         pub fn route(self, score: u8) -> Route {
@@ -607,11 +610,7 @@ impl Peer {
     /// Selects concrete devices for a sender policy. Empty filters mean all
     /// dialable devices; `one` is enforced by the transport caller.
     pub fn dial_targets_with(&self, policy: Option<&DeliveryPolicy>) -> Vec<(String, String)> {
-        fn add(
-            targets: &mut Vec<(String, String)>,
-            endpoint_id: Option<&str>,
-            endpoint_addr: Option<&str>,
-        ) {
+        fn add(targets: &mut Vec<(String, String)>, endpoint_id: Option<&str>, endpoint_addr: Option<&str>) {
             if let (Some(endpoint_id), Some(endpoint_addr)) = (endpoint_id, endpoint_addr) {
                 if !targets.iter().any(|(known, _)| known == endpoint_id) {
                     targets.push((endpoint_id.to_string(), endpoint_addr.to_string()));
@@ -628,19 +627,11 @@ impl Peer {
                         .is_some_and(|id| policy.endpoint_ids.iter().any(|wanted| wanted == id)))
         });
         if primary_selected {
-            add(
-                &mut targets,
-                self.endpoint_id.as_deref(),
-                self.endpoint_addr.as_deref(),
-            );
+            add(&mut targets, self.endpoint_id.as_deref(), self.endpoint_addr.as_deref());
         }
         for device in &self.devices {
             let selected = policy.is_none_or(|policy| {
-                (policy.endpoint_ids.is_empty()
-                    || policy
-                        .endpoint_ids
-                        .iter()
-                        .any(|id| id == &device.endpoint_id))
+                (policy.endpoint_ids.is_empty() || policy.endpoint_ids.iter().any(|id| id == &device.endpoint_id))
                     && policy
                         .device_class
                         .as_deref()
@@ -665,10 +656,7 @@ impl Peer {
     /// Whether `endpoint_id` is one of this peer's devices (primary or extra).
     pub fn knows_endpoint(&self, endpoint_id: &str) -> bool {
         self.endpoint_id.as_deref() == Some(endpoint_id)
-            || self
-                .devices
-                .iter()
-                .any(|device| device.endpoint_id == endpoint_id)
+            || self.devices.iter().any(|device| device.endpoint_id == endpoint_id)
     }
 }
 
@@ -739,10 +727,9 @@ impl VoiceRoute {
             VoiceMode::ClientCascade => VoiceHalf::Client,
             // Broadcast runs neither half; `server` keeps "the holder owns the
             // audio" true without inventing a third ownership answer.
-            VoiceMode::ServerCascade
-            | VoiceMode::NativeDuplex
-            | VoiceMode::Delegated
-            | VoiceMode::Broadcast => VoiceHalf::Server,
+            VoiceMode::ServerCascade | VoiceMode::NativeDuplex | VoiceMode::Delegated | VoiceMode::Broadcast => {
+                VoiceHalf::Server
+            }
         })
     }
 
@@ -750,10 +737,9 @@ impl VoiceRoute {
     pub fn tts_side(&self) -> VoiceHalf {
         self.tts.unwrap_or(match self.mode {
             VoiceMode::ClientCascade => VoiceHalf::Client,
-            VoiceMode::ServerCascade
-            | VoiceMode::NativeDuplex
-            | VoiceMode::Delegated
-            | VoiceMode::Broadcast => VoiceHalf::Server,
+            VoiceMode::ServerCascade | VoiceMode::NativeDuplex | VoiceMode::Delegated | VoiceMode::Broadcast => {
+                VoiceHalf::Server
+            }
         })
     }
 }
@@ -928,20 +914,13 @@ pub struct Capability(pub std::borrow::Cow<'static, str>);
 #[allow(non_upper_case_globals)]
 impl Capability {
     pub const MessageSend: Capability = Capability(std::borrow::Cow::Borrowed("message.send"));
-    pub const MessageReceive: Capability =
-        Capability(std::borrow::Cow::Borrowed("message.receive"));
-    pub const VoiceMessageSend: Capability =
-        Capability(std::borrow::Cow::Borrowed("voice.message.send"));
-    pub const VoiceMessageReceive: Capability =
-        Capability(std::borrow::Cow::Borrowed("voice.message.receive"));
-    pub const LiveAudioPublish: Capability =
-        Capability(std::borrow::Cow::Borrowed("live.audio.publish"));
-    pub const LiveAudioSubscribe: Capability =
-        Capability(std::borrow::Cow::Borrowed("live.audio.subscribe"));
-    pub const RecordingFetch: Capability =
-        Capability(std::borrow::Cow::Borrowed("recording.fetch"));
-    pub const RecordingRetain: Capability =
-        Capability(std::borrow::Cow::Borrowed("recording.retain"));
+    pub const MessageReceive: Capability = Capability(std::borrow::Cow::Borrowed("message.receive"));
+    pub const VoiceMessageSend: Capability = Capability(std::borrow::Cow::Borrowed("voice.message.send"));
+    pub const VoiceMessageReceive: Capability = Capability(std::borrow::Cow::Borrowed("voice.message.receive"));
+    pub const LiveAudioPublish: Capability = Capability(std::borrow::Cow::Borrowed("live.audio.publish"));
+    pub const LiveAudioSubscribe: Capability = Capability(std::borrow::Cow::Borrowed("live.audio.subscribe"));
+    pub const RecordingFetch: Capability = Capability(std::borrow::Cow::Borrowed("recording.fetch"));
+    pub const RecordingRetain: Capability = Capability(std::borrow::Cow::Borrowed("recording.retain"));
     /// May use the peer's `idfon/mcp/1` transport (grants gate each direction).
     pub const McpTransport: Capability = Capability(std::borrow::Cow::Borrowed("mcp.transport"));
     /// Relay reachability: the subject endpoint may use the issuer's relay to
@@ -1130,15 +1109,10 @@ mod tests {
             InvocationResult::StreamTicket {
                 stream_ticket: "stream1".into(),
             },
-            InvocationResult::Error {
-                message: "nope".into(),
-            },
+            InvocationResult::Error { message: "nope".into() },
         ] {
             let json = encode_json(&result).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<InvocationResult>(&json).unwrap(),
-                result
-            );
+            assert_eq!(serde_json::from_slice::<InvocationResult>(&json).unwrap(), result);
         }
     }
 
@@ -1183,9 +1157,7 @@ mod tests {
                 endpoint_id: "ep_alice".into(),
                 signature: "sig".into(),
             },
-            content: MessageContent::Text {
-                text: "hello".into(),
-            },
+            content: MessageContent::Text { text: "hello".into() },
             idempotency_key: "hello-1".into(),
             capability_ticket: None,
             conversation: Some("conversation-1".into()),
@@ -1207,10 +1179,7 @@ mod tests {
         let frame = [0, 0, 0, 5, b'{', b'}'];
         assert!(matches!(
             decode_frame::<Request>(&frame),
-            Err(FrameError::LengthMismatch {
-                declared: 5,
-                actual: 2
-            })
+            Err(FrameError::LengthMismatch { declared: 5, actual: 2 })
         ));
     }
 
@@ -1231,8 +1200,7 @@ mod tests {
                 },
             },
         };
-        let value: serde_json::Value =
-            serde_json::from_slice(&encode_json(&response).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&encode_json(&response).unwrap()).unwrap();
         assert_eq!(value["error"]["code"], "peer_offline");
         assert_eq!(value["ok"], false);
     }
@@ -1286,8 +1254,7 @@ mod hybrid_route_tests {
     /// broadcast holder is played whatever it declares.
     #[test]
     fn verb_talk_is_declared_and_broadcast_never_talks() {
-        let talk: VoiceRoute =
-            serde_json::from_str(r#"{"mode":"server-cascade","verb":"talk"}"#).unwrap();
+        let talk: VoiceRoute = serde_json::from_str(r#"{"mode":"server-cascade","verb":"talk"}"#).unwrap();
         assert_eq!(talk.verb, Some(VoiceVerb::Talk));
         assert!(talk.talks());
 
@@ -1297,12 +1264,10 @@ mod hybrid_route_tests {
         // Absent stays absent on the wire, so old tickets sign the same.
         assert!(!serde_json::to_string(&plain).unwrap().contains("verb"));
 
-        let call: VoiceRoute =
-            serde_json::from_str(r#"{"mode":"native-duplex","verb":"call"}"#).unwrap();
+        let call: VoiceRoute = serde_json::from_str(r#"{"mode":"native-duplex","verb":"call"}"#).unwrap();
         assert!(!call.talks());
 
-        let radio: VoiceRoute =
-            serde_json::from_str(r#"{"mode":"broadcast","verb":"talk"}"#).unwrap();
+        let radio: VoiceRoute = serde_json::from_str(r#"{"mode":"broadcast","verb":"talk"}"#).unwrap();
         assert!(!radio.talks());
     }
 
@@ -1317,8 +1282,7 @@ mod hybrid_route_tests {
             "idempotency_key": "k",
             "capability_ticket": { "issuer": "a", "capabilities": ["message.receive"] }
         });
-        let envelope: MessageEnvelope =
-            serde_json::from_value(envelope).expect("legacy state must load");
+        let envelope: MessageEnvelope = serde_json::from_value(envelope).expect("legacy state must load");
         assert!(envelope.capability_ticket.is_none());
     }
 }

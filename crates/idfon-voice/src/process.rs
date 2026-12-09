@@ -25,18 +25,13 @@ use serde_json::Value;
 
 use crate::stub::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
-use crate::{
-    AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine,
-};
+use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_path(tag: &str, extension: &str) -> std::path::PathBuf {
     let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "idfon-voice-{}-{tag}-{id}.{extension}",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("idfon-voice-{}-{tag}-{id}.{extension}", std::process::id()))
 }
 
 fn shell_quote(path: &std::path::Path) -> String {
@@ -102,8 +97,7 @@ fn pcm_samples(bytes: &[u8]) -> Vec<i16> {
         let mut found: Option<&[u8]> = None;
         while offset + 8 <= bytes.len() {
             let id = &bytes[offset..offset + 4];
-            let size =
-                u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
             let start = offset + 8;
             if id == b"data" {
                 found = Some(&bytes[start..(start + size).min(bytes.len())]);
@@ -129,14 +123,8 @@ pub struct ProcessVoiceEngine {
 impl ProcessVoiceEngine {
     pub fn from_config(value: &Value, _format: AudioFormat) -> Result<Self> {
         Ok(Self {
-            stt_cmd: value
-                .get("stt_cmd")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
-            tts_cmd: value
-                .get("tts_cmd")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
+            stt_cmd: value.get("stt_cmd").and_then(|v| v.as_str()).map(str::to_owned),
+            tts_cmd: value.get("tts_cmd").and_then(|v| v.as_str()).map(str::to_owned),
         })
     }
 }

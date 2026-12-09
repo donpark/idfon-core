@@ -28,11 +28,7 @@ const MAX_DEPTH: usize = 8;
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Path-segment encoding: unreserved characters pass through, `/` is the caller's.
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 /// Serves newline-delimited MCP JSON-RPC over stdio.
 pub fn serve(root: &Path, account: &str) -> Result<()> {
@@ -46,8 +42,7 @@ pub struct FsServer {
 
 impl FsServer {
     pub fn new(root: &Path, account: &str) -> Result<Self> {
-        let root =
-            fs::canonicalize(root).with_context(|| format!("resource root {}", root.display()))?;
+        let root = fs::canonicalize(root).with_context(|| format!("resource root {}", root.display()))?;
         anyhow::ensure!(root.is_dir(), "resource root is not a directory");
         Ok(Self {
             root,
@@ -81,10 +76,7 @@ impl FsServer {
 
     fn handle(&self, request: &Value) -> Value {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
         if let Err((code, message)) = self.check_version(request) {
             return failure(id, code, &message);
         }
@@ -111,7 +103,7 @@ impl FsServer {
                     (Some(_), Err((code, message))) => failure(id, code, &message),
                     (None, _) => failure(id, ERR_INVALID_PARAMS, "name is required"),
                 }
-            },
+            }
             other => failure(id, ERR_METHOD_NOT_FOUND, &format!("method not found: {other}")),
         }
     }
@@ -123,10 +115,7 @@ impl FsServer {
             .and_then(|meta| meta.get(META_VERSION))
             .and_then(Value::as_str);
         match version {
-            None => Err((
-                ERR_INVALID_PARAMS,
-                format!("missing {META_VERSION}"),
-            )),
+            None => Err((ERR_INVALID_PARAMS, format!("missing {META_VERSION}"))),
             Some(version) if version == PROTOCOL => Ok(()),
             Some(version) => Err((
                 ERR_UNSUPPORTED_VERSION,
@@ -173,7 +162,10 @@ impl FsServer {
                 let mut events = Vec::new();
                 let dir = self.root.join("diag");
                 let entries = std::fs::read_dir(&dir).map_err(|error| {
-                    (ERR_INVALID_PARAMS, format!("no diag views under {}: {error}", dir.display()))
+                    (
+                        ERR_INVALID_PARAMS,
+                        format!("no diag views under {}: {error}", dir.display()),
+                    )
                 })?;
                 for entry in entries.flatten() {
                     let path = entry.path();
@@ -185,9 +177,13 @@ impl FsServer {
                             continue;
                         }
                     }
-                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
                     for line in text.lines() {
-                        let Ok(event) = serde_json::from_str::<Value>(line) else { continue };
+                        let Ok(event) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
                         if event.get("ts_ms").and_then(Value::as_u64).unwrap_or(0) >= since {
                             events.push(event);
                         }
@@ -208,9 +204,8 @@ impl FsServer {
                     return Err((ERR_INVALID_PARAMS, "call must be an id (no path characters)".into()));
                 }
                 let path = self.root.join("diag").join(format!("wake-{call}.json"));
-                let bytes = std::fs::read(&path).map_err(|_| {
-                    (ERR_INVALID_PARAMS, format!("no wake trace for call {call}"))
-                })?;
+                let bytes =
+                    std::fs::read(&path).map_err(|_| (ERR_INVALID_PARAMS, format!("no wake trace for call {call}")))?;
                 serde_json::from_slice(&bytes)
                     .map_err(|error| (ERR_INVALID_PARAMS, format!("wake trace unreadable: {error}")))
             }
@@ -293,16 +288,12 @@ impl FsServer {
 
     fn read(&self, uri: &str) -> Result<Value, (i64, String)> {
         let prefix = format!("idfon://{}/fs/", self.account);
-        let encoded = uri.strip_prefix(&prefix).ok_or((
-            ERR_INVALID_PARAMS,
-            "uri is not a resource of this account".to_owned(),
-        ))?;
-        let decoded = percent_decode_str(encoded).decode_utf8().map_err(|_| {
-            (
-                ERR_INVALID_PARAMS,
-                "uri is not valid UTF-8".to_owned(),
-            )
-        })?;
+        let encoded = uri
+            .strip_prefix(&prefix)
+            .ok_or((ERR_INVALID_PARAMS, "uri is not a resource of this account".to_owned()))?;
+        let decoded = percent_decode_str(encoded)
+            .decode_utf8()
+            .map_err(|_| (ERR_INVALID_PARAMS, "uri is not valid UTF-8".to_owned()))?;
         let (bytes, mime) = self.read_file(decoded.as_ref())?;
         let entry = match String::from_utf8(bytes) {
             Ok(text) => json!({"uri": uri, "mimeType": mime, "text": text}),
@@ -327,13 +318,11 @@ impl FsServer {
         if !target.starts_with(&self.root) || !target.is_file() {
             return Err((ERR_INVALID_PARAMS, format!("not found: {rel_path}")));
         }
-        let meta = fs::metadata(&target)
-            .map_err(|_| (ERR_INVALID_PARAMS, format!("not found: {rel_path}")))?;
+        let meta = fs::metadata(&target).map_err(|_| (ERR_INVALID_PARAMS, format!("not found: {rel_path}")))?;
         if meta.len() > MAX_READ_BYTES {
             return Err((ERR_INVALID_PARAMS, "resource too large".to_owned()));
         }
-        let bytes = fs::read(&target)
-            .map_err(|_| (ERR_INVALID_PARAMS, format!("not found: {rel_path}")))?;
+        let bytes = fs::read(&target).map_err(|_| (ERR_INVALID_PARAMS, format!("not found: {rel_path}")))?;
         Ok((bytes, idfon_core::path::mime_for(&target)))
     }
 
@@ -351,21 +340,15 @@ pub fn router(root: &Path, account: &str) -> Result<axum::Router> {
     let server = std::sync::Arc::new(FsServer::new(root, account)?);
     Ok(axum::Router::new().route(
         "/fs/{*path}",
-        axum::routing::get(
-            move |axum::extract::Path(path): axum::extract::Path<String>| {
-                let server = std::sync::Arc::clone(&server);
-                async move {
-                    match server.read_file(&path) {
-                        Ok((bytes, mime)) => {
-                            ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
-                        }
-                        Err((_, message)) => {
-                            (axum::http::StatusCode::NOT_FOUND, message).into_response()
-                        }
-                    }
+        axum::routing::get(move |axum::extract::Path(path): axum::extract::Path<String>| {
+            let server = std::sync::Arc::clone(&server);
+            async move {
+                match server.read_file(&path) {
+                    Ok((bytes, mime)) => ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response(),
+                    Err((_, message)) => (axum::http::StatusCode::NOT_FOUND, message).into_response(),
                 }
-            },
-        ),
+            }
+        }),
     ))
 }
 
@@ -416,10 +399,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {uri}"))
         };
         assert_eq!(find("idfon://acct/fs/readme.md")["mimeType"], "text/markdown");
-        assert_eq!(
-            find("idfon://acct/fs/sub/note.txt")["mimeType"],
-            "text/plain"
-        );
+        assert_eq!(find("idfon://acct/fs/sub/note.txt")["mimeType"], "text/plain");
 
         let read = server.read("idfon://acct/fs/sub/note.txt").unwrap();
         assert_eq!(read["contents"][0]["text"], "note");
@@ -456,9 +436,10 @@ mod tests {
 
         let read = server.read("idfon://acct/fs/image.png").unwrap();
         assert_eq!(read["contents"][0]["mimeType"], "image/png");
-        assert_eq!(STANDARD.decode(
-            read["contents"][0]["blob"].as_str().unwrap()
-        ).unwrap(), vec![0xff, 0x00, 0x01, 0xfe]);
+        assert_eq!(
+            STANDARD.decode(read["contents"][0]["blob"].as_str().unwrap()).unwrap(),
+            vec![0xff, 0x00, 0x01, 0xfe]
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

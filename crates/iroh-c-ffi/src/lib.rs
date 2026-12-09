@@ -1,11 +1,11 @@
-mod audio_rendition;
 pub mod abr;
+mod audio_rendition;
 mod av;
-mod forward;
-pub mod health;
 #[cfg(unix)]
 pub mod client;
 pub mod daemon;
+mod forward;
+pub mod health;
 pub mod liquid;
 pub mod media;
 mod mixer;

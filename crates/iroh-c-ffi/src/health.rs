@@ -22,8 +22,8 @@ use safer_ffi::prelude::*;
 use tokio::sync::watch;
 
 use idfon_media::health::{
-    decimate, AudioArrival, CallRecord, Context, Leg, NetPoint, PacketCounts, PathSwitch, Progress, Report,
-    Sample, TIMELINE_CAP,
+    decimate, AudioArrival, CallRecord, Context, Leg, NetPoint, PacketCounts, PathSwitch, Progress, Report, Sample,
+    TIMELINE_CAP,
 };
 
 /// The health-check ALPN: one request, one `Leg` reply, on the call's own
@@ -115,12 +115,7 @@ static OWNER: Mutex<u64> = Mutex::new(0);
 /// established; the last one wins, and a re-attach (the re-subscribe loop)
 /// keeps the record accumulating rather than starting a new one. A call older
 /// than the one attached is ignored (health follows the newest call).
-pub(crate) fn attach(
-    call: u64,
-    endpoint: &Endpoint,
-    conn: &Connection,
-    signals: watch::Receiver<NetworkSignals>,
-) {
+pub(crate) fn attach(call: u64, endpoint: &Endpoint, conn: &Connection, signals: watch::Receiver<NetworkSignals>) {
     let mut owner = OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
     if *owner > call {
         return;
@@ -156,10 +151,7 @@ fn current_signals() -> Option<watch::Receiver<NetworkSignals>> {
     {
         return Some(signals);
     }
-    SIGNALS
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
+    SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
 }
 
 /// The live session's channel count, for the mono/stereo tips.
@@ -223,10 +215,7 @@ fn audio_window_counts(before: Option<AudioArrival>) -> (u64, u64, u64) {
 /// The attached connection's selected path: id, relay flag, and the addresses
 /// that identify *which* network it runs on (a `PathId` alone cannot).
 fn selected_path() -> Option<(String, bool, String, String)> {
-    let conn = CONN
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()?;
+    let conn = CONN.lock().unwrap_or_else(|poison| poison.into_inner()).clone()?;
     let paths = conn.paths();
     let selected = paths.iter().find(|p| p.is_selected())?;
     Some((
@@ -525,11 +514,16 @@ fn badges(post_quantum: bool, audio: Option<&str>, video: Option<&str>, context:
         "opus" => Some("Opus"),
         _ => None,
     });
-    [post_quantum.then_some("PQC"), video, audio, context.stereo.then_some("Stereo")]
-        .into_iter()
-        .flatten()
-        .map(str::to_string)
-        .collect()
+    [
+        post_quantum.then_some("PQC"),
+        video,
+        audio,
+        context.stereo.then_some("Stereo"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_string)
+    .collect()
 }
 
 /// What this side sent and lost on `conn`: over every path, and on the one
@@ -617,14 +611,8 @@ pub(crate) struct HealthProtocol;
 
 impl ProtocolHandler for HealthProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let (mut send, mut recv) = connection
-            .accept_bi()
-            .await
-            .map_err(AcceptError::from_err)?;
-        let request = recv
-            .read_to_end(4_096)
-            .await
-            .map_err(AcceptError::from_err)?;
+        let (mut send, mut recv) = connection.accept_bi().await.map_err(AcceptError::from_err)?;
+        let request = recv.read_to_end(4_096).await.map_err(AcceptError::from_err)?;
         let probe: Probe = serde_json::from_slice(&request).map_err(AcceptError::from_err)?;
         let leg = sample_leg(Duration::from_millis(probe.probe_ms.clamp(1, 60_000))).await;
         let json = serde_json::to_vec(&leg).map_err(AcceptError::from_err)?;
@@ -670,10 +658,7 @@ async fn fetch_remote_leg(endpoint: Endpoint, addr: EndpointAddr, probe_ms: u64)
 }
 
 fn session_endpoint() -> Option<Endpoint> {
-    ENDPOINT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
+    ENDPOINT.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
 }
 
 /// Run a health check over the live session and report through `cb`.
@@ -711,7 +696,12 @@ pub fn media_health_check_ticket(
     };
     // A ticket names the peer only; the endpoint already holds the call's
     // connection to it, so the dial finds its addresses there.
-    run_check(ctx, cb, duration_ms, Some((endpoint, EndpointAddr::from(ticket.peer()))))
+    run_check(
+        ctx,
+        cb,
+        duration_ms,
+        Some((endpoint, EndpointAddr::from(ticket.peer()))),
+    )
 }
 
 fn run_check(
@@ -737,11 +727,7 @@ fn run_check(
         // The far leg samples its own window on request; ask first, on the
         // shared runtime, so both windows run concurrently.
         let remote_leg = remote.map(|(endpoint, addr)| {
-            crate::util::TOKIO_EXECUTOR.spawn(fetch_remote_leg(
-                endpoint,
-                addr,
-                duration.as_millis() as u64,
-            ))
+            crate::util::TOKIO_EXECUTOR.spawn(fetch_remote_leg(endpoint, addr, duration.as_millis() as u64))
         });
         let start = Instant::now();
         let underruns_at_start = crate::media::underruns();
@@ -771,7 +757,9 @@ fn run_check(
             Some(Ok(Some(remote))) => Report::merged(local, remote, context),
             _ => Report::one_sided(local, context),
         };
-        emit(&Progress::Done { report: Box::new(report) });
+        emit(&Progress::Done {
+            report: Box::new(report),
+        });
     });
     0
 }
@@ -782,9 +770,18 @@ mod tests {
 
     #[test]
     fn badges_name_the_key_exchange_and_received_codecs() {
-        let video = Context { video_on: true, stereo: true };
-        assert_eq!(badges(true, Some("liquid"), Some("hev1.1.6.L93.B0"), video), ["PQC", "HEVC", "Liquid", "Stereo"]);
-        let audio_only = Context { video_on: false, stereo: false };
+        let video = Context {
+            video_on: true,
+            stereo: true,
+        };
+        assert_eq!(
+            badges(true, Some("liquid"), Some("hev1.1.6.L93.B0"), video),
+            ["PQC", "HEVC", "Liquid", "Stereo"]
+        );
+        let audio_only = Context {
+            video_on: false,
+            stereo: false,
+        };
         assert_eq!(badges(false, Some("opus"), Some("avc1.64001f"), audio_only), ["Opus"]);
         assert_eq!(badges(false, Some("pcm"), Some("vp8"), video), ["Stereo"]);
         assert!(badges(false, None, None, audio_only).is_empty());
@@ -811,7 +808,11 @@ mod tests {
             });
             thin(&mut timeline, &mut stride);
         }
-        assert!(timeline.len() <= TIMELINE_KEEP && timeline.len() > TIMELINE_KEEP / 2, "{}", timeline.len());
+        assert!(
+            timeline.len() <= TIMELINE_KEEP && timeline.len() > TIMELINE_KEEP / 2,
+            "{}",
+            timeline.len()
+        );
         assert!(timeline[0].t_ms <= 64_000, "starts near the call's start");
         assert!(timeline.last().unwrap().t_ms > (ticks - stride) * 500, "ends near now");
         let gaps: Vec<u64> = timeline.windows(2).map(|w| w[1].t_ms - w[0].t_ms).collect();

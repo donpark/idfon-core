@@ -26,8 +26,8 @@ macro_rules! info_unless {
 mod blob;
 pub mod blob_serve;
 mod build_info;
-mod doorbell;
 mod diag_views;
+mod doorbell;
 mod introductions;
 mod live;
 mod mcp;
@@ -43,19 +43,15 @@ use axum::{
     Router as AxumRouter,
 };
 use futures_util::StreamExt;
-use idfon_core::transport::{
-    room_topic, FakeTransport, IrohTransport, MessageTransport, SideChannelGuard, SYNC_ALPN,
-};
+use idfon_core::transport::{room_topic, FakeTransport, IrohTransport, MessageTransport, SideChannelGuard, SYNC_ALPN};
 use idfon_gateway::{
-    issue_scoped_token, resource_scope_path, AccountResolver, Authorizer, Backend, Caller,
-    Config as GatewayConfig, EdgeBackend, FallbackBackend, GatewayError, GatewayHandle,
-    IrohBackend, Resource, StaticToken,
+    issue_scoped_token, resource_scope_path, AccountResolver, Authorizer, Backend, Caller, Config as GatewayConfig,
+    EdgeBackend, FallbackBackend, GatewayError, GatewayHandle, IrohBackend, Resource, StaticToken,
 };
 use idfon_h3::{serve_router, H3Server, RemoteId};
 use idfon_media::service::MediaService;
 use idfon_protocol::{
-    encode_json, validate_request, ApiError, ErrorCode, Identity, Request, Response, ResponseBody,
-    PROTOCOL_VERSION,
+    encode_json, validate_request, ApiError, ErrorCode, Identity, Request, Response, ResponseBody, PROTOCOL_VERSION,
 };
 use iroh::endpoint::Connection;
 use iroh::EndpointAddr;
@@ -148,10 +144,7 @@ impl TransportMode {
     }
 
     /// An identity's iroh transport (`None` with the fake transport).
-    fn current_transport(
-        &self,
-        identity: &str,
-    ) -> Option<Arc<idfon_core::transport::IrohTransport>> {
+    fn current_transport(&self, identity: &str) -> Option<Arc<idfon_core::transport::IrohTransport>> {
         match self {
             Self::Iroh(manager) => manager.current(identity),
             Self::Fake(_) => None,
@@ -165,10 +158,7 @@ impl TransportMode {
             // for it, not an error.
             return Ok(String::new());
         };
-        manager
-            .add_identity(identity, key)
-            .await
-            .map_err(io::Error::other)
+        manager.add_identity(identity, key).await.map_err(io::Error::other)
     }
 
     fn ensure_identity(&self, identity: &str, key: [u8; 32]) -> io::Result<Option<String>> {
@@ -202,9 +192,7 @@ impl TransportMode {
                 .into_iter()
                 .next()
                 .map(|(_, address)| address)
-                .unwrap_or_else(|| {
-                    "0000000000000000000000000000000000000000000000000000000000000000".to_string()
-                });
+                .unwrap_or_else(|| "0000000000000000000000000000000000000000000000000000000000000000".to_string());
             return self.send_to(identity, &target, message);
         }
         let targets = peer.dial_targets_with(policy);
@@ -213,8 +201,12 @@ impl TransportMode {
             info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, telemetry = ?message.telemetry, target_bytes = address.len(), "transport send attempt");
             let result = self.send_to(identity, address, message);
             match &result {
-                Ok(ack) => info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, status = ?ack.status, "transport send acknowledged"),
-                Err(error) => tracing::error!(target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, error = %error, "transport send failed"),
+                Ok(ack) => {
+                    info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, status = ?ack.status, "transport send acknowledged")
+                }
+                Err(error) => {
+                    tracing::error!(target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, error = %error, "transport send failed")
+                }
             }
             result
         })
@@ -248,11 +240,7 @@ fn block_on_runtime<F: std::future::Future>(future: F) -> F::Output {
 /// How `identity`'s endpoint reaches a peer at `endpoints` right now
 /// (`peer_path`): `Unknown` without a bound iroh transport (the fake one, or
 /// still starting), never a guess.
-fn peer_path_for(
-    transport: Option<&Arc<TransportMode>>,
-    identity: &str,
-    endpoints: &[String],
-) -> peer_path::PeerPath {
+fn peer_path_for(transport: Option<&Arc<TransportMode>>, identity: &str, endpoints: &[String]) -> peer_path::PeerPath {
     let Some(transport) = transport.and_then(|transport| transport.current_transport(identity)) else {
         return peer_path::PeerPath::Unknown;
     };
@@ -325,9 +313,7 @@ fn endpoint_key_in(data_dir: &Path, identity_id: &str) -> io::Result<idfon_core:
     match std::fs::read_to_string(&path) {
         Ok(value) => idfon_core::IdentityKey::decode(value.trim())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid endpoint key")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            identity_key_in(data_dir, identity_id)
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => identity_key_in(data_dir, identity_id),
         Err(error) => Err(error),
     }
 }
@@ -486,8 +472,7 @@ fn is_finished(operation: &idfon_protocol::Operation) -> bool {
 impl Store {
     fn db(data_dir: &Path) -> io::Result<rusqlite::Connection> {
         std::fs::create_dir_all(data_dir)?;
-        let connection =
-            rusqlite::Connection::open(data_dir.join("state.db")).map_err(io::Error::other)?;
+        let connection = rusqlite::Connection::open(data_dir.join("state.db")).map_err(io::Error::other)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(io::Error::other)?;
@@ -495,7 +480,9 @@ impl Store {
             .pragma_update(None, "synchronous", "FULL")
             .map_err(io::Error::other)?;
         connection
-            .execute_batch("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);")
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);",
+            )
             .map_err(io::Error::other)?;
         Ok(connection)
     }
@@ -503,9 +490,7 @@ impl Store {
     fn load(data_dir: &Path) -> io::Result<Self> {
         if let Ok(connection) = Self::db(data_dir) {
             let snapshot = connection
-                .query_row("SELECT json FROM state WHERE id = 1", [], |row| {
-                    row.get::<_, String>(0)
-                })
+                .query_row("SELECT json FROM state WHERE id = 1", [], |row| row.get::<_, String>(0))
                 .optional()
                 .map_err(io::Error::other)?;
             if let Some(snapshot) = snapshot {
@@ -650,7 +635,11 @@ impl Store {
                 }
                 peer.identity = "default".into();
                 add_tag(&mut peer.tags, tag);
-                if self.peers.iter().any(|other| other.identity == "default" && other.name == peer.name) {
+                if self
+                    .peers
+                    .iter()
+                    .any(|other| other.identity == "default" && other.name == peer.name)
+                {
                     peer.name = format!("{} ({tag})", peer.name);
                 }
                 self.peers.push(peer);
@@ -718,9 +707,8 @@ impl Store {
         for identity in &mut self.identities {
             let path = data_dir.join(format!("identity-{}.key", identity.id));
             let key = match std::fs::read_to_string(&path) {
-                Ok(value) => idfon_core::IdentityKey::decode(value.trim()).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid identity key")
-                })?,
+                Ok(value) => idfon_core::IdentityKey::decode(value.trim())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid identity key"))?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let key = idfon_core::IdentityKey::generate();
                     let value = key.encode();
@@ -827,7 +815,11 @@ impl Store {
     fn trim_history(&mut self) {
         let now = now_secs();
         let young = |at: u64| now.saturating_sub(at) < HISTORY_FLOOR_SECS;
-        let finished = self.operations.iter().filter(|operation| is_finished(operation)).count();
+        let finished = self
+            .operations
+            .iter()
+            .filter(|operation| is_finished(operation))
+            .count();
         let mut excess = finished.saturating_sub(HISTORY_KEEP);
         if excess > 0 {
             self.operations.retain(|operation| {
@@ -866,8 +858,7 @@ impl Store {
 
     /// The identity `reference` names: its id or its display name.
     fn find_identity(&self, reference: &str) -> Option<&Identity> {
-        self.identity_index(reference)
-            .map(|index| &self.identities[index])
+        self.identity_index(reference).map(|index| &self.identities[index])
     }
 }
 
@@ -951,10 +942,7 @@ pub fn request_json(payload: &[u8]) -> io::Result<(Vec<u8>, bool)> {
         Ok(request) => {
             let live = LIVE.read().expect("live lock poisoned").clone();
             let Some(live) = live else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "feature set not started",
-                ));
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "feature set not started"));
             };
             let mut session_identity = active_identity(&live.store);
             live.runtime.block_on(handle_request(
@@ -1009,10 +997,7 @@ pub fn run_blocking(config: DaemonConfig) -> io::Result<()> {
         .enable_all()
         .build()
         .map_err(io::Error::other)?;
-    runtime.block_on(run(DaemonConfig {
-        idle_exit,
-        ..config
-    }))
+    runtime.block_on(run(DaemonConfig { idle_exit, ..config }))
 }
 
 pub async fn run(config: DaemonConfig) -> io::Result<()> {
@@ -1043,12 +1028,9 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     let endpoint_port = idfon_config::get("IDFON_ENDPOINT_PORT")
         .and_then(|value| value.trim().parse::<u16>().ok())
         .or_else(|| {
-            let hash = data_dir
-                .to_string_lossy()
-                .bytes()
-                .fold(2_166_136_261u32, |acc, byte| {
-                    (acc ^ byte as u32).wrapping_mul(16_777_619)
-                });
+            let hash = data_dir.to_string_lossy().bytes().fold(2_166_136_261u32, |acc, byte| {
+                (acc ^ byte as u32).wrapping_mul(16_777_619)
+            });
             Some(59_000 + (hash % 900) as u16)
         });
     let store = Arc::new(Mutex::new(Store::load(&data_dir)?));
@@ -1057,21 +1039,13 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     let live = LiveGuard::install(Arc::clone(&store));
     let media_service = Arc::new(MediaService::default());
     let _ = MEDIA_SERVICE.set((*media_service).clone());
-    let default_endpoint_key = store
-        .lock()
-        .expect("store mutex poisoned")
-        .endpoint_key("default")?;
+    let default_endpoint_key = store.lock().expect("store mutex poisoned").endpoint_key("default")?;
     // Bind endpoints ASAP — concurrent with whatever the first requests
     // need, not serialized before them (the key material comes from the
     // profile files the store just loaded).
     let bind_name = transport.clone();
     let bound = tokio::spawn(async move {
-        TransportMode::new(
-            &bind_name,
-            Some(default_endpoint_key.secret_bytes()),
-            endpoint_port,
-        )
-        .await
+        TransportMode::new(&bind_name, Some(default_endpoint_key.secret_bytes()), endpoint_port).await
     });
     let transport = Arc::new(bound.await.map_err(io::Error::other)??);
     live.bind(Arc::clone(&transport));
@@ -1236,11 +1210,7 @@ async fn serve(
                     error.to_string(),
                     false,
                 );
-                write_frame(
-                    &mut stream,
-                    &encode_json(&response).map_err(io::Error::other)?,
-                )
-                .await?;
+                write_frame(&mut stream, &encode_json(&response).map_err(io::Error::other)?).await?;
                 continue;
             }
         };
@@ -1254,8 +1224,7 @@ async fn serve(
         {
             let mut follow_request = request;
             loop {
-                let response =
-                    dispatch_with_transport(follow_request.clone(), &store, Some(&transport));
+                let response = dispatch_with_transport(follow_request.clone(), &store, Some(&transport));
                 if let ResponseBody::Success { result, .. } = &response.body {
                     if let Some(last) = result
                         .get("events")
@@ -1269,26 +1238,17 @@ async fn serve(
                         }
                     }
                 }
-                write_frame(
-                    &mut stream,
-                    &encode_json(&response).map_err(io::Error::other)?,
-                )
-                .await?;
+                write_frame(&mut stream, &encode_json(&response).map_err(io::Error::other)?).await?;
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
         if request.method == "daemon.shutdown" {
             let response = success(&request, serde_json::json!({"shutdown": true}));
-            write_frame(
-                &mut stream,
-                &encode_json(&response).map_err(io::Error::other)?,
-            )
-            .await?;
+            write_frame(&mut stream, &encode_json(&response).map_err(io::Error::other)?).await?;
             shutdown.notify_waiters();
             return Ok(());
         }
-        let payload =
-            handle_request(request, &store, Some(&transport), &mut session_identity).await?;
+        let payload = handle_request(request, &store, Some(&transport), &mut session_identity).await?;
         write_frame(&mut stream, &payload).await?
     }
 }
@@ -1304,10 +1264,7 @@ fn with_session_identity(request: &mut Request, session_identity: &str) {
         for key in ["identity", "__identity"] {
             // An explicit `null` counts as absent, like a missing key.
             if params.get(key).is_none_or(serde_json::Value::is_null) {
-                params.insert(
-                    key.into(),
-                    serde_json::Value::String(session_identity.to_owned()),
-                );
+                params.insert(key.into(), serde_json::Value::String(session_identity.to_owned()));
             }
         }
     }
@@ -1395,14 +1352,12 @@ async fn handle_request(
         ));
     }
     if request.method == "gateway.start" {
-        let identity = request_text(&request.params, "identity")
-            .unwrap_or_else(|| session_identity.clone());
+        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
         let response = gateway_start(&request, store, transport, &identity).await;
         return encode_json(&response).map_err(io::Error::other);
     }
     if request.method == "gateway.stop" {
-        let identity = request_text(&request.params, "identity")
-            .unwrap_or_else(|| session_identity.clone());
+        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
         return encode_json(&gateway_stop(&request, &identity)).map_err(io::Error::other);
     }
     if request.method == "web.url" {
@@ -1426,14 +1381,12 @@ async fn handle_request(
         return encode_json(&doorbell::seal_request(&request, store)).map_err(io::Error::other);
     }
     if request.method == "provider.start" {
-        let identity = request_text(&request.params, "identity")
-            .unwrap_or_else(|| session_identity.clone());
+        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
         let response = provider_start(&request, store, transport, &identity).await;
         return encode_json(&response).map_err(io::Error::other);
     }
     if request.method == "provider.stop" {
-        let identity = request_text(&request.params, "identity")
-            .unwrap_or_else(|| session_identity.clone());
+        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
         return encode_json(&provider_stop(&request, &identity)).map_err(io::Error::other);
     }
     let response = dispatch_with_transport(request.clone(), store, transport);
@@ -1445,11 +1398,7 @@ async fn handle_request(
     encode_json(&response).map_err(io::Error::other)
 }
 
-async fn wire_sync_identity(
-    transport: Arc<TransportMode>,
-    store: Arc<Mutex<Store>>,
-    identity: String,
-) {
+async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identity: String) {
     let TransportMode::Iroh(manager) = transport.as_ref() else {
         return;
     };
@@ -1470,12 +1419,8 @@ async fn wire_sync_identity(
             tokio::spawn(async move {
                 let result = async {
                     let remote = connection.remote_id().to_string();
-                    let (mut send, mut recv) =
-                        connection.accept_bi().await.map_err(io::Error::other)?;
-                    let bytes = recv
-                        .read_to_end(1024 * 1024)
-                        .await
-                        .map_err(io::Error::other)?;
+                    let (mut send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
+                    let bytes = recv.read_to_end(1024 * 1024).await.map_err(io::Error::other)?;
                     let envelope: idfon_protocol::StateSyncEnvelope =
                         serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                     idfon_core::verify_state_sync(&envelope).map_err(io::Error::other)?;
@@ -1492,8 +1437,8 @@ async fn wire_sync_identity(
                         ));
                     }
                     let added = merge_state_events(&store, &envelope)?;
-                    let response = serde_json::to_vec(&serde_json::json!({"added": added}))
-                        .map_err(io::Error::other)?;
+                    let response =
+                        serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
                     send.write_all(&response).await.map_err(io::Error::other)?;
                     send.finish().map_err(io::Error::other)?;
                     Ok::<(), io::Error>(())
@@ -1513,8 +1458,7 @@ async fn wire_sync_identity(
 /// and rewrite or remove peers.
 fn own_account(state: &Store, identity: Option<&str>, account_id: &str) -> bool {
     state.identities.iter().any(|item| {
-        identity.is_none_or(|identity| item.id == identity)
-            && item.public_key.as_deref() == Some(account_id)
+        identity.is_none_or(|identity| item.id == identity) && item.public_key.as_deref() == Some(account_id)
     })
 }
 
@@ -1522,27 +1466,24 @@ fn own_account(state: &Store, identity: Option<&str>, account_id: &str) -> bool 
 /// key and arrives from an endpoint enrolled for that account.
 fn sync_sender_allowed(state: &Store, identity: &str, account_id: &str, remote: &str) -> bool {
     own_account(state, Some(identity), account_id)
-        && state.peers.iter().any(|peer| {
-            peer.identity == identity && peer.id == account_id && peer.knows_endpoint(remote)
-        })
+        && state
+            .peers
+            .iter()
+            .any(|peer| peer.identity == identity && peer.id == account_id && peer.knows_endpoint(remote))
 }
 
 /// Applies a verified batch's new events (deduplicated by event id) and
 /// appends them with local cursors: a remote cursor is the sender's, and
 /// keeping it would break cursor order (a `u64::MAX` cursor would freeze
 /// every later event's number).
-#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
-fn merge_synced_events(
-    state: &mut Store,
-    events: &[idfon_protocol::Event],
-) -> Result<usize, Response> {
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the RPC Response the handler returns as is"
+)]
+fn merge_synced_events(state: &mut Store, events: &[idfon_protocol::Event]) -> Result<usize, Response> {
     let mut added = 0;
     for event in events {
-        if state
-            .events
-            .iter()
-            .any(|existing| existing.event_id == event.event_id)
-        {
+        if state.events.iter().any(|existing| existing.event_id == event.event_id) {
             continue;
         }
         apply_state_event(state, event)?;
@@ -1559,10 +1500,7 @@ fn merge_synced_events(
     Ok(added)
 }
 
-fn merge_state_events(
-    store: &Arc<Mutex<Store>>,
-    envelope: &idfon_protocol::StateSyncEnvelope,
-) -> io::Result<usize> {
+fn merge_state_events(store: &Arc<Mutex<Store>>, envelope: &idfon_protocol::StateSyncEnvelope) -> io::Result<usize> {
     let mut state = store.lock().expect("store mutex poisoned");
     let added = merge_synced_events(&mut state, &envelope.events)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state event"))?;
@@ -1579,7 +1517,10 @@ fn merge_state_events(
 /// Where a send ends: delivered; back in the outbox (`Queued`, "not sent
 /// yet") for a durable send that failed, unless the receiver refused it for
 /// good; or failed.
-fn final_send_status(delivery: &io::Result<idfon_protocol::MessageAck>, durable: bool) -> idfon_protocol::OperationStatus {
+fn final_send_status(
+    delivery: &io::Result<idfon_protocol::MessageAck>,
+    durable: bool,
+) -> idfon_protocol::OperationStatus {
     match delivery {
         Ok(_) => idfon_protocol::OperationStatus::Delivered,
         Err(error) if durable && !refused(error) => idfon_protocol::OperationStatus::Queued,
@@ -1589,7 +1530,10 @@ fn final_send_status(delivery: &io::Result<idfon_protocol::MessageAck>, durable:
 
 /// The receiver's refusal behind a failed send (`AckStatus::Rejected`).
 fn rejection(error: &io::Error) -> Option<&idfon_protocol::ApiError> {
-    match error.get_ref()?.downcast_ref::<idfon_core::transport::TransportError>()? {
+    match error
+        .get_ref()?
+        .downcast_ref::<idfon_core::transport::TransportError>()?
+    {
         idfon_core::transport::TransportError::Rejected(error) => Some(error),
         _ => None,
     }
@@ -1632,7 +1576,13 @@ fn resume_queued(
                     && operation.outbound.is_some()
                     && target.is_none_or(|target| operation.target.as_deref() == Some(target))
             })
-            .map(|operation| (operation.operation_id.clone(), operation.identity.clone(), operation.durable))
+            .map(|operation| {
+                (
+                    operation.operation_id.clone(),
+                    operation.identity.clone(),
+                    operation.durable,
+                )
+            })
             .collect();
         let mut ids = Vec::new();
         let mut expired = 0;
@@ -1640,7 +1590,12 @@ fn resume_queued(
             if stale && !durable {
                 // Left mid-send by a previous process: too late to deliver
                 // (`resume_pending_operations`).
-                set_operation_status(&mut state, &operation_id, &identity, idfon_protocol::OperationStatus::Failed);
+                set_operation_status(
+                    &mut state,
+                    &operation_id,
+                    &identity,
+                    idfon_protocol::OperationStatus::Failed,
+                );
                 expired += 1;
             } else {
                 ids.push((operation_id, identity));
@@ -1712,11 +1667,10 @@ fn resume_queued(
                 let peer = peer.clone();
                 let envelope = envelope.clone();
                 let policy = operation.delivery.clone();
-                result = tokio::task::spawn_blocking(move || {
-                    transport.send(&identity, &peer, &envelope, policy.as_ref())
-                })
-                .await
-                .unwrap_or_else(|error| Err(io::Error::other(error)));
+                result =
+                    tokio::task::spawn_blocking(move || transport.send(&identity, &peer, &envelope, policy.as_ref()))
+                        .await
+                        .unwrap_or_else(|error| Err(io::Error::other(error)));
                 if let Err(error) = &result {
                     if refused(error) {
                         tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
@@ -1741,30 +1695,25 @@ fn resume_queued(
 /// app calls it on its own reachability signals (foreground, network change,
 /// opening a chat); the daemon also retries a peer's sends when that peer
 /// messages us.
-fn operation_resume(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
     // A peer first; else a room's id or name resumes what waits for each of
     // its members (a durable `room.send` queues one send per member).
-    let targets: Option<Vec<String>> = request_text(&request.params, "target").map(|target| {
-        let state = store.lock().expect("store mutex poisoned");
-        if let Some(peer) = state
-            .peers
-            .iter()
-            .find(|peer| peer.id == target || peer.name == target || peer.aliases.iter().any(|alias| alias == &target))
-        {
-            return vec![peer.id.clone()];
-        }
-        match state.rooms.iter().find(|room| room_matches(room, &target)) {
-            Some(room) => room.members.clone(),
-            None => vec![target],
-        }
-    });
+    let targets: Option<Vec<String>> =
+        request_text(&request.params, "target").map(|target| {
+            let state = store.lock().expect("store mutex poisoned");
+            if let Some(peer) = state.peers.iter().find(|peer| {
+                peer.id == target || peer.name == target || peer.aliases.iter().any(|alias| alias == &target)
+            }) {
+                return vec![peer.id.clone()];
+            }
+            match state.rooms.iter().find(|room| room_matches(room, &target)) {
+                Some(room) => room.members.clone(),
+                None => vec![target],
+            }
+        });
     let resumed = match targets {
         Some(targets) => targets
             .iter()
@@ -1799,19 +1748,15 @@ fn spawn_receiver(
                     let remote_addr = (remote.id.to_string() == message.sender.endpoint_id)
                         .then(|| serde_json::to_string(&remote).ok())
                         .flatten();
-                    let mut params = serde_json::to_value(message).map_err(|error| {
-                        idfon_core::transport::TransportError::Failed(error.to_string())
-                    })?;
+                    let mut params = serde_json::to_value(message)
+                        .map_err(|error| idfon_core::transport::TransportError::Failed(error.to_string()))?;
                     params["identity"] = serde_json::Value::String(identity);
                     if let Some(remote_addr) = remote_addr {
                         params[REMOTE_ADDR_PARAM] = serde_json::Value::String(remote_addr);
                     }
                     let request = Request {
                         version: PROTOCOL_VERSION,
-                        id: format!(
-                            "transport-{}",
-                            params["message_id"].as_str().unwrap_or("unknown")
-                        ),
+                        id: format!("transport-{}", params["message_id"].as_str().unwrap_or("unknown")),
                         method: "message.receive".into(),
                         params,
                     };
@@ -1863,7 +1808,12 @@ fn wire_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identi
         });
     }
     let manager = Arc::clone(manager);
-    spawn_receiver(Arc::clone(&manager), Arc::clone(&store), identity.clone(), Arc::clone(&transport));
+    spawn_receiver(
+        Arc::clone(&manager),
+        Arc::clone(&store),
+        identity.clone(),
+        Arc::clone(&transport),
+    );
     let mcp_manager = Arc::clone(&manager);
     let mcp_store = Arc::clone(&store);
     let mcp_identity = identity.clone();
@@ -1906,11 +1856,7 @@ fn resolved_identity_id(request: &Request, store: &Arc<Mutex<Store>>) -> String 
 /// contact is refused, never guessed. A `from` that names no contact but is
 /// an endpoint id stays a caller of its own (answering a stranger by id is a
 /// local choice, and the e2e scripts rely on it).
-fn answer_callers(
-    state: &Store,
-    identity_id: &str,
-    from: Option<&str>,
-) -> Result<Vec<String>, (ErrorCode, String)> {
+fn answer_callers(state: &Store, identity_id: &str, from: Option<&str>) -> Result<Vec<String>, (ErrorCode, String)> {
     let endpoints = |peer: &idfon_protocol::Peer| {
         let devices = peer.devices.iter().map(|device| device.endpoint_id.clone());
         peer.endpoint_id.iter().cloned().chain(devices).collect::<Vec<_>>()
@@ -1939,12 +1885,8 @@ fn answer_callers(
                 ids
             }
             Err(PeerLookup::NotFound) if is_endpoint(reference) => vec![reference.to_owned()],
-            Err(PeerLookup::NotFound) => {
-                return Err((ErrorCode::InvalidRequest, "peer not found".into()))
-            }
-            Err(PeerLookup::Ambiguous) => {
-                return Err((ErrorCode::AmbiguousPeer, "peer reference is ambiguous".into()))
-            }
+            Err(PeerLookup::NotFound) => return Err((ErrorCode::InvalidRequest, "peer not found".into())),
+            Err(PeerLookup::Ambiguous) => return Err((ErrorCode::AmbiguousPeer, "peer reference is ambiguous".into())),
         },
     };
     ids.sort();
@@ -2077,7 +2019,11 @@ fn card_address(endpoint_addr: String, direct: bool) -> String {
 
 /// The request's `direct` flag: include our IP addresses in the card.
 fn request_direct(request: &Request) -> bool {
-    request.params.get("direct").and_then(serde_json::Value::as_bool).unwrap_or(false)
+    request
+        .params
+        .get("direct")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn contact_ticket_value(
@@ -2086,10 +2032,7 @@ fn contact_ticket_value(
     identity_id: &str,
     direct: bool,
 ) -> Option<idfon_protocol::ContactTicket> {
-    let identity = state
-        .identities
-        .iter()
-        .find(|identity| identity.id == identity_id)?;
+    let identity = state.identities.iter().find(|identity| identity.id == identity_id)?;
     let endpoint_id = identity.endpoint_id.clone()?;
     let endpoint_addr = String::from_utf8(transport?.endpoint_ticket_for(identity_id)?).ok()?;
     let endpoint_addr = card_address(endpoint_addr, direct);
@@ -2127,11 +2070,7 @@ fn peer_card(peer: &idfon_protocol::Peer) -> Option<idfon_protocol::ContactTicke
 /// or a saved peer's (`ref`). The card embeds the ticket twice —
 /// `X-IDFON-TICKET` and the `idfon://add/<base64url>` deep link that survives
 /// an AirDrop round-trip through the Contacts app (docs/contact-exchange.md).
-fn contact_export(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn contact_export(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let state = store.lock().expect("store mutex poisoned");
     let ticket = match request_text(&request.params, "ref") {
         None => {
@@ -2139,9 +2078,7 @@ fn contact_export(
             // (like `status`), defaulting to `default`.
             let bound = state
                 .find_identity(&request_identity(request))
-                .and_then(|identity| {
-                    contact_ticket_value(&state, transport, &identity.id, request_direct(request))
-                });
+                .and_then(|identity| contact_ticket_value(&state, transport, &identity.id, request_direct(request)));
             match bound {
                 Some(ticket) => ticket,
                 None => {
@@ -2188,11 +2125,7 @@ fn contact_export(
 /// existing `peer.add` upsert per card; a card that fails validation aborts
 /// the import, and re-importing is idempotent). Cards without a ticket are
 /// skipped by the parser.
-fn contact_import(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn contact_import(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(text) = request_text(&request.params, "text") else {
         return error_response(
             request.id.clone(),
@@ -2238,11 +2171,7 @@ fn contact_import(
     success(request, serde_json::json!({"peers": peers}))
 }
 
-fn contact_ticket(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn contact_ticket(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
@@ -2315,12 +2244,7 @@ enum GatewayBackend {
 }
 
 impl Backend for GatewayBackend {
-    async fn fetch(
-        &self,
-        caller: &Caller,
-        account: &str,
-        path: &str,
-    ) -> Result<Resource, GatewayError> {
+    async fn fetch(&self, caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
         match self {
             Self::Direct(backend) => backend.fetch(caller, account, path).await,
             Self::Edge(backend) => backend.fetch(caller, account, path).await,
@@ -2393,10 +2317,7 @@ struct TokenOnly;
 
 impl Authorizer for TokenOnly {
     fn authorize(&self, caller: &Caller, account: &str, path: &str) -> bool {
-        caller
-            .scope
-            .as_ref()
-            .is_none_or(|scope| scope.allows(account, path))
+        caller.scope.as_ref().is_none_or(|scope| scope.allows(account, path))
     }
 }
 
@@ -2448,12 +2369,7 @@ fn scoped_gateway_token(secret: &str, account: &str, path: &str) -> Option<Strin
     issue_scoped_token(secret, account, &path_prefix, expires_at)
 }
 
-fn gateway_value(
-    identity: &str,
-    addr: std::net::SocketAddr,
-    token: &str,
-    prefer: &str,
-) -> serde_json::Value {
+fn gateway_value(identity: &str, addr: std::net::SocketAddr, token: &str, prefer: &str) -> serde_json::Value {
     serde_json::json!({
         "identity": identity,
         "addr": addr.to_string(),
@@ -2502,11 +2418,7 @@ async fn gateway_start(
         );
     }
     let prefer = Prefer::parse(request_text(&request.params, "prefer").as_deref());
-    if let Some(instance) = gateways()
-        .lock()
-        .expect("gateway registry poisoned")
-        .get(identity)
-    {
+    if let Some(instance) = gateways().lock().expect("gateway registry poisoned").get(identity) {
         if instance.prefer == prefer.as_str() {
             let token = scoped_to.as_ref().map_or_else(
                 || Some(instance.token.clone()),
@@ -2528,10 +2440,7 @@ async fn gateway_start(
         }
     }
     // A different preference rebuilds the backend; drop the stale instance.
-    gateways()
-        .lock()
-        .expect("gateway registry poisoned")
-        .remove(identity);
+    gateways().lock().expect("gateway registry poisoned").remove(identity);
     let Some(iroh) = transport.current_transport(identity) else {
         return error_response(
             request.id.clone(),
@@ -2579,10 +2488,7 @@ fn gateway_stop(request: &Request, identity: &str) -> Response {
         .expect("gateway registry poisoned")
         .remove(identity)
         .is_some();
-    success(
-        request,
-        serde_json::json!({"identity": identity, "stopped": stopped}),
-    )
+    success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
 }
 
 /// `web.url { ref, path }` — the public edge URL for a resource, or an error
@@ -2641,8 +2547,9 @@ async fn publish_file(request: &Request) -> Result<serde_json::Value, String> {
         .unwrap_or(false);
     let token = match request_text(&request.params, "token") {
         Some(token) => token,
-        None if permanent => env_value("IDFON_FILES_OPS_TOKEN")
-            .ok_or("no operations token (set IDFON_FILES_OPS_TOKEN)")?,
+        None if permanent => {
+            env_value("IDFON_FILES_OPS_TOKEN").ok_or("no operations token (set IDFON_FILES_OPS_TOKEN)")?
+        }
         None => env_value("IDFON_FILES_TOKEN")
             .or_else(|| env_value("IDFON_EDGE_TOKEN"))
             .ok_or("no upload token (pass token or set IDFON_FILES_TOKEN)")?,
@@ -2711,7 +2618,15 @@ struct Upload<'a> {
 
 impl Upload<'_> {
     async fn put(&self, path: &str) -> Result<(), String> {
-        let Self { client, base, token, file, size, expires_in, permanent } = *self;
+        let Self {
+            client,
+            base,
+            token,
+            file,
+            size,
+            expires_in,
+            permanent,
+        } = *self;
         let body = tokio::fs::File::open(file)
             .await
             .map_err(|error| format!("reading {file}: {error}"))?;
@@ -2778,20 +2693,10 @@ fn edge_url(base: Option<String>, reference: &str, path: &str) -> Result<String,
 
     if let Some(id) = idfon_core::parse_endpoint_ref(reference) {
         if let Some(host) = wildcard_host(&base) {
-            return Ok(format!(
-                "https://{}.{}{}",
-                idfon_core::endpoint_ref(&id),
-                host,
-                path
-            ));
+            return Ok(format!("https://{}.{}{}", idfon_core::endpoint_ref(&id), host, path));
         }
     }
-    Ok(format!(
-        "{}/{}{}",
-        base.trim_end_matches('/'),
-        reference,
-        path
-    ))
+    Ok(format!("{}/{}{}", base.trim_end_matches('/'), reference, path))
 }
 
 /// The host of an `https://` base that can take a wildcard subdomain
@@ -2839,7 +2744,10 @@ struct ProviderState {
 /// ticket issued by this peer (bearer) or by a peer this peer granted
 /// `resource.read` (a delegate, e.g. the edge) (P3); otherwise fall back to the
 /// QUIC peer + `resource.read` grant (P0/P1).
-#[allow(clippy::result_large_err, reason = "the Err is the HTTP response the handler returns as is")]
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the HTTP response the handler returns as is"
+)]
 fn authorize_resource_read(
     state: &ProviderState,
     remote: &str,
@@ -2910,7 +2818,6 @@ fn ticket_authorizes(state: &ProviderState, raw: &str, path: &str) -> bool {
     true
 }
 
-
 /// `<data_dir>/staging/<identity>/<id>` for a validated relative `id`. This is
 /// the transient accumulator for a chunked `media.resource.put`: the bytes are
 /// published to the blob store and the ticket is the artifact, so there is no
@@ -2938,11 +2845,7 @@ fn prune_staging(root: &Path) {
             continue;
         }
         if let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) {
-            if modified
-                .elapsed()
-                .map(|age| age.as_secs() > 3600)
-                .unwrap_or(false)
-            {
+            if modified.elapsed().map(|age| age.as_secs() > 3600).unwrap_or(false) {
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -2959,13 +2862,9 @@ async fn provider_resource_get(
     headers: axum::http::HeaderMap,
     AxumPath(path): AxumPath<String>,
 ) -> AxumResponse {
-    let ticket = headers
-        .get("x-idfon-ticket")
-        .and_then(|value| value.to_str().ok());
+    let ticket = headers.get("x-idfon-ticket").and_then(|value| value.to_str().ok());
     let request_path = format!("/fs/{path}");
-    if let Err(response) =
-        authorize_resource_read(&state, &remote.to_string(), &request_path, ticket)
-    {
+    if let Err(response) = authorize_resource_read(&state, &remote.to_string(), &request_path, ticket) {
         return response;
     }
     let Some(rel) = idfon_core::path::safe_relative_path(&path) else {
@@ -3008,10 +2907,7 @@ async fn provider_start(
         .expect("provider registry poisoned")
         .contains_key(identity)
     {
-        return success(
-            request,
-            serde_json::json!({"identity": identity, "serving": true}),
-        );
+        return success(request, serde_json::json!({"identity": identity, "serving": true}));
     }
     let Some(root) = request_text(&request.params, "root") else {
         return error_response(
@@ -3075,10 +2971,7 @@ fn provider_stop(request: &Request, identity: &str) -> Response {
         .expect("provider registry poisoned")
         .remove(identity)
         .is_some();
-    success(
-        request,
-        serde_json::json!({"identity": identity, "stopped": stopped}),
-    )
+    success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
 }
 
 /// Mutations that change which endpoints the relay should admit
@@ -3127,9 +3020,7 @@ fn dispatch_with_transport(
                 ErrorCode::InvalidVersion,
                 format!("unsupported protocol version {version}"),
             ),
-            idfon_protocol::ProtocolError::FrameTooLarge => {
-                (ErrorCode::FrameTooLarge, "frame is too large".into())
-            }
+            idfon_protocol::ProtocolError::FrameTooLarge => (ErrorCode::FrameTooLarge, "frame is too large".into()),
         };
         return error_response(request.id, &request.method, code, message, false);
     }
@@ -3168,37 +3059,29 @@ fn dispatch_with_transport(
         "daemon.status" => {
             let state = store.lock().expect("store mutex poisoned");
             let identity = state.find_identity(&request_identity(&request));
-            let identity_id = identity
-                .map(|identity| identity.id.as_str())
-                .unwrap_or("default");
-            success(
-                &request,
+            let identity_id = identity.map(|identity| identity.id.as_str()).unwrap_or("default");
+            success(&request, {
+                let mut status = serde_json::json!({
+                    "identity": identity,
+                    "daemon": "idfond",
+                    "ready": true,
+                    "protocol_version": PROTOCOL_VERSION,
+                    "ticket": transport
+                        .and_then(|transport| transport.endpoint_ticket_for(identity_id))
+                        .unwrap_or_default(),
+                    "contact_ticket": contact_ticket_value(&state, transport, identity_id, false),
+                });
+                if let (Some(status), serde_json::Value::Object(build)) =
+                    (status.as_object_mut(), build_info::status_fields())
                 {
-                    let mut status = serde_json::json!({
-                        "identity": identity,
-                        "daemon": "idfond",
-                        "ready": true,
-                        "protocol_version": PROTOCOL_VERSION,
-                        "ticket": transport
-                            .and_then(|transport| transport.endpoint_ticket_for(identity_id))
-                            .unwrap_or_default(),
-                        "contact_ticket": contact_ticket_value(&state, transport, identity_id, false),
-                    });
-                    if let (Some(status), serde_json::Value::Object(build)) =
-                        (status.as_object_mut(), build_info::status_fields())
-                    {
-                        status.extend(build);
-                    }
-                    status
-                },
-            )
+                    status.extend(build);
+                }
+                status
+            })
         }
         "identity.list" => {
             let state = store.lock().expect("store mutex poisoned");
-            success(
-                &request,
-                serde_json::json!({"identities": state.identities}),
-            )
+            success(&request, serde_json::json!({"identities": state.identities}))
         }
         "identity.list.compact" => success(&request, serde_json::json!(compact_identities(store))),
         "peer.list" => {
@@ -3207,11 +3090,7 @@ fn dispatch_with_transport(
             let peers: Vec<_> = state
                 .peers
                 .iter()
-                .filter(|peer| {
-                    identity
-                        .as_deref()
-                        .is_none_or(|value| peer.identity == value)
-                })
+                .filter(|peer| identity.as_deref().is_none_or(|value| peer.identity == value))
                 .collect();
             success(&request, serde_json::json!({"peers": peers}))
         }
@@ -3223,7 +3102,10 @@ fn dispatch_with_transport(
         "tag.delete" => tag_delete(&request, store),
         "visibility.get" => {
             let state = store.lock().expect("store mutex poisoned");
-            success(&request, serde_json::json!({"visibility": visibility_view(&state.visibility)}))
+            success(
+                &request,
+                serde_json::json!({"visibility": visibility_view(&state.visibility)}),
+            )
         }
         "visibility.set" => visibility_set(&request, store),
         "visibility.audience" => visibility_audience(&request, store),
@@ -3232,10 +3114,7 @@ fn dispatch_with_transport(
         "peer.device.remove" => peer_device_remove(&request, store),
         "peer.remove" => peer_remove(&request, store),
         "peer.show" | "peer.status" => {
-            let reference = request
-                .params
-                .get("ref")
-                .and_then(serde_json::Value::as_str);
+            let reference = request.params.get("ref").and_then(serde_json::Value::as_str);
             let state = store.lock().expect("store mutex poisoned");
             let peer = state.peers.iter().find(|peer| {
                 reference.is_some_and(|reference| {
@@ -3261,9 +3140,7 @@ fn dispatch_with_transport(
                     let discovery = state
                         .mcp_discovery
                         .iter()
-                        .find(|record| {
-                            record.identity == peer.identity && record.peer_id == peer.id
-                        })
+                        .find(|record| record.identity == peer.identity && record.peer_id == peer.id)
                         .map(|record| record.discover.clone());
                     let mcp_transport = has_grant(
                         &state,
@@ -3318,9 +3195,7 @@ fn dispatch_with_transport(
             );
             match callers {
                 Ok(callers) => live::live_answer(&request, transport, &identity_id, callers),
-                Err((code, message)) => {
-                    error_response(request.id, &request.method, code, message, false)
-                }
+                Err((code, message)) => error_response(request.id, &request.method, code, message, false),
             }
         }
         "live.stop" => live::live_stop(&request),
@@ -3347,10 +3222,7 @@ fn dispatch_with_transport(
             false,
         ),
         "identity.use" => {
-            let name = request
-                .params
-                .get("name")
-                .and_then(serde_json::Value::as_str);
+            let name = request.params.get("name").and_then(serde_json::Value::as_str);
             let mut state = store.lock().expect("store mutex poisoned");
             let Some(identity_id) = name
                 .and_then(|name| state.find_identity(name))
@@ -3382,9 +3254,7 @@ fn dispatch_with_transport(
             let Some(transport) = transport else {
                 return transport_not_ready(&request);
             };
-            let endpoint_id = match transport
-                .ensure_identity(&identity_id, key.secret_bytes())
-            {
+            let endpoint_id = match transport.ensure_identity(&identity_id, key.secret_bytes()) {
                 Ok(endpoint_id) => endpoint_id,
                 Err(error) => {
                     return error_response(
@@ -3397,11 +3267,7 @@ fn dispatch_with_transport(
                 }
             };
             if let Some(endpoint_id) = endpoint_id {
-                if let Some(identity) = state
-                    .identities
-                    .iter_mut()
-                    .find(|identity| identity.id == identity_id)
-                {
+                if let Some(identity) = state.identities.iter_mut().find(|identity| identity.id == identity_id) {
                     identity.endpoint_id = Some(endpoint_id);
                 }
             }
@@ -3420,24 +3286,13 @@ fn dispatch_with_transport(
             drop(state);
             // On lazy (mobile) startup this is the first bind for the
             // identity; wire the receiver/relay/gossip/rooms startup skipped.
-            wire_identity(
-                Arc::clone(transport),
-                Arc::clone(store),
-                identity_id.clone(),
-            );
-            success(
-                &request,
-                serde_json::json!({"identity": name, "active": true}),
-            )
+            wire_identity(Arc::clone(transport), Arc::clone(store), identity_id.clone());
+            success(&request, serde_json::json!({"identity": name, "active": true}))
         }
         "peer.resolve" => {
-            let reference = request
-                .params
-                .get("ref")
-                .and_then(serde_json::Value::as_str);
+            let reference = request.params.get("ref").and_then(serde_json::Value::as_str);
             let state = store.lock().expect("store mutex poisoned");
-            let identity = request_text(&request.params, "identity")
-                .map(|identity| identity_id_of(&state, &identity));
+            let identity = request_text(&request.params, "identity").map(|identity| identity_id_of(&state, &identity));
             match reference.map(|reference| find_peer(&state, identity.as_deref(), reference)) {
                 Some(Ok(peer)) => success(&request, serde_json::json!({"peer": peer})),
                 None | Some(Err(PeerLookup::NotFound)) => error_response(
@@ -3563,10 +3418,7 @@ fn send_identity_id(state: &Store, request: &Request, to: &str) -> String {
         return identity_id_of(state, &identity_ref);
     }
     let mut matches = state.peers.iter().filter(|peer| {
-        peer.id == to
-            || peer.name == to
-            || peer.aliases.iter().any(|alias| alias == to)
-            || peer.knows_endpoint(to)
+        peer.id == to || peer.name == to || peer.aliases.iter().any(|alias| alias == to) || peer.knows_endpoint(to)
     });
     match (matches.next(), matches.next()) {
         (Some(peer), None) => peer.identity.clone(),
@@ -3626,9 +3478,7 @@ fn resolve_peer_id(state: &Store, identity_id: &str, peer_ref: &str) -> String {
         .iter()
         .find(|peer| {
             peer.identity == identity_id
-                && (peer.id == peer_ref
-                    || peer.name == peer_ref
-                    || peer.aliases.iter().any(|alias| alias == peer_ref))
+                && (peer.id == peer_ref || peer.name == peer_ref || peer.aliases.iter().any(|alias| alias == peer_ref))
         })
         .map(|peer| peer.id.clone())
         .unwrap_or_else(|| peer_ref.to_owned())
@@ -3690,17 +3540,13 @@ async fn join_gossip_room(
             let GossipEvent::Received(message) = event else {
                 continue;
             };
-            let Ok(mut params) = serde_json::from_slice::<serde_json::Value>(&message.content)
-            else {
+            let Ok(mut params) = serde_json::from_slice::<serde_json::Value>(&message.content) else {
                 continue;
             };
             let Some(object) = params.as_object_mut() else {
                 continue;
             };
-            object.insert(
-                "identity".into(),
-                serde_json::Value::String(identity.clone()),
-            );
+            object.insert("identity".into(), serde_json::Value::String(identity.clone()));
             let request = Request {
                 version: PROTOCOL_VERSION,
                 id: format!("gossip-{}", now()),
@@ -3716,13 +3562,8 @@ async fn join_gossip_room(
         .insert(key, GossipTopicHandle { sender, task });
 }
 
-fn gossip_room_send(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: &Arc<TransportMode>,
-) -> Option<Response> {
-    let identity_ref =
-        request_identity(request);
+fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) -> Option<Response> {
+    let identity_ref = request_identity(request);
     let room_ref = request_text(&request.params, "room")?;
     let text = request_text(&request.params, "text")?;
     let key = request_text(&request.params, "idempotency_key")?;
@@ -3775,8 +3616,7 @@ fn gossip_room_send(
         }) {
             return None;
         }
-        let fingerprint =
-            serde_json::to_string(&serde_json::json!({"room": room.id, "text": text})).ok()?;
+        let fingerprint = serde_json::to_string(&serde_json::json!({"room": room.id, "text": text})).ok()?;
         let existing = if time_bound {
             None
         } else {
@@ -3846,9 +3686,7 @@ fn gossip_room_send(
                 let state = worker_store.lock().expect("store mutex poisoned");
                 members
                     .iter()
-                    .filter_map(|member| {
-                        state.peers.iter().find(|peer| peer.id == *member).cloned()
-                    })
+                    .filter_map(|member| state.peers.iter().find(|peer| peer.id == *member).cloned())
                     .collect::<Vec<_>>()
             };
             let transport = Arc::clone(&worker_transport);
@@ -3866,10 +3704,9 @@ fn gossip_room_send(
             }
         };
         if !time_bound {
-            let _ = tokio::task::spawn_blocking(move || {
-                update_operation(&worker_store, &operation_id, &identity, status)
-            })
-            .await;
+            let _ =
+                tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
+                    .await;
         }
     });
     Some(success(
@@ -3881,23 +3718,21 @@ fn gossip_room_send(
 /// `room.create { id?, name?, members? }`. `id` defaults to a random topic id;
 /// members are stored as **resolved peer ids** so a rename cannot drop one.
 /// Membership is local state — nothing here is shared or authoritative.
-fn room_create(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn room_create(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
-    let identity_ref =
-        request_identity(request);
+    let identity_ref = request_identity(request);
     let id = request_text(&request.params, "id").unwrap_or_else(random_room_id);
     let name = request_text(&request.params, "name");
     // P6 project metadata: type + icon + repo (D5 keeps "task" out of here).
     let kind = request_text(&request.params, "kind").unwrap_or_else(|| "project".into());
     let icon = request_text(&request.params, "icon");
     let repo = request_text(&request.params, "repo");
-    let call_auto_close = request.params.get("call_auto_close").and_then(serde_json::Value::as_bool);
+    let call_auto_close = request
+        .params
+        .get("call_auto_close")
+        .and_then(serde_json::Value::as_bool);
     let member_refs: Vec<String> = request
         .params
         .get("members")
@@ -3916,11 +3751,7 @@ fn room_create(
         .iter()
         .map(|member_ref| resolve_peer_id(&state, &identity_id, member_ref))
         .collect();
-    if !state
-        .identities
-        .iter()
-        .any(|identity| identity.id == identity_id)
-    {
+    if !state.identities.iter().any(|identity| identity.id == identity_id) {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -3976,11 +3807,7 @@ fn room_create(
 /// `room.join { room, name?, members? }` — imports a room id into local state.
 /// Membership remains local because the current invite is intentionally just an
 /// opaque room id; callers provide the peers they want to fan out to.
-fn room_join(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn room_join(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
@@ -3996,8 +3823,7 @@ fn room_join(
             )
         }
     };
-    let identity_ref =
-        request_identity(request);
+    let identity_ref = request_identity(request);
     let identity_id = {
         let state = store.lock().expect("store mutex poisoned");
         identity_id_of(&state, &identity_ref)
@@ -4031,20 +3857,15 @@ fn room_join(
     let response = room_create(&create, store, Some(transport));
     match response.body {
         ResponseBody::Success { result, .. } => success(request, result),
-        ResponseBody::Failure { error, .. } => error_response(
-            request.id.clone(),
-            &request.method,
-            error.code,
-            error.message,
-            false,
-        ),
+        ResponseBody::Failure { error, .. } => {
+            error_response(request.id.clone(), &request.method, error.code, error.message, false)
+        }
     }
 }
 
 /// `room.list` — rooms for the calling identity.
 fn room_list(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let identity_ref =
-        request_identity(request);
+    let identity_ref = request_identity(request);
     let state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);
     let rooms: Vec<idfon_protocol::Room> = state
@@ -4061,25 +3882,21 @@ fn room_list(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// replaces the whole list). Membership stays local (docs/chatrooms.md);
 /// apps tell the other members with their own invite message. A changed
 /// member list re-joins the gossip topic with the new peers.
-fn room_update(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
-    let identity_ref =
-        request_identity(request);
-    let member_refs: Option<Vec<String>> = request
-        .params
-        .get("members")
-        .and_then(serde_json::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        });
+    let identity_ref = request_identity(request);
+    let member_refs: Option<Vec<String>> =
+        request
+            .params
+            .get("members")
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
     let mut state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);
     let members = member_refs.map(|refs| {
@@ -4127,11 +3944,7 @@ fn room_update(
     drop(state);
     if members_changed {
         let key = format!("{}:{}", room.identity, room.id);
-        if let Some(topic) = gossip_topics()
-            .lock()
-            .expect("gossip topics poisoned")
-            .remove(&key)
-        {
+        if let Some(topic) = gossip_topics().lock().expect("gossip topics poisoned").remove(&key) {
             topic.task.abort();
         }
         if let (Some(transport), Ok(handle)) = (transport, tokio::runtime::Handle::try_current()) {
@@ -4149,8 +3962,7 @@ fn room_update(
 /// `room.leave { room }` — local only; the other members are not told.
 fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
-    let identity_ref =
-        request_identity(request);
+    let identity_ref = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);
     let topic_room_id = state
@@ -4167,11 +3979,7 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     drop(state);
     if let Some(room_id) = topic_room_id {
         let key = format!("{identity_id}:{room_id}");
-        if let Some(topic) = gossip_topics()
-            .lock()
-            .expect("gossip topics poisoned")
-            .remove(&key)
-        {
+        if let Some(topic) = gossip_topics().lock().expect("gossip topics poisoned").remove(&key) {
             topic.task.abort();
         }
     }
@@ -4208,19 +4016,14 @@ fn is_time_bound_envelope(envelope: &idfon_protocol::MessageEnvelope) -> bool {
 /// `deliveries` names each member's operation, so the apps can follow each
 /// one and ring the doorbell of a member who stays unreachable. Room call
 /// controls never set it: they are time-bound.
-fn room_send(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
     let room_ref = request_text(&request.params, "room");
     let text = request_text(&request.params, "text");
     let base_key = request_text(&request.params, "idempotency_key");
-    let identity_ref =
-        request_identity(request);
+    let identity_ref = request_identity(request);
     if room_ref.is_none() || text.is_none() || base_key.is_none() {
         return error_response(
             request.id.clone(),
@@ -4292,10 +4095,7 @@ fn room_send(
         };
         match send_message(&sub_request, store, Some(transport)).body {
             ResponseBody::Success { result, .. } => {
-                if let Some(operation_id) = result
-                    .get("operation_id")
-                    .and_then(serde_json::Value::as_str)
-                {
+                if let Some(operation_id) = result.get("operation_id").and_then(serde_json::Value::as_str) {
                     operation_ids.push(operation_id.to_owned());
                     deliveries.push(serde_json::json!({"peer": member, "operation_id": operation_id}));
                 }
@@ -4318,11 +4118,7 @@ fn room_send(
     )
 }
 
-fn send_message(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     // Fail closed before recording anything: a send queued with no transport
     // would end up marked Failed instead of waiting for the bind to finish.
     let Some(transport) = transport else {
@@ -4388,10 +4184,8 @@ fn send_message(
     let text = text.unwrap();
     let key = key.unwrap();
     let time_bound = is_time_bound(&text);
-    let fingerprint = serde_json::to_string(
-        &serde_json::json!({"to": to, "text": text, "conversation": conversation}),
-    )
-    .unwrap();
+    let fingerprint =
+        serde_json::to_string(&serde_json::json!({"to": to, "text": text, "conversation": conversation})).unwrap();
     // Diagnostics pass through here on their way to the monitor: keep a copy
     // as queryable views (`docs/mcp-control.md` slice 1). Best-effort.
     let mut state = store.lock().expect("store mutex poisoned");
@@ -4462,7 +4256,12 @@ fn send_message(
     // a short one for "Allow once"). The app asks; the daemon holds the line
     // even if the app gets it wrong (idfon-home docs/ios-ui-audit.md §5.4).
     if is_screen_capture(&text)
-        && !has_grant(&state, &identity.id, &peer.id, &idfon_protocol::Capability::new(SCREEN_READ))
+        && !has_grant(
+            &state,
+            &identity.id,
+            &peer.id,
+            &idfon_protocol::Capability::new(SCREEN_READ),
+        )
     {
         return error_response(
             request.id.clone(),
@@ -4496,8 +4295,7 @@ fn send_message(
         None
     } else {
         state.operations.iter().find(|operation| {
-            operation.target.as_deref() == Some(peer.id.as_str())
-                && operation.idempotency_key.as_deref() == Some(&key)
+            operation.target.as_deref() == Some(peer.id.as_str()) && operation.idempotency_key.as_deref() == Some(&key)
         })
     };
     if let Some(existing) = existing {
@@ -4555,8 +4353,7 @@ fn send_message(
     // otherwise mint one so every outbound flow is joinable end to end. A
     // room call control (time-bound) gets none unless the caller gave one:
     // its refreshes join nothing.
-    envelope.trace = request_text(&request.params, "trace")
-        .or_else(|| (!time_bound).then(idfon_core::new_traceparent));
+    envelope.trace = request_text(&request.params, "trace").or_else(|| (!time_bound).then(idfon_core::new_traceparent));
     // Advertise this process's telemetry participation alongside the trace.
     envelope.telemetry = envelope.trace.is_some().then(|| idfon_telemetry::mode().to_string());
     // Caller-pushed per-turn context (e.g. the active per-contact speech
@@ -4658,14 +4455,13 @@ fn send_message(
             let envelope = worker_envelope.clone();
             let identity = worker_identity.clone();
             let policy = worker_policy.clone();
-            delivery = match tokio::task::spawn_blocking(move || {
-                transport.send(&identity, &peer, &envelope, policy.as_ref())
-            })
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => Err(io::Error::other(error)),
-            };
+            delivery =
+                match tokio::task::spawn_blocking(move || transport.send(&identity, &peer, &envelope, policy.as_ref()))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => Err(io::Error::other(error)),
+                };
             match &delivery {
                 Ok(ack) => {
                     info_unless!(time_bound, target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, status = ?ack.status, "message send delivered")
@@ -4701,10 +4497,9 @@ fn send_message(
         }
         if !time_bound {
             let identity = worker_identity.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                update_operation(&worker_store, &operation_id, &identity, status)
-            })
-            .await;
+            let _ =
+                tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
+                    .await;
         }
     });
     success(
@@ -4727,11 +4522,7 @@ fn is_cancelled(store: &Arc<Mutex<Store>>, operation_id: &str, identity: &str) -
 }
 
 fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(id) = request
-        .params
-        .get("operation_id")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(id) = request.params.get("operation_id").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -4743,8 +4534,7 @@ fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(operation) = state.operations.iter_mut().find(|operation| {
         operation.operation_id == id
-            && request_text(&request.params, "identity")
-                .is_none_or(|identity| operation.identity == identity)
+            && request_text(&request.params, "identity").is_none_or(|identity| operation.identity == identity)
     }) else {
         return error_response(
             request.id.clone(),
@@ -4780,10 +4570,7 @@ fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             true,
         );
     }
-    success(
-        request,
-        serde_json::json!({"operation_id": id, "status": "cancelled"}),
-    )
+    success(request, serde_json::json!({"operation_id": id, "status": "cancelled"}))
 }
 
 fn update_operation(
@@ -4834,19 +4621,18 @@ fn set_operation_status(
 }
 
 fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let envelope =
-        match serde_json::from_value::<idfon_protocol::MessageEnvelope>(request.params.clone()) {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                return error_response(
-                    request.id.clone(),
-                    &request.method,
-                    ErrorCode::InvalidRequest,
-                    format!("invalid message envelope: {error}"),
-                    false,
-                )
-            }
-        };
+    let envelope = match serde_json::from_value::<idfon_protocol::MessageEnvelope>(request.params.clone()) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                format!("invalid message envelope: {error}"),
+                false,
+            )
+        }
+    };
     if let Err(error) = idfon_core::verify_message(&envelope) {
         tracing::error!(
             target: "idfon.daemon",
@@ -4864,8 +4650,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         );
     }
     let state = store.lock().expect("store mutex poisoned");
-    let receiving_identity =
-        request_identity(request);
+    let receiving_identity = request_identity(request);
     let time_bound = is_time_bound_envelope(&envelope);
     info_unless!(time_bound, target: "idfon.daemon", identity = %receiving_identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, sender_endpoint = %envelope.sender.endpoint_id, trace = ?envelope.trace, telemetry = ?envelope.telemetry, "message receive authenticated");
     if let Some(token) = &envelope.capability_ticket {
@@ -4895,10 +4680,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             || !ticket
                 .capabilities()
                 .contains(&idfon_protocol::Capability::MessageReceive)
-            || state
-                .revoked_tickets
-                .iter()
-                .any(|id| id == ticket.ticket_id())
+            || state.revoked_tickets.iter().any(|id| id == ticket.ticket_id())
             || ticket.is_expired(now().parse::<u64>().unwrap_or(0))
         {
             return error_response(
@@ -5204,13 +4986,7 @@ fn contact_request_id(identity: &str, peer_id: &str, message_id: &str) -> String
     format!("req_{}", hex::encode(&hasher.finalize()[..8]))
 }
 
-fn push_event(
-    state: &mut Store,
-    identity: &str,
-    event_id: String,
-    event_type: &str,
-    data: serde_json::Value,
-) {
+fn push_event(state: &mut Store, identity: &str, event_id: String, event_type: &str, data: serde_json::Value) {
     let cursor = format!("cur_{:020}", next_event_number(&state.events));
     state.events.push(idfon_protocol::Event {
         event_id,
@@ -5276,8 +5052,7 @@ fn hold_contact_request(
     if let Some(index) = position {
         let held = &state.contact_requests[index];
         if let Some(existing) = held.messages.iter().find(|message| {
-            message.idempotency_key == envelope.idempotency_key
-                && message.conversation == envelope.conversation
+            message.idempotency_key == envelope.idempotency_key && message.conversation == envelope.conversation
         }) {
             if &existing.text != text {
                 return error_response(
@@ -5449,8 +5224,7 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         return invalid("request_id is required");
     };
     let name = request_text(&request.params, "name").filter(|value| !value.trim().is_empty());
-    let conversation =
-        request_text(&request.params, "conversation").filter(|value| !value.is_empty());
+    let conversation = request_text(&request.params, "conversation").filter(|value| !value.is_empty());
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(index) = state
         .contact_requests
@@ -5513,12 +5287,7 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             };
             ensure_account_alias(&mut peer);
             state.peers.push(peer.clone());
-            record_state_event(
-                &mut state,
-                &identity,
-                "peer.created",
-                serde_json::json!({"peer": peer}),
-            );
+            record_state_event(&mut state, &identity, "peer.created", serde_json::json!({"peer": peer}));
             peer
         }
     };
@@ -5541,11 +5310,7 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         let revision = state
             .grants
             .iter()
-            .filter(|grant| {
-                grant.identity == identity
-                    && grant.subject == peer.id
-                    && grant.capability == capability
-            })
+            .filter(|grant| grant.identity == identity && grant.subject == peer.id && grant.capability == capability)
             .map(|grant| grant.revision)
             .max()
             .unwrap_or(0)
@@ -5570,9 +5335,11 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     }
     // Held messages outside an accepted conversation stay undelivered: the
     // sender is admitted to that conversation only.
-    for message in held.messages.iter().filter(|message| {
-        conversation.is_none() || message.conversation == conversation
-    }) {
+    for message in held
+        .messages
+        .iter()
+        .filter(|message| conversation.is_none() || message.conversation == conversation)
+    {
         if state.received.iter().any(|known| {
             known.peer_id == held.peer_id
                 && known.idempotency_key == message.idempotency_key
@@ -5708,17 +5475,11 @@ fn request_unblock(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             true,
         );
     }
-    success(
-        request,
-        serde_json::json!({"peer_id": peer_id, "unblocked": unblocked}),
-    )
+    success(request, serde_json::json!({"peer_id": peer_id, "unblocked": unblocked}))
 }
 
 fn operation_wait(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let id = request
-        .params
-        .get("operation_id")
-        .and_then(serde_json::Value::as_str);
+    let id = request.params.get("operation_id").and_then(serde_json::Value::as_str);
     let Some(id) = id else {
         return error_response(
             request.id.clone(),
@@ -5731,8 +5492,7 @@ fn operation_wait(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let state = store.lock().expect("store mutex poisoned");
     match state.operations.iter().find(|operation| {
         operation.operation_id == id
-            && request_text(&request.params, "identity")
-                .is_none_or(|identity| operation.identity == identity)
+            && request_text(&request.params, "identity").is_none_or(|identity| operation.identity == identity)
     }) {
         Some(operation) => success(request, serde_json::json!({"operation": operation})),
         None => error_response(
@@ -5792,12 +5552,7 @@ fn mcp_configure(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 
 /// One grant predicate shared by `access.check` and the MCP relay: an active,
 /// unexpired, unrevoked grant of `capability` from `identity` to `subject`.
-fn has_grant(
-    state: &Store,
-    identity: &str,
-    subject: &str,
-    capability: &idfon_protocol::Capability,
-) -> bool {
+fn has_grant(state: &Store, identity: &str, subject: &str, capability: &idfon_protocol::Capability) -> bool {
     has_grant_for_conversation(state, identity, subject, capability, None)
 }
 
@@ -5839,13 +5594,10 @@ fn capability_ticket_issue(request: &Request, store: &Arc<Mutex<Store>>) -> Resp
                 .collect()
         })
         .unwrap_or_else(|| vec![idfon_protocol::Capability::MessageReceive]);
-    let ticket_id =
-        request_text(&request.params, "ticket_id").unwrap_or_else(|| format!("ticket-{}", now()));
+    let ticket_id = request_text(&request.params, "ticket_id").unwrap_or_else(|| format!("ticket-{}", now()));
     let expires_at = request_text(&request.params, "expires_at");
     let state = store.lock().expect("store mutex poisoned");
-    let key = state
-        .identity_key(&identity)
-        .map_err(|error| error.to_string());
+    let key = state.identity_key(&identity).map_err(|error| error.to_string());
     let Ok(key) = key else {
         return error_response(
             request.id.clone(),
@@ -5923,11 +5675,7 @@ fn capability_ticket_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Res
 }
 
 fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(identity) = request
-        .params
-        .get("identity")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(identity) = request.params.get("identity").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -5936,11 +5684,7 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let Some(subject) = request
-        .params
-        .get("subject")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(subject) = request.params.get("subject").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -5967,9 +5711,7 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let revision = state
         .grants
         .iter()
-        .filter(|grant| {
-            grant.identity == identity && grant.subject == subject && grant.capability == value
-        })
+        .filter(|grant| grant.identity == identity && grant.subject == subject && grant.capability == value)
         .map(|grant| grant.revision)
         .max()
         .unwrap_or(0)
@@ -6018,11 +5760,7 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(identity) = request
-        .params
-        .get("identity")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(identity) = request.params.get("identity").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6031,11 +5769,7 @@ fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let Some(subject) = request
-        .params
-        .get("subject")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(subject) = request.params.get("subject").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6093,11 +5827,7 @@ fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn access_check(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(identity) = request
-        .params
-        .get("identity")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(identity) = request.params.get("identity").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6106,11 +5836,7 @@ fn access_check(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let Some(subject) = request
-        .params
-        .get("subject")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(subject) = request.params.get("subject").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6192,10 +5918,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         "media session start requested"
     );
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(identity) = state
-        .find_identity(&identity_ref)
-        .map(|candidate| candidate.id.clone())
-    else {
+    let Some(identity) = state.find_identity(&identity_ref).map(|candidate| candidate.id.clone()) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6284,11 +6007,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
 }
 
 fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(id) = request
-        .params
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(id) = request.params.get("session_id").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6299,12 +6018,11 @@ fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     };
     let identity = request_text(&request.params, "identity");
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(session) = state.sessions.iter_mut().find(|session| {
-        session.session_id == id
-            && identity
-                .as_deref()
-                .is_none_or(|value| session.identity == value)
-    }) else {
+    let Some(session) = state
+        .sessions
+        .iter_mut()
+        .find(|session| session.session_id == id && identity.as_deref().is_none_or(|value| session.identity == value))
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6340,10 +6058,7 @@ fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
             true,
         );
     }
-    success(
-        request,
-        serde_json::json!({"session_id": id, "active": false}),
-    )
+    success(request, serde_json::json!({"session_id": id, "active": false}))
 }
 
 fn media_resource_put(
@@ -6444,8 +6159,7 @@ fn media_resource_put(
         );
     }
     // Served on the identity's own endpoint (relay-admitted), not a blob one.
-    let identity_transport =
-        transport.and_then(|transport| transport.current_transport(&identity));
+    let identity_transport = transport.and_then(|transport| transport.current_transport(&identity));
     let blob_ticket = match blob::run_put(state.data_dir.join("blobs"), data.clone(), identity_transport) {
         Ok((ticket, _)) => ticket.to_string(),
         Err(error) => {
@@ -6482,11 +6196,7 @@ fn media_resource_append(
             );
         }
     }
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
         Ok(mut file) => {
             if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
                 return error_response(
@@ -6544,8 +6254,7 @@ fn media_resource_finish(
     };
     let data_dir = store.lock().expect("store mutex poisoned").data_dir.clone();
     // Served on the identity's own endpoint (relay-admitted), not a blob one.
-    let identity_transport =
-        transport.and_then(|transport| transport.current_transport(identity));
+    let identity_transport = transport.and_then(|transport| transport.current_transport(identity));
     let blob_ticket = match blob::run_put(data_dir.join("blobs"), bytes.clone(), identity_transport) {
         Ok((ticket, _)) => ticket.to_string(),
         Err(error) => {
@@ -6574,10 +6283,7 @@ fn decode_resource_bytes(request: &Request) -> Option<Vec<u8>> {
     if let Some(encoded) = request.params.get("bytes_b64").and_then(serde_json::Value::as_str) {
         return STANDARD.decode(encoded).ok();
     }
-    let array = request
-        .params
-        .get("bytes")
-        .and_then(serde_json::Value::as_array)?;
+    let array = request.params.get("bytes").and_then(serde_json::Value::as_array)?;
     let mut data = Vec::with_capacity(array.len());
     for byte in array {
         data.push(byte.as_u64().and_then(|value| u8::try_from(value).ok())?);
@@ -6603,11 +6309,7 @@ fn media_resource_fetch(
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
 ) -> Response {
-    let Some(id) = request
-        .params
-        .get("resource_id")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(id) = request.params.get("resource_id").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -6623,23 +6325,15 @@ fn media_resource_fetch(
         let state = store.lock().expect("store mutex poisoned");
         state.data_dir.clone()
     };
-    let path = if let Some(ticket) = request
-        .params
-        .get("blob_ticket")
-        .and_then(serde_json::Value::as_str)
-    {
+    let path = if let Some(ticket) = request.params.get("blob_ticket").and_then(serde_json::Value::as_str) {
         // Dial from the requesting identity's endpoint (relay-admitted).
-        let identity =
-            request_identity(request);
+        let identity = request_identity(request);
         let endpoint = transport
             .and_then(|transport| transport.current_transport(&identity))
             .map(|transport| transport.endpoint().clone());
         // `max_bytes`: an automatic download allows little more than the
         // envelope's size; a larger blob stops the transfer, not retried.
-        let max_bytes = request
-            .params
-            .get("max_bytes")
-            .and_then(serde_json::Value::as_u64);
+        let max_bytes = request.params.get("max_bytes").and_then(serde_json::Value::as_u64);
         match blob::run_fetch(ticket.into(), data_dir.join("blobs-fetched"), endpoint, max_bytes) {
             Ok(path) => path,
             Err(error) if error.is::<blob::BlobTooLarge>() => {
@@ -6690,10 +6384,7 @@ fn media_resource_fetch(
         .get("offset")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let length = request
-        .params
-        .get("length")
-        .and_then(serde_json::Value::as_u64);
+    let length = request.params.get("length").and_then(serde_json::Value::as_u64);
     let base64 = request_text(&request.params, "encoding").as_deref() == Some("base64");
     match read_range(&path, offset, length) {
         Ok(Some((slice, total_size))) => {
@@ -6765,9 +6456,10 @@ fn media_resource_progress(request: &Request, store: &Arc<Mutex<Store>>) -> Resp
         Ok(blob::FetchProgress::Fetching(received)) => {
             success(request, serde_json::json!({"state": "fetching", "received": received}))
         }
-        Ok(blob::FetchProgress::Cached(total_size)) => {
-            success(request, serde_json::json!({"state": "cached", "total_size": total_size}))
-        }
+        Ok(blob::FetchProgress::Cached(total_size)) => success(
+            request,
+            serde_json::json!({"state": "cached", "total_size": total_size}),
+        ),
         Ok(blob::FetchProgress::Idle) => success(request, serde_json::json!({"state": "idle"})),
         Err(error) => error_response(
             request.id.clone(),
@@ -6811,24 +6503,17 @@ fn media_sessions(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let sessions: Vec<_> = state
         .sessions
         .iter()
-        .filter(|session| {
-            identity
-                .as_deref()
-                .is_none_or(|value| session.identity == value)
-        })
+        .filter(|session| identity.as_deref().is_none_or(|value| session.identity == value))
         .collect();
     success(request, serde_json::json!({"sessions": sessions}))
 }
 
 fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let required = ["id", "identity", "subject", "mode", "delivery"];
-    if required.iter().any(|field| {
-        request
-            .params
-            .get(*field)
-            .and_then(serde_json::Value::as_str)
-            .is_none()
-    }) {
+    if required
+        .iter()
+        .any(|field| request.params.get(*field).and_then(serde_json::Value::as_str).is_none())
+    {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -7034,7 +6719,10 @@ fn identity_rename(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// default for the contact's kind), `Ok(Some(Some(score)))` otherwise.
 /// `ring_score` is an integer `0..=100`. The legacy `call_mode` param is still
 /// accepted (`bar`/`call_kit`/`auto`) and mapped to a score.
-#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the RPC Response the handler returns as is"
+)]
 fn requested_ring_score(request: &Request) -> Result<Option<Option<u8>>, Response> {
     let invalid = |message: &str| {
         error_response(
@@ -7067,22 +6755,14 @@ fn requested_ring_score(request: &Request) -> Result<Option<Option<u8>>, Respons
 }
 
 /// Parses an M3 contact ticket passed as a JSON object or a JSON string.
-fn parse_contact_ticket(
-    value: &serde_json::Value,
-) -> Result<idfon_protocol::McpContactTicket, String> {
+fn parse_contact_ticket(value: &serde_json::Value) -> Result<idfon_protocol::McpContactTicket, String> {
     match value {
-        serde_json::Value::String(text) => {
-            serde_json::from_str(text).map_err(|error| error.to_string())
-        }
+        serde_json::Value::String(text) => serde_json::from_str(text).map_err(|error| error.to_string()),
         other => serde_json::from_value(other.clone()).map_err(|error| error.to_string()),
     }
 }
 
-fn peer_add(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     // An M3 contact ticket carries the dial address, endpoint id, and an
     // optional cached `server/discover`; it fills any omitted fields.
     let device_ticket = request
@@ -7090,16 +6770,10 @@ fn peer_add(
         .get("contact_ticket")
         .filter(|value| !value.is_null())
         .and_then(|value| match value {
-            serde_json::Value::String(text) => {
-                serde_json::from_str::<idfon_protocol::ContactTicket>(text).ok()
-            }
+            serde_json::Value::String(text) => serde_json::from_str::<idfon_protocol::ContactTicket>(text).ok(),
             other => serde_json::from_value::<idfon_protocol::ContactTicket>(other.clone()).ok(),
         });
-    let contact = match request
-        .params
-        .get("mcp_ticket")
-        .filter(|value| !value.is_null())
-    {
+    let contact = match request.params.get("mcp_ticket").filter(|value| !value.is_null()) {
         Some(value) => match parse_contact_ticket(value) {
             Ok(contact) => Some(contact),
             Err(message) => {
@@ -7141,11 +6815,7 @@ fn peer_add(
         .get("name")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
-        .or_else(|| {
-            contact
-                .as_ref()
-                .and_then(|contact| contact.peer.name.clone())
-        })
+        .or_else(|| contact.as_ref().and_then(|contact| contact.peer.name.clone()))
         // A ContactTicket's `label` is the name the sharer chose (vCard import
         // folds FN into it), so cards name themselves.
         .or_else(|| device_ticket.as_ref().and_then(|ticket| ticket.label.clone()))
@@ -7187,26 +6857,14 @@ fn peer_add(
             .get("endpoint_id")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
-            .or_else(|| {
-                device_ticket
-                    .as_ref()
-                    .map(|ticket| ticket.endpoint_id.clone())
-            })
-            .or_else(|| {
-                contact
-                    .as_ref()
-                    .map(|contact| contact.peer.endpoint_id.clone())
-            }),
+            .or_else(|| device_ticket.as_ref().map(|ticket| ticket.endpoint_id.clone()))
+            .or_else(|| contact.as_ref().map(|contact| contact.peer.endpoint_id.clone())),
         endpoint_addr: request
             .params
             .get("endpoint_addr")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
-            .or_else(|| {
-                device_ticket
-                    .as_ref()
-                    .map(|ticket| ticket.endpoint_addr.clone())
-            })
+            .or_else(|| device_ticket.as_ref().map(|ticket| ticket.endpoint_addr.clone()))
             .or_else(|| contact.as_ref().map(|contact| contact.transport.clone())),
         devices: request
             .params
@@ -7248,7 +6906,10 @@ fn peer_add(
         .find(|candidate| candidate.identity == peer.identity && candidate.id == peer.id)
         .cloned();
     peer.share = match &device_ticket {
-        Some(ticket) => ticket.share.clone().filter(|share| share == idfon_protocol::intro::SHARE_ASK),
+        Some(ticket) => ticket
+            .share
+            .clone()
+            .filter(|share| share == idfon_protocol::intro::SHARE_ASK),
         None => existing.as_ref().and_then(|existing| existing.share.clone()),
     };
     peer.introduced_by = existing.and_then(|existing| existing.introduced_by);
@@ -7259,18 +6920,10 @@ fn peer_add(
     }
     // Contact metadata (§19 model deltas): Favorites pin (D7) and the
     // instant-call flag (§5.1), settable at add time like `call_mode`.
-    if let Some(pinned) = request
-        .params
-        .get("pinned")
-        .and_then(serde_json::Value::as_bool)
-    {
+    if let Some(pinned) = request.params.get("pinned").and_then(serde_json::Value::as_bool) {
         peer.pinned = pinned;
     }
-    if let Some(instant_call) = request
-        .params
-        .get("instant_call")
-        .and_then(serde_json::Value::as_bool)
-    {
+    if let Some(instant_call) = request.params.get("instant_call").and_then(serde_json::Value::as_bool) {
         peer.instant_call = instant_call;
     }
     ensure_account_alias(&mut peer);
@@ -7292,13 +6945,11 @@ fn peer_add(
         state
             .mcp_discovery
             .retain(|record| !(record.identity == peer.identity && record.peer_id == peer.id));
-        state
-            .mcp_discovery
-            .push(idfon_protocol::McpDiscoveryRecord {
-                peer_id: peer.id.clone(),
-                identity: peer.identity.clone(),
-                discover,
-            });
+        state.mcp_discovery.push(idfon_protocol::McpDiscoveryRecord {
+            peer_id: peer.id.clone(),
+            identity: peer.identity.clone(),
+            discover,
+        });
     }
     if let Some(remote) = state
         .identities
@@ -7333,9 +6984,9 @@ fn peer_add(
                 share: None,
             };
             if !reciprocal.id.is_empty() {
-                state.peers.retain(|candidate| {
-                    !(candidate.identity == reciprocal.identity && candidate.id == reciprocal.id)
-                });
+                state
+                    .peers
+                    .retain(|candidate| !(candidate.identity == reciprocal.identity && candidate.id == reciprocal.id));
                 state.peers.push(reciprocal);
             }
             for (grant_identity, subject, capability) in [
@@ -7426,14 +7077,31 @@ fn tag_list(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// `tag.set { name, hide_presence?, hide_photo? }` — create a tag or change
 /// what its contacts can't see.
 fn tag_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(name) = request_text(&request.params, "name").map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()) else {
-        return error_response(request.id.clone(), &request.method, ErrorCode::InvalidRequest, "name is required".into(), false);
+    let Some(name) = request_text(&request.params, "name")
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+    else {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "name is required".into(),
+            false,
+        );
     };
     let mut state = store.lock().expect("store mutex poisoned");
-    let index = match state.tag_rules.iter().position(|rule| rule.name.eq_ignore_ascii_case(&name)) {
+    let index = match state
+        .tag_rules
+        .iter()
+        .position(|rule| rule.name.eq_ignore_ascii_case(&name))
+    {
         Some(index) => index,
         None => {
-            state.tag_rules.push(idfon_protocol::TagRule { name: name.clone(), hide_presence: false, hide_photo: false });
+            state.tag_rules.push(idfon_protocol::TagRule {
+                name: name.clone(),
+                hide_presence: false,
+                hide_photo: false,
+            });
             state.tag_rules.len() - 1
         }
     };
@@ -7451,13 +7119,27 @@ fn tag_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 fn tag_rename(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let (Some(name), Some(to)) = (
         request_text(&request.params, "name"),
-        request_text(&request.params, "to").map(|to| to.trim().to_owned()).filter(|to| !to.is_empty()),
+        request_text(&request.params, "to")
+            .map(|to| to.trim().to_owned())
+            .filter(|to| !to.is_empty()),
     ) else {
-        return error_response(request.id.clone(), &request.method, ErrorCode::InvalidRequest, "name and to are required".into(), false);
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "name and to are required".into(),
+            false,
+        );
     };
     let mut state = store.lock().expect("store mutex poisoned");
     if !name.eq_ignore_ascii_case(&to) && state.tag_rules.iter().any(|rule| rule.name.eq_ignore_ascii_case(&to)) {
-        return error_response(request.id.clone(), &request.method, ErrorCode::InvalidRequest, format!("a tag named {to} exists"), false);
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            format!("a tag named {to} exists"),
+            false,
+        );
     }
     for rule in &mut state.tag_rules {
         if rule.name.eq_ignore_ascii_case(&name) {
@@ -7477,7 +7159,13 @@ fn tag_rename(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// `tag.delete { name }` — the rule, and the tag on every contact.
 fn tag_delete(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let Some(name) = request_text(&request.params, "name") else {
-        return error_response(request.id.clone(), &request.method, ErrorCode::InvalidRequest, "name is required".into(), false);
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "name is required".into(),
+            false,
+        );
     };
     let mut state = store.lock().expect("store mutex poisoned");
     state.tag_rules.retain(|rule| !rule.name.eq_ignore_ascii_case(&name));
@@ -7516,7 +7204,13 @@ fn visibility_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 fn visibility_audience(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let aspect = request_text(&request.params, "aspect").unwrap_or_default();
     if aspect != "presence" && aspect != "photo" {
-        return error_response(request.id.clone(), &request.method, ErrorCode::InvalidRequest, "aspect must be presence or photo".into(), false);
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "aspect must be presence or photo".into(),
+            false,
+        );
     }
     let state = store.lock().expect("store mutex poisoned");
     let peers: Vec<&str> = state
@@ -7532,17 +7226,19 @@ fn visibility_audience(request: &Request, store: &Arc<Mutex<Store>>) -> Response
 fn save_or_error(request: &Request, state: &mut Store, result: serde_json::Value) -> Response {
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
-        return error_response(request.id.clone(), &request.method, ErrorCode::Internal, error.to_string(), true);
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::Internal,
+            error.to_string(),
+            true,
+        );
     }
     success(request, result)
 }
 
 fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(reference) = request
-        .params
-        .get("ref")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(reference) = request.params.get("ref").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -7555,9 +7251,7 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(peer) = state.peers.iter_mut().find(|peer| {
         peer.identity == identity
-            && (peer.id == reference
-                || peer.name == reference
-                || peer.aliases.iter().any(|alias| alias == reference))
+            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference))
     }) else {
         return error_response(
             request.id.clone(),
@@ -7582,11 +7276,7 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             }
         }
     }
-    if let Some(name) = request
-        .params
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(name) = request.params.get("name").and_then(serde_json::Value::as_str) {
         if name.is_empty() {
             return error_response(
                 request.id.clone(),
@@ -7598,18 +7288,10 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
         peer.name = name.into();
     }
-    if let Some(endpoint_id) = request
-        .params
-        .get("endpoint_id")
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(endpoint_id) = request.params.get("endpoint_id").and_then(serde_json::Value::as_str) {
         peer.endpoint_id = Some(endpoint_id.into());
     }
-    if let Some(endpoint_addr) = request
-        .params
-        .get("endpoint_addr")
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(endpoint_addr) = request.params.get("endpoint_addr").and_then(serde_json::Value::as_str) {
         if serde_json::from_str::<serde_json::Value>(endpoint_addr).is_err() {
             return error_response(
                 request.id.clone(),
@@ -7621,18 +7303,10 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
         peer.endpoint_addr = Some(endpoint_addr.into());
     }
-    if let Some(pinned) = request
-        .params
-        .get("pinned")
-        .and_then(serde_json::Value::as_bool)
-    {
+    if let Some(pinned) = request.params.get("pinned").and_then(serde_json::Value::as_bool) {
         peer.pinned = pinned;
     }
-    if let Some(instant_call) = request
-        .params
-        .get("instant_call")
-        .and_then(serde_json::Value::as_bool)
-    {
+    if let Some(instant_call) = request.params.get("instant_call").and_then(serde_json::Value::as_bool) {
         peer.instant_call = instant_call;
     }
     // Tags (docs/identity.md): `tags` replaces the set; `add_tag` /
@@ -7664,21 +7338,13 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
         _ => {}
     }
-    if let Some(devices) = request
-        .params
-        .get("devices")
-        .and_then(serde_json::Value::as_array)
-    {
+    if let Some(devices) = request.params.get("devices").and_then(serde_json::Value::as_array) {
         peer.devices = devices
             .iter()
             .filter_map(|value| serde_json::from_value(value.clone()).ok())
             .collect();
     }
-    if let Some(aliases) = request
-        .params
-        .get("aliases")
-        .and_then(serde_json::Value::as_array)
-    {
+    if let Some(aliases) = request.params.get("aliases").and_then(serde_json::Value::as_array) {
         peer.aliases = aliases
             .iter()
             .filter_map(serde_json::Value::as_str)
@@ -7787,9 +7453,7 @@ fn peer_device_add(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(peer) = state.peers.iter_mut().find(|peer| {
         peer.identity == identity
-            && (peer.id == reference
-                || peer.name == reference
-                || peer.aliases.iter().any(|alias| alias == &reference))
+            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == &reference))
     }) else {
         return error_response(
             request.id.clone(),
@@ -7864,9 +7528,7 @@ fn peer_device_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(peer) = state.peers.iter_mut().find(|peer| {
         peer.identity == identity
-            && (peer.id == reference
-                || peer.name == reference
-                || peer.aliases.iter().any(|alias| alias == &reference))
+            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == &reference))
     }) else {
         return error_response(
             request.id.clone(),
@@ -7876,11 +7538,7 @@ fn peer_device_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
             false,
         );
     };
-    let Some(device) = peer
-        .devices
-        .iter_mut()
-        .find(|device| device.endpoint_id == endpoint_id)
-    else {
+    let Some(device) = peer.devices.iter_mut().find(|device| device.endpoint_id == endpoint_id) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -7933,9 +7591,7 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(peer) = state.peers.iter_mut().find(|peer| {
         peer.identity == identity
-            && (peer.id == reference
-                || peer.name == reference
-                || peer.aliases.iter().any(|alias| alias == &reference))
+            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == &reference))
     }) else {
         return error_response(
             request.id.clone(),
@@ -7946,8 +7602,7 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         );
     };
     let before = peer.devices.len();
-    peer.devices
-        .retain(|device| device.endpoint_id != endpoint_id);
+    peer.devices.retain(|device| device.endpoint_id != endpoint_id);
     if peer.devices.len() == before {
         return error_response(
             request.id.clone(),
@@ -7972,11 +7627,7 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
 }
 
 fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(reference) = request
-        .params
-        .get("ref")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(reference) = request.params.get("ref").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -8000,9 +7651,7 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .cloned();
     state.peers.retain(|peer| {
         !(peer.identity == identity
-            && (peer.id == reference
-                || peer.name == reference
-                || peer.aliases.iter().any(|alias| alias == reference)))
+            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference)))
     });
     if state.peers.len() == before {
         return error_response(
@@ -8016,12 +7665,7 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     if let Some(peer) = removed {
         // A removed contact's introduction is not attached to a later re-add.
         introductions::clear_pending(&mut state, &identity, &peer.id);
-        record_state_event(
-            &mut state,
-            &identity,
-            "peer.removed",
-            serde_json::json!({"peer": peer}),
-        );
+        record_state_event(&mut state, &identity, "peer.removed", serde_json::json!({"peer": peer}));
     }
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
@@ -8037,17 +7681,9 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let id = request
-        .params
-        .get("operation_id")
-        .and_then(serde_json::Value::as_str);
+    let id = request.params.get("operation_id").and_then(serde_json::Value::as_str);
     let state = store.lock().expect("store mutex poisoned");
-    match id.and_then(|id| {
-        state
-            .operations
-            .iter()
-            .find(|operation| operation.operation_id == id)
-    }) {
+    match id.and_then(|id| state.operations.iter().find(|operation| operation.operation_id == id)) {
         Some(operation) => success(request, serde_json::json!({"operation": operation})),
         None => error_response(
             request.id.clone(),
@@ -8062,10 +7698,7 @@ fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 fn wait_event(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let mut response = events(request, store);
     if let ResponseBody::Success { ref mut result, .. } = response.body {
-        if let Some(events) = result
-            .get_mut("events")
-            .and_then(serde_json::Value::as_array_mut)
-        {
+        if let Some(events) = result.get_mut("events").and_then(serde_json::Value::as_array_mut) {
             events.truncate(1);
         }
     }
@@ -8114,11 +7747,7 @@ fn compact_peers(store: &Arc<Mutex<Store>>, identity: Option<&str>) -> Vec<u8> {
     payload
 }
 
-fn compact_events(
-    store: &Arc<Mutex<Store>>,
-    after: Option<&str>,
-    identity: Option<&str>,
-) -> Vec<u8> {
+fn compact_events(store: &Arc<Mutex<Store>>, after: Option<&str>, identity: Option<&str>) -> Vec<u8> {
     let state = store.lock().expect("store mutex poisoned");
     let identity_id = identity
         .and_then(|value| state.find_identity(value))
@@ -8185,16 +7814,11 @@ fn compact_events(
     payload
 }
 
-fn events_sync(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
-    let identity_ref =
-        request_identity(request);
+    let identity_ref = request_identity(request);
     let target = request_text(&request.params, "to");
     let Some(target) = target else {
         return error_response(
@@ -8221,8 +7845,7 @@ fn events_sync(
             .peers
             .iter()
             .find(|peer| {
-                peer.identity == identity
-                    && (peer.id == target || peer.name == target || peer.knows_endpoint(&target))
+                peer.identity == identity && (peer.id == target || peer.name == target || peer.knows_endpoint(&target))
             })
             .cloned()
         else {
@@ -8263,12 +7886,7 @@ fn events_sync(
             idfon_core::sign_state_sync(&key, account_id, batch_id, events),
         )
     };
-    let Some(address) = peer
-        .dial_targets()
-        .into_iter()
-        .next()
-        .map(|(_, address)| address)
-    else {
+    let Some(address) = peer.dial_targets().into_iter().next().map(|(_, address)| address) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -8299,9 +7917,7 @@ fn events_sync(
                     let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
                     send.write_all(&bytes).await.map_err(io::Error::other)?;
                     send.finish().map_err(io::Error::other)?;
-                    recv.read_to_end(1024 * 1024)
-                        .await
-                        .map_err(io::Error::other)
+                    recv.read_to_end(1024 * 1024).await.map_err(io::Error::other)
                 })
             })
             .join()
@@ -8324,8 +7940,7 @@ fn events_sync(
 }
 
 fn events_export(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let identity_ref =
-        request_identity(request);
+    let identity_ref = request_identity(request);
     let after = request_text(&request.params, "after");
     let state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);
@@ -8346,11 +7961,7 @@ fn events_export(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let events = state
         .events
         .iter()
-        .filter(|event| {
-            after
-                .as_deref()
-                .is_none_or(|cursor| event.cursor.as_str() > cursor)
-        })
+        .filter(|event| after.as_deref().is_none_or(|cursor| event.cursor.as_str() > cursor))
         .cloned()
         .collect::<Vec<_>>();
     let key = match state.identity_key(&identity_id) {
@@ -8387,8 +7998,7 @@ fn events_merge(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let envelope = match serde_json::from_value::<idfon_protocol::StateSyncEnvelope>(value.clone())
-    {
+    let envelope = match serde_json::from_value::<idfon_protocol::StateSyncEnvelope>(value.clone()) {
         Ok(envelope) => envelope,
         Err(error) => {
             return error_response(
@@ -8439,56 +8049,52 @@ fn events_merge(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     )
 }
 
-#[allow(clippy::result_large_err, reason = "the Err is the RPC Response the handler returns as is")]
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the RPC Response the handler returns as is"
+)]
 fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result<(), Response> {
     let payload = &event.data;
     match event.r#type.as_str() {
         "identity.created" => {
-            let identity: Identity =
-                serde_json::from_value(payload["identity"].clone()).map_err(|_| {
-                    error_response(
-                        "merge".into(),
-                        "events.merge",
-                        ErrorCode::InvalidRequest,
-                        "invalid identity event".into(),
-                        false,
-                    )
-                })?;
+            let identity: Identity = serde_json::from_value(payload["identity"].clone()).map_err(|_| {
+                error_response(
+                    "merge".into(),
+                    "events.merge",
+                    ErrorCode::InvalidRequest,
+                    "invalid identity event".into(),
+                    false,
+                )
+            })?;
             if !state.identities.iter().any(|item| item.id == identity.id) {
                 state.identities.push(identity);
             }
         }
-        "peer.created"
-        | "peer.updated"
-        | "peer.device_added"
-        | "peer.device_updated"
-        | "peer.device_removed" => {
-            let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone())
-                .map_err(|_| {
-                    error_response(
-                        "merge".into(),
-                        "events.merge",
-                        ErrorCode::InvalidRequest,
-                        "invalid peer event".into(),
-                        false,
-                    )
-                })?;
+        "peer.created" | "peer.updated" | "peer.device_added" | "peer.device_updated" | "peer.device_removed" => {
+            let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
+                error_response(
+                    "merge".into(),
+                    "events.merge",
+                    ErrorCode::InvalidRequest,
+                    "invalid peer event".into(),
+                    false,
+                )
+            })?;
             state
                 .peers
                 .retain(|item| !(item.identity == peer.identity && item.id == peer.id));
             state.peers.push(peer);
         }
         "peer.removed" => {
-            let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone())
-                .map_err(|_| {
-                    error_response(
-                        "merge".into(),
-                        "events.merge",
-                        ErrorCode::InvalidRequest,
-                        "invalid peer event".into(),
-                        false,
-                    )
-                })?;
+            let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
+                error_response(
+                    "merge".into(),
+                    "events.merge",
+                    ErrorCode::InvalidRequest,
+                    "invalid peer event".into(),
+                    false,
+                )
+            })?;
             state
                 .peers
                 .retain(|item| !(item.identity == peer.identity && item.id == peer.id));
@@ -8514,16 +8120,15 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
             }
         }
         "room.created" => {
-            let room: idfon_protocol::Room = serde_json::from_value(payload["room"].clone())
-                .map_err(|_| {
-                    error_response(
-                        "merge".into(),
-                        "events.merge",
-                        ErrorCode::InvalidRequest,
-                        "invalid room event".into(),
-                        false,
-                    )
-                })?;
+            let room: idfon_protocol::Room = serde_json::from_value(payload["room"].clone()).map_err(|_| {
+                error_response(
+                    "merge".into(),
+                    "events.merge",
+                    ErrorCode::InvalidRequest,
+                    "invalid room event".into(),
+                    false,
+                )
+            })?;
             if !state
                 .rooms
                 .iter()
@@ -8546,18 +8151,9 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
 }
 
 fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let after = request
-        .params
-        .get("after")
-        .and_then(serde_json::Value::as_str);
-    let kind = request
-        .params
-        .get("type")
-        .and_then(serde_json::Value::as_str);
-    let peer = request
-        .params
-        .get("peer")
-        .and_then(serde_json::Value::as_str);
+    let after = request.params.get("after").and_then(serde_json::Value::as_str);
+    let kind = request.params.get("type").and_then(serde_json::Value::as_str);
+    let peer = request.params.get("peer").and_then(serde_json::Value::as_str);
     let state = store.lock().expect("store mutex poisoned");
     if let (Some(after), Some(oldest)) = (after, state.events.first()) {
         if !after.is_empty() && after < oldest.cursor.as_str() {
@@ -8576,21 +8172,11 @@ fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .iter()
         .rev()
         .take(EVENT_RETENTION)
-        .filter(|event| {
-            identity
-                .as_deref()
-                .is_none_or(|value| event.identity == value)
-        })
+        .filter(|event| identity.as_deref().is_none_or(|value| event.identity == value))
         .filter(|event| {
             after.is_none_or(|cursor| event.cursor.as_str() > cursor)
                 && kind.is_none_or(|value| event.r#type == value)
-                && peer.is_none_or(|value| {
-                    event
-                        .data
-                        .get("peer_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(value)
-                })
+                && peer.is_none_or(|value| event.data.get("peer_id").and_then(serde_json::Value::as_str) == Some(value))
         })
         .cloned()
         .collect();
@@ -8609,7 +8195,10 @@ fn now() -> String {
 
 fn now_secs() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn next_event_number(events: &[idfon_protocol::Event]) -> u64 {
@@ -8621,12 +8210,7 @@ fn next_event_number(events: &[idfon_protocol::Event]) -> u64 {
         .saturating_add(1)
 }
 
-fn record_state_event(
-    state: &mut Store,
-    identity: &str,
-    event_type: &str,
-    data: serde_json::Value,
-) {
+fn record_state_event(state: &mut Store, identity: &str, event_type: &str, data: serde_json::Value) {
     let number = next_event_number(&state.events);
     state.events.push(idfon_protocol::Event {
         event_id: format!("state-{event_type}-{number}"),
@@ -8654,13 +8238,7 @@ fn success(request: &Request, result: serde_json::Value) -> Response {
     }
 }
 
-fn error_response(
-    id: String,
-    operation: &str,
-    code: ErrorCode,
-    message: String,
-    retryable: bool,
-) -> Response {
+fn error_response(id: String, operation: &str, code: ErrorCode, message: String, retryable: bool) -> Response {
     Response {
         version: PROTOCOL_VERSION,
         id,
@@ -8687,10 +8265,7 @@ async fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
     }
     let length = u32::from_be_bytes(header) as usize;
     if length > idfon_protocol::MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "frame too large",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
     let mut frame = vec![0; length];
     stream.read_exact(&mut frame).await?;
@@ -8699,14 +8274,9 @@ async fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
 
 async fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> io::Result<()> {
     if payload.len() > idfon_protocol::MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "frame too large",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
-    stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .await?;
+    stream.write_all(&(payload.len() as u32).to_be_bytes()).await?;
     stream.write_all(payload).await
 }
 
@@ -8719,12 +8289,7 @@ fn prepare_socket(socket: &Path) -> io::Result<()> {
             io::ErrorKind::AddrInUse,
             "another idfond is already using this socket",
         )),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
+        Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => {
             // Stale socket: remove it (remove_file works on unix sockets too;
             // Path::is_file() is false for sockets, don't use it here).
             std::fs::remove_file(socket)
@@ -9014,12 +8579,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let call = |request: Request| -> Response {
             let frame = runtime
-                .block_on(handle_request(
-                    request,
-                    &store,
-                    None,
-                    &mut String::from("default"),
-                ))
+                .block_on(handle_request(request, &store, None, &mut String::from("default")))
                 .unwrap();
             serde_json::from_slice(&frame).unwrap()
         };
@@ -9170,7 +8730,12 @@ mod tests {
         }
         let call = |method: &str, params: serde_json::Value| {
             dispatch(
-                Request { version: PROTOCOL_VERSION, id: "t".into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: "t".into(),
+                    method: method.into(),
+                    params,
+                },
                 &store,
             )
         };
@@ -9183,26 +8748,64 @@ mod tests {
             serde_json::from_value(value["peers"].clone()).unwrap()
         };
         assert!(call("peer.update", serde_json::json!({"ref": "a", "add_tag": "Work"})).ok);
-        assert!(call("peer.update", serde_json::json!({"ref": "b", "tags": ["work", "Family"]})).ok);
+        assert!(
+            call(
+                "peer.update",
+                serde_json::json!({"ref": "b", "tags": ["work", "Family"]})
+            )
+            .ok
+        );
         // Work hides presence: Ann and Ben (any tag hiding it) can't see it.
         assert!(call("tag.set", serde_json::json!({"name": "Work", "hide_presence": true})).ok);
         assert_eq!(audience("presence"), vec!["c"]);
         assert_eq!(audience("photo"), vec!["a", "b", "c"]);
         // A contact's own override wins over its tags.
-        assert!(call("peer.update", serde_json::json!({"ref": "b", "visibility": {"presence": true}})).ok);
+        assert!(
+            call(
+                "peer.update",
+                serde_json::json!({"ref": "b", "visibility": {"presence": true}})
+            )
+            .ok
+        );
         assert_eq!(audience("presence"), vec!["b", "c"]);
         // The default (D-4 "a toggle hides it") hides from everyone else.
         assert!(call("visibility.set", serde_json::json!({"presence": false})).ok);
         assert_eq!(audience("presence"), vec!["b"]);
         let tags = result(call("tag.list", serde_json::json!({})));
-        let work = tags["tags"].as_array().unwrap().iter().find(|tag| tag["name"] == "Work").unwrap();
+        let work = tags["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tag| tag["name"] == "Work")
+            .unwrap();
         assert_eq!(work["count"], 2);
         assert_eq!(work["hide_presence"], true);
         assert!(call("tag.rename", serde_json::json!({"name": "Work", "to": "Office"})).ok);
-        assert!(store.lock().unwrap().peers.iter().find(|peer| peer.id == "a").unwrap().tags == vec!["Office".to_string()]);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .find(|peer| peer.id == "a")
+                .unwrap()
+                .tags
+                == vec!["Office".to_string()]
+        );
         assert!(call("tag.delete", serde_json::json!({"name": "Office"})).ok);
-        assert!(store.lock().unwrap().peers.iter().all(|peer| !peer.tags.iter().any(|tag| tag == "Office")));
-        assert!(call("peer.update", serde_json::json!({"ref": "b", "remove_tag": "family", "visibility": null})).ok);
+        assert!(store
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .all(|peer| !peer.tags.iter().any(|tag| tag == "Office")));
+        assert!(
+            call(
+                "peer.update",
+                serde_json::json!({"ref": "b", "remove_tag": "family", "visibility": null})
+            )
+            .ok
+        );
         let state = store.lock().unwrap();
         let ben = state.peers.iter().find(|peer| peer.id == "b").unwrap();
         assert!(ben.tags.is_empty() && ben.visibility.is_none());
@@ -9311,11 +8914,7 @@ mod tests {
         assert_eq!(meta.kind, "project");
         assert_eq!(meta.icon.as_deref(), Some("🚀"));
         assert_eq!(meta.repo.as_deref(), Some("github.com/donpark/idfon"));
-        let plain = state
-            .rooms
-            .iter()
-            .find(|room| room.id == "r_plain")
-            .unwrap();
+        let plain = state.rooms.iter().find(|room| room.id == "r_plain").unwrap();
         assert_eq!(plain.kind, "project");
     }
 
@@ -9355,12 +8954,7 @@ mod tests {
         );
         // An IP/port base cannot take a wildcard subdomain: path form.
         assert_eq!(
-            edge_url(
-                Some("http://127.0.0.1:8080".into()),
-                &id.to_string(),
-                "fs/x"
-            )
-            .unwrap(),
+            edge_url(Some("http://127.0.0.1:8080".into()), &id.to_string(), "fs/x").unwrap(),
             format!("http://127.0.0.1:8080/{}/fs/x", id)
         );
     }
@@ -9388,7 +8982,8 @@ mod tests {
             path_scope: Some("/fs/public".into()),
             ..Default::default()
         }
-        .issue(&owner_key).unwrap();
+        .issue(&owner_key)
+        .unwrap();
         let raw = scoped.token();
         assert!(ticket_authorizes(&state, &raw, "/fs/public/x"));
         assert!(!ticket_authorizes(&state, &raw, "/fs/private/x"));
@@ -9403,7 +8998,8 @@ mod tests {
             ticket_id: "t-delegate".into(),
             ..Default::default()
         }
-        .issue(&delegate_key).unwrap();
+        .issue(&delegate_key)
+        .unwrap();
         let delegated_raw = delegated.token();
         assert!(!ticket_authorizes(&state, &delegated_raw, "/fs/x"));
 
@@ -9441,12 +9037,9 @@ mod tests {
             ticket_id: "t-wrong".into(),
             ..Default::default()
         }
-        .issue(&owner_key).unwrap();
-        assert!(!ticket_authorizes(
-            &state,
-            &wrong.token(),
-            "/fs/x"
-        ));
+        .issue(&owner_key)
+        .unwrap();
+        assert!(!ticket_authorizes(&state, &wrong.token(), "/fs/x"));
 
         let expired = idfon_core::TicketSpec {
             subject: None,
@@ -9455,12 +9048,9 @@ mod tests {
             ticket_id: "t-expired".into(),
             ..Default::default()
         }
-        .issue(&owner_key).unwrap();
-        assert!(!ticket_authorizes(
-            &state,
-            &expired.token(),
-            "/fs/x"
-        ));
+        .issue(&owner_key)
+        .unwrap();
+        assert!(!ticket_authorizes(&state, &expired.token(), "/fs/x"));
     }
 
     /// Direct on loopback: tests never use a public relay. The relay
@@ -9472,10 +9062,7 @@ mod tests {
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "idfond-{name}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ))
     }
 
@@ -9552,10 +9139,7 @@ mod tests {
         {
             let state = store.lock().unwrap();
             let envelope = state.operations.last().unwrap().outbound.as_ref().unwrap();
-            assert_eq!(
-                envelope.context.as_deref(),
-                Some("Client STT=Apple Built-in")
-            );
+            assert_eq!(envelope.context.as_deref(), Some("Client STT=Apple Built-in"));
         }
         assert!(send("k2", &peer_id, None).ok);
         let state = store.lock().unwrap();
@@ -9583,9 +9167,7 @@ mod tests {
         } else {
             format!("Authorization: Bearer {credential}\r\n")
         };
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost:{host_port}\r\n{auth}Connection: close\r\n\r\n"
-        );
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost:{host_port}\r\n{auth}Connection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.expect("write");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await.expect("read");
@@ -9707,23 +9289,11 @@ mod tests {
             ResponseBody::Success { result, .. } => result["token"].as_str().unwrap().to_owned(),
             ResponseBody::Failure { error, .. } => panic!("scoped gateway.start failed: {}", error.message),
         };
-        let (status, body) = http_get_with_credential(
-            addr,
-            &format!("/{handle}/fs/hello.txt"),
-            &scoped,
-            true,
-            addr.port(),
-        )
-        .await;
+        let (status, body) =
+            http_get_with_credential(addr, &format!("/{handle}/fs/hello.txt"), &scoped, true, addr.port()).await;
         assert_eq!((status, body.as_str()), (200, "hello from peer"));
-        let (status, _) = http_get_with_credential(
-            addr,
-            "/another-peer/fs/hello.txt",
-            &scoped,
-            true,
-            addr.port(),
-        )
-        .await;
+        let (status, _) =
+            http_get_with_credential(addr, "/another-peer/fs/hello.txt", &scoped, true, addr.port()).await;
         assert_eq!(status, 403, "a leaked page credential cannot read another peer");
         let (status, _) = http_get_with_credential(
             addr,
@@ -9745,14 +9315,8 @@ mod tests {
         assert_eq!(status, 403, "alternate Host port is rejected");
 
         // The identity-wide secret is never accepted from a page URL/cookie.
-        let (status, _) = http_get_with_credential(
-            addr,
-            &format!("/{handle}/fs/hello.txt"),
-            &token,
-            true,
-            addr.port(),
-        )
-        .await;
+        let (status, _) =
+            http_get_with_credential(addr, &format!("/{handle}/fs/hello.txt"), &token, true, addr.port()).await;
         assert_eq!(status, 401);
 
         gateways().lock().unwrap().remove("default");
@@ -9814,9 +9378,7 @@ mod tests {
 
         // The provider router registers a side channel; dispatching needs the
         // transport's accept loop running.
-        let serving = transport
-            .current_transport("default")
-            .expect("default transport bound");
+        let serving = transport.current_transport("default").expect("default transport bound");
         let server_addr = serving.endpoint().addr();
         let accept_transport = Arc::clone(&serving);
         let accept = tokio::spawn(async move {
@@ -9835,20 +9397,12 @@ mod tests {
             method: "provider.start".into(),
             params: serde_json::json!({"identity": "default", "root": shared.display().to_string()}),
         };
-        assert!(
-            provider_start(&request, &store, Some(&transport), "default")
-                .await
-                .ok
-        );
+        assert!(provider_start(&request, &store, Some(&transport), "default").await.ok);
 
         let client = idfon_h3::H3Client::new(&caller).unwrap();
         client.add_address(&server_addr);
 
-        let response = client
-            .get(&server_addr, "/fs/notes.txt")
-            .send()
-            .await
-            .unwrap();
+        let response = client.get(&server_addr, "/fs/notes.txt").send().await.unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.headers.get("content-type").unwrap(), "text/plain");
         assert_eq!(response.bytes().await.unwrap(), &b"secret bytes"[..]);
@@ -9863,11 +9417,7 @@ mod tests {
 
         // Served in place: a delete shows up on the next request...
         std::fs::remove_file(shared.join("notes.txt")).unwrap();
-        let response = client
-            .get(&server_addr, "/fs/notes.txt")
-            .send()
-            .await
-            .unwrap();
+        let response = client.get(&server_addr, "/fs/notes.txt").send().await.unwrap();
         assert_eq!(response.status, 404);
 
         // ...and so does a rename (old path gone, new path live).
@@ -9913,8 +9463,7 @@ mod tests {
         no_relay();
         let producer_dir = temp_dir("artifact-producer");
         let producer_store = Arc::new(Mutex::new(Store::load(&producer_dir).unwrap()));
-        let producer_transport =
-            Arc::new(TransportMode::new("iroh", Some([41; 32]), None).await.unwrap());
+        let producer_transport = Arc::new(TransportMode::new("iroh", Some([41; 32]), None).await.unwrap());
         let consumer_transport = IrohTransport::builder().secret_key([42; 32]).bind().await.unwrap();
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
@@ -9924,10 +9473,7 @@ mod tests {
 
         // This test gets its own identity so its global PROVIDERS entry cannot
         // collide with the other provider test when the suite runs in parallel.
-        producer_transport
-            .add_identity("e2e", [43; 32])
-            .await
-            .unwrap();
+        producer_transport.add_identity("e2e", [43; 32]).await.unwrap();
         let producer = producer_transport
             .current_transport("e2e")
             .expect("producer transport bound");
@@ -9940,9 +9486,7 @@ mod tests {
                 identity: "e2e".into(),
                 name: "Consumer".into(),
                 endpoint_id: Some(consumer_transport.endpoint().id().to_string()),
-                endpoint_addr: Some(
-                    serde_json::to_string(&consumer_transport.endpoint().addr()).unwrap(),
-                ),
+                endpoint_addr: Some(serde_json::to_string(&consumer_transport.endpoint().addr()).unwrap()),
                 devices: Vec::new(),
                 aliases: Vec::new(),
                 ring_score: None,
@@ -10137,9 +9681,7 @@ mod tests {
             &key,
             "endpoint-a",
             "msg-1",
-            idfon_protocol::MessageContent::Text {
-                text: "hello".into(),
-            },
+            idfon_protocol::MessageContent::Text { text: "hello".into() },
             "retry-1",
             None,
         )
@@ -10188,14 +9730,15 @@ mod tests {
                 && grant.capability == idfon_protocol::Capability::MessageSend
         }));
         // The event names the sender's key, which apps use to refer to it.
-        assert!(store.lock().unwrap().events.iter().any(|event| {
-            event.r#type == "message.received" && event.data["idempotency_key"] == "retry-1"
-        }));
+        assert!(store
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| { event.r#type == "message.received" && event.data["idempotency_key"] == "retry-1" }));
 
         let mut tampered = message;
-        tampered.content = idfon_protocol::MessageContent::Text {
-            text: "changed".into(),
-        };
+        tampered.content = idfon_protocol::MessageContent::Text { text: "changed".into() };
         let response = dispatch(
             Request {
                 params: serde_json::to_value(tampered).unwrap(),
@@ -10294,12 +9837,16 @@ mod tests {
         // raw JSON, so the param can't be trusted on its own).
         let mut second = signed_text(&sender, "msg-2", "are you there?", "k2", None);
         let other = idfon_core::IdentityKey::generate();
-        second.params[REMOTE_ADDR_PARAM] =
-            serde_json::to_string(&EndpointAddr::new(endpoint_of(&other))).unwrap().into();
+        second.params[REMOTE_ADDR_PARAM] = serde_json::to_string(&EndpointAddr::new(endpoint_of(&other)))
+            .unwrap()
+            .into();
         assert!(dispatch(second, &store).ok);
         // A resend of the same key is a duplicate, not a third message.
         assert_eq!(
-            result_of(&dispatch(signed_text(&sender, "msg-1b", "hi, it's me", "k1", None), &store))["status"],
+            result_of(&dispatch(
+                signed_text(&sender, "msg-1b", "hi, it's me", "k1", None),
+                &store
+            ))["status"],
             "duplicate"
         );
 
@@ -10346,8 +9893,7 @@ mod tests {
         assert_eq!(peer["name"], "Sam");
         assert_eq!(peer["endpoint_id"], endpoint_of(&sender).to_string());
         // No address from a connection: dialed by id (discovery).
-        let address: EndpointAddr =
-            serde_json::from_str(peer["endpoint_addr"].as_str().unwrap()).unwrap();
+        let address: EndpointAddr = serde_json::from_str(peer["endpoint_addr"].as_str().unwrap()).unwrap();
         assert_eq!(address.id, endpoint_of(&sender));
 
         let received = events_of(&store, "message.received");
@@ -10355,15 +9901,22 @@ mod tests {
         assert_eq!(received[0]["text"], "hello");
         assert_eq!(received[0]["idempotency_key"], "k1");
         assert_eq!(received[0]["peer_id"], sender.peer_id());
-        assert!(result_of(&rpc_call(&store, "request.list", serde_json::json!({})))["requests"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            result_of(&rpc_call(&store, "request.list", serde_json::json!({})))["requests"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         for capability in [
             idfon_protocol::Capability::MessageSend,
             idfon_protocol::Capability::MessageReceive,
         ] {
-            assert!(has_grant(&store.lock().unwrap(), "default", &sender.peer_id(), &capability));
+            assert!(has_grant(
+                &store.lock().unwrap(),
+                "default",
+                &sender.peer_id(),
+                &capability
+            ));
         }
 
         // Later messages pass directly, and a resend of the held one is a duplicate.
@@ -10380,7 +9933,12 @@ mod tests {
         let other = idfon_core::IdentityKey::generate();
         assert!(dispatch(signed_text(&other, "msg-3", "hey", "k3", None), &store).ok);
         let request_id = events_of(&store, "contact.request")[1]["request_id"].clone();
-        let peer = result_of(&rpc_call(&store, "request.accept", serde_json::json!({"request_id": request_id})))["peer"].clone();
+        let peer = result_of(&rpc_call(
+            &store,
+            "request.accept",
+            serde_json::json!({"request_id": request_id}),
+        ))["peer"]
+            .clone();
         assert!(other.peer_id().starts_with(peer["name"].as_str().unwrap()));
         assert!(peer["name"].as_str().unwrap().len() < other.peer_id().len());
         std::fs::remove_dir_all(dir).unwrap();
@@ -10396,27 +9954,59 @@ mod tests {
         let request_id = events_of(&store, "contact.request")[0]["request_id"].clone();
         assert_eq!(events_of(&store, "contact.request")[0]["conversation"], "room-1");
 
-        assert!(rpc_call(
-            &store,
-            "request.accept",
-            serde_json::json!({"request_id": request_id, "conversation": "room-1"}),
-        )
-        .ok);
+        assert!(
+            rpc_call(
+                &store,
+                "request.accept",
+                serde_json::json!({"request_id": request_id, "conversation": "room-1"}),
+            )
+            .ok
+        );
         let received = events_of(&store, "message.received");
         assert_eq!(received.len(), 1, "only the room message is delivered");
         assert_eq!(received[0]["conversation"], "room-1");
         {
             let state = store.lock().unwrap();
             let receive = idfon_protocol::Capability::MessageReceive;
-            assert!(has_grant_for_conversation(&state, "default", &joiner.peer_id(), &receive, Some("room-1")));
-            assert!(!has_grant_for_conversation(&state, "default", &joiner.peer_id(), &receive, None));
-            assert!(!has_grant_for_conversation(&state, "default", &joiner.peer_id(), &receive, Some("room-2")));
+            assert!(has_grant_for_conversation(
+                &state,
+                "default",
+                &joiner.peer_id(),
+                &receive,
+                Some("room-1")
+            ));
+            assert!(!has_grant_for_conversation(
+                &state,
+                "default",
+                &joiner.peer_id(),
+                &receive,
+                None
+            ));
+            assert!(!has_grant_for_conversation(
+                &state,
+                "default",
+                &joiner.peer_id(),
+                &receive,
+                Some("room-2")
+            ));
         }
-        assert!(dispatch(signed_text(&joiner, "msg-3", "in the room", "k3", Some("room-1")), &store).ok);
+        assert!(
+            dispatch(
+                signed_text(&joiner, "msg-3", "in the room", "k3", Some("room-1")),
+                &store
+            )
+            .ok
+        );
         let outside = dispatch(signed_text(&joiner, "msg-4", "elsewhere", "k4", None), &store);
         assert!(matches!(
             outside.body,
-            ResponseBody::Failure { error: ApiError { code: ErrorCode::CapabilityDenied, .. }, .. }
+            ResponseBody::Failure {
+                error: ApiError {
+                    code: ErrorCode::CapabilityDenied,
+                    ..
+                },
+                ..
+            }
         ));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -10438,14 +10028,28 @@ mod tests {
         let refused = dispatch(signed_text(&sender, "msg-2", "buy now!!", "k2", None), &store);
         assert!(matches!(
             refused.body,
-            ResponseBody::Failure { error: ApiError { code: ErrorCode::Unauthorized, .. }, .. }
+            ResponseBody::Failure {
+                error: ApiError {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                },
+                ..
+            }
         ));
         assert!(store.lock().unwrap().contact_requests.is_empty());
-        assert_eq!(events_of(&store, "contact.request").len(), 1, "no request for a blocked sender");
+        assert_eq!(
+            events_of(&store, "contact.request").len(),
+            1,
+            "no request for a blocked sender"
+        );
         // Blocks persist.
         assert_eq!(Store::load(&dir).unwrap().blocked_senders.len(), 1);
 
-        let unblocked = rpc_call(&store, "request.unblock", serde_json::json!({"peer_id": sender.peer_id()}));
+        let unblocked = rpc_call(
+            &store,
+            "request.unblock",
+            serde_json::json!({"peer_id": sender.peer_id()}),
+        );
         assert_eq!(result_of(&unblocked)["unblocked"], true);
         assert!(dispatch(signed_text(&sender, "msg-3", "sorry", "k3", None), &store).ok);
         assert_eq!(store.lock().unwrap().contact_requests.len(), 1);
@@ -10475,10 +10079,19 @@ mod tests {
                 signed_text(&sender, &format!("msg-{index}"), text, &format!("k{index}"), None),
                 &store,
             );
-            assert!(matches!(
-                response.body,
-                ResponseBody::Failure { error: ApiError { code: ErrorCode::Unauthorized, .. }, .. }
-            ), "{text}");
+            assert!(
+                matches!(
+                    response.body,
+                    ResponseBody::Failure {
+                        error: ApiError {
+                            code: ErrorCode::Unauthorized,
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "{text}"
+            );
         }
         assert!(store.lock().unwrap().contact_requests.is_empty());
         assert!(!is_envelope("IDFON is great"));
@@ -10496,15 +10109,20 @@ mod tests {
         let at_limit = "x".repeat(MAX_REQUEST_TEXT_BYTES);
         assert!(dispatch(signed_text(&sender, "msg-limit", &at_limit, "k-limit", None), &store).ok);
         for index in 1..MAX_REQUEST_MESSAGES {
-            assert!(dispatch(
-                signed_text(&sender, &format!("msg-{index}"), "more", &format!("k{index}"), None),
-                &store
-            )
-            .ok);
+            assert!(
+                dispatch(
+                    signed_text(&sender, &format!("msg-{index}"), "more", &format!("k{index}"), None),
+                    &store
+                )
+                .ok
+            );
         }
         let over = dispatch(signed_text(&sender, "msg-over", "one more", "k-over", None), &store);
         assert!(!over.ok, "at most {MAX_REQUEST_MESSAGES} messages per sender");
-        assert_eq!(store.lock().unwrap().contact_requests[0].messages.len(), MAX_REQUEST_MESSAGES);
+        assert_eq!(
+            store.lock().unwrap().contact_requests[0].messages.len(),
+            MAX_REQUEST_MESSAGES
+        );
 
         // More senders than the cap: the oldest request is dropped.
         let first_id = store.lock().unwrap().contact_requests[0].request_id.clone();
@@ -10518,7 +10136,10 @@ mod tests {
         drop(state);
         // Newest first.
         let requests = result_of(&rpc_call(&store, "request.list", serde_json::json!({})))["requests"].clone();
-        assert_eq!(requests[0]["messages"][0]["message_id"], format!("m-{}", MAX_REQUEST_SENDERS - 1));
+        assert_eq!(
+            requests[0]["messages"][0]["message_id"],
+            format!("m-{}", MAX_REQUEST_SENDERS - 1)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10558,14 +10179,13 @@ mod tests {
             ticket_id: "tk-bootstrap".into(),
             ..Default::default()
         }
-        .issue(&receiver_key).unwrap();
+        .issue(&receiver_key)
+        .unwrap();
         let message = idfon_core::sign_message_with_ticket(
             &sender_key,
             "endpoint-a",
             "msg-boot",
-            idfon_protocol::MessageContent::Text {
-                text: "hello".into(),
-            },
+            idfon_protocol::MessageContent::Text { text: "hello".into() },
             "key-boot",
             None,
             Some(ticket),
@@ -10588,9 +10208,7 @@ mod tests {
         ] {
             assert!(
                 state.grants.iter().any(|grant| {
-                    grant.identity == "default"
-                        && grant.subject == sender_id
-                        && grant.capability == capability
+                    grant.identity == "default" && grant.subject == sender_id && grant.capability == capability
                 }),
                 "missing derived grant {capability:?}"
             );
@@ -10641,14 +10259,13 @@ mod tests {
             ticket_id: "tk-split".into(),
             ..Default::default()
         }
-        .issue(&receiver_key).unwrap();
+        .issue(&receiver_key)
+        .unwrap();
         let message = idfon_core::sign_message_with_ticket(
             &sender_key,
             "endpoint-a",
             "msg-split",
-            idfon_protocol::MessageContent::Text {
-                text: "hello".into(),
-            },
+            idfon_protocol::MessageContent::Text { text: "hello".into() },
             "key-split",
             None,
             Some(ticket),
@@ -10681,9 +10298,7 @@ mod tests {
             &stranger_key,
             "endpoint-a",
             "msg-spoof",
-            idfon_protocol::MessageContent::Text {
-                text: "spoof".into(),
-            },
+            idfon_protocol::MessageContent::Text { text: "spoof".into() },
             "key-spoof",
             None,
         )
@@ -10697,10 +10312,7 @@ mod tests {
             },
             &store,
         );
-        assert!(
-            !response.ok,
-            "an unvouched signer must not pass on the endpoint claim"
-        );
+        assert!(!response.ok, "an unvouched signer must not pass on the endpoint claim");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10741,14 +10353,13 @@ mod tests {
             ticket_id: "tk-drift".into(),
             ..Default::default()
         }
-        .issue(&receiver_key).unwrap();
+        .issue(&receiver_key)
+        .unwrap();
         let message = idfon_core::sign_message_with_ticket(
             &sender_key,
             "endpoint-b", // drifted claim: not the record's endpoint
             "msg-drift",
-            idfon_protocol::MessageContent::Text {
-                text: "hello".into(),
-            },
+            idfon_protocol::MessageContent::Text { text: "hello".into() },
             "key-drift",
             None,
             Some(ticket),
@@ -10812,9 +10423,7 @@ mod tests {
                 &sender_key,
                 "endpoint-a",
                 message_id,
-                idfon_protocol::MessageContent::Text {
-                    text: "hello".into(),
-                },
+                idfon_protocol::MessageContent::Text { text: "hello".into() },
                 message_id,
                 None,
                 Some(ticket),
@@ -10849,7 +10458,8 @@ mod tests {
                 ticket_id: "ticket-subject".into(),
                 ..Default::default()
             }
-            .issue(&receiver_key).unwrap(),
+            .issue(&receiver_key)
+            .unwrap(),
             "message-subject",
         );
         rejected(
@@ -10860,7 +10470,8 @@ mod tests {
                 ticket_id: "ticket-expired".into(),
                 ..Default::default()
             }
-            .issue(&receiver_key).unwrap(),
+            .issue(&receiver_key)
+            .unwrap(),
             "message-expired",
         );
         rejected(
@@ -10871,7 +10482,8 @@ mod tests {
                 ticket_id: "ticket-issuer".into(),
                 ..Default::default()
             }
-            .issue(&sender_key).unwrap(),
+            .issue(&sender_key)
+            .unwrap(),
             "message-issuer",
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -10934,8 +10546,7 @@ mod tests {
         assert!(dispatch(request(signed("hello", Some("chat-ab"))), &store).ok);
         let duplicate = dispatch(request(signed("hello", Some("chat-ab"))), &store);
         assert!(duplicate.ok);
-        let other_conversation =
-            dispatch(request(signed("different chat", Some("chat-cd"))), &store);
+        let other_conversation = dispatch(request(signed("different chat", Some("chat-cd"))), &store);
         assert!(other_conversation.ok);
         let conflict = dispatch(request(signed("changed", Some("chat-ab"))), &store);
         assert!(matches!(
@@ -10964,9 +10575,7 @@ mod tests {
             &key,
             "endpoint-a",
             "msg-restart",
-            idfon_protocol::MessageContent::Text {
-                text: "queued".into(),
-            },
+            idfon_protocol::MessageContent::Text { text: "queued".into() },
             "retry-restart",
             Some("chat-ab".into()),
         )
@@ -10994,10 +10603,7 @@ mod tests {
         let restored = Store::load(&dir).unwrap();
         let operation = &restored.operations[0];
         assert_eq!(operation.status, idfon_protocol::OperationStatus::Queued);
-        assert_eq!(
-            operation.outbound.as_ref().unwrap().message_id,
-            "msg-restart"
-        );
+        assert_eq!(operation.outbound.as_ref().unwrap().message_id, "msg-restart");
         assert_eq!(
             operation.outbound.as_ref().unwrap().conversation.as_deref(),
             Some("chat-ab")
@@ -11080,17 +10686,26 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let call = |id: &str, method: &str, params: serde_json::Value| {
             dispatch(
-                Request { version: PROTOCOL_VERSION, id: id.into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: id.into(),
+                    method: method.into(),
+                    params,
+                },
                 &store,
             )
         };
         let add = call("add", "peer.add", serde_json::json!({"id": "peer-1", "name": "Alice"}));
         assert!(add.ok, "{add:?}");
         let status = call("status", "peer.status", serde_json::json!({"ref": "peer-1"}));
-        let ResponseBody::Success { result, .. } = &status.body else { panic!("{status:?}") };
+        let ResponseBody::Success { result, .. } = &status.body else {
+            panic!("{status:?}")
+        };
         assert_eq!(result["path"], "unknown");
         let show = call("show", "peer.show", serde_json::json!({"ref": "peer-1"}));
-        let ResponseBody::Success { result, .. } = &show.body else { panic!("{show:?}") };
+        let ResponseBody::Success { result, .. } = &show.body else {
+            panic!("{show:?}")
+        };
         assert!(result.get("path").is_none(), "{result}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -11124,10 +10739,7 @@ mod tests {
             panic!("export failed")
         };
         let vcard = result["vcard"].as_str().unwrap().to_string();
-        assert!(result["link"]
-            .as_str()
-            .unwrap()
-            .starts_with("idfon://add/"));
+        assert!(result["link"].as_str().unwrap().starts_with("idfon://add/"));
         assert!(vcard.contains("URL:idfon://add/"));
         assert!(vcard.contains("X-IDFON-TICKET"));
         // The card imports back with its label as the name (peer.add falls
@@ -11140,9 +10752,7 @@ mod tests {
         assert_eq!(result["peers"][0]["name"], "Bob");
         assert_eq!(result["peers"][0]["endpoint_id"], "ep1");
         // Re-import is an idempotent upsert.
-        assert!(
-            send("imp2", "contact.import", serde_json::json!({"text": vcard})).ok
-        );
+        assert!(send("imp2", "contact.import", serde_json::json!({"text": vcard})).ok);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -11180,12 +10790,7 @@ mod tests {
             )
         };
         // An unbound/unbound-referenced identity fails closed.
-        assert!(!send(
-            "exp-missing",
-            "contact.export",
-            serde_json::json!({"identity": "nope"})
-        )
-        .ok);
+        assert!(!send("exp-missing", "contact.export", serde_json::json!({"identity": "nope"})).ok);
         // The identity's own card exports (default identity, and by name).
         let exported = send("exp", "contact.export", serde_json::json!({}));
         let ResponseBody::Success { result, .. } = exported.body else {
@@ -11193,13 +10798,14 @@ mod tests {
         };
         let vcard = result["vcard"].as_str().unwrap().to_string();
         assert!(vcard.contains("URL:idfon://add/"));
-        assert!(result["link"]
-            .as_str()
-            .unwrap()
-            .starts_with("idfon://add/"));
+        assert!(result["link"].as_str().unwrap().starts_with("idfon://add/"));
         assert!(
-            send("exp-named", "contact.export", serde_json::json!({"identity": bound_name}))
-                .ok
+            send(
+                "exp-named",
+                "contact.export",
+                serde_json::json!({"identity": bound_name})
+            )
+            .ok
         );
         // ... and imports back as a peer under the sharer's name.
         let imported = send("imp", "contact.import", serde_json::json!({"text": vcard}));
@@ -11381,11 +10987,24 @@ mod tests {
             )
         };
         let stored = |id: &str| {
-            Store::load(&dir).unwrap().peers.iter().find(|peer| peer.id == id).unwrap().ring_score
+            Store::load(&dir)
+                .unwrap()
+                .peers
+                .iter()
+                .find(|peer| peer.id == id)
+                .unwrap()
+                .ring_score
         };
 
         // absent -> unset (the shell's per-kind default)
-        assert!(send("add-1", "peer.add", serde_json::json!({"id": "peer-1", "name": "Alice"})).ok);
+        assert!(
+            send(
+                "add-1",
+                "peer.add",
+                serde_json::json!({"id": "peer-1", "name": "Alice"})
+            )
+            .ok
+        );
         assert_eq!(stored("peer-1"), None);
 
         // explicit score is persisted and surfaced by `peers`
@@ -11399,33 +11018,86 @@ mod tests {
             panic!("peer.add failed")
         };
         assert_eq!(result["peer"]["ring_score"], serde_json::json!(90));
-        assert!(result["peer"].get("call_mode").is_none(), "the legacy field is never written");
+        assert!(
+            result["peer"].get("call_mode").is_none(),
+            "the legacy field is never written"
+        );
         assert_eq!(stored("peer-2"), Some(90));
 
         // update changes it; an update without it leaves it alone
-        assert!(send("upd-1", "peer.update", serde_json::json!({"ref": "peer-2", "ring_score": 20})).ok);
+        assert!(
+            send(
+                "upd-1",
+                "peer.update",
+                serde_json::json!({"ref": "peer-2", "ring_score": 20})
+            )
+            .ok
+        );
         assert_eq!(stored("peer-2"), Some(20));
-        assert!(send("upd-2", "peer.update", serde_json::json!({"ref": "peer-2", "name": "Bobby"})).ok);
+        assert!(
+            send(
+                "upd-2",
+                "peer.update",
+                serde_json::json!({"ref": "peer-2", "name": "Bobby"})
+            )
+            .ok
+        );
         assert_eq!(stored("peer-2"), Some(20));
 
         // "auto" clears it back to the per-kind default
-        assert!(send("upd-auto", "peer.update", serde_json::json!({"ref": "peer-2", "ring_score": "auto"})).ok);
+        assert!(
+            send(
+                "upd-auto",
+                "peer.update",
+                serde_json::json!({"ref": "peer-2", "ring_score": "auto"})
+            )
+            .ok
+        );
         assert_eq!(stored("peer-2"), None);
 
         // the legacy call_mode param still works, mapped to a score
-        assert!(send("upd-legacy", "peer.update", serde_json::json!({"ref": "peer-2", "call_mode": "call_kit"})).ok);
+        assert!(
+            send(
+                "upd-legacy",
+                "peer.update",
+                serde_json::json!({"ref": "peer-2", "call_mode": "call_kit"})
+            )
+            .ok
+        );
         assert_eq!(stored("peer-2"), Some(idfon_protocol::ring::DEFAULT_PERSON));
 
         // invalid values are rejected, not defaulted
         for response in [
-            send("bad-1", "peer.add", serde_json::json!({"id": "peer-3", "name": "Carol", "ring_score": 101})),
-            send("bad-2", "peer.update", serde_json::json!({"ref": "peer-2", "ring_score": "loud"})),
-            send("bad-3", "peer.update", serde_json::json!({"ref": "peer-2", "ring_score": -1})),
-            send("bad-4", "peer.update", serde_json::json!({"ref": "peer-2", "call_mode": "telephone"})),
+            send(
+                "bad-1",
+                "peer.add",
+                serde_json::json!({"id": "peer-3", "name": "Carol", "ring_score": 101}),
+            ),
+            send(
+                "bad-2",
+                "peer.update",
+                serde_json::json!({"ref": "peer-2", "ring_score": "loud"}),
+            ),
+            send(
+                "bad-3",
+                "peer.update",
+                serde_json::json!({"ref": "peer-2", "ring_score": -1}),
+            ),
+            send(
+                "bad-4",
+                "peer.update",
+                serde_json::json!({"ref": "peer-2", "call_mode": "telephone"}),
+            ),
         ] {
             assert!(matches!(
                 response.body,
-                ResponseBody::Failure { error: ApiError { code: ErrorCode::InvalidRequest, .. }, .. }
+                ResponseBody::Failure {
+                    error: ApiError {
+                        code: ErrorCode::InvalidRequest,
+                        ..
+                    },
+                    ..
+                }
             ));
         }
     }
@@ -11438,7 +11110,10 @@ mod tests {
         assert_eq!(score("p-bar"), Some(idfon_protocol::ring::DEFAULT_AGENT));
         assert_eq!(score("p-kit"), Some(idfon_protocol::ring::DEFAULT_PERSON));
         assert_eq!(score("p-none"), None);
-        assert!(store.peers.iter().all(|p| p.call_mode.is_none()), "legacy field dropped");
+        assert!(
+            store.peers.iter().all(|p| p.call_mode.is_none()),
+            "legacy field dropped"
+        );
         assert!(store.ring_score_v1);
     }
 
@@ -11596,20 +11271,16 @@ mod tests {
             }
         ));
         // Pairing-time LiveAudioSubscribe grant unlocks the session.
-        store
-            .lock()
-            .unwrap()
-            .grants
-            .push(idfon_protocol::CapabilityGrant {
-                capability: idfon_protocol::Capability::LiveAudioSubscribe,
-                identity: "default".into(),
-                subject: "peer-1".into(),
-                conversation: None,
-                active_at: "0".into(),
-                expires_at: None,
-                revision: 1,
-                revoked_at: None,
-            });
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::LiveAudioSubscribe,
+            identity: "default".into(),
+            subject: "peer-1".into(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
         assert!(start(&store, "allowed").ok);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -11618,25 +11289,21 @@ mod tests {
     fn operation_cancel_marks_queued_work_cancelled() {
         let dir = temp_dir("cancel");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
-        store
-            .lock()
-            .unwrap()
-            .operations
-            .push(idfon_protocol::Operation {
-                identity: "default".into(),
-                operation_id: "op_cancel".into(),
-                method: "message.send".into(),
-                status: idfon_protocol::OperationStatus::Queued,
-                target: None,
-                request_fingerprint: None,
-                created_at: now(),
-                updated_at: now(),
-                idempotency_key: Some("key".into()),
-                message_id: Some("msg".into()),
-                outbound: None,
-                delivery: None,
-                durable: false,
-            });
+        store.lock().unwrap().operations.push(idfon_protocol::Operation {
+            identity: "default".into(),
+            operation_id: "op_cancel".into(),
+            method: "message.send".into(),
+            status: idfon_protocol::OperationStatus::Queued,
+            target: None,
+            request_fingerprint: None,
+            created_at: now(),
+            updated_at: now(),
+            idempotency_key: Some("key".into()),
+            message_id: Some("msg".into()),
+            outbound: None,
+            delivery: None,
+            durable: false,
+        });
         let response = dispatch(
             Request {
                 version: PROTOCOL_VERSION,
@@ -11740,12 +11407,7 @@ mod tests {
             active: true,
             share: None,
         });
-        let envelope = idfon_core::sign_state_sync(
-            &key,
-            key.peer_id(),
-            "batch-1".into(),
-            vec![event],
-        );
+        let envelope = idfon_core::sign_state_sync(&key, key.peer_id(), "batch-1".into(), vec![event]);
         let request = || Request {
             version: PROTOCOL_VERSION,
             id: "merge".into(),
@@ -11861,7 +11523,14 @@ mod tests {
         record_state_event(&mut state, "default", "identity.renamed", serde_json::json!({}));
         let cursors: Vec<&str> = state.events.iter().map(|event| event.cursor.as_str()).collect();
         let n = cursors.len();
-        assert_eq!(&cursors[n - 3..], ["cur_00000000000000000001", "cur_00000000000000000002", "cur_00000000000000000003"]);
+        assert_eq!(
+            &cursors[n - 3..],
+            [
+                "cur_00000000000000000001",
+                "cur_00000000000000000002",
+                "cur_00000000000000000003"
+            ]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -12102,13 +11771,21 @@ mod tests {
         };
         let payload: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
         for (index, chunk) in payload.chunks(400).enumerate() {
-            call("put", "blob.put", serde_json::json!({
-                "resource_id": "res-b64",
-                "bytes_b64": STANDARD.encode(chunk),
-                "append": index > 0,
-            }));
+            call(
+                "put",
+                "blob.put",
+                serde_json::json!({
+                    "resource_id": "res-b64",
+                    "bytes_b64": STANDARD.encode(chunk),
+                    "append": index > 0,
+                }),
+            );
         }
-        let finished = call("finish", "blob.put", serde_json::json!({"resource_id": "res-b64", "finish": true}));
+        let finished = call(
+            "finish",
+            "blob.put",
+            serde_json::json!({"resource_id": "res-b64", "finish": true}),
+        );
         assert_eq!(finished["size_bytes"], 1000);
         let ticket = finished["blob_ticket"].as_str().unwrap().to_owned();
 
@@ -12117,13 +11794,17 @@ mod tests {
 
         let mut fetched = Vec::new();
         while fetched.len() < payload.len() {
-            let result = call("get", "blob.get", serde_json::json!({
-                "resource_id": "get-b64",
-                "blob_ticket": ticket,
-                "offset": fetched.len(),
-                "length": 300,
-                "encoding": "base64",
-            }));
+            let result = call(
+                "get",
+                "blob.get",
+                serde_json::json!({
+                    "resource_id": "get-b64",
+                    "blob_ticket": ticket,
+                    "offset": fetched.len(),
+                    "length": 300,
+                    "encoding": "base64",
+                }),
+            );
             assert_eq!(result["total_size"], 1000);
             assert!(result.get("bytes").is_none(), "base64 replaces the array");
             let chunk = STANDARD.decode(result["bytes_b64"].as_str().unwrap()).unwrap();
@@ -12133,9 +11814,13 @@ mod tests {
         assert_eq!(fetched, payload);
 
         // The default stays the array (the CLI reads it).
-        let plain = call("get", "blob.get", serde_json::json!({
-            "resource_id": "get-plain", "blob_ticket": ticket, "offset": 990, "length": 300,
-        }));
+        let plain = call(
+            "get",
+            "blob.get",
+            serde_json::json!({
+                "resource_id": "get-plain", "blob_ticket": ticket, "offset": 990, "length": 300,
+            }),
+        );
         let tail: Vec<u8> = serde_json::from_value(plain["bytes"].clone()).unwrap();
         assert_eq!(tail, payload[990..]);
 
@@ -12365,7 +12050,11 @@ mod tests {
         own.endpoint_id = Some(own_ipad.to_string());
         store.peers.extend([bob, own]);
 
-        let manager = Arc::new(idfon_core::transport::TransportManager::bind_gated(None, None).await.unwrap());
+        let manager = Arc::new(
+            idfon_core::transport::TransportManager::bind_gated(None, None)
+                .await
+                .unwrap(),
+        );
         let gate = manager.direct_gate("default").unwrap();
         store.direct_gates = Some(DirectGates(Arc::clone(&manager)));
         assert!(!gate.is_allowed(&phone), "allowed before the save");
@@ -12506,10 +12195,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (first, second) = runtime.block_on(async { (send("send-1"), send("send-2")) });
         assert!(first.ok && second.ok);
-        assert_eq!(
-            result(first)["operation_ids"],
-            result(second)["operation_ids"]
-        );
+        assert_eq!(result(first)["operation_ids"], result(second)["operation_ids"]);
         drop(runtime);
 
         let leave = dispatch(
@@ -12580,7 +12266,12 @@ mod tests {
         }
         let rpc = |method: &str, params: serde_json::Value| -> serde_json::Value {
             let response = dispatch_with_transport(
-                Request { version: PROTOCOL_VERSION, id: method.into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: method.into(),
+                    method: method.into(),
+                    params,
+                },
                 &store,
                 Some(&transport),
             );
@@ -12591,36 +12282,71 @@ mod tests {
         };
         let status = |operation_id: &str| -> idfon_protocol::OperationStatus {
             let state = store.lock().unwrap();
-            state.operations.iter().find(|op| op.operation_id == operation_id).unwrap().status.clone()
+            state
+                .operations
+                .iter()
+                .find(|op| op.operation_id == operation_id)
+                .unwrap()
+                .status
+                .clone()
         };
-        rpc("room.create", serde_json::json!({"id": "r_crew", "name": "crew", "members": ["bob"]}));
+        rpc(
+            "room.create",
+            serde_json::json!({"id": "r_crew", "name": "crew", "members": ["bob"]}),
+        );
 
-        let sent = rpc("room.send", serde_json::json!({
-            "room": "r_crew", "text": "climbing at 7?", "idempotency_key": "k-room", "durable": true, "retries": 0}));
-        let plain = rpc("room.send", serde_json::json!({
-            "room": "r_crew", "text": "ping", "idempotency_key": "k-room-plain", "retries": 0}));
-        assert_eq!(sent["deliveries"][0]["peer"], bob.as_str(), "each member's operation is named");
+        let sent = rpc(
+            "room.send",
+            serde_json::json!({
+            "room": "r_crew", "text": "climbing at 7?", "idempotency_key": "k-room", "durable": true, "retries": 0}),
+        );
+        let plain = rpc(
+            "room.send",
+            serde_json::json!({
+            "room": "r_crew", "text": "ping", "idempotency_key": "k-room-plain", "retries": 0}),
+        );
+        assert_eq!(
+            sent["deliveries"][0]["peer"],
+            bob.as_str(),
+            "each member's operation is named"
+        );
         let waiting_id = sent["deliveries"][0]["operation_id"].as_str().unwrap().to_owned();
         assert_eq!(sent["operation_ids"][0], waiting_id.as_str());
         let plain_id = plain["operation_ids"][0].as_str().unwrap().to_owned();
         settle();
-        assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Queued, "durable: not sent yet");
-        assert_eq!(status(&plain_id), idfon_protocol::OperationStatus::Failed, "plain: fails as before");
+        assert_eq!(
+            status(&waiting_id),
+            idfon_protocol::OperationStatus::Queued,
+            "durable: not sent yet"
+        );
+        assert_eq!(
+            status(&plain_id),
+            idfon_protocol::OperationStatus::Failed,
+            "plain: fails as before"
+        );
 
         // Bob becomes reachable; resuming the room (by name) delivers it once.
         {
             let mut state = store.lock().unwrap();
             state.peers[0].endpoint_id = Some(bob_endpoint.to_string());
-            state.peers[0].endpoint_addr =
-                Some(serde_json::to_string(&EndpointAddr::new(bob_endpoint)).unwrap());
+            state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(bob_endpoint)).unwrap());
         }
-        assert_eq!(rpc("operation.resume", serde_json::json!({"target": "crew"})), serde_json::json!({"resumed": 1}));
-        assert_eq!(rpc("operation.resume", serde_json::json!({"target": "r_crew"})), serde_json::json!({"resumed": 0}), "claimed once");
+        assert_eq!(
+            rpc("operation.resume", serde_json::json!({"target": "crew"})),
+            serde_json::json!({"resumed": 1})
+        );
+        assert_eq!(
+            rpc("operation.resume", serde_json::json!({"target": "r_crew"})),
+            serde_json::json!({"resumed": 0}),
+            "claimed once"
+        );
         settle();
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Delivered);
         let delivered = fake.messages();
         assert_eq!(delivered.len(), 1);
-        assert!(matches!(&delivered[0].content, idfon_protocol::MessageContent::Text { text } if text == "climbing at 7?"));
+        assert!(
+            matches!(&delivered[0].content, idfon_protocol::MessageContent::Text { text } if text == "climbing at 7?")
+        );
         assert_eq!(delivered[0].conversation.as_deref(), Some("r_crew"));
         std::fs::remove_dir_all(dir).ok();
         std::fs::remove_dir_all(bob_dir).ok();
@@ -12679,7 +12405,12 @@ mod tests {
         }
         let rpc = |method: &str, params: serde_json::Value| -> serde_json::Value {
             let response = dispatch_with_transport(
-                Request { version: PROTOCOL_VERSION, id: method.into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: method.into(),
+                    method: method.into(),
+                    params,
+                },
                 &store,
                 Some(&transport),
             );
@@ -12690,21 +12421,44 @@ mod tests {
         };
         let status = |operation_id: &str| -> idfon_protocol::OperationStatus {
             let state = store.lock().unwrap();
-            state.operations.iter().find(|op| op.operation_id == operation_id).unwrap().status.clone()
+            state
+                .operations
+                .iter()
+                .find(|op| op.operation_id == operation_id)
+                .unwrap()
+                .status
+                .clone()
         };
 
-        let waiting = rpc("message.send", serde_json::json!({
-            "to": bob, "text": "see you at 6", "idempotency_key": "k-durable", "durable": true, "retries": 0}));
-        let plain = rpc("message.send", serde_json::json!({
-            "to": bob, "text": "ping", "idempotency_key": "k-plain", "retries": 0}));
+        let waiting = rpc(
+            "message.send",
+            serde_json::json!({
+            "to": bob, "text": "see you at 6", "idempotency_key": "k-durable", "durable": true, "retries": 0}),
+        );
+        let plain = rpc(
+            "message.send",
+            serde_json::json!({
+            "to": bob, "text": "ping", "idempotency_key": "k-plain", "retries": 0}),
+        );
         let waiting_id = waiting["operation_id"].as_str().unwrap().to_owned();
         let plain_id = plain["operation_id"].as_str().unwrap().to_owned();
         settle();
-        assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Queued, "durable: not sent yet");
-        assert_eq!(status(&plain_id), idfon_protocol::OperationStatus::Failed, "plain: fails as before");
+        assert_eq!(
+            status(&waiting_id),
+            idfon_protocol::OperationStatus::Queued,
+            "durable: not sent yet"
+        );
+        assert_eq!(
+            status(&plain_id),
+            idfon_protocol::OperationStatus::Failed,
+            "plain: fails as before"
+        );
         assert!(fake.messages().is_empty());
         // Still unreachable: a resume tries and puts it back in the outbox.
-        assert_eq!(rpc("operation.resume", serde_json::json!({"target": "bob"}))["resumed"], 1);
+        assert_eq!(
+            rpc("operation.resume", serde_json::json!({"target": "bob"}))["resumed"],
+            1
+        );
         runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(1200)));
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Queued);
 
@@ -12712,23 +12466,36 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             state.peers[0].endpoint_id = Some(bob_endpoint.to_string());
-            state.peers[0].endpoint_addr =
-                Some(serde_json::to_string(&EndpointAddr::new(bob_endpoint)).unwrap());
+            state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(bob_endpoint)).unwrap());
         }
-        assert_eq!(rpc("operation.resume", serde_json::json!({})), serde_json::json!({"resumed": 1}));
-        assert_eq!(rpc("operation.resume", serde_json::json!({})), serde_json::json!({"resumed": 0}), "claimed once");
+        assert_eq!(
+            rpc("operation.resume", serde_json::json!({})),
+            serde_json::json!({"resumed": 1})
+        );
+        assert_eq!(
+            rpc("operation.resume", serde_json::json!({})),
+            serde_json::json!({"resumed": 0}),
+            "claimed once"
+        );
         settle();
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Delivered);
-        assert_eq!(status(&plain_id), idfon_protocol::OperationStatus::Failed, "a failed plain send is not resumed");
+        assert_eq!(
+            status(&plain_id),
+            idfon_protocol::OperationStatus::Failed,
+            "a failed plain send is not resumed"
+        );
         let sent = fake.messages();
         assert_eq!(sent.len(), 1);
         assert!(matches!(&sent[0].content, idfon_protocol::MessageContent::Text { text } if text == "see you at 6"));
         // The status changes are events the app can follow, with the message id.
         let state = store.lock().unwrap();
-        assert!(state.events.iter().any(|event| event.r#type == "operation.state_changed"
-            && event.data["operation_id"] == waiting_id.as_str()
-            && event.data["status"] == "delivered"
-            && event.data["message_id"].is_string()));
+        assert!(state
+            .events
+            .iter()
+            .any(|event| event.r#type == "operation.state_changed"
+                && event.data["operation_id"] == waiting_id.as_str()
+                && event.data["status"] == "delivered"
+                && event.data["message_id"].is_string()));
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(bob_dir).unwrap();
@@ -12745,9 +12512,14 @@ mod tests {
         let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
         let key = idfon_core::IdentityKey::generate();
         let envelope = idfon_core::sign_message(
-            &key, "endpoint-a", "msg-1",
-            idfon_protocol::MessageContent::Text { text: "draft".into() }, "k-1", None,
-        ).unwrap();
+            &key,
+            "endpoint-a",
+            "msg-1",
+            idfon_protocol::MessageContent::Text { text: "draft".into() },
+            "k-1",
+            None,
+        )
+        .unwrap();
         store.lock().unwrap().operations.push(idfon_protocol::Operation {
             identity: "default".into(),
             operation_id: "op-1".into(),
@@ -12780,9 +12552,14 @@ mod tests {
         let key = idfon_core::IdentityKey::generate();
         for (id, durable) in [("signal", false), ("chat", true)] {
             let envelope = idfon_core::sign_message(
-                &key, "endpoint-a", id,
-                idfon_protocol::MessageContent::Text { text: id.into() }, id, None,
-            ).unwrap();
+                &key,
+                "endpoint-a",
+                id,
+                idfon_protocol::MessageContent::Text { text: id.into() },
+                id,
+                None,
+            )
+            .unwrap();
             store.lock().unwrap().operations.push(idfon_protocol::Operation {
                 identity: "default".into(),
                 operation_id: id.into(),
@@ -12799,9 +12576,21 @@ mod tests {
                 durable,
             });
         }
-        assert_eq!(resume_queued(&store, &transport, None, true, 1), 1, "only the chat message is resumed");
+        assert_eq!(
+            resume_queued(&store, &transport, None, true, 1),
+            1,
+            "only the chat message is resumed"
+        );
         let state = store.lock().unwrap();
-        let status = |id: &str| state.operations.iter().find(|op| op.operation_id == id).unwrap().status.clone();
+        let status = |id: &str| {
+            state
+                .operations
+                .iter()
+                .find(|op| op.operation_id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
         assert_eq!(status("signal"), idfon_protocol::OperationStatus::Failed);
         drop(state);
         // The resumed send may still be saving into it.
@@ -12827,10 +12616,22 @@ mod tests {
         let unreachable: io::Result<idfon_protocol::MessageAck> = Err(io::Error::other(
             idfon_core::transport::TransportError::Timeout(std::time::Duration::from_secs(10)),
         ));
-        assert_eq!(final_send_status(&rejected(false), true), idfon_protocol::OperationStatus::Failed);
-        assert_eq!(final_send_status(&rejected(true), true), idfon_protocol::OperationStatus::Queued);
-        assert_eq!(final_send_status(&unreachable, true), idfon_protocol::OperationStatus::Queued);
-        assert_eq!(final_send_status(&unreachable, false), idfon_protocol::OperationStatus::Failed);
+        assert_eq!(
+            final_send_status(&rejected(false), true),
+            idfon_protocol::OperationStatus::Failed
+        );
+        assert_eq!(
+            final_send_status(&rejected(true), true),
+            idfon_protocol::OperationStatus::Queued
+        );
+        assert_eq!(
+            final_send_status(&unreachable, true),
+            idfon_protocol::OperationStatus::Queued
+        );
+        assert_eq!(
+            final_send_status(&unreachable, false),
+            idfon_protocol::OperationStatus::Failed
+        );
         assert!(refused(rejected(false).as_ref().unwrap_err()));
         assert!(!refused(unreachable.as_ref().unwrap_err()));
     }
@@ -12862,18 +12663,37 @@ mod tests {
         let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
         let rpc = |method: &str, params: serde_json::Value| -> Response {
             dispatch_with_transport(
-                Request { version: PROTOCOL_VERSION, id: method.into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: method.into(),
+                    method: method.into(),
+                    params,
+                },
                 &store,
                 Some(&transport),
             )
         };
         let capture = "IDFON-FILE/1\nname=screenshot.png\nticket=t\nscreen=1";
-        let send = |text: &str, key: &str| rpc("message.send", serde_json::json!({"to": "bob", "text": text, "idempotency_key": key, "retries": 0}));
+        let send = |text: &str, key: &str| {
+            rpc(
+                "message.send",
+                serde_json::json!({"to": "bob", "text": text, "idempotency_key": key, "retries": 0}),
+            )
+        };
         let denied = send(capture, "k1");
         assert!(!denied.ok, "no screen.read grant: refused");
         assert!(format!("{denied:?}").contains("screen.read"));
-        assert!(send("IDFON-FILE/1\nname=photo.png\nticket=t", "k2").ok, "an ordinary file needs no screen grant");
-        assert!(rpc("access.grant", serde_json::json!({"identity": "default", "subject": "bob", "capability": "screen.read"})).ok);
+        assert!(
+            send("IDFON-FILE/1\nname=photo.png\nticket=t", "k2").ok,
+            "an ordinary file needs no screen grant"
+        );
+        assert!(
+            rpc(
+                "access.grant",
+                serde_json::json!({"identity": "default", "subject": "bob", "capability": "screen.read"})
+            )
+            .ok
+        );
         assert!(send(capture, "k3").ok, "granted: it goes");
         // The send's delivery task may still be saving into `dir`.
         let _ = std::fs::remove_dir_all(dir);
@@ -12890,15 +12710,28 @@ mod tests {
         let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
         let rpc = |method: &str, params: serde_json::Value| -> Response {
             dispatch_with_transport(
-                Request { version: PROTOCOL_VERSION, id: method.into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: method.into(),
+                    method: method.into(),
+                    params,
+                },
                 &store,
                 Some(&transport),
             )
         };
-        let created = rpc("room.create", serde_json::json!({"id": "r_test", "name": "Weekend", "kind": "group", "members": ["alice"]}));
+        let created = rpc(
+            "room.create",
+            serde_json::json!({"id": "r_test", "name": "Weekend", "kind": "group", "members": ["alice"]}),
+        );
         assert!(created.ok, "{created:?}");
-        let updated = rpc("room.update", serde_json::json!({"room": "r_test", "name": "Weekend plans", "members": ["alice", "bob"], "repo": "github.com/x/y"}));
-        let ResponseBody::Success { result, .. } = updated.body else { panic!("update failed") };
+        let updated = rpc(
+            "room.update",
+            serde_json::json!({"room": "r_test", "name": "Weekend plans", "members": ["alice", "bob"], "repo": "github.com/x/y"}),
+        );
+        let ResponseBody::Success { result, .. } = updated.body else {
+            panic!("update failed")
+        };
         assert_eq!(result["room"]["name"], "Weekend plans");
         assert_eq!(result["room"]["members"], serde_json::json!(["alice", "bob"]));
         assert_eq!(result["room"]["repo"], "github.com/x/y");
@@ -12939,9 +12772,19 @@ mod tests {
             };
             let fake = FakeTransport::default();
             let transport = Arc::new(TransportMode::Fake(fake.clone()));
-            Node { store, fake, transport, peer_id, endpoint, dir }
+            Node {
+                store,
+                fake,
+                transport,
+                peer_id,
+                endpoint,
+                dir,
+            }
         };
-        let nodes: Vec<Node> = ["call-a", "call-b", "call-c", "call-d"].iter().map(|n| node(n)).collect();
+        let nodes: Vec<Node> = ["call-a", "call-b", "call-c", "call-d"]
+            .iter()
+            .map(|n| node(n))
+            .collect();
         // Everyone knows everyone; a, b and c share room r_call; d is outside it.
         for me in &nodes {
             let mut state = me.store.lock().unwrap();
@@ -12965,7 +12808,10 @@ mod tests {
                     introduced_by: None,
                     share: None,
                 });
-                for capability in [idfon_protocol::Capability::MessageSend, idfon_protocol::Capability::MessageReceive] {
+                for capability in [
+                    idfon_protocol::Capability::MessageSend,
+                    idfon_protocol::Capability::MessageReceive,
+                ] {
                     state.grants.push(idfon_protocol::CapabilityGrant {
                         capability,
                         identity: "default".into(),
@@ -12981,7 +12827,12 @@ mod tests {
         }
         let rpc = |node: &Node, method: &str, params: serde_json::Value| -> serde_json::Value {
             let response = dispatch_with_transport(
-                Request { version: PROTOCOL_VERSION, id: method.into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: method.into(),
+                    method: method.into(),
+                    params,
+                },
                 &node.store,
                 Some(&node.transport),
             );
@@ -12991,8 +12842,16 @@ mod tests {
             }
         };
         let room_members = |me: usize, members: &[usize]| {
-            let ids: Vec<String> = members.iter().filter(|m| **m != me).map(|m| nodes[*m].peer_id.clone()).collect();
-            rpc(&nodes[me], "room.create", serde_json::json!({"id": "r_call", "members": ids}));
+            let ids: Vec<String> = members
+                .iter()
+                .filter(|m| **m != me)
+                .map(|m| nodes[*m].peer_id.clone())
+                .collect();
+            rpc(
+                &nodes[me],
+                "room.create",
+                serde_json::json!({"id": "r_call", "members": ids}),
+            );
         };
         for me in 0..3 {
             room_members(me, &[0, 1, 2]);
@@ -13007,7 +12866,10 @@ mod tests {
                 let mut moved = false;
                 for from in &nodes {
                     for (target, envelope) in from.fake.take_sent_to() {
-                        let to = nodes.iter().find(|n| n.endpoint == target).expect("routed to a known node");
+                        let to = nodes
+                            .iter()
+                            .find(|n| n.endpoint == target)
+                            .expect("routed to a known node");
                         moved = true;
                         if is_time_bound_envelope(&envelope) {
                             assert!(
@@ -13018,7 +12880,12 @@ mod tests {
                         let mut params = serde_json::to_value(&envelope).unwrap();
                         params["identity"] = "default".into();
                         let response = dispatch_with_transport(
-                            Request { version: PROTOCOL_VERSION, id: "rx".into(), method: "message.receive".into(), params },
+                            Request {
+                                version: PROTOCOL_VERSION,
+                                id: "rx".into(),
+                                method: "message.receive".into(),
+                                params,
+                            },
                             &to.store,
                             Some(&to.transport),
                         );
@@ -13033,7 +12900,8 @@ mod tests {
             }
             panic!("signaling did not settle");
         };
-        let status = |me: usize| rpc(&nodes[me], "room.call.status", serde_json::json!({"room": "r_call"}))["call"].clone();
+        let status =
+            |me: usize| rpc(&nodes[me], "room.call.status", serde_json::json!({"room": "r_call"}))["call"].clone();
         let members_of = |me: usize| -> Vec<String> {
             let mut peers: Vec<String> = status(me)["members"]
                 .as_array()
@@ -13048,9 +12916,13 @@ mod tests {
             v
         };
         let join = |me: usize| {
-            rpc(&nodes[me], "room.call.join", serde_json::json!({
-                "room": "r_call", "ticket": format!("ilv1:{me}"), "addr": "{}", "audio_codec": "liquid"
-            }))
+            rpc(
+                &nodes[me],
+                "room.call.join",
+                serde_json::json!({
+                    "room": "r_call", "ticket": format!("ilv1:{me}"), "addr": "{}", "audio_codec": "liquid"
+                }),
+            )
         };
 
         // Signaling is time-bound: it leaves no operations, messages or
@@ -13086,7 +12958,9 @@ mod tests {
         let heard = liveness["heard"].as_array().expect("heard per member");
         assert_eq!(heard.len(), 2, "{liveness}");
         assert!(
-            heard.iter().all(|member| member["controls"].as_u64() >= Some(1) && member["last_ago_ms"].is_u64()),
+            heard
+                .iter()
+                .all(|member| member["controls"].as_u64() >= Some(1) && member["last_ago_ms"].is_u64()),
             "{liveness}"
         );
         // The app learns the roster from events.
@@ -13104,7 +12978,11 @@ mod tests {
         let probing = |me: usize| {
             rpc(&nodes[me], "room.call.status", serde_json::json!({"room": "r_call"}))["liveness"]["probing"].clone()
         };
-        let lost = rpc(&nodes[1], "room.call.peer_lost", serde_json::json!({"room": "r_call", "peer": nodes[2].peer_id}));
+        let lost = rpc(
+            &nodes[1],
+            "room.call.peer_lost",
+            serde_json::json!({"room": "r_call", "peer": nodes[2].peer_id}),
+        );
         assert_eq!(lost["call"]["people"], 2, "b dropped c: {lost}");
         assert_eq!(probing(1), serde_json::json!([nodes[2].peer_id]));
         route();
@@ -13131,7 +13009,6 @@ mod tests {
             let _ = std::fs::remove_dir_all(node.dir);
         }
     }
-
 
     /// Time-bound sends take message numbers but leave no operation, so ids
     /// come from a counter that never falls below the operation count.
@@ -13188,7 +13065,10 @@ mod tests {
             delivery: None,
             durable: true,
         };
-        let key = |n: usize, at: u64| ReceivedKey { at, ..ReceivedKey::new("p", &format!("k{n}"), None, "m", "hi") };
+        let key = |n: usize, at: u64| ReceivedKey {
+            at,
+            ..ReceivedKey::new("p", &format!("k{n}"), None, "m", "hi")
+        };
         state.operations.push(operation(0, Queued, old));
         for n in 1..=HISTORY_KEEP + 10 {
             state.operations.push(operation(n, Delivered, old));
@@ -13237,23 +13117,35 @@ mod tests {
         };
         let alice = IntroNode::new("cards-alice");
         let bob = IntroNode::new("cards-bob");
-        alice.fake.set_endpoint_ticket("default", serde_json::to_vec(&full(&alice.endpoint)).unwrap());
+        alice
+            .fake
+            .set_endpoint_ticket("default", serde_json::to_vec(&full(&alice.endpoint)).unwrap());
         alice.know(&bob, "bob");
-        alice.store.lock().unwrap().peers[0].endpoint_addr =
-            Some(serde_json::to_string(&full(&bob.endpoint)).unwrap());
+        alice.store.lock().unwrap().peers[0].endpoint_addr = Some(serde_json::to_string(&full(&bob.endpoint)).unwrap());
 
         let ticket = alice.rpc("contact.ticket", serde_json::json!({}));
-        assert!(relay_only(ticket["endpoint_addr"].as_str().unwrap()), "own card leaked IPs");
+        assert!(
+            relay_only(ticket["endpoint_addr"].as_str().unwrap()),
+            "own card leaked IPs"
+        );
         let direct = alice.rpc("contact.ticket", serde_json::json!({"direct": true}));
-        assert!(!relay_only(direct["endpoint_addr"].as_str().unwrap()), "direct card lost our IPs");
+        assert!(
+            !relay_only(direct["endpoint_addr"].as_str().unwrap()),
+            "direct card lost our IPs"
+        );
 
         let card = |result: serde_json::Value| {
-            idfon_protocol::vcf::add_link_from_str(result["link"].as_str().unwrap()).unwrap().contact
+            idfon_protocol::vcf::add_link_from_str(result["link"].as_str().unwrap())
+                .unwrap()
+                .contact
         };
         let own = card(alice.rpc("contact.export", serde_json::json!({})));
         assert!(relay_only(&own.endpoint_addr), "exported own card leaked IPs");
         let theirs = card(alice.rpc("contact.export", serde_json::json!({"ref": "bob", "direct": true})));
-        assert!(relay_only(&theirs.endpoint_addr), "exported contact card leaked their IPs");
+        assert!(
+            relay_only(&theirs.endpoint_addr),
+            "exported contact card leaked their IPs"
+        );
         let intro = card(alice.rpc("contact.introduce", serde_json::json!({"ref": "bob"})));
         assert!(relay_only(&intro.endpoint_addr), "introduction leaked their IPs");
     }
@@ -13285,12 +13177,24 @@ mod tests {
                 (peer_id, endpoint.to_string())
             };
             let transport = Arc::new(TransportMode::Fake(fake.clone()));
-            Self { store, fake, transport, peer_id, endpoint, dir }
+            Self {
+                store,
+                fake,
+                transport,
+                peer_id,
+                endpoint,
+                dir,
+            }
         }
 
         fn call(&self, method: &str, params: serde_json::Value) -> Response {
             dispatch_with_transport(
-                Request { version: PROTOCOL_VERSION, id: method.into(), method: method.into(), params },
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: method.into(),
+                    method: method.into(),
+                    params,
+                },
                 &self.store,
                 Some(&self.transport),
             )
@@ -13320,7 +13224,14 @@ mod tests {
         }
 
         fn peer(&self, id: &str) -> idfon_protocol::Peer {
-            self.store.lock().unwrap().peers.iter().find(|peer| peer.id == id).cloned().unwrap()
+            self.store
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .find(|peer| peer.id == id)
+                .cloned()
+                .unwrap()
         }
     }
 
@@ -13346,17 +13257,42 @@ mod tests {
         bob.know(&don, "Don");
 
         // Only your own contacts, with a sane note and target.
-        assert!(don.error("contact.introduce", serde_json::json!({"ref": "Nobody"})).contains("only your own contacts"));
-        assert!(don.error("contact.introduce", serde_json::json!({"ref": "Stella", "note": "x".repeat(281)})).contains("280"));
-        assert!(don.error("contact.introduce", serde_json::json!({"ref": "Stella", "to": "Nobody"})).contains("not a contact"));
-        assert!(don.error("contact.introduce", serde_json::json!({"ref": "Stella", "to": "Stella"})).contains("themselves"));
+        assert!(don
+            .error("contact.introduce", serde_json::json!({"ref": "Nobody"}))
+            .contains("only your own contacts"));
+        assert!(don
+            .error(
+                "contact.introduce",
+                serde_json::json!({"ref": "Stella", "note": "x".repeat(281)})
+            )
+            .contains("280"));
+        assert!(don
+            .error(
+                "contact.introduce",
+                serde_json::json!({"ref": "Stella", "to": "Nobody"})
+            )
+            .contains("not a contact"));
+        assert!(don
+            .error(
+                "contact.introduce",
+                serde_json::json!({"ref": "Stella", "to": "Stella"})
+            )
+            .contains("themselves"));
 
         // Stella asked to be asked (her IDFON-SHARE/1, recorded by the app).
-        assert!(don.error("peer.update", serde_json::json!({"ref": "Stella", "share": "maybe"})).contains("share must be"));
-        assert_eq!(don.rpc("peer.update", serde_json::json!({"ref": "Stella", "share": "ask"}))["peer"]["share"], "ask");
+        assert!(don
+            .error("peer.update", serde_json::json!({"ref": "Stella", "share": "maybe"}))
+            .contains("share must be"));
+        assert_eq!(
+            don.rpc("peer.update", serde_json::json!({"ref": "Stella", "share": "ask"}))["peer"]["share"],
+            "ask"
+        );
 
-        let shared = don.rpc("contact.introduce", serde_json::json!({
-            "ref": "Stella", "to": "Bob", "note": "Stella does our taxes", "mutual": true}));
+        let shared = don.rpc(
+            "contact.introduce",
+            serde_json::json!({
+            "ref": "Stella", "to": "Bob", "note": "Stella does our taxes", "mutual": true}),
+        );
         assert_eq!(shared["share"], "ask", "the subject's preference");
         let intro = &shared["intro"];
         assert_eq!(intro["v"], 1);
@@ -13382,7 +13318,10 @@ mod tests {
 
         // Inspect, as Bob (the recipient): valid and addressed to him.
         let seen = bob.rpc("contact.inspect", serde_json::json!({"link": link}));
-        assert_eq!(seen["contact"], serde_json::json!({"peer_id": stella.peer_id, "name": "Stella", "share": "ask"}));
+        assert_eq!(
+            seen["contact"],
+            serde_json::json!({"peer_id": stella.peer_id, "name": "Stella", "share": "ask"})
+        );
         assert_eq!(seen["intro"]["valid"], true);
         assert_eq!(seen["intro"]["addressed_to_me"], true);
         assert_eq!(seen["intro"]["introducer_is_contact"], true);
@@ -13408,47 +13347,87 @@ mod tests {
         let mut tampered = envelope.clone();
         tampered["intro"]["note"] = "Stella does our books".into();
         let tampered_link = idfon_protocol::vcf::add_link(&serde_json::from_value(tampered).unwrap());
-        assert_eq!(bob.rpc("contact.inspect", serde_json::json!({"link": tampered_link}))["intro"]["valid"], false);
+        assert_eq!(
+            bob.rpc("contact.inspect", serde_json::json!({"link": tampered_link}))["intro"]["valid"],
+            false
+        );
         // A plain card link has no intro; garbage is refused.
         let plain = don.rpc("contact.export", serde_json::json!({"ref": "Stella"}));
-        assert!(bob.rpc("contact.inspect", serde_json::json!({"link": plain["link"]})).get("intro").is_none());
-        assert!(bob.error("contact.inspect", serde_json::json!({"link": "idfon://add/!!"})).contains("invalid"));
+        assert!(bob
+            .rpc("contact.inspect", serde_json::json!({"link": plain["link"]}))
+            .get("intro")
+            .is_none());
+        assert!(bob
+            .error("contact.inspect", serde_json::json!({"link": "idfon://add/!!"}))
+            .contains("invalid"));
 
         // peer.add with the intro: Bob records who introduced Stella and keeps
         // the token to attach; the card's preference comes along.
         let card = &envelope["contact"];
         let added = bob.rpc("peer.add", serde_json::json!({"contact_ticket": card, "intro": intro}))["peer"].clone();
         assert_eq!(added["share"], "ask");
-        assert_eq!(added["introduced_by"], serde_json::json!({
+        assert_eq!(
+            added["introduced_by"],
+            serde_json::json!({
             "peer_id": don.peer_id, "name": "intro-don", "issued": intro["issued"],
-            "note": "Stella does our taxes", "mutual": true}));
+            "note": "Stella does our taxes", "mutual": true})
+        );
         assert!(introductions::pending_token(&bob.store.lock().unwrap(), "default", &stella.peer_id).is_some());
         // Re-adding without an intro keeps it.
         let readded = bob.rpc("peer.add", serde_json::json!({"contact_ticket": card}))["peer"].clone();
         assert_eq!(readded["introduced_by"]["peer_id"], don.peer_id.as_str());
         // Carol adds from the forwarded link: added, but the intro is ignored.
-        let carols = carol.rpc("peer.add", serde_json::json!({"contact_ticket": card, "intro": serde_json::to_string(intro).unwrap()}))["peer"].clone();
+        let carols = carol.rpc(
+            "peer.add",
+            serde_json::json!({"contact_ticket": card, "intro": serde_json::to_string(intro).unwrap()}),
+        )["peer"]
+            .clone();
         assert_eq!(carols["id"], stella.peer_id.as_str());
         assert!(carols.get("introduced_by").is_none());
         assert!(carol.store.lock().unwrap().pending_introductions.is_empty());
         // peer.update share=ok clears it.
-        assert!(bob.rpc("peer.update", serde_json::json!({"ref": "Stella", "share": "ok"}))["peer"].get("share").is_none());
+        assert!(
+            bob.rpc("peer.update", serde_json::json!({"ref": "Stella", "share": "ok"}))["peer"]
+                .get("share")
+                .is_none()
+        );
 
         // identity.update { share }: your own card carries it.
-        assert!(don.error("identity.update", serde_json::json!({})).contains("share is required"));
-        assert!(don.error("identity.update", serde_json::json!({"share": "never"})).contains("share must be"));
-        assert_eq!(don.rpc("identity.update", serde_json::json!({"share": "ask"})), serde_json::json!({"identity": "default", "share": "ask"}));
-        assert_eq!(don.rpc("identity.list", serde_json::json!({}))["identities"][0]["share"], "ask");
+        assert!(don
+            .error("identity.update", serde_json::json!({}))
+            .contains("share is required"));
+        assert!(don
+            .error("identity.update", serde_json::json!({"share": "never"}))
+            .contains("share must be"));
+        assert_eq!(
+            don.rpc("identity.update", serde_json::json!({"share": "ask"})),
+            serde_json::json!({"identity": "default", "share": "ask"})
+        );
+        assert_eq!(
+            don.rpc("identity.list", serde_json::json!({}))["identities"][0]["share"],
+            "ask"
+        );
         let own = don.rpc("contact.export", serde_json::json!({}));
         let own_card = idfon_protocol::vcf::contact_ticket_from_link(own["link"].as_str().unwrap()).unwrap();
         assert_eq!(own_card.share.as_deref(), Some("ask"));
-        assert_eq!(don.rpc("identity.update", serde_json::json!({"share": "ok"}))["share"], "ok");
+        assert_eq!(
+            don.rpc("identity.update", serde_json::json!({"share": "ok"}))["share"],
+            "ok"
+        );
         let own = don.rpc("contact.export", serde_json::json!({}));
-        assert_eq!(idfon_protocol::vcf::contact_ticket_from_link(own["link"].as_str().unwrap()).unwrap().share, None);
+        assert_eq!(
+            idfon_protocol::vcf::contact_ticket_from_link(own["link"].as_str().unwrap())
+                .unwrap()
+                .share,
+            None
+        );
         // Persisted.
         assert!(Store::load(&don.dir).unwrap().identities[0].share.is_none());
         don.rpc("identity.update", serde_json::json!({"share": "ask"}));
-        assert_eq!(Store::load(&don.dir).unwrap().identities[0].share.as_deref(), Some("ask"));
+        assert_eq!(
+            Store::load(&don.dir).unwrap().identities[0].share.as_deref(),
+            Some("ask")
+        );
     }
 
     /// A introduces C to B; B adds C with the intro and writes; C's held
@@ -13480,7 +13459,10 @@ mod tests {
                     let to = nodes.iter().find(|node| node.endpoint == target).expect("a known node");
                     // An ordinary message still carries its trace id (room
                     // call controls don't: the call signaling test).
-                    assert!(envelope.trace.is_some() && envelope.telemetry.is_some(), "a chat message is traced");
+                    assert!(
+                        envelope.trace.is_some() && envelope.telemetry.is_some(),
+                        "a chat message is traced"
+                    );
                     let mut params = serde_json::to_value(&envelope).unwrap();
                     params["identity"] = "default".into();
                     let introduction = envelope.introduction.clone().unwrap_or_default();
@@ -13490,19 +13472,32 @@ mod tests {
             delivered
         };
 
-        let shared = a.rpc("contact.introduce", serde_json::json!({"ref": "Carol", "to": "Bob", "note": "she fixes bikes"}));
+        let shared = a.rpc(
+            "contact.introduce",
+            serde_json::json!({"ref": "Carol", "to": "Bob", "note": "she fixes bikes"}),
+        );
         // B adds C from the link's vCard (contact.import reads the intro from
         // its URL), grants chat like the app does, and writes.
         let imported = b.rpc("contact.import", serde_json::json!({"text": shared["vcard"]}))["peers"][0].clone();
         assert_eq!(imported["id"], c.peer_id.as_str());
         assert_eq!(imported["introduced_by"]["peer_id"], a.peer_id.as_str());
-        b.rpc("access.grant", serde_json::json!({"identity": "default", "subject": c.peer_id, "capability": "message.send"}));
+        b.rpc(
+            "access.grant",
+            serde_json::json!({"identity": "default", "subject": c.peer_id, "capability": "message.send"}),
+        );
         b.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "hi, Ann said to write", "idempotency_key": "k1", "retries": 0}));
-        b.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "about the bike", "idempotency_key": "k2", "retries": 0}));
+        b.rpc(
+            "message.send",
+            serde_json::json!({"to": c.peer_id, "text": "about the bike", "idempotency_key": "k2", "retries": 0}),
+        );
         let delivered = deliver(&b, &[&c], 2);
         assert_eq!(delivered.len(), 2);
         for (introduction, response) in &delivered {
-            assert_eq!(introduction, &shared["intro"].to_string(), "the token rides every first message");
+            assert_eq!(
+                introduction,
+                &shared["intro"].to_string(),
+                "the token rides every first message"
+            );
             assert!(response.ok, "{response:?}");
         }
 
@@ -13512,49 +13507,91 @@ mod tests {
         let request = &requests[0];
         assert_eq!(request["peer_id"], b.peer_id.as_str());
         assert_eq!(request["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(request["introduction"], serde_json::json!({
+        assert_eq!(
+            request["introduction"],
+            serde_json::json!({
             "introducer": a.peer_id, "introducer_name": "intro-a", "introducer_is_contact": true,
-            "addressed": true, "note": "she fixes bikes", "issued": shared["intro"]["issued"], "mutual": false}));
+            "addressed": true, "note": "she fixes bikes", "issued": shared["intro"]["issued"], "mutual": false})
+        );
         let events = c.rpc("event.list", serde_json::json!({"type": "contact.request"}))["events"].clone();
-        assert!(events.as_array().unwrap().iter().all(|event| event["data"]["introduction"]["introducer"] == a.peer_id.as_str()));
+        assert!(events
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["data"]["introduction"]["introducer"] == a.peer_id.as_str()));
         // Nothing was accepted or granted.
         assert!(c.store.lock().unwrap().peers.iter().all(|peer| peer.id != b.peer_id));
         // C forgetting A: the request still shows the introduction, unvouched.
         c.store.lock().unwrap().peers.retain(|peer| peer.id != a.peer_id);
-        assert_eq!(c.rpc("request.list", serde_json::json!({}))["requests"][0]["introduction"]["introducer_is_contact"], false);
+        assert_eq!(
+            c.rpc("request.list", serde_json::json!({}))["requests"][0]["introduction"]["introducer_is_contact"],
+            false
+        );
         c.know(&a, "Ann");
 
         // D replays A's token (bound to B) on its own message: dropped.
         d.know(&c, "Carol");
-        d.rpc("access.grant", serde_json::json!({"identity": "default", "subject": c.peer_id, "capability": "message.send"}));
-        d.store.lock().unwrap().pending_introductions.push(introductions::PendingIntroduction {
-            identity: "default".into(),
-            peer_id: c.peer_id.clone(),
-            token: shared["intro"].to_string(),
-        });
-        d.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "me too", "idempotency_key": "k1", "retries": 0}));
+        d.rpc(
+            "access.grant",
+            serde_json::json!({"identity": "default", "subject": c.peer_id, "capability": "message.send"}),
+        );
+        d.store
+            .lock()
+            .unwrap()
+            .pending_introductions
+            .push(introductions::PendingIntroduction {
+                identity: "default".into(),
+                peer_id: c.peer_id.clone(),
+                token: shared["intro"].to_string(),
+            });
+        d.rpc(
+            "message.send",
+            serde_json::json!({"to": c.peer_id, "text": "me too", "idempotency_key": "k1", "retries": 0}),
+        );
         let replayed = deliver(&d, &[&c], 1);
         assert!(replayed[0].1.ok, "the message is still held");
         let requests = c.rpc("request.list", serde_json::json!({}))["requests"].clone();
-        let from_d = requests.as_array().unwrap().iter().find(|request| request["peer_id"] == d.peer_id.as_str()).unwrap();
-        assert!(from_d.get("introduction").is_none(), "a token not bound to the sender is dropped");
+        let from_d = requests
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|request| request["peer_id"] == d.peer_id.as_str())
+            .unwrap();
+        assert!(
+            from_d.get("introduction").is_none(),
+            "a token not bound to the sender is dropped"
+        );
 
         // C accepts B (a person's decision) and replies; the new contact keeps
         // who introduced them.
         let request_id = request["request_id"].as_str().unwrap();
-        let accepted = c.rpc("request.accept", serde_json::json!({"request_id": request_id, "name": "Bob"}))["peer"].clone();
+        let accepted = c.rpc(
+            "request.accept",
+            serde_json::json!({"request_id": request_id, "name": "Bob"}),
+        )["peer"]
+            .clone();
         assert_eq!(accepted["introduced_by"]["peer_id"], a.peer_id.as_str());
-        c.rpc("message.send", serde_json::json!({"to": b.peer_id, "text": "hi Bob", "idempotency_key": "r1", "retries": 0}));
+        c.rpc(
+            "message.send",
+            serde_json::json!({"to": b.peer_id, "text": "hi Bob", "idempotency_key": "r1", "retries": 0}),
+        );
         let replies = deliver(&c, &[&b], 1);
         assert!(replies[0].1.ok, "{:?}", replies[0].1);
         assert!(replies[0].0.is_empty(), "C was added without an introduction");
         // B heard from C: no more token, and that is persisted.
         assert!(introductions::pending_token(&b.store.lock().unwrap(), "default", &c.peer_id).is_none());
         assert!(Store::load(&b.dir).unwrap().pending_introductions.is_empty());
-        b.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "great", "idempotency_key": "k3", "retries": 0}));
+        b.rpc(
+            "message.send",
+            serde_json::json!({"to": c.peer_id, "text": "great", "idempotency_key": "k3", "retries": 0}),
+        );
         let later = deliver(&b, &[&c], 1);
         assert!(later[0].0.is_empty(), "no introduction after hearing back");
         assert!(later[0].1.ok);
-        assert_eq!(b.peer(&c.peer_id).introduced_by.unwrap().peer_id, a.peer_id, "the record stays");
+        assert_eq!(
+            b.peer(&c.peer_id).introduced_by.unwrap().peer_id,
+            a.peer_id,
+            "the record stays"
+        );
     }
 }

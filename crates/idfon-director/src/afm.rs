@@ -27,9 +27,7 @@ use fm_rs::{GenerationOptions, ModelAvailability, Session, SystemLanguageModel};
 
 use crate::turn_input::decode_image;
 
-use yoagent::provider::{
-    ProviderError, StreamConfig, StreamEvent, StreamProvider, ToolDefinition,
-};
+use yoagent::provider::{ProviderError, StreamConfig, StreamEvent, StreamProvider, ToolDefinition};
 use yoagent::types::{Content, Message, StopReason, Usage};
 
 const MODEL: &str = "apple-foundation-models";
@@ -82,11 +80,7 @@ impl AfmProvider {
             })),
             instructions: instructions.to_string(),
         };
-        provider
-            .inner
-            .lock()
-            .unwrap()
-            .ensure(&provider.instructions, &tools);
+        provider.inner.lock().unwrap().ensure(&provider.instructions, &tools);
         Ok(provider)
     }
 
@@ -140,9 +134,7 @@ impl StreamProvider for AfmProvider {
             let next_forwarded = config.messages.len();
 
             if batch.has_user {
-                let prompt = batch
-                    .text
-                    .unwrap_or_else(|| "(continue)".to_string());
+                let prompt = batch.text.unwrap_or_else(|| "(continue)".to_string());
                 let session = inner
                     .session
                     .as_ref()
@@ -156,7 +148,11 @@ impl StreamProvider for AfmProvider {
                 {
                     let args = parse_arguments(&call.arguments);
                     let id = next_tool_id();
-                    (vec![Content::tool_call(id, call.name.clone(), args)], StopReason::ToolUse, next_forwarded)
+                    (
+                        vec![Content::tool_call(id, call.name.clone(), args)],
+                        StopReason::ToolUse,
+                        next_forwarded,
+                    )
                 } else if has_speak && !envelope.say.trim().is_empty() {
                     let id = next_tool_id();
                     (
@@ -340,10 +336,7 @@ fn respond(
 /// produced a call to a tool named `image`. Dispatching that fails the turn, so
 /// only tools the loop registered are dispatched; anything else falls back to
 /// `say`, which for an app-local agent (its only tool is `speak`) is the answer.
-fn dispatchable<'a>(
-    tools: &[ToolDefinition],
-    call: &'a ToolCallEnvelope,
-) -> Option<&'a ToolCallEnvelope> {
+fn dispatchable<'a>(tools: &[ToolDefinition], call: &'a ToolCallEnvelope) -> Option<&'a ToolCallEnvelope> {
     (!call.name.is_empty() && tools.iter().any(|t| t.name == call.name)).then_some(call)
 }
 

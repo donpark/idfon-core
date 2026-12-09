@@ -53,7 +53,11 @@ pub unsafe extern "C" fn idfon_voice_message_encode(
     if pcm.is_null() && frames > 0 {
         return IDFON_EARG;
     }
-    let samples = if frames == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(pcm, frames) } };
+    let samples = if frames == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(pcm, frames) }
+    };
     let result = catch_unwind(AssertUnwindSafe(|| voice_message::encode(samples, rate)));
     match result {
         Ok(Ok(bytes)) => {
@@ -95,7 +99,11 @@ pub unsafe extern "C" fn idfon_voice_message_decode(
     if ogg.is_null() && len > 0 {
         return IDFON_EARG;
     }
-    let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ogg, len) } };
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ogg, len) }
+    };
     let result = catch_unwind(AssertUnwindSafe(|| voice_message::decode(bytes, rate)));
     match result {
         Ok(Ok(samples)) => {
@@ -145,7 +153,9 @@ mod tests {
 
     #[test]
     fn encode_then_decode_through_the_c_abi() {
-        let pcm: Vec<i16> = (0..16_000).map(|i| ((i as f64 * 0.05).sin() * 8_000.0) as i16).collect();
+        let pcm: Vec<i16> = (0..16_000)
+            .map(|i| ((i as f64 * 0.05).sin() * 8_000.0) as i16)
+            .collect();
         let (mut file, mut file_len) = (std::ptr::null_mut(), 0usize);
         let rc = unsafe { idfon_voice_message_encode(pcm.as_ptr(), pcm.len(), 16_000, &mut file, &mut file_len) };
         assert_eq!(rc, IDFON_OK);

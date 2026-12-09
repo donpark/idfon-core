@@ -28,8 +28,8 @@ use yoagent::{AgentEvent, StreamDelta};
 
 use crate::authority::Authority;
 use crate::trace::{
-    content_hash, sections, short_hash, PromptRef, Redaction, ToolsRef, TraceInfo, TraceInput,
-    TraceOutcome, TraceOutput, TraceRecord, SCHEMA_VERSION,
+    content_hash, sections, short_hash, PromptRef, Redaction, ToolsRef, TraceInfo, TraceInput, TraceOutcome,
+    TraceOutput, TraceRecord, SCHEMA_VERSION,
 };
 use crate::turn_input::{ReadReferenceTool, ReferenceResolver, TurnInput};
 use crate::wrapped::{ForwardTool, WrappedAgent};
@@ -82,8 +82,7 @@ impl SpeakTool {
     pub fn definition() -> ToolDefinition {
         ToolDefinition {
             name: "speak".into(),
-            description:
-                "Speak a short response aloud. Long text and visuals belong in an artifact.".into(),
+            description: "Speak a short response aloud. Long text and visuals belong in an artifact.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -122,15 +121,10 @@ impl AgentTool for SpeakTool {
         if text.is_empty() {
             return Err(ToolError::InvalidArgs("speak needs text".into()));
         }
-        let priority = params
-            .get("priority")
-            .and_then(Value::as_str)
-            .unwrap_or("normal");
+        let priority = params.get("priority").and_then(Value::as_str).unwrap_or("normal");
         self.outbox.push(speak_envelope(text, priority));
         Ok(ToolResult {
-            content: vec![Content::Text {
-                text: "spoken".into(),
-            }],
+            content: vec![Content::Text { text: "spoken".into() }],
             details: Value::Null,
         })
     }
@@ -237,19 +231,11 @@ fn option_definitions(options: &DirectorOptions) -> Vec<ToolDefinition> {
 
 impl Director {
     /// Build a director from [`DirectorOptions`]. The provider is the tier seam.
-    pub fn new(
-        provider: impl StreamProvider + 'static,
-        instructions: &str,
-        options: DirectorOptions,
-    ) -> Self {
+    pub fn new(provider: impl StreamProvider + 'static, instructions: &str, options: DirectorOptions) -> Self {
         Self::assemble(provider, instructions, options)
     }
 
-    fn assemble(
-        provider: impl StreamProvider + 'static,
-        instructions: &str,
-        options: DirectorOptions,
-    ) -> Self {
+    fn assemble(provider: impl StreamProvider + 'static, instructions: &str, options: DirectorOptions) -> Self {
         let DirectorOptions {
             decision,
             authority,
@@ -274,8 +260,7 @@ impl Director {
         if let Some(resolver) = resolver {
             tools.push(Box::new(ReadReferenceTool::new(resolver)));
         }
-        let mut agent =
-            Agent::from_provider(provider, ModelConfig::mock()).with_system_prompt(instructions);
+        let mut agent = Agent::from_provider(provider, ModelConfig::mock()).with_system_prompt(instructions);
         if let Some(model) = decision.model {
             tools.push(Box::new(crate::decide::DecideTool::new(model.clone())));
         }
@@ -458,9 +443,7 @@ impl Director {
             *current = input.text.clone();
         }
         let mut steps: Vec<TraceStep> = Vec::new();
-        let ended = self
-            .rt
-            .block_on(run_turn(&mut self.agent, content, &mut steps));
+        let ended = self.rt.block_on(run_turn(&mut self.agent, content, &mut steps));
         if let Some(authority) = &self.authority {
             for refusal in authority.drain_refusals() {
                 steps.push(TraceStep {
@@ -480,18 +463,10 @@ impl Director {
         };
         let turn_id = format!(
             "turn-{step}-{}",
-            short_hash(&format!(
-                "{}|{}|{}",
-                self.prompt.version, self.tools.hash, input.text
-            ))
+            short_hash(&format!("{}|{}|{}", self.prompt.version, self.tools.hash, input.text))
         );
-        let trace_id = content_hash(
-            format!(
-                "{}|{}|{}|{}",
-                self.prompt.version, self.tools.hash, turn_id, input.text
-            )
-            .as_bytes(),
-        );
+        let trace_id =
+            content_hash(format!("{}|{}|{}|{}", self.prompt.version, self.tools.hash, turn_id, input.text).as_bytes());
         let record = TraceRecord {
             trace_id,
             parent_id: None,
@@ -537,16 +512,11 @@ async fn run_turn(agent: &mut Agent, content: Vec<Content>, trace: &mut Vec<Trac
     let mut ended = false;
     // A literal timestamp: the loop does not use message times, and yoagent's
     // own tests construct messages the same way.
-    let message = AgentMessage::Llm(Message::User {
-        content,
-        timestamp: 0,
-    });
+    let message = AgentMessage::Llm(Message::User { content, timestamp: 0 });
     let mut rx = agent.prompt_messages(vec![message]).await;
     while let Some(event) = rx.recv().await {
         match event {
-            AgentEvent::ToolExecutionStart {
-                tool_name, args, ..
-            } => {
+            AgentEvent::ToolExecutionStart { tool_name, args, .. } => {
                 tool_start = Some(Instant::now());
                 trace.push(TraceStep {
                     kind: "tool_call".into(),
@@ -558,9 +528,7 @@ async fn run_turn(agent: &mut Agent, content: Vec<Content>, trace: &mut Vec<Trac
                 });
             }
             AgentEvent::ToolExecutionEnd {
-                tool_name,
-                is_error,
-                ..
+                tool_name, is_error, ..
             } => {
                 let latency_ms = tool_start.take().map_or(0, |t| t.elapsed().as_millis());
                 trace.push(TraceStep {
@@ -619,10 +587,7 @@ impl Director {
 
     /// Build the on-device AFM director with policy options (authority, trace,
     /// tools). The provider advertises exactly `option_definitions(options)`.
-    pub fn afm_with_options(
-        instructions: &str,
-        mut options: DirectorOptions,
-    ) -> Result<Self, String> {
+    pub fn afm_with_options(instructions: &str, mut options: DirectorOptions) -> Result<Self, String> {
         let provider = crate::afm::AfmProvider::new(instructions, option_definitions(&options))?;
         let warm = provider.clone();
         options.prewarm = Some(Box::new(move || warm.prewarm()));

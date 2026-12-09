@@ -33,8 +33,7 @@ pub struct DecideTool {
 }
 
 /// The `decide` tool's description.
-const DESCRIPTION: &str =
-    "Answer typed questions about a state. Returns calibrated probabilities, not prose. \
+const DESCRIPTION: &str = "Answer typed questions about a state. Returns calibrated probabilities, not prose. \
      Use it for the small judgments an LLM is slow at: backchannel, urgency, intent.";
 
 impl DecideTool {
@@ -118,11 +117,7 @@ impl AgentTool for DecideTool {
                     let options: Vec<String> = spec
                         .get("options")
                         .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                         .unwrap_or_default();
                     Question::choice(instructions, options)
                 }

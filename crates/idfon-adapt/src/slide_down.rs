@@ -196,7 +196,11 @@ impl SlideDown {
         if skipped {
             self.unclean_at = Some(now);
             self.skips.push_back(now);
-            while self.skips.front().is_some_and(|at| now.duration_since(*at) > SKIP_WINDOW) {
+            while self
+                .skips
+                .front()
+                .is_some_and(|at| now.duration_since(*at) > SKIP_WINDOW)
+            {
                 self.skips.pop_front();
             }
             if self.skips.len() >= SEVERE_SKIPS {
@@ -231,17 +235,24 @@ impl SlideDown {
     /// climbs back from the lowest one when there is room.
     pub fn tick(&mut self, now: Instant, sending: Option<u64>) -> Option<Step> {
         if self.playing == Some(self.target)
-            && self.landed_at.is_some_and(|at| now.saturating_duration_since(at) >= SETTLED)
+            && self
+                .landed_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= SETTLED)
         {
             self.settled = Some(self.target);
-            if self.climbed_at.is_some_and(|at| now.saturating_duration_since(at) >= FAILED_WITHIN) {
+            if self
+                .climbed_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= FAILED_WITHIN)
+            {
                 self.climbed_at = None;
                 self.hold = BASE_HOLD;
             }
         }
         let low = self.rungs.first().and_then(|rung| rung.bitrate);
         if self.target > 0 {
-            let landed = self.landed_at.is_some_and(|at| now.saturating_duration_since(at) >= SETTLE);
+            let landed = self
+                .landed_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= SETTLE);
             let thin = matches!((sending, low), (Some(sending), Some(low)) if sending < low);
             if !(landed && thin) {
                 self.thin_since = None;
@@ -274,7 +285,10 @@ impl SlideDown {
         if now.saturating_duration_since(clean_since) < self.hold {
             return None;
         }
-        if !self.last_frame.is_some_and(|(at, _)| now.saturating_duration_since(at) < FRESH) {
+        if !self
+            .last_frame
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) < FRESH)
+        {
             return None;
         }
         self.climbed_at = Some(now);
@@ -288,7 +302,9 @@ impl SlideDown {
         if self.settle_until.is_some_and(|until| now < until) && reason != "very late" {
             return None;
         }
-        let failed = self.climbed_at.is_some_and(|at| now.saturating_duration_since(at) < FAILED_WITHIN)
+        let failed = self
+            .climbed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < FAILED_WITHIN)
             || now.saturating_duration_since(self.entered_at) < FAILED_WITHIN && self.climbed_at.is_some();
         if failed {
             self.hold = (self.hold * 2).min(MAX_HOLD);
@@ -305,7 +321,12 @@ impl SlideDown {
         self.thin_since = None;
         self.room_since = None;
         self.landed_at = (self.playing == Some(to)).then_some(now);
-        Step { from, to, reason, late: None }
+        Step {
+            from,
+            to,
+            reason,
+            late: None,
+        }
     }
 }
 
@@ -318,7 +339,10 @@ mod tests {
     fn ladder() -> Vec<Rung> {
         [("low", 200_000), ("medium", 700_000), ("high", 2_000_000)]
             .into_iter()
-            .map(|(name, bps)| Rung { name: name.into(), bitrate: Some(bps) })
+            .map(|(name, bps)| Rung {
+                name: name.into(),
+                bitrate: Some(bps),
+            })
             .collect()
     }
 
@@ -374,7 +398,10 @@ mod tests {
         let (at, step) = play(&mut abr, now, 30, Some(150_000)).expect("drop");
         assert_eq!((step.to, step.reason), (0, "thin"));
         let after = at.duration_since(now);
-        assert!(after >= THIN_FOR + SETTLE && after < THIN_FOR + SETTLE + MS * 300, "{after:?}");
+        assert!(
+            after >= THIN_FOR + SETTLE && after < THIN_FOR + SETTLE + MS * 300,
+            "{after:?}"
+        );
     }
 
     #[test]
@@ -406,7 +433,11 @@ mod tests {
         let (at, step) = play(&mut abr, at, 20, Some(150_000)).expect("drop");
         assert_eq!(step.to, 0);
         let (again, _) = play(&mut abr, at, 60, Some(260_000)).expect("climb again");
-        assert!(again.duration_since(at) >= BASE_HOLD * 2, "{:?}", again.duration_since(at));
+        assert!(
+            again.duration_since(at) >= BASE_HOLD * 2,
+            "{:?}",
+            again.duration_since(at)
+        );
     }
 
     #[test]
