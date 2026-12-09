@@ -144,6 +144,16 @@ pub(super) fn tick_all(store: &Arc<Mutex<Store>>) {
         for key in keys {
             let Some(call) = state.room_calls.calls.get_mut(&key) else { continue };
             let before = call_json(call, false);
+            for gone in call.expiring(now) {
+                tracing::info!(
+                    target: "idfon.daemon",
+                    room = %call.room,
+                    peer = %gone.peer,
+                    controls = gone.controls,
+                    last_heard_ago_ms = (gone.last_ms > 0).then(|| now.saturating_sub(gone.last_ms)),
+                    "room call member expired"
+                );
+            }
             let effects = call.tick(now);
             if effects.is_empty() {
                 continue;
@@ -193,7 +203,9 @@ pub(super) fn on_received(
     let before = call_json(call, false);
     let effects = call.receive(sender, &control, now_ms());
     let call = call.clone();
-    tracing::info!(target: "idfon.daemon", room = %room.id, sender = %sender, action = ?control.action, people = call.people(), "room call control");
+    // A refresh that changes nothing is the 10 s steady state: debug only.
+    let changed = call_json(&call, false) != before;
+    info_unless!(!changed, target: "idfon.daemon", room = %room.id, sender = %sender, action = ?control.action, people = call.people(), "room call control");
     apply(state, identity, &call, effects, Some(before));
     true
 }
@@ -384,11 +396,33 @@ pub(super) fn status(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         Ok(found) => found,
         Err(response) => return response,
     };
-    let call = state
-        .room_calls
-        .calls
-        .get(&key(&identity, &room.id))
-        .map(|call| call_json(call, false));
-    success(request, serde_json::json!({ "call": call }))
+    let call = state.room_calls.calls.get(&key(&identity, &room.id));
+    let liveness = call.map(|call| liveness_json(call, now_ms()));
+    let call = call.map(|call| call_json(call, false));
+    success(request, serde_json::json!({ "call": call, "liveness": liveness }))
+}
+
+/// The refreshes behind the roster, for diagnostics (`room.call.status`
+/// only: they change every 10 s, so no event carries them). Ages in ms;
+/// `null`: never.
+fn liveness_json(call: &RoomCall, now: u64) -> serde_json::Value {
+    let ago = |at: u64| (at > 0).then(|| now.saturating_sub(at));
+    let (sent, last_sent) = call.refreshes();
+    let heard: Vec<serde_json::Value> = call
+        .heard()
+        .into_iter()
+        .map(|heard| {
+            serde_json::json!({
+                "peer": heard.peer,
+                "controls": heard.controls,
+                "last_ago_ms": ago(heard.last_ms),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "refreshes_sent": sent,
+        "last_sent_ago_ms": ago(last_sent),
+        "heard": heard,
+    })
 }
 

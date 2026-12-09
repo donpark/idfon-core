@@ -9,6 +9,20 @@ use std::{
     time::Duration,
 };
 
+/// Logs at info, or at debug when `$quiet`: for a room call control
+/// (`is_time_bound`). A room refreshes every member every 10 s, and at info
+/// those sends and receipts grew a quiet 4-member room's log by ~3 MB/h,
+/// which nothing trims until the next launch.
+macro_rules! info_unless {
+    ($quiet:expr, $($arg:tt)+) => {
+        if $quiet {
+            tracing::debug!($($arg)+)
+        } else {
+            tracing::info!($($arg)+)
+        }
+    };
+}
+
 mod blob;
 pub mod blob_serve;
 mod build_info;
@@ -194,11 +208,12 @@ impl TransportMode {
             return self.send_to(identity, &target, message);
         }
         let targets = peer.dial_targets_with(policy);
+        let quiet = is_time_bound_envelope(message);
         deliver(policy, targets, |endpoint_id, address| {
-            tracing::info!(target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, telemetry = ?message.telemetry, target_bytes = address.len(), "transport send attempt");
+            info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, telemetry = ?message.telemetry, target_bytes = address.len(), "transport send attempt");
             let result = self.send_to(identity, address, message);
             match &result {
-                Ok(ack) => tracing::info!(target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, status = ?ack.status, "transport send acknowledged"),
+                Ok(ack) => info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, status = ?ack.status, "transport send acknowledged"),
                 Err(error) => tracing::error!(target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, error = %error, "transport send failed"),
             }
             result
@@ -3788,8 +3803,11 @@ fn gossip_room_send(
             capability_ticket,
         )
         .ok()?;
-        envelope.trace = Some(idfon_core::new_traceparent());
-        envelope.telemetry = Some(idfon_telemetry::mode().to_string());
+        // A room call control joins no flow worth tracing: no trace id.
+        if !time_bound {
+            envelope.trace = Some(idfon_core::new_traceparent());
+            envelope.telemetry = Some(idfon_telemetry::mode().to_string());
+        }
         let timestamp = now();
         let operation = idfon_protocol::Operation {
             identity: identity.id,
@@ -4172,6 +4190,11 @@ fn is_time_bound(text: &str) -> bool {
     idfon_protocol::room_call::is_room_call_control(text)
 }
 
+/// [`is_time_bound`] for a whole envelope.
+fn is_time_bound_envelope(envelope: &idfon_protocol::MessageEnvelope) -> bool {
+    matches!(&envelope.content, idfon_protocol::MessageContent::Text { text } if is_time_bound(text))
+}
+
 /// `room.send { room, text, idempotency_key, capability_ticket?, retries?, durable? }`
 ///
 /// Fan-out: one ordinary `message.send` per member carrying the same
@@ -4401,7 +4424,7 @@ fn send_message(
             );
         }
     };
-    tracing::info!(target: "idfon.daemon", identity = %identity.id, target_peer = %to, peer = %peer.id, endpoint_id = ?peer.endpoint_id, endpoint_addr_len = ?peer.endpoint_addr.as_ref().map(String::len), key = %key, "message send peer resolved");
+    info_unless!(time_bound, target: "idfon.daemon", identity = %identity.id, target_peer = %to, peer = %peer.id, endpoint_id = ?peer.endpoint_id, endpoint_addr_len = ?peer.endpoint_addr.as_ref().map(String::len), key = %key, "message send peer resolved");
     let is_self = identity
         .public_key
         .as_deref()
@@ -4529,11 +4552,13 @@ fn send_message(
         }
     };
     // Correlation id for the logical send. A caller-supplied `trace` wins;
-    // otherwise mint one so every outbound flow is joinable end to end.
-    envelope.trace =
-        Some(request_text(&request.params, "trace").unwrap_or_else(idfon_core::new_traceparent));
+    // otherwise mint one so every outbound flow is joinable end to end. A
+    // room call control (time-bound) gets none unless the caller gave one:
+    // its 10 s refreshes join nothing.
+    envelope.trace = request_text(&request.params, "trace")
+        .or_else(|| (!time_bound).then(idfon_core::new_traceparent));
     // Advertise this process's telemetry participation alongside the trace.
-    envelope.telemetry = Some(idfon_telemetry::mode().to_string());
+    envelope.telemetry = envelope.trace.is_some().then(|| idfon_telemetry::mode().to_string());
     // Caller-pushed per-turn context (e.g. the active per-contact speech
     // settings). Unsigned like `trace`; bounded so it cannot bloat the envelope.
     envelope.context = request_text(&request.params, "context")
@@ -4578,7 +4603,8 @@ fn send_message(
             true,
         );
     }
-    tracing::info!(
+    info_unless!(
+        time_bound,
         target: "idfon.daemon",
         identity = %operation.identity,
         operation_id = %operation.operation_id,
@@ -4617,7 +4643,7 @@ fn send_message(
         }
         let mut delivery = Err(io::Error::other("no transport attempt"));
         for attempt in 0..=retries {
-            tracing::info!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, attempt, "message send transport attempt");
+            info_unless!(time_bound, target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, attempt, "message send transport attempt");
             if !time_bound && is_cancelled(&worker_store, &operation_id, &worker_identity) {
                 let _ = update_operation(
                     &worker_store,
@@ -4642,7 +4668,7 @@ fn send_message(
             };
             match &delivery {
                 Ok(ack) => {
-                    tracing::info!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, status = ?ack.status, "message send delivered")
+                    info_unless!(time_bound, target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, status = ?ack.status, "message send delivered")
                 }
                 Err(error) if refused(error) => {
                     tracing::warn!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, error = %error, "message send refused by the receiver")
@@ -4660,7 +4686,8 @@ fn send_message(
             }
         }
         let status = final_send_status(&delivery, durable);
-        tracing::info!(
+        info_unless!(
+            time_bound,
             target: "idfon.daemon",
             identity = %worker_identity,
             operation_id = %operation_id,
@@ -4839,7 +4866,8 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let state = store.lock().expect("store mutex poisoned");
     let receiving_identity =
         request_identity(request);
-    tracing::info!(target: "idfon.daemon", identity = %receiving_identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, sender_endpoint = %envelope.sender.endpoint_id, trace = ?envelope.trace, telemetry = ?envelope.telemetry, "message receive authenticated");
+    let time_bound = is_time_bound_envelope(&envelope);
+    info_unless!(time_bound, target: "idfon.daemon", identity = %receiving_identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, sender_endpoint = %envelope.sender.endpoint_id, trace = ?envelope.trace, telemetry = ?envelope.telemetry, "message receive authenticated");
     if let Some(token) = &envelope.capability_ticket {
         let Ok(ticket) = idfon_core::CapabilityTicket::decode(token) else {
             return error_response(
@@ -4931,7 +4959,8 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     }
-    tracing::info!(
+    info_unless!(
+        time_bound,
         target: "idfon.daemon",
         identity = %receiving_identity,
         message_id = %envelope.message_id,
@@ -12979,6 +13008,12 @@ mod tests {
                     for (target, envelope) in from.fake.take_sent_to() {
                         let to = nodes.iter().find(|n| n.endpoint == target).expect("routed to a known node");
                         moved = true;
+                        if is_time_bound_envelope(&envelope) {
+                            assert!(
+                                envelope.trace.is_none() && envelope.telemetry.is_none(),
+                                "a room call control carries no trace: {envelope:?}"
+                            );
+                        }
                         let mut params = serde_json::to_value(&envelope).unwrap();
                         params["identity"] = "default".into();
                         let response = dispatch_with_transport(
@@ -13045,6 +13080,14 @@ mod tests {
             let others: Vec<usize> = (0..3).filter(|o| *o != me).collect();
             assert_eq!(members_of(me), ids(&others), "node {me} hears the other two");
         }
+        // Diagnostics, in the status only: what a heard from each member.
+        let liveness = rpc(&nodes[0], "room.call.status", serde_json::json!({"room": "r_call"}))["liveness"].clone();
+        let heard = liveness["heard"].as_array().expect("heard per member");
+        assert_eq!(heard.len(), 2, "{liveness}");
+        assert!(
+            heard.iter().all(|member| member["controls"].as_u64() >= Some(1) && member["last_ago_ms"].is_u64()),
+            "{liveness}"
+        );
         // The app learns the roster from events.
         let events = rpc(&nodes[2], "events", serde_json::json!({"type": "room.call.updated"}));
         assert!(!events["events"].as_array().unwrap().is_empty());
@@ -13420,6 +13463,9 @@ mod tests {
                 }
                 for (target, envelope) in sent {
                     let to = nodes.iter().find(|node| node.endpoint == target).expect("a known node");
+                    // An ordinary message still carries its trace id (room
+                    // call controls don't: the call signaling test).
+                    assert!(envelope.trace.is_some() && envelope.telemetry.is_some(), "a chat message is traced");
                     let mut params = serde_json::to_value(&envelope).unwrap();
                     params["identity"] = "default".into();
                     let introduction = envelope.introduction.clone().unwrap_or_default();

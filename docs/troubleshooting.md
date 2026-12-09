@@ -14,7 +14,11 @@ Most triage starts by joining one flow across processes. See
 - **Daemon.** CLI-spawned: `<data_dir>/idfond.log` (default
   `/tmp/idfon/idfond.log`; its stderr is captured there). App-spawned: the FFI
   subscriber writes `idfon-<pid>.log` to `~/Library/Logs/Idfon/` on macOS
-  (owner only, last 5 runs kept) and to the app's tmp on iOS.
+  (owner only, last 5 runs kept) and to the app's tmp on iOS. This file, or an
+  `IDFON_LOG_FILE` (not a captured stderr), grows to at most 16 MiB: it is
+  then cut to its newest 8 MiB, after a line saying so, so a long run keeps
+  only its recent history. Room call controls (the 10 s refreshes) log at
+  debug: `IDFON_LOG=idfon.daemon=debug` to see them.
 - **Holder / bridge / agent.** `/tmp/idfon-holder-<pid>.log` (holder tracing),
   `~/.idfon/<instance>/holder.log`, `bridge.log`, `agents/*/eve.log`. The node
   bridge/relay and Eve extension emit single-line JSON tagged `idfon.bridge` /
