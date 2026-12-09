@@ -12875,7 +12875,8 @@ mod tests {
         assert!(send("IDFON-FILE/1\nname=photo.png\nticket=t", "k2").ok, "an ordinary file needs no screen grant");
         assert!(rpc("access.grant", serde_json::json!({"identity": "default", "subject": "bob", "capability": "screen.read"})).ok);
         assert!(send(capture, "k3").ok, "granted: it goes");
-        std::fs::remove_dir_all(dir).unwrap();
+        // The send's delivery task may still be saving into `dir`.
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `room.update` replaces the given fields; members resolve like
@@ -13452,15 +13453,16 @@ mod tests {
         a.know(&b, "Bob");
         a.know(&c, "Carol");
         c.know(&a, "Ann");
-        // Deliver every send, as `message.receive` on the target's store.
-        let deliver = |from: &IntroNode, nodes: &[&IntroNode]| -> Vec<(String, Response)> {
+        // Deliver `count` sends, as `message.receive` on the target's store.
+        // Waits up to 5 s: under load the sends leave some time apart.
+        let deliver = |from: &IntroNode, nodes: &[&IntroNode], count: usize| -> Vec<(String, Response)> {
             let mut delivered = Vec::new();
-            for _ in 0..80 {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                let sent = from.fake.take_sent_to();
-                if sent.is_empty() && !delivered.is_empty() {
+            for _ in 0..200 {
+                if delivered.len() >= count {
                     break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let sent = from.fake.take_sent_to();
                 for (target, envelope) in sent {
                     let to = nodes.iter().find(|node| node.endpoint == target).expect("a known node");
                     // An ordinary message still carries its trace id (room
@@ -13484,7 +13486,7 @@ mod tests {
         b.rpc("access.grant", serde_json::json!({"identity": "default", "subject": c.peer_id, "capability": "message.send"}));
         b.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "hi, Ann said to write", "idempotency_key": "k1", "retries": 0}));
         b.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "about the bike", "idempotency_key": "k2", "retries": 0}));
-        let delivered = deliver(&b, &[&c]);
+        let delivered = deliver(&b, &[&c], 2);
         assert_eq!(delivered.len(), 2);
         for (introduction, response) in &delivered {
             assert_eq!(introduction, &shared["intro"].to_string(), "the token rides every first message");
@@ -13518,7 +13520,7 @@ mod tests {
             token: shared["intro"].to_string(),
         });
         d.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "me too", "idempotency_key": "k1", "retries": 0}));
-        let replayed = deliver(&d, &[&c]);
+        let replayed = deliver(&d, &[&c], 1);
         assert!(replayed[0].1.ok, "the message is still held");
         let requests = c.rpc("request.list", serde_json::json!({}))["requests"].clone();
         let from_d = requests.as_array().unwrap().iter().find(|request| request["peer_id"] == d.peer_id.as_str()).unwrap();
@@ -13530,14 +13532,14 @@ mod tests {
         let accepted = c.rpc("request.accept", serde_json::json!({"request_id": request_id, "name": "Bob"}))["peer"].clone();
         assert_eq!(accepted["introduced_by"]["peer_id"], a.peer_id.as_str());
         c.rpc("message.send", serde_json::json!({"to": b.peer_id, "text": "hi Bob", "idempotency_key": "r1", "retries": 0}));
-        let replies = deliver(&c, &[&b]);
+        let replies = deliver(&c, &[&b], 1);
         assert!(replies[0].1.ok, "{:?}", replies[0].1);
         assert!(replies[0].0.is_empty(), "C was added without an introduction");
         // B heard from C: no more token, and that is persisted.
         assert!(introductions::pending_token(&b.store.lock().unwrap(), "default", &c.peer_id).is_none());
         assert!(Store::load(&b.dir).unwrap().pending_introductions.is_empty());
         b.rpc("message.send", serde_json::json!({"to": c.peer_id, "text": "great", "idempotency_key": "k3", "retries": 0}));
-        let later = deliver(&b, &[&c]);
+        let later = deliver(&b, &[&c], 1);
         assert!(later[0].0.is_empty(), "no introduction after hearing back");
         assert!(later[0].1.ok);
         assert_eq!(b.peer(&c.peer_id).introduced_by.unwrap().peer_id, a.peer_id, "the record stays");
