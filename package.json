@@ -5,7 +5,8 @@
     "build": "bash ./scripts/iroh.sh build && bash ./scripts/idfond.sh build",
     "clean": "cargo clean",
     "test": "sh ./scripts/test-rust.sh",
-    "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+    "fmt": "sh ./scripts/fmt.sh",
+    "lint": "sh ./scripts/fmt.sh --check && cargo clippy --workspace --all-targets -- -D warnings",
     "test:media": "sh ./scripts/test-media.sh",
     "iroh": "bash ./scripts/iroh.sh",
     "idfond": "bash ./scripts/idfond.sh"
