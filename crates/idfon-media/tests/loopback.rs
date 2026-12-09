@@ -86,8 +86,7 @@ fn file_publisher_reaches_ticket_subscriber_over_loopback() {
     let out = dir.join("heard.wav");
     write_tone(&tone, 2.0);
 
-    let (publisher, ticket) =
-        idfon_media::live::LivePublisher::start(&tone, true, "loopback", true).unwrap();
+    let (publisher, ticket) = idfon_media::live::LivePublisher::start(&tone, true, "loopback", true).unwrap();
     assert!(ticket.starts_with("ilv1"), "ticket = {ticket}");
     let stats = idfon_media::live::listen_to_wav(&ticket, &out, 4, true);
     publisher.stop();

@@ -49,14 +49,10 @@ impl WrappedAgent for MockWrapped {
 fn voice_forward_sends_the_callers_words_verbatim() {
     let wrapped = Arc::new(MockWrapped::default());
     let provider = MockProvider::new(vec![
-        call(
-            "voice_forward",
-            json!({ "text": "the caller greeted you" }),
-        ),
+        call("voice_forward", json!({ "text": "the caller greeted you" })),
         MockResponse::Text("done".into()),
     ]);
-    let mut director =
-        Director::with_wrapped_agent(provider, "test", wrapped.clone(), None, None, None);
+    let mut director = Director::with_wrapped_agent(provider, "test", wrapped.clone(), None, None, None);
     let turn = director.turn("what is the weather in Tokyo?");
 
     assert_eq!(
@@ -80,8 +76,7 @@ fn a_wrapped_turn_is_delegated_and_spoken() {
     assert!(
         turn.envelopes
             .iter()
-            .any(|e| { e.starts_with("IDFON-SPEAK/1")
-                && e.contains("reply to what is the status") }),
+            .any(|e| { e.starts_with("IDFON-SPEAK/1") && e.contains("reply to what is the status") }),
         "the reply must be spoken: {:?}",
         turn.envelopes
     );
@@ -111,8 +106,7 @@ fn a_lost_reply_does_not_duplicate_work() {
         forward("status"),
         MockResponse::Text("done".into()),
     ]);
-    let mut director =
-        Director::with_wrapped_agent(provider, "test", wrapped.clone(), None, None, None);
+    let mut director = Director::with_wrapped_agent(provider, "test", wrapped.clone(), None, None, None);
     director.turn("what is the status");
 
     assert_eq!(wrapped.work.load(Ordering::SeqCst), 1, "work must run once");
@@ -130,8 +124,7 @@ fn a_new_turn_gets_a_new_delegation_id() {
         forward("two"),
         MockResponse::Text("done".into()),
     ]);
-    let mut director =
-        Director::with_wrapped_agent(provider, "test", wrapped.clone(), None, None, None);
+    let mut director = Director::with_wrapped_agent(provider, "test", wrapped.clone(), None, None, None);
     director.turn("first");
     director.turn("second");
 

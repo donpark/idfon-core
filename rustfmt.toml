@@ -1,0 +1,4 @@
+# `cargo fmt` (pnpm fmt); pnpm lint checks it. 120 columns: the width the code was
+# written to, and the least churn when formatting was turned on.
+edition = "2021"
+max_width = 120

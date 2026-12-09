@@ -38,10 +38,7 @@ pub(crate) fn own_peer_id(state: &Store, identity: &str) -> Option<String> {
 pub(crate) fn is_valid_for(intro: &Introduction, subject: &str, recipient: &str) -> bool {
     idfon_core::verify_introduction(intro, epoch_now()).is_ok()
         && intro.subject == subject
-        && intro
-            .recipient
-            .as_deref()
-            .is_none_or(|bound| bound == recipient)
+        && intro.recipient.as_deref().is_none_or(|bound| bound == recipient)
 }
 
 fn is_contact(state: &Store, identity: &str, peer_id: &str) -> bool {
@@ -123,11 +120,7 @@ fn invalid(request: &Request, message: &str) -> Response {
     )
 }
 
-fn find_peer<'a>(
-    state: &'a Store,
-    identity: &str,
-    reference: &str,
-) -> Option<&'a idfon_protocol::Peer> {
+fn find_peer<'a>(state: &'a Store, identity: &str, reference: &str) -> Option<&'a idfon_protocol::Peer> {
     state.peers.iter().find(|peer| {
         peer.identity == identity
             && (peer.id == reference

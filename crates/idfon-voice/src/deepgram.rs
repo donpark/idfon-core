@@ -17,9 +17,7 @@ use tokio_websockets::{ClientBuilder, Message};
 use crate::http::{block_on, truncate};
 use crate::stub::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
-use crate::{
-    AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine,
-};
+use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 
 fn default_base_url() -> String {
     "https://api.deepgram.com/v1".into()
@@ -76,10 +74,7 @@ impl DeepgramEngine {
                 .filter(|voice| !voice.is_empty() && *voice != "default")
                 .unwrap_or(&default_tts_voice())
                 .to_string(),
-            language: value
-                .get("language")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
+            language: value.get("language").and_then(|v| v.as_str()).map(str::to_owned),
             stream: value
                 .get("stream")
                 .or_else(|| value.get("stt_stream"))
@@ -266,10 +261,10 @@ async fn run_deepgram_stream(
             return;
         }
     };
-    let builder = match ClientBuilder::from_uri(uri)
-        .add_header("authorization".parse().expect("header name"),
-            format!("Token {api_key}").parse().expect("header value"))
-    {
+    let builder = match ClientBuilder::from_uri(uri).add_header(
+        "authorization".parse().expect("header name"),
+        format!("Token {api_key}").parse().expect("header value"),
+    ) {
         Ok(builder) => builder,
         Err(error) => {
             tracing::warn!(target: "idfon.voice", error = %error, "deepgram stream header");
@@ -333,8 +328,7 @@ fn handle_deepgram_event(text: &str, events: &mpsc::UnboundedSender<TranscriptEv
     if transcript.trim().is_empty() {
         return;
     }
-    let is_final = value["is_final"].as_bool().unwrap_or(false)
-        || value["speech_final"].as_bool().unwrap_or(false);
+    let is_final = value["is_final"].as_bool().unwrap_or(false) || value["speech_final"].as_bool().unwrap_or(false);
     let _ = events.send(if is_final {
         TranscriptEvent::Final(transcript)
     } else {
@@ -390,11 +384,7 @@ impl SttSession for DeepgramStt {
             return Ok(None);
         }
         let text = self.engine.transcribe(self.format, &pcm)?;
-        Ok(if text.trim().is_empty() {
-            None
-        } else {
-            Some(text)
-        })
+        Ok(if text.trim().is_empty() { None } else { Some(text) })
     }
 
     fn finish(&mut self) -> Result<Option<String>> {

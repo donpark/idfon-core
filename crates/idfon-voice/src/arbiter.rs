@@ -95,11 +95,7 @@ impl Arbiter {
     }
 
     /// Request the floor. Non-actor speech must name a [`NonSubstantiveKind`].
-    pub fn request(
-        &mut self,
-        role: SpeakerRole,
-        kind: Option<NonSubstantiveKind>,
-    ) -> ArbiterOutcome {
+    pub fn request(&mut self, role: SpeakerRole, kind: Option<NonSubstantiveKind>) -> ArbiterOutcome {
         if role.is_non_actor() && kind.is_none() {
             return ArbiterOutcome::Rejected;
         }
@@ -135,16 +131,10 @@ mod tests {
     #[test]
     fn non_actor_speech_requires_a_closed_kind() {
         let mut arbiter = Arbiter::new();
-        assert_eq!(
-            arbiter.request(SpeakerRole::Director, None),
-            ArbiterOutcome::Rejected
-        );
+        assert_eq!(arbiter.request(SpeakerRole::Director, None), ArbiterOutcome::Rejected);
         assert_eq!(arbiter.active(), None, "rejected speech takes no floor");
         assert_eq!(
-            arbiter.request(
-                SpeakerRole::Director,
-                Some(NonSubstantiveKind::Acknowledgement)
-            ),
+            arbiter.request(SpeakerRole::Director, Some(NonSubstantiveKind::Acknowledgement)),
             ArbiterOutcome::Speak
         );
     }
@@ -157,10 +147,7 @@ mod tests {
             ArbiterOutcome::Speak
         );
         // Actor takes the floor from the non-actor.
-        assert_eq!(
-            arbiter.request(SpeakerRole::Actor, None),
-            ArbiterOutcome::Preempt
-        );
+        assert_eq!(arbiter.request(SpeakerRole::Actor, None), ArbiterOutcome::Preempt);
         assert_eq!(arbiter.active(), Some(SpeakerRole::Actor));
         // A non-actor cannot preempt the actor; it queues.
         assert_eq!(
@@ -173,10 +160,7 @@ mod tests {
 
     #[test]
     fn non_actor_length_cap_is_enforced() {
-        assert!(non_actor_speech_allowed(
-            NonSubstantiveKind::Acknowledgement,
-            "okay"
-        ));
+        assert!(non_actor_speech_allowed(NonSubstantiveKind::Acknowledgement, "okay"));
         assert!(!non_actor_speech_allowed(
             NonSubstantiveKind::Acknowledgement,
             &"x".repeat(41)

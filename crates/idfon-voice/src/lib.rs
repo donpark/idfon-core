@@ -23,45 +23,42 @@ use std::path::Path;
 
 use anyhow::Result;
 
+pub mod adapt;
 #[cfg(feature = "apple-ffi")]
 pub mod apple_ffi;
-pub mod adapt;
 pub mod arbiter;
-pub mod turns;
 pub mod audit;
 pub mod bargein;
+#[cfg(feature = "gateway")]
+pub mod cartesia;
+#[cfg(feature = "gateway")]
+pub mod deepgram;
 pub mod director;
 pub mod echo;
+#[cfg(feature = "gateway")]
+pub mod elevenlabs;
 pub mod g2p;
+#[cfg(feature = "gateway")]
+pub mod gateway;
+#[cfg(feature = "gateway")]
+mod http;
 pub mod listen;
 pub mod listening;
+#[cfg(feature = "gateway")]
+pub mod process;
+#[cfg(feature = "gateway")]
+pub mod providers;
 pub mod registry;
 pub mod service;
 pub mod speak;
 pub mod stream;
 pub mod stub;
+pub mod turns;
 pub mod wav;
-#[cfg(feature = "gateway")]
-pub mod gateway;
-#[cfg(feature = "gateway")]
-mod http;
-#[cfg(feature = "gateway")]
-pub mod deepgram;
-#[cfg(feature = "gateway")]
-pub mod elevenlabs;
-#[cfg(feature = "gateway")]
-pub mod cartesia;
-#[cfg(feature = "gateway")]
-pub mod process;
-#[cfg(feature = "gateway")]
-pub mod providers;
 
 pub use arbiter::{Arbiter, ArbiterOutcome, NonSubstantiveKind, SpeakerRole};
 pub use audit::{AuditLog, Speaker, Utterance};
-pub use bargein::{
-    is_backchannel, is_cancellable, BargeInAction, BargeInController, BargeInMode,
-    PlaybackTruncated,
-};
+pub use bargein::{is_backchannel, is_cancellable, BargeInAction, BargeInController, BargeInMode, PlaybackTruncated};
 pub use director::{DeterministicDirector, Directive, DirectorError};
 pub use echo::EchoSuppressor;
 pub use g2p::{normalize_for_speech, number_token_to_words};
@@ -188,12 +185,7 @@ pub trait VoiceEngine: Send + Sync {
     /// Like [`tts`](Self::tts), but the returned session may push audio to
     /// `sink` as a provider streams it, returning nothing from `push_text`.
     /// Default: ignore the sink (batch providers return chunks as before).
-    fn tts_with_sink(
-        &self,
-        voice: &str,
-        format: AudioFormat,
-        _sink: AudioSink,
-    ) -> Result<Box<dyn TtsSession>> {
+    fn tts_with_sink(&self, voice: &str, format: AudioFormat, _sink: AudioSink) -> Result<Box<dyn TtsSession>> {
         self.tts(voice, format)
     }
 }
@@ -230,10 +222,7 @@ mod tests {
     #[test]
     fn stub_text_to_pcm_to_wav_is_offline_and_valid() {
         let engine = StubVoiceEngine::new();
-        let path = std::env::temp_dir().join(format!(
-            "idfon-voice-pipeline-test-{}.wav",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("idfon-voice-pipeline-test-{}.wav", std::process::id()));
         let samples = synthesize_to_wav(
             &engine,
             "Two plus two is four. Anything else?",

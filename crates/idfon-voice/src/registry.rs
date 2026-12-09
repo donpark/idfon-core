@@ -54,18 +54,16 @@ impl ModelRegistry {
     /// the deployment's config; the tree ships no engine of its own (the
     /// on-device voices are the apps' streaming engines, 2026-11-01).
     pub fn bundled() -> Self {
-        Self::new(vec![
-            VoiceModel {
-                engine: crate::stub::STUB.into(),
-                model: "stub-silence".into(),
-                voice: "default".into(),
-                tier: ModelTier::Bundled,
-                license: "MIT OR Apache-2.0".into(),
-                languages: vec!["en".into()],
-                size_bytes: 0,
-                sha256: None,
-            },
-        ])
+        Self::new(vec![VoiceModel {
+            engine: crate::stub::STUB.into(),
+            model: "stub-silence".into(),
+            voice: "default".into(),
+            tier: ModelTier::Bundled,
+            license: "MIT OR Apache-2.0".into(),
+            languages: vec!["en".into()],
+            size_bytes: 0,
+            sha256: None,
+        }])
     }
 
     /// The offline default: the first bundled model. Always present.
@@ -112,5 +110,4 @@ mod tests {
         assert_eq!(registry.resolve(&default.id()).unwrap(), default);
         assert_eq!(registry.resolve("nope"), None);
     }
-
 }

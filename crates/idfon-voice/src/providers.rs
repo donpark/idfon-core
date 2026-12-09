@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::cartesia::CartesiaTtsEngine;
 use crate::deepgram::DeepgramEngine;
 use crate::elevenlabs::ElevenLabsTtsEngine;
-use crate::gateway::{OpenAiCompatEngine};
+use crate::gateway::OpenAiCompatEngine;
 use crate::process::ProcessVoiceEngine;
 use crate::{AudioFormat, AudioSink, Endpointer, SttSession, TtsSession, VoiceEngine};
 
@@ -50,9 +50,9 @@ fn build_provider(value: &Value) -> Result<Arc<dyn VoiceEngine>> {
         .and_then(|v| v.as_str())
         .unwrap_or("openai-compatible");
     match provider {
-        "openai" | "openai-compatible" => Ok(Arc::new(OpenAiCompatEngine::new(
-            crate::gateway::Profile::from_value(Some(value))?,
-        ))),
+        "openai" | "openai-compatible" => Ok(Arc::new(OpenAiCompatEngine::new(crate::gateway::Profile::from_value(
+            Some(value),
+        )?))),
         "deepgram" => Ok(Arc::new(DeepgramEngine::from_config(value)?)),
         "elevenlabs" => Ok(Arc::new(ElevenLabsTtsEngine::from_config(value)?)),
         "cartesia" => Ok(Arc::new(CartesiaTtsEngine::from_config(value)?)),
@@ -91,12 +91,7 @@ impl VoiceEngine for CompositeVoiceEngine {
         self.tts.tts(voice, format)
     }
 
-    fn tts_with_sink(
-        &self,
-        voice: &str,
-        format: AudioFormat,
-        sink: AudioSink,
-    ) -> Result<Box<dyn TtsSession>> {
+    fn tts_with_sink(&self, voice: &str, format: AudioFormat, sink: AudioSink) -> Result<Box<dyn TtsSession>> {
         // Forward so a split config keeps the provider's streaming TTS
         // (e.g. ElevenLabs `/stream`); the default would fall back to batch.
         self.tts.tts_with_sink(voice, format, sink)
@@ -106,4 +101,3 @@ impl VoiceEngine for CompositeVoiceEngine {
         self.stt.endpointer(format)
     }
 }
-

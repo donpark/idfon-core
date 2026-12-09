@@ -70,7 +70,9 @@ pub struct Client {
 impl Client {
     /// Single connect attempt.
     pub fn connect(path: &str) -> Result<Client, ClientError> {
-        UnixStream::connect(path).map(|stream| Client { stream }).map_err(ClientError::Connect)
+        UnixStream::connect(path)
+            .map(|stream| Client { stream })
+            .map_err(ClientError::Connect)
     }
 
     /// Connects, polling every 100ms until `timeout` elapses. A zero timeout
@@ -143,9 +145,7 @@ fn parse_response(body: Vec<u8>) -> Result<ClientResponse, ClientError> {
 
 fn request_expects_binary_response(request: &[u8]) -> bool {
     serde_json::from_slice::<Request>(request)
-        .map(|request| {
-            BINARY_RESPONSE_METHODS.contains(&idfon_protocol::rpc::canonical_method(&request.method))
-        })
+        .map(|request| BINARY_RESPONSE_METHODS.contains(&idfon_protocol::rpc::canonical_method(&request.method)))
         .unwrap_or(false)
 }
 
@@ -167,9 +167,7 @@ pub fn socket_path_for(profile: Option<&[u8]>) -> String {
         Some(text) => idfon_config::paths::valid_profile(text),
         None => idfon_config::paths::profile(None),
     };
-    idfon_config::paths::socket(profile.as_deref())
-        .display()
-        .to_string()
+    idfon_config::paths::socket(profile.as_deref()).display().to_string()
 }
 
 #[cfg(test)]
@@ -211,7 +209,11 @@ mod tests {
     }
 
     /// Serves `count` frames, applying `respond` to each received request.
-    fn serve(listener: UnixListener, count: usize, respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) -> thread::JoinHandle<()> {
+    fn serve(
+        listener: UnixListener,
+        count: usize,
+        respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static,
+    ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             for _ in 0..count {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -250,8 +252,14 @@ mod tests {
         assert_eq!(socket_path_for(Some(b"sp ace")), "/tmp/idfon/idfond.sock");
         assert_eq!(socket_path_for(Some(&[0xff, b'x'])), "/tmp/idfon/idfond.sock");
         let long = vec![b'a'; 70];
-        assert_eq!(socket_path_for(Some(&long)), format!("/tmp/idfon-{}/idfond.sock", "a".repeat(64)));
-        assert_eq!(socket_path_for(Some(&[b'a'; 64])), format!("/tmp/idfon-{}/idfond.sock", "a".repeat(64)));
+        assert_eq!(
+            socket_path_for(Some(&long)),
+            format!("/tmp/idfon-{}/idfond.sock", "a".repeat(64))
+        );
+        assert_eq!(
+            socket_path_for(Some(&[b'a'; 64])),
+            format!("/tmp/idfon-{}/idfond.sock", "a".repeat(64))
+        );
 
         std::env::set_var("IDFON_PROFILE", "bob");
         assert_eq!(socket_path_for(None), "/tmp/idfon-bob/idfond.sock");
@@ -396,17 +404,28 @@ mod tests {
 
     #[test]
     fn compact_methods_are_binary_under_either_name() {
-        for method in ["peers.compact", "peer.list.compact", "identities.compact", "identity.list.compact", "events.compact", "event.list.compact"] {
+        for method in [
+            "peers.compact",
+            "peer.list.compact",
+            "identities.compact",
+            "identity.list.compact",
+            "events.compact",
+            "event.list.compact",
+        ] {
             let request = format!(r#"{{"version":2,"id":"x","method":"{method}","params":{{}}}}"#);
             assert!(request_expects_binary_response(request.as_bytes()), "{method}");
         }
-        assert!(!request_expects_binary_response(br#"{"version":2,"id":"x","method":"peer.list","params":{}}"#));
+        assert!(!request_expects_binary_response(
+            br#"{"version":2,"id":"x","method":"peer.list","params":{}}"#
+        ));
     }
 
     #[test]
     fn binary_compact_responses_pass_through() {
         // identities.compact returns a raw binary payload (u16 count + names).
-        let value: Vec<u8> = [0x00u8, 0x03, 0x00, 0x07].iter().copied()
+        let value: Vec<u8> = [0x00u8, 0x03, 0x00, 0x07]
+            .iter()
+            .copied()
             .chain(b"Default".iter().copied())
             .chain([0x00, 0x00, 0x03].iter().copied())
             .chain(b"Bob".iter().copied())
@@ -437,11 +456,14 @@ mod tests {
             .map(|i| {
                 let path = path.clone();
                 thread::spawn(move || {
-                    let request = format!(r#"{{"version":1,"id":"c{i}","method":"status","params":{{}}}}"#).into_bytes();
+                    let request =
+                        format!(r#"{{"version":1,"id":"c{i}","method":"status","params":{{}}}}"#).into_bytes();
                     let mut client = Client::connect(&path).unwrap();
                     let response = client.round_trip(&request).unwrap();
                     assert!(response.ok);
-                    assert!(String::from_utf8(response.body).unwrap().contains(&format!("\"id\":\"c{i}\"")));
+                    assert!(String::from_utf8(response.body)
+                        .unwrap()
+                        .contains(&format!("\"id\":\"c{i}\"")));
                 })
             })
             .collect();

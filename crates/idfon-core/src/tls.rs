@@ -112,7 +112,10 @@ fn provider(key_exchange: KeyExchange) -> CryptoProvider {
         KeyExchange::PreferHybrid => vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
         KeyExchange::RequireHybrid => vec![X25519MLKEM768],
     };
-    CryptoProvider { kx_groups, ..aws_lc_rs::default_provider() }
+    CryptoProvider {
+        kx_groups,
+        ..aws_lc_rs::default_provider()
+    }
 }
 
 /// Makes [`crypto_provider`] (preferring hybrid, whatever [`key_exchange`]
@@ -123,8 +126,9 @@ fn provider(key_exchange: KeyExchange) -> CryptoProvider {
 /// first (`ring`: X25519 only), logs a warning and returns false.
 pub fn install_process_default() -> bool {
     let _ = provider(KeyExchange::PreferHybrid).install_default();
-    let hybrid = CryptoProvider::get_default()
-        .is_some_and(|installed| installed.kx_groups.first().map(|group| group.name()) == Some(rustls::NamedGroup::X25519MLKEM768));
+    let hybrid = CryptoProvider::get_default().is_some_and(|installed| {
+        installed.kx_groups.first().map(|group| group.name()) == Some(rustls::NamedGroup::X25519MLKEM768)
+    });
     if !hybrid {
         tracing::warn!(target: "idfon.tls", "rustls process default doesn't prefer X25519MLKEM768: TLS outside iroh is X25519 only");
     }
@@ -179,7 +183,10 @@ mod tests {
     fn the_process_default_prefers_hybrid() {
         assert!(install_process_default());
         let installed = CryptoProvider::get_default().unwrap();
-        assert_eq!(installed.kx_groups.first().map(|g| g.name()), Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(
+            installed.kx_groups.first().map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768)
+        );
         assert!(install_process_default(), "a second call keeps it");
     }
 
@@ -194,13 +201,22 @@ mod tests {
 
     #[test]
     fn prefers_hybrid_and_never_offers_standalone_ml_kem() {
-        let groups = |key_exchange| -> Vec<_> { crypto_provider(key_exchange).kx_groups.iter().map(|g| g.name()).collect() };
+        let groups = |key_exchange| -> Vec<_> {
+            crypto_provider(key_exchange)
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect()
+        };
         let (prefer, require) = (groups(KeyExchange::PreferHybrid), groups(KeyExchange::RequireHybrid));
         assert_eq!(prefer.first(), Some(&NamedGroup::X25519MLKEM768));
         assert!(prefer.contains(&NamedGroup::X25519));
         assert_eq!(require, [NamedGroup::X25519MLKEM768]);
         for standalone in [NamedGroup::MLKEM512, NamedGroup::MLKEM768, NamedGroup::MLKEM1024] {
-            assert!(!prefer.contains(&standalone) && !require.contains(&standalone), "{standalone:?} has no ECC half");
+            assert!(
+                !prefer.contains(&standalone) && !require.contains(&standalone),
+                "{standalone:?} has no ECC half"
+            );
         }
     }
 
@@ -212,7 +228,11 @@ mod tests {
         assert_eq!(parse(Some("prefer-hybrid")), KeyExchange::PreferHybrid);
         assert_eq!(parse(Some("Require-Hybrid")), KeyExchange::RequireHybrid);
         assert_eq!(parse(Some("require")), KeyExchange::RequireHybrid);
-        assert_eq!(parse(Some("x25519")), KeyExchange::RequireHybrid, "an unknown value never weakens it");
+        assert_eq!(
+            parse(Some("x25519")),
+            KeyExchange::RequireHybrid,
+            "an unknown value never weakens it"
+        );
         for policy in [KeyExchange::PreferHybrid, KeyExchange::RequireHybrid] {
             assert_eq!(policy.to_string().parse::<KeyExchange>().unwrap(), policy);
         }

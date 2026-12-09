@@ -29,11 +29,7 @@ use idfon_adapt::video_rate::{QueueSignal, Tuning};
 fn harness_links() -> Vec<(&'static str, LinkModel)> {
     let direct = LinkModel {
         relayed: false,
-        ..LinkModel::plain(
-            1_000_000_000,
-            Duration::from_millis(1),
-            Duration::from_secs(1),
-        )
+        ..LinkModel::plain(1_000_000_000, Duration::from_millis(1), Duration::from_secs(1))
     };
     let bursty = LinkModel {
         burst_bytes: 400_000,
@@ -143,29 +139,13 @@ fn patchbay_links() -> Vec<(&'static str, LinkModel)> {
 
 fn row(name: &str, policy: &str, reports: &[Report], seconds: f64) {
     let n = reports.len() as f64;
-    let starved: f64 = reports
-        .iter()
-        .map(|r| r.starved().as_secs_f64() * 1000.0)
-        .sum::<f64>()
-        / n;
-    let count: f64 = reports
-        .iter()
-        .map(|r| r.starvations.len() as f64)
-        .sum::<f64>()
-        / n;
-    let longest = reports
-        .iter()
-        .map(|r| r.longest())
-        .max()
-        .unwrap_or_default();
+    let starved: f64 = reports.iter().map(|r| r.starved().as_secs_f64() * 1000.0).sum::<f64>() / n;
+    let count: f64 = reports.iter().map(|r| r.starvations.len() as f64).sum::<f64>() / n;
+    let longest = reports.iter().map(|r| r.longest()).max().unwrap_or_default();
     let rungs = reports[0].rung_time.len();
     let share: Vec<String> = (0..rungs)
         .map(|rung| {
-            let t: f64 = reports
-                .iter()
-                .map(|r| r.rung_time[rung].as_secs_f64())
-                .sum::<f64>()
-                / n;
+            let t: f64 = reports.iter().map(|r| r.rung_time[rung].as_secs_f64()).sum::<f64>() / n;
             format!("{:>3.0}%", 100.0 * t / seconds)
         })
         .collect();
@@ -238,12 +218,7 @@ fn trace(link: &str, policy: &str, seed: u64, window: Option<f64>) {
         "dropped {} packets, concealed {} frames, mean queue {} ms",
         report.dropped_packets,
         report.concealed,
-        report
-            .trace
-            .iter()
-            .map(|r| r.queue.as_millis())
-            .sum::<u128>()
-            / report.trace.len().max(1) as u128
+        report.trace.iter().map(|r| r.queue.as_millis()).sum::<u128>() / report.trace.len().max(1) as u128
     );
     for (at, bps, reason, queue, var) in report.rate_log.iter().take(60) {
         println!(
@@ -274,12 +249,7 @@ fn trace(link: &str, policy: &str, seed: u64, window: Option<f64>) {
         let from = starvation.at.saturating_sub(Duration::from_millis(1_500));
         let to = starvation.at + starvation.quiet + Duration::from_millis(300);
         println!("     t  queue srtt+ late+ playout rung rate video");
-        for r in report
-            .trace
-            .iter()
-            .filter(|r| r.at >= from && r.at <= to)
-            .step_by(2)
-        {
+        for r in report.trace.iter().filter(|r| r.at >= from && r.at <= to).step_by(2) {
             println!(
                 "  {:5.2} {:5} {:5} {:5} {:7} {:>2}/{:<2} {:>5} {:>5}",
                 r.at.as_secs_f64(),
@@ -352,55 +322,286 @@ type Variant = (&'static str, RungPolicy, Tuning, Option<(u64, u64)>, Cc);
 fn tune(seeds: u64, wait: DecodeWait) {
     let ms = Duration::from_millis;
     let base = Tuning::default();
-    let deep = Tuning { backoff: 0.7, severe_backoff: 0.5, drop_gap: ms(400), ..base };
-    let sent = Tuning { sent_backoff: Some(0.85), ..base };
-    let latest = Tuning { signal: QueueSignal::Latest, ..base };
-    let early = Tuning { overuse: ms(20), ..base };
-    let combo = Tuning { sent_backoff: Some(0.85), signal: QueueSignal::Latest, overuse: ms(20), drop_gap: ms(400), ..base };
-    let no_latest = Tuning { signal: QueueSignal::Smoothed, ..combo };
-    let recent = Tuning { signal: QueueSignal::RecentMin, ..combo };
-    let recent_fast = Tuning { climb_free: 0.25, ..recent };
-    let safe = Tuning { sent_backoff: Some(0.85), drop_gap: ms(400), ..base };
-    let jit = Tuning { jitter_scaled: Some(2.0), ..no_latest };
-    let jit_latest = Tuning { jitter_scaled: Some(2.0), ..combo };
-    let delivered = Tuning { delivered_backoff: Some(0.85), ..base };
-    let delivered_latest = Tuning { delivered_backoff: Some(0.85), signal: QueueSignal::Latest, overuse: ms(20), drop_gap: ms(400), ..base };
-    let delivered_fast = Tuning { climb_free: 0.25, ..delivered_latest };
-    let fast = Tuning { climb_free: 0.25, ..combo };
-    let fast_no_latest = Tuning { climb_free: 0.25, ..no_latest };
+    let deep = Tuning {
+        backoff: 0.7,
+        severe_backoff: 0.5,
+        drop_gap: ms(400),
+        ..base
+    };
+    let sent = Tuning {
+        sent_backoff: Some(0.85),
+        ..base
+    };
+    let latest = Tuning {
+        signal: QueueSignal::Latest,
+        ..base
+    };
+    let early = Tuning {
+        overuse: ms(20),
+        ..base
+    };
+    let combo = Tuning {
+        sent_backoff: Some(0.85),
+        signal: QueueSignal::Latest,
+        overuse: ms(20),
+        drop_gap: ms(400),
+        ..base
+    };
+    let no_latest = Tuning {
+        signal: QueueSignal::Smoothed,
+        ..combo
+    };
+    let recent = Tuning {
+        signal: QueueSignal::RecentMin,
+        ..combo
+    };
+    let recent_fast = Tuning {
+        climb_free: 0.25,
+        ..recent
+    };
+    let safe = Tuning {
+        sent_backoff: Some(0.85),
+        drop_gap: ms(400),
+        ..base
+    };
+    let jit = Tuning {
+        jitter_scaled: Some(2.0),
+        ..no_latest
+    };
+    let jit_latest = Tuning {
+        jitter_scaled: Some(2.0),
+        ..combo
+    };
+    let delivered = Tuning {
+        delivered_backoff: Some(0.85),
+        ..base
+    };
+    let delivered_latest = Tuning {
+        delivered_backoff: Some(0.85),
+        signal: QueueSignal::Latest,
+        overuse: ms(20),
+        drop_gap: ms(400),
+        ..base
+    };
+    let delivered_fast = Tuning {
+        climb_free: 0.25,
+        ..delivered_latest
+    };
+    let fast = Tuning {
+        climb_free: 0.25,
+        ..combo
+    };
+    let fast_no_latest = Tuning {
+        climb_free: 0.25,
+        ..no_latest
+    };
     let only = std::env::var("SIM_VARIANTS").ok();
     // (name, rung policy, tuning, start on a relay / direct, transport)
     let variants: Vec<Variant> = vec![
         ("today", RungPolicy::SlideUp, base, None, Cc::Unlimited),
-        ("base", RungPolicy::SlideDown, base, Some((300_000, 700_000)), Cc::Unlimited),
-        ("start300", RungPolicy::SlideDown, base, Some((300_000, 300_000)), Cc::Unlimited),
-        ("deep", RungPolicy::SlideDown, deep, Some((300_000, 700_000)), Cc::Unlimited),
-        ("sent", RungPolicy::SlideDown, sent, Some((300_000, 700_000)), Cc::Unlimited),
-        ("latest", RungPolicy::SlideDown, latest, Some((300_000, 700_000)), Cc::Unlimited),
-        ("early", RungPolicy::SlideDown, early, Some((300_000, 700_000)), Cc::Unlimited),
-        ("combo", RungPolicy::SlideDown, combo, Some((300_000, 300_000)), Cc::Unlimited),
-        ("no-latest", RungPolicy::SlideDown, no_latest, Some((300_000, 300_000)), Cc::Unlimited),
-        ("combo+pace", RungPolicy::SlideDown, combo, Some((300_000, 300_000)), Cc::Pace(2.5)),
-        ("up+no-latest", RungPolicy::SlideUp, no_latest, Some((300_000, 300_000)), Cc::Unlimited),
-        ("safe", RungPolicy::SlideDown, safe, Some((300_000, 300_000)), Cc::Unlimited),
-        ("jit", RungPolicy::SlideDown, jit, Some((300_000, 300_000)), Cc::Unlimited),
-        ("jit-latest", RungPolicy::SlideDown, jit_latest, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+jit", RungPolicy::SlideUp, jit, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+jit-l", RungPolicy::SlideUp, jit_latest, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+combo", RungPolicy::SlideUp, combo, Some((300_000, 300_000)), Cc::Unlimited),
-        ("recent", RungPolicy::SlideDown, recent, Some((300_000, 300_000)), Cc::Unlimited),
-        ("recent-fast", RungPolicy::SlideDown, recent_fast, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+recent", RungPolicy::SlideUp, recent, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+recent-f", RungPolicy::SlideUp, recent_fast, Some((300_000, 300_000)), Cc::Unlimited),
-        ("dlv", RungPolicy::SlideDown, delivered, Some((300_000, 300_000)), Cc::Unlimited),
-        ("dlv-latest", RungPolicy::SlideDown, delivered_latest, Some((300_000, 300_000)), Cc::Unlimited),
-        ("dlv-fast", RungPolicy::SlideDown, delivered_fast, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+dlv-l", RungPolicy::SlideUp, delivered_latest, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+dlv-f", RungPolicy::SlideUp, delivered_fast, Some((300_000, 300_000)), Cc::Unlimited),
-        ("fast", RungPolicy::SlideDown, fast, Some((300_000, 300_000)), Cc::Unlimited),
-        ("fast-nl", RungPolicy::SlideDown, fast_no_latest, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+fast", RungPolicy::SlideUp, fast, Some((300_000, 300_000)), Cc::Unlimited),
-        ("up+fast-nl", RungPolicy::SlideUp, fast_no_latest, Some((300_000, 300_000)), Cc::Unlimited),
+        (
+            "base",
+            RungPolicy::SlideDown,
+            base,
+            Some((300_000, 700_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "start300",
+            RungPolicy::SlideDown,
+            base,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "deep",
+            RungPolicy::SlideDown,
+            deep,
+            Some((300_000, 700_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "sent",
+            RungPolicy::SlideDown,
+            sent,
+            Some((300_000, 700_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "latest",
+            RungPolicy::SlideDown,
+            latest,
+            Some((300_000, 700_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "early",
+            RungPolicy::SlideDown,
+            early,
+            Some((300_000, 700_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "combo",
+            RungPolicy::SlideDown,
+            combo,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "no-latest",
+            RungPolicy::SlideDown,
+            no_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "combo+pace",
+            RungPolicy::SlideDown,
+            combo,
+            Some((300_000, 300_000)),
+            Cc::Pace(2.5),
+        ),
+        (
+            "up+no-latest",
+            RungPolicy::SlideUp,
+            no_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "safe",
+            RungPolicy::SlideDown,
+            safe,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "jit",
+            RungPolicy::SlideDown,
+            jit,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "jit-latest",
+            RungPolicy::SlideDown,
+            jit_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+jit",
+            RungPolicy::SlideUp,
+            jit,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+jit-l",
+            RungPolicy::SlideUp,
+            jit_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+combo",
+            RungPolicy::SlideUp,
+            combo,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "recent",
+            RungPolicy::SlideDown,
+            recent,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "recent-fast",
+            RungPolicy::SlideDown,
+            recent_fast,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+recent",
+            RungPolicy::SlideUp,
+            recent,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+recent-f",
+            RungPolicy::SlideUp,
+            recent_fast,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "dlv",
+            RungPolicy::SlideDown,
+            delivered,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "dlv-latest",
+            RungPolicy::SlideDown,
+            delivered_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "dlv-fast",
+            RungPolicy::SlideDown,
+            delivered_fast,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+dlv-l",
+            RungPolicy::SlideUp,
+            delivered_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+dlv-f",
+            RungPolicy::SlideUp,
+            delivered_fast,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "fast",
+            RungPolicy::SlideDown,
+            fast,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "fast-nl",
+            RungPolicy::SlideDown,
+            fast_no_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+fast",
+            RungPolicy::SlideUp,
+            fast,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
+        (
+            "up+fast-nl",
+            RungPolicy::SlideUp,
+            fast_no_latest,
+            Some((300_000, 300_000)),
+            Cc::Unlimited,
+        ),
     ]
     .into_iter()
     .filter(|(name, ..)| only.as_deref().is_none_or(|only| only.split(',').any(|o| o == *name)))
@@ -546,9 +747,7 @@ fn main() {
                     ms.sort();
                     let n = ms.len();
                     let mean = ms.iter().sum::<u128>() as f64 / n as f64;
-                    let sd = (ms.iter().map(|&m| (m as f64 - mean).powi(2)).sum::<f64>()
-                        / n as f64)
-                        .sqrt();
+                    let sd = (ms.iter().map(|&m| (m as f64 - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
                     println!(
                         "{name:>8} {:>3} | mean {mean:5.0} sd {sd:5.0} | min {:4} p25 {:4} p50 {:4} p75 {:4} max {:4} ms",
                         if on { "on" } else { "off" },

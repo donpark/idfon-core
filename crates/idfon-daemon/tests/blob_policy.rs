@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use idfon_core::affinity::Paths;
 use idfon_daemon::blob_serve::{PolicedBlobs, SMALL_BLOB_BYTES};
-use iroh::{
-    endpoint::presets, protocol::Router, tls::CaTlsConfig, Endpoint, RelayMap, RelayMode, RelayUrl,
-};
+use iroh::{endpoint::presets, protocol::Router, tls::CaTlsConfig, Endpoint, RelayMap, RelayMode, RelayUrl};
 use iroh_blobs::{store::mem::MemStore, Hash, ALPN as BLOBS_ALPN};
 
 const HOLD: Duration = Duration::from_millis(500);
@@ -53,12 +51,17 @@ async fn large_blob_is_not_served_over_an_excluded_relay() {
     let started = tokio::time::Instant::now();
     let result = fetch_through_relay(excluded, 512 * 1024).await;
     assert!(result.is_err(), "the transfer must not run over an excluded relay");
-    assert!(started.elapsed() >= HOLD, "the provider waited for an allowed path first");
+    assert!(
+        started.elapsed() >= HOLD,
+        "the provider waited for an allowed path first"
+    );
 }
 
 #[tokio::test]
 async fn large_blob_is_served_over_an_allowed_relay() {
-    fetch_through_relay(|_| Paths::direct_or_private_relay(), 512 * 1024).await.unwrap();
+    fetch_through_relay(|_| Paths::direct_or_private_relay(), 512 * 1024)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -83,13 +86,17 @@ async fn push_from_a_peer_is_refused() {
     let _router = Router::builder(provider.clone())
         .accept(BLOBS_ALPN, PolicedBlobs::with_paths(&provider_store, Paths::Any, HOLD))
         .spawn();
-    tokio::time::timeout(Duration::from_secs(10), provider.online()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), provider.online())
+        .await
+        .unwrap();
 
     let pusher = relay_only(&map).await;
     let pusher_store = MemStore::new();
     let hash = pusher_store.blobs().add_slice(vec![7u8; 64 * 1024]).await.unwrap().hash;
     let conn = pusher.connect(provider.addr(), BLOBS_ALPN).await.unwrap();
-    let push = pusher_store.remote().execute_push(conn, PushRequest::new(hash, ChunkRangesSeq::all()));
+    let push = pusher_store
+        .remote()
+        .execute_push(conn, PushRequest::new(hash, ChunkRangesSeq::all()));
     let _ = tokio::time::timeout(Duration::from_secs(5), push).await;
     let status = provider_store.blobs().status(hash).await.unwrap();
     assert!(

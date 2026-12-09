@@ -25,23 +25,22 @@ async fn fetches_a_resource_from_a_peer_over_h3() {
     // Direct on loopback: tests never use a public relay.
     idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
     let server = Arc::new(
-        IrohTransport::builder().secret_key([11; 32]).bind()
+        IrohTransport::builder()
+            .secret_key([11; 32])
+            .bind()
             .await
             .expect("server binds"),
     );
-    let transport = IrohTransport::builder().secret_key([12; 32]).bind()
+    let transport = IrohTransport::builder()
+        .secret_key([12; 32])
+        .bind()
         .await
         .expect("client binds");
     let _ = tokio::time::timeout(Duration::from_secs(5), idfon_core::relay::dialable(server.endpoint())).await;
 
     let app = Router::new().route(
         "/readme",
-        get(|| async {
-            (
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                "hello over h3",
-            )
-        }),
+        get(|| async { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "hello over h3") }),
     );
     let _h3 = serve_router(&server, app);
 
@@ -57,8 +56,7 @@ async fn fetches_a_resource_from_a_peer_over_h3() {
             .await;
     });
 
-    let backend =
-        IrohBackend::new(&transport, OnePeer(server.endpoint().addr())).expect("backend builds");
+    let backend = IrohBackend::new(&transport, OnePeer(server.endpoint().addr())).expect("backend builds");
 
     let resource = backend
         .fetch(&Caller::anonymous(), "acct", "/readme")

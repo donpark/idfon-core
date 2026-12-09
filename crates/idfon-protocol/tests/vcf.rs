@@ -29,9 +29,9 @@ fn round_trips_folding_escaping_and_json() {
 #[test]
 fn folds_long_lines_under_75_octets() {
     let vcard = contact_ticket_vcard(&ticket());
-    assert!(vcard.split("\r\n").all(|line| {
-        line.starts_with(' ') || line.len() <= 75
-    }));
+    assert!(vcard
+        .split("\r\n")
+        .all(|line| { line.starts_with(' ') || line.len() <= 75 }));
 }
 
 #[test]
@@ -106,8 +106,7 @@ fn import_survives_contacts_stripping_the_x_property() {
 fn url_only_card_still_takes_the_name_from_fn() {
     let mut card = ticket();
     card.label = Some("Old Name".into());
-    let stripped = contacts_strips_x_property(&contact_ticket_vcard(&card))
-        .replace("FN:Old Name", "FN:New Name");
+    let stripped = contacts_strips_x_property(&contact_ticket_vcard(&card)).replace("FN:Old Name", "FN:New Name");
     let parsed = vcard_contact_tickets(&stripped).expect("renamed URL card");
     assert_eq!(parsed[0].label.as_deref(), Some("New Name"));
 }
@@ -133,7 +132,10 @@ fn intro() -> idfon_protocol::Introduction {
 }
 
 fn add_link_value() -> idfon_protocol::AddLink {
-    idfon_protocol::AddLink { contact: ticket(), intro: Some(intro()) }
+    idfon_protocol::AddLink {
+        contact: ticket(),
+        intro: Some(intro()),
+    }
 }
 
 #[test]
@@ -169,7 +171,10 @@ fn an_intro_vcard_carries_the_card_and_the_full_link() {
     // Through Contacts (X- property stripped): the URL alone gives both.
     let stripped = contacts_strips_x_property(&card);
     assert!(!stripped.contains("X-IDFON-TICKET"));
-    assert_eq!(idfon_protocol::vcf::vcard_add_links(&stripped).unwrap(), vec![add_link_value()]);
+    assert_eq!(
+        idfon_protocol::vcf::vcard_add_links(&stripped).unwrap(),
+        vec![add_link_value()]
+    );
     assert_eq!(vcard_contact_tickets(&stripped).unwrap(), vec![ticket()]);
 }
 

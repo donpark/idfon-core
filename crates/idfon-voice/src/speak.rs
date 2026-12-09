@@ -68,12 +68,7 @@ impl SpeakAuthorizer {
     }
 
     /// Clock-injected form for deterministic tests.
-    pub fn authorize_at(
-        &self,
-        capabilities: &[Capability],
-        text: &str,
-        now: Instant,
-    ) -> Result<(), SpeakDenied> {
+    pub fn authorize_at(&self, capabilities: &[Capability], text: &str, now: Instant) -> Result<(), SpeakDenied> {
         if !capabilities.contains(&Capability::VoiceSpeak) {
             return Err(SpeakDenied::MissingGrant);
         }
@@ -110,10 +105,7 @@ mod tests {
     #[test]
     fn speak_without_the_grant_is_denied() {
         let authorizer = SpeakAuthorizer::new(SpeakPolicy::default());
-        assert_eq!(
-            authorizer.authorize(&[], "hello"),
-            Err(SpeakDenied::MissingGrant)
-        );
+        assert_eq!(authorizer.authorize(&[], "hello"), Err(SpeakDenied::MissingGrant));
         assert_eq!(
             authorizer.authorize(&[Capability::MessageSend], "hello"),
             Err(SpeakDenied::MissingGrant)

@@ -85,12 +85,8 @@ pub(crate) fn start(call: u64, rendition: String, configured_bps: u64, channels:
                 let Some(mut send) = session.moq().send_bandwidth() else {
                     continue;
                 };
-                let (policy, targets, applied, rendition) = (
-                    policy.clone(),
-                    targets.clone(),
-                    applied.clone(),
-                    rendition.clone(),
-                );
+                let (policy, targets, applied, rendition) =
+                    (policy.clone(), targets.clone(), applied.clone(), rendition.clone());
                 tokio::spawn(async move {
                     let peer = session.peer();
                     let mut rate = Control::new(policy);
@@ -192,8 +188,14 @@ mod tests {
 
     #[test]
     fn voice_policy_stands_down_outside_the_band() {
-        assert!(voice_policy(1_020_000, 2).is_none(), "music rates are the caller's choice");
-        assert!(voice_policy(4_000, 1).is_none(), "below the band, keep the configured rate");
+        assert!(
+            voice_policy(1_020_000, 2).is_none(),
+            "music rates are the caller's choice"
+        );
+        assert!(
+            voice_policy(4_000, 1).is_none(),
+            "below the band, keep the configured rate"
+        );
     }
 
     #[test]

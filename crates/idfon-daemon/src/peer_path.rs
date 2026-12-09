@@ -76,9 +76,7 @@ pub(crate) fn classify(addrs: impl IntoIterator<Item = (AddrKind, bool)>) -> Pee
 pub(crate) async fn lookup(endpoint: &Endpoint, endpoint_ids: &[String]) -> PeerPath {
     let mut addrs = Vec::new();
     for id in endpoint_ids.iter().filter_map(|id| id.parse::<EndpointId>().ok()) {
-        let Ok(Some(info)) =
-            tokio::time::timeout(Duration::from_millis(500), endpoint.remote_info(id)).await
-        else {
+        let Ok(Some(info)) = tokio::time::timeout(Duration::from_millis(500), endpoint.remote_info(id)).await else {
             continue;
         };
         addrs.extend(info.addrs().map(|addr| {
@@ -112,7 +110,10 @@ mod tests {
     #[test]
     fn nothing_open_is_unknown_not_a_guess() {
         assert_eq!(classify([]), PeerPath::Unknown);
-        assert_eq!(classify([(AddrKind::Ip, false), (AddrKind::Relay, false)]), PeerPath::Unknown);
+        assert_eq!(
+            classify([(AddrKind::Ip, false), (AddrKind::Relay, false)]),
+            PeerPath::Unknown
+        );
         assert_eq!(classify([(AddrKind::Other, true)]), PeerPath::Unknown);
     }
 
@@ -162,13 +163,15 @@ mod tests {
         };
         let (client, server) = (bind().await.unwrap(), bind().await.unwrap());
         let port = server.bound_sockets()[0].port();
-        let addr = iroh::EndpointAddr::new(server.id())
-            .with_ip_addr((std::net::Ipv4Addr::LOCALHOST, port).into());
+        let addr = iroh::EndpointAddr::new(server.id()).with_ip_addr((std::net::Ipv4Addr::LOCALHOST, port).into());
         let (_dialed, _accepted) = connect(&client, &server, addr).await;
         let path = settle(&client, &server.id().to_string(), PeerPath::Direct).await;
         assert_eq!(path, PeerPath::Direct);
         let stranger = iroh::SecretKey::generate().public().to_string();
-        assert_eq!(lookup(&client, &[stranger, "not-an-id".into()]).await, PeerPath::Unknown);
+        assert_eq!(
+            lookup(&client, &[stranger, "not-an-id".into()]).await,
+            PeerPath::Unknown
+        );
     }
 
     /// Two relay-only endpoints through a local relay: relay.
@@ -184,7 +187,9 @@ mod tests {
                 .bind()
         };
         let (client, server) = (bind().await.unwrap(), bind().await.unwrap());
-        tokio::time::timeout(Duration::from_secs(10), server.online()).await.expect("relay online");
+        tokio::time::timeout(Duration::from_secs(10), server.online())
+            .await
+            .expect("relay online");
         let (_dialed, _accepted) = connect(&client, &server, server.addr()).await;
         let path = settle(&client, &server.id().to_string(), PeerPath::Relay).await;
         assert_eq!(path, PeerPath::Relay);

@@ -131,11 +131,10 @@ impl ForwardTool {
     pub fn definition() -> ToolDefinition {
         ToolDefinition {
             name: "voice_forward".into(),
-            description:
-                "Delegate the caller's turn to the wrapped agent and speak its reply. Use this \
+            description: "Delegate the caller's turn to the wrapped agent and speak its reply. Use this \
                  for anything that needs the wrapped agent's knowledge or tools. The caller's \
                  exact words are forwarded; the `text` argument is only a fallback."
-                    .into(),
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -186,9 +185,7 @@ impl AgentTool for ForwardTool {
             .to_string();
         let text = if caller.is_empty() { model_text } else { caller };
         if text.is_empty() {
-            return Err(ToolError::InvalidArgs(
-                "voice_forward has nothing to forward".into(),
-            ));
+            return Err(ToolError::InvalidArgs("voice_forward has nothing to forward".into()));
         }
         let id = delegation_id(self.turn.load(Ordering::SeqCst), &text);
         match self.agent.forward(&text, &id).await {

@@ -13,10 +13,9 @@
 //! anything it doesn't expect.
 
 use opusic_sys::{
-    opus_decode, opus_decoder_create, opus_decoder_destroy, opus_encode, opus_encoder_create,
-    opus_encoder_ctl, opus_encoder_destroy, OpusDecoder, OpusEncoder, OPUS_APPLICATION_VOIP,
-    OPUS_GET_LOOKAHEAD_REQUEST, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_SIGNAL_REQUEST,
-    OPUS_SIGNAL_VOICE,
+    opus_decode, opus_decoder_create, opus_decoder_destroy, opus_encode, opus_encoder_create, opus_encoder_ctl,
+    opus_encoder_destroy, OpusDecoder, OpusEncoder, OPUS_APPLICATION_VOIP, OPUS_GET_LOOKAHEAD_REQUEST, OPUS_OK,
+    OPUS_SET_BITRATE_REQUEST, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE,
 };
 
 /// The rates Opus encodes and decodes at natively (Hz). The apps record
@@ -122,7 +121,13 @@ pub fn encode(pcm: &[i16], rate: u32) -> Result<Vec<u8>, VoiceMessageError> {
             input[..end - start].copy_from_slice(&pcm[start..end]);
         }
         let written = unsafe {
-            opus_encode(encoder.0, input.as_ptr(), frame as i32, buffer.as_mut_ptr(), buffer.len() as i32)
+            opus_encode(
+                encoder.0,
+                input.as_ptr(),
+                frame as i32,
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+            )
         };
         if written < 0 {
             return Err(VoiceMessageError::Codec(written));
@@ -171,7 +176,12 @@ fn opus_tags() -> Vec<u8> {
 /// the same input, different across messages.
 fn serial_for(pcm: &[i16]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
-    for sample in pcm.iter().step_by(97).take(4096).chain(std::iter::once(&(pcm.len() as i16))) {
+    for sample in pcm
+        .iter()
+        .step_by(97)
+        .take(4096)
+        .chain(std::iter::once(&(pcm.len() as i16)))
+    {
         for byte in sample.to_le_bytes() {
             hash ^= u32::from(byte);
             hash = hash.wrapping_mul(0x0100_0193);
@@ -188,7 +198,11 @@ struct OggWriter {
 
 impl OggWriter {
     fn new(serial: u32) -> Self {
-        Self { bytes: Vec::new(), serial, sequence: 0 }
+        Self {
+            bytes: Vec::new(),
+            serial,
+            sequence: 0,
+        }
     }
 
     /// One page of whole packets (the caller keeps it under 255 segments).
@@ -201,7 +215,8 @@ impl OggWriter {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(b"OggS");
         self.bytes.push(0);
-        self.bytes.push(if first { 0x02 } else { 0 } | if last { 0x04 } else { 0 });
+        self.bytes
+            .push(if first { 0x02 } else { 0 } | if last { 0x04 } else { 0 });
         self.bytes.extend_from_slice(&granule.to_le_bytes());
         self.bytes.extend_from_slice(&self.serial.to_le_bytes());
         self.bytes.extend_from_slice(&self.sequence.to_le_bytes());
@@ -270,7 +285,14 @@ pub fn decode(ogg: &[u8], rate: u32) -> Result<Vec<i16>, VoiceMessageError> {
             continue;
         }
         let decoded = unsafe {
-            opus_decode(decoder.0, packet.as_ptr(), packet.len() as i32, frame.as_mut_ptr(), max_frame as i32, 0)
+            opus_decode(
+                decoder.0,
+                packet.as_ptr(),
+                packet.len() as i32,
+                frame.as_mut_ptr(),
+                max_frame as i32,
+                0,
+            )
         };
         if decoded < 0 {
             return Err(VoiceMessageError::Codec(decoded));
@@ -321,7 +343,9 @@ fn read_packets(ogg: &[u8]) -> Result<(Vec<Vec<u8>>, Option<u64>), VoiceMessageE
         let page_sequence = u32::from_le_bytes(header[18..22].try_into().map_err(|_| Invalid("page header"))?);
         let stored_crc = u32::from_le_bytes(header[22..26].try_into().map_err(|_| Invalid("page header"))?);
         let count = usize::from(header[26]);
-        let lacing = ogg.get(offset + 27..offset + 27 + count).ok_or(Invalid("truncated segment table"))?;
+        let lacing = ogg
+            .get(offset + 27..offset + 27 + count)
+            .ok_or(Invalid("truncated segment table"))?;
         let body_len: usize = lacing.iter().map(|&value| usize::from(value)).sum();
         let page_end = offset + 27 + count + body_len;
         let page = ogg.get(offset..page_end).ok_or(Invalid("truncated page"))?;
@@ -392,7 +416,11 @@ fn crc32(bytes: &[u8]) -> u32 {
             let mut value = (index as u32) << 24;
             let mut bit = 0;
             while bit < 8 {
-                value = if value & 0x8000_0000 != 0 { (value << 1) ^ 0x04c1_1db7 } else { value << 1 };
+                value = if value & 0x8000_0000 != 0 {
+                    (value << 1) ^ 0x04c1_1db7
+                } else {
+                    value << 1
+                };
                 bit += 1;
             }
             table[index] = value;
@@ -400,7 +428,9 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
         table
     };
-    bytes.iter().fold(0u32, |crc, &byte| (crc << 8) ^ TABLE[usize::from((crc >> 24) as u8 ^ byte)])
+    bytes.iter().fold(0u32, |crc, &byte| {
+        (crc << 8) ^ TABLE[usize::from((crc >> 24) as u8 ^ byte)]
+    })
 }
 
 #[cfg(test)]
@@ -414,7 +444,9 @@ mod tests {
             .map(|index| {
                 let t = index as f64 / f64::from(rate);
                 let swell = 0.5 + 0.5 * (t * 3.0).sin();
-                let value = swell * (0.4 * (t * 220.0 * std::f64::consts::TAU).sin() + 0.2 * (t * 640.0 * std::f64::consts::TAU).sin());
+                let value = swell
+                    * (0.4 * (t * 220.0 * std::f64::consts::TAU).sin()
+                        + 0.2 * (t * 640.0 * std::f64::consts::TAU).sin());
                 (value * 20_000.0) as i16
             })
             .collect()
@@ -447,7 +479,10 @@ mod tests {
             assert_eq!(back.len(), pcm.len(), "{rate} Hz");
         }
         assert!(decode(&encode(&[], 16_000).unwrap(), 16_000).unwrap().is_empty());
-        assert_eq!(encode(&[0; 10], 44_100), Err(VoiceMessageError::UnsupportedRate(44_100)));
+        assert_eq!(
+            encode(&[0; 10], 44_100),
+            Err(VoiceMessageError::UnsupportedRate(44_100))
+        );
         assert_eq!(decode(b"", 22_050), Err(VoiceMessageError::UnsupportedRate(22_050)));
     }
 
@@ -467,7 +502,10 @@ mod tests {
         let mut ogg = encode(&speechlike(16_000, 1.0), 16_000).unwrap();
         let last = ogg.len() - 1;
         ogg[last] ^= 0x55;
-        assert_eq!(decode(&ogg, 16_000), Err(VoiceMessageError::Invalid("page CRC mismatch")));
+        assert_eq!(
+            decode(&ogg, 16_000),
+            Err(VoiceMessageError::Invalid("page CRC mismatch"))
+        );
     }
 
     #[test]
@@ -539,7 +577,11 @@ mod tests {
     #[ignore]
     fn size_per_minute() {
         let ogg = encode(&speechlike(16_000, 60.0), 16_000).unwrap();
-        println!("one minute: {} bytes ({:.1} kbps)", ogg.len(), ogg.len() as f64 * 8.0 / 60_000.0);
+        println!(
+            "one minute: {} bytes ({:.1} kbps)",
+            ogg.len(),
+            ogg.len() as f64 * 8.0 / 60_000.0
+        );
         if let Ok(path) = std::env::var("IDFON_VOICE_SAMPLE") {
             std::fs::write(path, encode(&speechlike(16_000, 3.0), 16_000).unwrap()).unwrap();
         }
@@ -555,7 +597,10 @@ mod tests {
         let mut offset = 0;
         for _ in 0..index {
             let count = usize::from(ogg[offset + 26]);
-            let body: usize = ogg[offset + 27..offset + 27 + count].iter().map(|&v| usize::from(v)).sum();
+            let body: usize = ogg[offset + 27..offset + 27 + count]
+                .iter()
+                .map(|&v| usize::from(v))
+                .sum();
             offset += 27 + count + body;
         }
         offset
@@ -563,7 +608,10 @@ mod tests {
 
     fn refresh_crc(ogg: &mut [u8], offset: usize) {
         let count = usize::from(ogg[offset + 26]);
-        let body: usize = ogg[offset + 27..offset + 27 + count].iter().map(|&v| usize::from(v)).sum();
+        let body: usize = ogg[offset + 27..offset + 27 + count]
+            .iter()
+            .map(|&v| usize::from(v))
+            .sum();
         let end = offset + 27 + count + body;
         ogg[offset + 22..offset + 26].fill(0);
         let crc = crc32(&ogg[offset..end]);

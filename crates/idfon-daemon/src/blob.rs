@@ -8,13 +8,12 @@ use std::{
 };
 
 use crate::blob_serve::PolicedBlobs;
+use futures_util::StreamExt;
 use idfon_core::transport::{IrohTransport, SideChannelGuard};
 use iroh::protocol::Router;
 use iroh::{address_lookup::memory::MemoryLookup, Endpoint};
-use futures_util::StreamExt;
 use iroh_blobs::{
-    api::remote::GetProgressItem, store::fs::FsStore, ticket::BlobTicket, BlobFormat,
-    ALPN as BLOBS_ALPN,
+    api::remote::GetProgressItem, store::fs::FsStore, ticket::BlobTicket, BlobFormat, ALPN as BLOBS_ALPN,
 };
 
 /// A fetch that receives nothing for this long fails (`fetch_with`).
@@ -88,7 +87,11 @@ impl FetchingGuard {
             cancel: tokio::sync::watch::channel(false).0,
         });
         entry.count += 1;
-        Self { hash, id: entry.id, cancelled: entry.cancel.subscribe() }
+        Self {
+            hash,
+            id: entry.id,
+            cancelled: entry.cancel.subscribe(),
+        }
     }
 
     /// Resolves once `cancel_fetch` stops this fetch; never otherwise.
@@ -242,7 +245,10 @@ async fn read_own(ticket: &BlobTicket) -> anyhow::Result<Option<Vec<u8>>> {
     let id = ticket.addr().id;
     let Some(provider) = providers.values().find(|provider| {
         provider.served.contains_key(&id)
-            || provider.fallback.as_ref().is_some_and(|(endpoint, _)| endpoint.id() == id)
+            || provider
+                .fallback
+                .as_ref()
+                .is_some_and(|(endpoint, _)| endpoint.id() == id)
     }) else {
         return Ok(None);
     };
@@ -435,17 +441,10 @@ fn cache_matches(path: &Path, hash: iroh_blobs::Hash) -> bool {
 /// Waits until a direct IP path is selected, or `limit` elapses. The relay
 /// path already works; this only decides whether the transfer starts before or
 /// after hole punching wins.
-async fn wait_for_direct_path(
-    conn: &iroh::endpoint::Connection,
-    limit: std::time::Duration,
-) -> bool {
+async fn wait_for_direct_path(conn: &iroh::endpoint::Connection, limit: std::time::Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
-        if conn
-            .paths()
-            .iter()
-            .any(|path| path.is_ip() && path.is_selected())
-        {
+        if conn.paths().iter().any(|path| path.is_ip() && path.is_selected()) {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -603,7 +602,11 @@ mod tests {
         let started = std::time::Instant::now();
         let path = run_fetch(ticket.to_string(), dir.join("fetched"), None, None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"own bytes");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -659,8 +662,7 @@ mod tests {
     #[test]
     fn second_fetch_uses_verified_cache() {
         runtime().block_on(async {
-            let base =
-                std::env::temp_dir().join(format!("idfon-blob-cache-test-{}", std::process::id()));
+            let base = std::env::temp_dir().join(format!("idfon-blob-cache-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             // Provider side, built by hand so we can shut it down.
             no_relay();
@@ -680,9 +682,7 @@ mod tests {
             let ticket = BlobTicket::new(provider.addr(), content.hash, content.format);
             let fetch_root = base.join("fetched");
 
-            let first = fetch(ticket.to_string(), fetch_root.clone(), None, None)
-                .await
-                .unwrap();
+            let first = fetch(ticket.to_string(), fetch_root.clone(), None, None).await.unwrap();
             // Keep only the cache file, so the store's local copy cannot be
             // what makes the second fetch succeed.
             let bytes = std::fs::read(&first).unwrap();
@@ -713,8 +713,7 @@ mod tests {
     #[test]
     fn fetch_stops_past_max_bytes() {
         runtime().block_on(async {
-            let base =
-                std::env::temp_dir().join(format!("idfon-blob-max-test-{}", std::process::id()));
+            let base = std::env::temp_dir().join(format!("idfon-blob-max-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
@@ -739,7 +738,11 @@ mod tests {
                 .unwrap_err();
             assert!(error.is::<BlobTooLarge>(), "{error}");
             // No retries: each would have slept a second first.
-            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
             assert!(!fetch_root.join(format!("{}.blob", ticket.hash())).exists());
 
             // Allowed in full, the same blob comes through.
@@ -760,8 +763,7 @@ mod tests {
     #[test]
     fn stopped_fetch_resumes_from_what_arrived() {
         runtime().block_on(async {
-            let base =
-                std::env::temp_dir().join(format!("idfon-blob-resume-test-{}", std::process::id()));
+            let base = std::env::temp_dir().join(format!("idfon-blob-resume-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
@@ -804,12 +806,10 @@ mod tests {
     #[test]
     fn cancel_stops_a_fetch() {
         no_relay();
-        let base =
-            std::env::temp_dir().join(format!("idfon-blob-cancel-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("idfon-blob-cancel-test-{}", std::process::id()));
         // A provider nobody answers for: the dial hangs until its timeout.
         let nobody = iroh::SecretKey::generate().public();
-        let addr = iroh::EndpointAddr::new(nobody)
-            .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+        let addr = iroh::EndpointAddr::new(nobody).with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
         let ticket = BlobTicket::new(addr, iroh_blobs::Hash::new(b"never served"), BlobFormat::Raw);
         let text = ticket.to_string();
         assert!(!cancel_fetch(&text).unwrap(), "nothing to cancel yet");
@@ -817,7 +817,10 @@ mod tests {
         let fetch = runtime().spawn(fetch(text.clone(), root, None, None));
         let started = std::time::Instant::now();
         while !fetching().contains_key(&ticket.hash()) {
-            assert!(started.elapsed() < std::time::Duration::from_secs(5), "fetch never started");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "fetch never started"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -825,7 +828,11 @@ mod tests {
         assert!(cancel_fetch(&text).unwrap());
         let error = runtime().block_on(fetch).unwrap().unwrap_err();
         assert!(error.is::<FetchCancelled>(), "{error}");
-        assert!(stopped_at.elapsed() < std::time::Duration::from_secs(2), "{:?}", stopped_at.elapsed());
+        assert!(
+            stopped_at.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            stopped_at.elapsed()
+        );
         let next = FetchingGuard::new(ticket.hash());
         assert!(!next.is_cancelled());
         drop(next);
@@ -840,17 +847,12 @@ mod tests {
     fn put_and_fetch_ride_identity_endpoints() {
         no_relay();
         runtime().block_on(async {
-            let base = std::env::temp_dir()
-                .join(format!("idfon-blob-identity-test-{}", std::process::id()));
+            let base = std::env::temp_dir().join(format!("idfon-blob-identity-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             let serve = |transport: Arc<IrohTransport>| {
                 tokio::spawn(async move {
                     let _ = transport
-                        .serve(|_| async {
-                            Err(idfon_core::transport::TransportError::Failed(
-                                "unused".into(),
-                            ))
-                        })
+                        .serve(|_| async { Err(idfon_core::transport::TransportError::Failed("unused".into())) })
                         .await;
                 })
             };
@@ -881,8 +883,7 @@ mod tests {
     /// A truncated or tampered cache file must not be served.
     #[test]
     fn cache_rejects_corrupt_file() {
-        let root =
-            std::env::temp_dir().join(format!("idfon-blob-cache-corrupt-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("idfon-blob-cache-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let data = b"cache me";

@@ -3,18 +3,16 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use getrandom::{rand_core::UnwrapErr, SysRng};
 use idfon_protocol::intro::IntroError;
-use idfon_protocol::{
-    Capability, Introduction, MessageContent, MessageEnvelope, PeerAuth, VoiceRoute,
-};
+use idfon_protocol::{Capability, Introduction, MessageContent, MessageEnvelope, PeerAuth, VoiceRoute};
 use rcan::{Capability as RcanCapability, Delegation, Expires};
 use serde::Serialize;
 use thiserror::Error;
 
 #[cfg(not(target_family = "wasm"))]
 pub mod affinity;
+pub mod alpn;
 #[cfg(all(feature = "relay-gate", not(target_family = "wasm")))]
 pub mod direct_gate;
-pub mod alpn;
 pub mod path;
 // Gossip + tokio I/O are native-only; the wasm build (Cloudflare Worker) uses
 // only the security helpers in this file.
@@ -36,8 +34,6 @@ pub enum AuthError {
     #[error("message authentication serialization failed")]
     Serialization,
 }
-
-
 
 /// A peer's identity: the Ed25519 key it signs with. The hex of its public
 /// half is the peer id (`PeerAuth.peer_id`, ticket subjects and issuers),
@@ -116,11 +112,7 @@ pub fn new_traceparent() -> String {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let digest = blake3::hash(format!("{}:{}:{}", nanos, std::process::id(), seq).as_bytes());
     let bytes = digest.as_bytes();
-    format!(
-        "00-{}-{}-01",
-        hex::encode(&bytes[..16]),
-        hex::encode(&bytes[16..24])
-    )
+    format!("00-{}-{}-01", hex::encode(&bytes[..16]), hex::encode(&bytes[16..24]))
 }
 
 /// Stable, non-revealing account handle: `blake3(account_id)` in lowercase hex.
@@ -152,9 +144,6 @@ pub fn parse_endpoint_ref(value: &str) -> Option<iroh::EndpointId> {
         _ => value.parse::<iroh::EndpointId>().ok(),
     }
 }
-
-
-
 
 /// Signs a logical message. The endpoint ID is included to bind the proof to
 /// the endpoint that claims to represent the peer.
@@ -259,11 +248,7 @@ impl TicketDoc {
 /// `path_scope`, both when serving and when delegating.
 pub fn path_in_scope(path: &str, scope: &str) -> bool {
     let scope = scope.trim_end_matches('/');
-    scope.is_empty()
-        || path == scope
-        || path
-            .strip_prefix(scope)
-            .is_some_and(|rest| rest.starts_with('/'))
+    scope.is_empty() || path == scope || path.strip_prefix(scope).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The capability bytes rcan signs and carries: the ticket document as JSON
@@ -299,8 +284,7 @@ pub struct CapabilityTicket {
 
 impl CapabilityTicket {
     fn from_delegation(delegation: Delegation<DocText>) -> Result<Self, AuthError> {
-        let doc = serde_json::from_str(delegation.capability().0.as_str())
-            .map_err(|_| AuthError::Serialization)?;
+        let doc = serde_json::from_str(delegation.capability().0.as_str()).map_err(|_| AuthError::Serialization)?;
         Ok(Self { delegation, doc })
     }
 
@@ -308,8 +292,7 @@ impl CapabilityTicket {
     /// deserializing, so a returned ticket is authentic; the document shape is
     /// validated here.
     pub fn decode(token: &str) -> Result<Self, AuthError> {
-        let delegation = Delegation::<DocText>::decode_string(token)
-            .map_err(|_| AuthError::VerificationFailed)?;
+        let delegation = Delegation::<DocText>::decode_string(token).map_err(|_| AuthError::VerificationFailed)?;
         Self::from_delegation(delegation)
     }
 
@@ -562,13 +545,7 @@ pub fn relay_owner_proof_bytes(identity: &str, endpoint: &str, nonce: &str, orig
 }
 
 /// Signs the owner proof with the **identity** key (never the endpoint key).
-pub fn sign_relay_owner_proof(
-    key: &IdentityKey,
-    identity: &str,
-    endpoint: &str,
-    nonce: &str,
-    origin: &str,
-) -> String {
+pub fn sign_relay_owner_proof(key: &IdentityKey, identity: &str, endpoint: &str, nonce: &str, origin: &str) -> String {
     hex::encode(
         key.sign(&relay_owner_proof_bytes(identity, endpoint, nonce, origin))
             .to_bytes(),
@@ -766,9 +743,7 @@ mod tests {
             &key,
             "endpoint-a",
             "msg-1",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "retry-1",
             None,
         )
@@ -925,10 +900,7 @@ mod tests {
         // A wider path or an extra capability is refused by the chain check.
         for widened in [
             doc(vec![Capability::MessageReceive], "/other"),
-            doc(
-                vec![Capability::MessageReceive, Capability::McpTransport],
-                "/fs/public",
-            ),
+            doc(vec![Capability::MessageReceive, Capability::McpTransport], "/fs/public"),
         ] {
             let bad = Delegation::delegate(
                 &holder,
@@ -974,10 +946,7 @@ mod tests {
         let mut envelope = sign_state_sync(&key, key.peer_id(), "batch-1".into(), vec![event]);
         assert_eq!(verify_state_sync(&envelope), Ok(()));
         envelope.batch_id = "batch-2".into();
-        assert_eq!(
-            verify_state_sync(&envelope),
-            Err(AuthError::VerificationFailed)
-        );
+        assert_eq!(verify_state_sync(&envelope), Err(AuthError::VerificationFailed));
     }
 
     #[test]
@@ -987,9 +956,7 @@ mod tests {
             &key,
             "endpoint-a",
             "msg-1",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "retry-1",
             None,
         )
@@ -1041,9 +1008,7 @@ mod tests {
             &key,
             "endpoint-a",
             "msg-trace",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "retry-trace",
             None,
         )
@@ -1158,7 +1123,11 @@ mod tests {
             for (index, tamper) in tampered.iter().enumerate() {
                 let mut copy = intro.clone();
                 tamper(&mut copy);
-                assert_eq!(verify_introduction(&copy, NOW), Err(IntroError::Signature), "field {index}");
+                assert_eq!(
+                    verify_introduction(&copy, NOW),
+                    Err(IntroError::Signature),
+                    "field {index}"
+                );
             }
         }
 
@@ -1167,8 +1136,15 @@ mod tests {
             let key = IdentityKey::generate();
             let subject = IdentityKey::generate().peer_id();
             let at = |issued| sign_introduction(&key, "Don", subject.clone(), None, issued, false, None).unwrap();
-            assert_eq!(verify_introduction(&at(NOW + MAX_INTRO_FUTURE_SECS), NOW), Ok(()), "skew allowed");
-            assert_eq!(verify_introduction(&at(NOW + MAX_INTRO_FUTURE_SECS + 1), NOW), Err(IntroError::Future));
+            assert_eq!(
+                verify_introduction(&at(NOW + MAX_INTRO_FUTURE_SECS), NOW),
+                Ok(()),
+                "skew allowed"
+            );
+            assert_eq!(
+                verify_introduction(&at(NOW + MAX_INTRO_FUTURE_SECS + 1), NOW),
+                Err(IntroError::Future)
+            );
             // No expiry: an old introduction is still context.
             assert_eq!(verify_introduction(&at(1), NOW), Ok(()));
         }

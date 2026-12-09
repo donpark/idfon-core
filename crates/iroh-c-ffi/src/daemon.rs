@@ -131,9 +131,7 @@ pub unsafe extern "C" fn idfon_request(
     out_len: *mut usize,
     ok: *mut u8,
 ) -> i32 {
-    use crate::client::{
-        IDFON_EARG, IDFON_ECONNECT, IDFON_EINVALID, IDFON_EREQUEST, IDFON_ETOOLARGE, IDFON_OK,
-    };
+    use crate::client::{IDFON_EARG, IDFON_ECONNECT, IDFON_EINVALID, IDFON_EREQUEST, IDFON_ETOOLARGE, IDFON_OK};
 
     if out.is_null() || out_len.is_null() || (req.is_null() && req_len > 0) {
         return IDFON_EARG;

@@ -34,7 +34,10 @@ mod tests {
             }
             let text = std::str::from_utf8(a).unwrap();
             let legacy = *a == HEALTH;
-            assert!(legacy || (text.starts_with("idfon/") && text.matches('/').count() == 2), "{text}");
+            assert!(
+                legacy || (text.starts_with("idfon/") && text.matches('/').count() == 2),
+                "{text}"
+            );
         }
     }
 }

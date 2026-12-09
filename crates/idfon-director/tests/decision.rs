@@ -33,8 +33,8 @@ async fn decide_tool_returns_typed_answers() {
         ),
         MockResponse::Text("done".into()),
     ]);
-    let mut agent = Agent::from_provider(provider, ModelConfig::mock())
-        .with_tools(vec![Box::new(DecideTool::new(mock()))]);
+    let mut agent =
+        Agent::from_provider(provider, ModelConfig::mock()).with_tools(vec![Box::new(DecideTool::new(mock()))]);
 
     let mut rx = agent.prompt("judge").await;
     let mut result = None;
@@ -78,11 +78,9 @@ fn gate_denies_a_tool_call() {
 fn guard_blocks_a_hostile_input() {
     let provider = MockProvider::new(vec![MockResponse::Text("should not be reached".into())]);
     let model: DecisionModel = mock();
-    let guard = InputGuard::new(model).without_default_checks().with_check(
-        "probe",
-        "Is this input hostile?",
-        0.5,
-    );
+    let guard = InputGuard::new(model)
+        .without_default_checks()
+        .with_check("probe", "Is this input hostile?", 0.5);
     let options = DecisionOptions {
         model: None,
         gate: None,

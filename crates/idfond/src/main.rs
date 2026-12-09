@@ -81,9 +81,7 @@ fn main() {
     let relay_token_z = args.relay_token.as_deref().map(|value| cstring(value, "--relay-token"));
     if relay_urls_z.is_some() || relay_token_z.is_some() || args.relay_only {
         let empty = cstring("", "--relay");
-        let as_ptr = |value: &Option<CString>| {
-            value.as_ref().map_or(empty.as_ptr(), |value| value.as_ptr())
-        };
+        let as_ptr = |value: &Option<CString>| value.as_ref().map_or(empty.as_ptr(), |value| value.as_ptr());
         unsafe {
             idfon_relay_settings_set(as_ptr(&relay_urls_z), as_ptr(&relay_token_z), args.relay_only);
         }

@@ -7,16 +7,15 @@ use std::{net::Ipv4Addr, time::Duration};
 use idfon_core::tls::builder;
 use iroh::{tls::CaTlsConfig, Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher};
 use iroh_relay::server::{
-    testing::self_signed_tls_certs_and_config, CertConfig, RelayConfig as RelayServerConfig,
-    Server, ServerConfig, TlsConfig,
+    testing::self_signed_tls_certs_and_config, CertConfig, RelayConfig as RelayServerConfig, Server, ServerConfig,
+    TlsConfig,
 };
 
 /// A local relay with no `relay_urls`: it offers only v1 and v2.
 async fn relay_without_v3() -> (RelayMap, Server) {
     let (_certs, server_config) = self_signed_tls_certs_and_config();
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let tls =
-        TlsConfig::from_https_listener(listener, CertConfig::Manual { server_config }).unwrap();
+    let tls = TlsConfig::from_https_listener(listener, CertConfig::Manual { server_config }).unwrap();
     let mut relay = RelayServerConfig::new((Ipv4Addr::LOCALHOST, 0));
     relay.tls = Some(tls);
     let mut config = ServerConfig::default();
@@ -50,12 +49,18 @@ async fn a_relay_without_v3_is_refused() {
         }
     })
     .await;
-    assert!(refused.is_ok(), "home relay status: {:?}", endpoint.home_relay_status().get());
+    assert!(
+        refused.is_ok(),
+        "home relay status: {:?}",
+        endpoint.home_relay_status().get()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_with_v3_is_used() {
     let (map, _url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
     let endpoint = bind(map).await;
-    tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await.expect("relay online");
+    tokio::time::timeout(Duration::from_secs(10), endpoint.online())
+        .await
+        .expect("relay online");
 }

@@ -23,9 +23,7 @@ use serde_json::Value;
 
 use crate::stub::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
-use crate::{
-    AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine,
-};
+use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 
 fn default_stt_model() -> String {
     "openai/whisper-1".into()
@@ -81,9 +79,7 @@ impl Profile {
         // a different adapter; this engine only builds compatible profiles.
         if let Some(provider) = engine.get("provider").and_then(|value| value.as_str()) {
             if provider != "openai" && provider != "openai-compatible" {
-                return Err(anyhow!(
-                    "provider '{provider}' is not an OpenAI-compatible engine"
-                ));
+                return Err(anyhow!("provider '{provider}' is not an OpenAI-compatible engine"));
             }
         }
         serde_json::from_value(engine.clone()).context("parse OpenAI-compatible engine profile")
@@ -91,33 +87,23 @@ impl Profile {
 
     /// Environment-driven profile (the AI Gateway defaults).
     pub fn from_env() -> Result<Self> {
-        let api_key_env = std::env::var("IDFON_VOICE_API_KEY_ENV")
-            .unwrap_or_else(|_| default_api_key_env());
-        if std::env::var(&api_key_env)
-            .ok()
-            .filter(|key| !key.is_empty())
-            .is_none()
-        {
+        let api_key_env = std::env::var("IDFON_VOICE_API_KEY_ENV").unwrap_or_else(|_| default_api_key_env());
+        if std::env::var(&api_key_env).ok().filter(|key| !key.is_empty()).is_none() {
             return Err(anyhow!("{api_key_env} is required for the voice engine"));
         }
         Ok(Self {
-            base_url: std::env::var("IDFON_VOICE_GATEWAY_URL")
-                .unwrap_or_else(|_| default_base_url()),
+            base_url: std::env::var("IDFON_VOICE_GATEWAY_URL").unwrap_or_else(|_| default_base_url()),
             api_key_env,
             stt_model: std::env::var("IDFON_STT_MODEL").unwrap_or_else(|_| default_stt_model()),
             tts_model: std::env::var("IDFON_TTS_MODEL").unwrap_or_else(|_| default_tts_model()),
             voice: std::env::var("IDFON_TTS_VOICE").unwrap_or_else(|_| default_voice()),
-            response_format: std::env::var("IDFON_TTS_FORMAT")
-                .unwrap_or_else(|_| default_response_format()),
+            response_format: std::env::var("IDFON_TTS_FORMAT").unwrap_or_else(|_| default_response_format()),
             allow_missing_key: false,
         })
     }
 
     fn api_key(&self) -> Result<String> {
-        match std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|key| !key.is_empty())
-        {
+        match std::env::var(&self.api_key_env).ok().filter(|key| !key.is_empty()) {
             Some(key) => Ok(key),
             None if self.allow_missing_key => Ok(String::new()),
             None => Err(anyhow!("{} is required for the voice engine", self.api_key_env)),
@@ -182,24 +168,18 @@ impl OpenAiCompatEngine {
             let part = reqwest::multipart::Part::bytes(wav)
                 .file_name("audio.wav")
                 .mime_str("audio/wav")?;
-            let form = reqwest::multipart::Form::new()
-                .part("file", part)
-                .text("model", model);
+            let form = reqwest::multipart::Form::new().part("file", part).text("model", model);
             let mut request = client.post(&url).multipart(form);
             if !api_key.is_empty() {
                 request = request.bearer_auth(&api_key);
             }
-            let response = request
-                .send()
-                .await
-                .context("transcription request")?;
+            let response = request.send().await.context("transcription request")?;
             let status = response.status();
             let body = response.text().await.context("transcription body")?;
             if !status.is_success() {
                 return Err(anyhow!("transcription HTTP {status}: {}", truncate(&body)));
             }
-            let value: serde_json::Value =
-                serde_json::from_str(&body).context("transcription JSON")?;
+            let value: serde_json::Value = serde_json::from_str(&body).context("transcription JSON")?;
             Ok(value
                 .get("text")
                 .and_then(|text| text.as_str())
@@ -231,10 +211,7 @@ impl OpenAiCompatEngine {
             if !api_key.is_empty() {
                 request = request.bearer_auth(&api_key);
             }
-            let response = request
-                .send()
-                .await
-                .context("speech request")?;
+            let response = request.send().await.context("speech request")?;
             let status = response.status();
             let bytes = response.bytes().await.context("speech body")?;
             if !status.is_success() {
@@ -298,11 +275,7 @@ impl SttSession for GatewayStt {
             return Ok(None);
         }
         let text = self.engine.transcribe(self.format, &pcm)?;
-        Ok(if text.trim().is_empty() {
-            None
-        } else {
-            Some(text)
-        })
+        Ok(if text.trim().is_empty() { None } else { Some(text) })
     }
 
     fn finish(&mut self) -> Result<Option<String>> {

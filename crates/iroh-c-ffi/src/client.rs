@@ -34,11 +34,7 @@ pub const IDFON_EINVALID: i32 = -7; // response is not a valid protocol Response
 /// `profile` is NULL or a NUL-terminated string; `out` is NULL or valid for
 /// `cap` bytes of writes.
 #[no_mangle]
-pub unsafe extern "C" fn idfon_client_socket_path(
-    profile: *const c_char,
-    out: *mut u8,
-    cap: usize,
-) -> i32 {
+pub unsafe extern "C" fn idfon_client_socket_path(profile: *const c_char, out: *mut u8, cap: usize) -> i32 {
     if out.is_null() {
         return IDFON_EARG;
     }
@@ -85,8 +81,7 @@ pub unsafe extern "C" fn idfon_client_request(
     ok: *mut u8,
     connect_timeout_ms: u32,
 ) -> i32 {
-    if socket_path.is_null() || out.is_null() || out_len.is_null() || (req.is_null() && req_len > 0)
-    {
+    if socket_path.is_null() || out.is_null() || out_len.is_null() || (req.is_null() && req_len > 0) {
         return IDFON_EARG;
     }
     if req_len > idfon_protocol::MAX_FRAME_BYTES {
@@ -103,12 +98,11 @@ pub unsafe extern "C" fn idfon_client_request(
         unsafe { std::slice::from_raw_parts(req, req_len) }
     };
 
-    let mut client =
-        match Client::connect_with_retry(path, Duration::from_millis(connect_timeout_ms as u64)) {
-            Ok(client) => client,
-            Err(ClientError::Connect(_)) => return IDFON_ECONNECT,
-            Err(_) => return IDFON_EARG,
-        };
+    let mut client = match Client::connect_with_retry(path, Duration::from_millis(connect_timeout_ms as u64)) {
+        Ok(client) => client,
+        Err(ClientError::Connect(_)) => return IDFON_ECONNECT,
+        Err(_) => return IDFON_EARG,
+    };
     let response = match client.request(request) {
         Ok(response) => response,
         Err(error) => return error_code(&error),
@@ -157,10 +151,7 @@ mod tests {
     fn unique_dir(name: &str) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "idfon-ffi-{}-{name}",
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir().join(format!("idfon-ffi-{}-{name}", COUNTER.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -268,11 +259,8 @@ mod tests {
             stream.read_exact(&mut header).unwrap();
             let mut request = vec![0u8; u32::from_be_bytes(header) as usize];
             stream.read_exact(&mut request).unwrap();
-            let response =
-                br#"{"version":1,"id":"t1","ok":true,"operation":"status","result":{}}"#.to_vec();
-            stream
-                .write_all(&(response.len() as u32).to_be_bytes())
-                .unwrap();
+            let response = br#"{"version":1,"id":"t1","ok":true,"operation":"status","result":{}}"#.to_vec();
+            stream.write_all(&(response.len() as u32).to_be_bytes()).unwrap();
             stream.write_all(&response).unwrap();
         });
         let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();

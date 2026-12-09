@@ -206,9 +206,7 @@ mod tests {
     fn first_audio_precedes_turn_completion() {
         let mut speaker = speaker();
         // A single complete clause produces audio mid-turn.
-        let chunks = speaker
-            .push(MessageDelta::new("turn-1", 0, 0, "Hello there."))
-            .unwrap();
+        let chunks = speaker.push(MessageDelta::new("turn-1", 0, 0, "Hello there.")).unwrap();
         assert!(!chunks.is_empty(), "audio must start before finish()");
         // finish still yields whatever tail remains.
         assert!(speaker.finish().is_ok());
@@ -217,31 +215,23 @@ mod tests {
     #[test]
     fn provider_retry_does_not_speak_twice() {
         let mut speaker = speaker();
-        let first = speaker
-            .push(MessageDelta::new("turn-1", 0, 0, "One."))
-            .unwrap();
+        let first = speaker.push(MessageDelta::new("turn-1", 0, 0, "One.")).unwrap();
         assert!(!first.is_empty());
         // Same coordinate again (retry) is ignored.
-        let retry = speaker
-            .push(MessageDelta::new("turn-1", 0, 0, "One."))
-            .unwrap();
+        let retry = speaker.push(MessageDelta::new("turn-1", 0, 0, "One.")).unwrap();
         assert!(retry.is_empty());
         // A different sequence still speaks.
-        let next = speaker
-            .push(MessageDelta::new("turn-1", 0, 1, "Two."))
-            .unwrap();
+        let next = speaker.push(MessageDelta::new("turn-1", 0, 1, "Two.")).unwrap();
         assert!(!next.is_empty());
     }
 
     #[test]
     fn envelopes_are_never_spoken_even_when_split_across_deltas() {
         let mut speaker = speaker();
-        assert!(
-            !speaker
-                .push(MessageDelta::new("turn-1", 0, 0, "Here is the chart."))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!speaker
+            .push(MessageDelta::new("turn-1", 0, 0, "Here is the chart."))
+            .unwrap()
+            .is_empty());
         // The marker arrives split across two deltas; nothing after it speaks.
         assert!(speaker
             .push(MessageDelta::new("turn-1", 0, 1, "\nIDFON-ART"))

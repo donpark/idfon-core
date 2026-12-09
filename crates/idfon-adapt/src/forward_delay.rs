@@ -141,10 +141,7 @@ impl Baseline {
     /// Fold in one frame's delay; its wait beyond the baseline, in
     /// microseconds, or `None` when the frame starts the stream over.
     fn wait(&mut self, now: Instant, delay: i64) -> Option<u64> {
-        if self
-            .last
-            .is_some_and(|last| (delay - last).abs() > DISCONTINUITY_US)
-        {
+        if self.last.is_some_and(|last| (delay - last).abs() > DISCONTINUITY_US) {
             self.buckets.clear();
         }
         self.last = Some(delay);
@@ -156,9 +153,7 @@ impl Baseline {
             self.buckets.pop_front();
         }
         match self.buckets.back_mut() {
-            Some((start, min)) if now.saturating_duration_since(*start) < BUCKET => {
-                *min = (*min).min(delay)
-            }
+            Some((start, min)) if now.saturating_duration_since(*start) < BUCKET => *min = (*min).min(delay),
             _ => self.buckets.push_back((now, delay)),
         }
         let floor = self.buckets.iter().map(|(_, min)| *min).min()?;
@@ -205,18 +200,15 @@ mod tests {
         let start = Instant::now();
         // 2 s clear, then every frame waits 60 ms more.
         feed(&mut meter, start, 120, 33 * MS, 1_000, |n| {
-            if n < 60 { 20 * MS } else { 80 * MS }
+            if n < 60 {
+                20 * MS
+            } else {
+                80 * MS
+            }
         });
         meter.report();
         let later = start + 33 * MS * 120;
-        feed(
-            &mut meter,
-            later,
-            6,
-            33 * MS,
-            1_000 + (33_000 * 120),
-            |_| 80 * MS,
-        );
+        feed(&mut meter, later, 6, 33 * MS, 1_000 + (33_000 * 120), |_| 80 * MS);
         let report = meter.report().expect("frames arrived");
         assert_eq!(report.queue, 60 * MS);
         assert_eq!(report.p50, 60 * MS);
@@ -241,10 +233,7 @@ mod tests {
             let first = period * 6;
             for n in first..first + 6 {
                 let sent = 33 * MS * n as u32;
-                meter.record(
-                    start + sent + 20 * MS + behind(n),
-                    1_000 + sent.as_micros() as u64,
-                );
+                meter.record(start + sent + 20 * MS + behind(n), 1_000 + sent.as_micros() as u64);
             }
             let report = meter.report().expect("frames arrived");
             if period >= 2 {
@@ -261,16 +250,12 @@ mod tests {
         feed(&mut meter, start, 60, 33 * MS, 1_000, |_| 20 * MS);
         meter.report();
         let later = start + 33 * MS * 60;
-        feed(&mut meter, later, 6, 33 * MS, 1_000 + 33_000 * 60, |_| {
-            100 * MS
-        });
+        feed(&mut meter, later, 6, 33 * MS, 1_000 + 33_000 * 60, |_| 100 * MS);
         let early = meter.report().expect("frames arrived");
         assert_eq!(early.queue, Duration::ZERO, "{early:?}");
         assert_eq!(early.p50, 80 * MS);
         let after = later + 33 * MS * 6;
-        feed(&mut meter, after, 12, 33 * MS, 1_000 + 33_000 * 66, |_| {
-            100 * MS
-        });
+        feed(&mut meter, after, 12, 33 * MS, 1_000 + 33_000 * 66, |_| 100 * MS);
         let held = meter.report().expect("frames arrived");
         assert_eq!(held.queue, 80 * MS, "{held:?}");
     }
@@ -314,20 +299,9 @@ mod tests {
         feed(&mut meter, start, 2_000, 20 * MS, 1_000, slower);
         meter.report();
         let later = start + 20 * MS * 2_000;
-        feed(
-            &mut meter,
-            later,
-            10,
-            20 * MS,
-            1_000 + 20_000 * 2_000,
-            |_| 50 * MS,
-        );
+        feed(&mut meter, later, 10, 20 * MS, 1_000 + 20_000 * 2_000, |_| 50 * MS);
         let report = meter.report().expect("frames arrived");
-        assert_eq!(
-            report.max,
-            Duration::ZERO,
-            "40 s later the slower path is the baseline"
-        );
+        assert_eq!(report.max, Duration::ZERO, "40 s later the slower path is the baseline");
     }
 
     #[test]

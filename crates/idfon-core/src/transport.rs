@@ -13,8 +13,8 @@ use tokio::{
 };
 
 use idfon_protocol::{
-    decode_frame, encode_frame, room_call, AckStatus, ApiError, MessageAck, MessageContent,
-    MessageEnvelope, MAX_FRAME_BYTES,
+    decode_frame, encode_frame, room_call, AckStatus, ApiError, MessageAck, MessageContent, MessageEnvelope,
+    MAX_FRAME_BYTES,
 };
 use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
@@ -56,11 +56,7 @@ const ROOM_CALL_IDLE: Duration = Duration::from_millis(room_call::REFRESH_MS + 3
 /// does; a healthy exchange is well under a second.
 const KEPT_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn connect_attempts<T, F, Fut>(
-    attempts: u32,
-    per_try: Duration,
-    mut try_once: F,
-) -> Result<T, TransportError>
+async fn connect_attempts<T, F, Fut>(attempts: u32, per_try: Duration, mut try_once: F) -> Result<T, TransportError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, TransportError>>,
@@ -153,10 +149,7 @@ pub struct SideChannelGuard {
 
 impl Drop for SideChannelGuard {
     fn drop(&mut self) {
-        self.channels
-            .lock()
-            .expect("side channels poisoned")
-            .remove(&self.alpn);
+        self.channels.lock().expect("side channels poisoned").remove(&self.alpn);
     }
 }
 
@@ -180,12 +173,10 @@ pub enum TransportError {
     Failed(String),
 }
 
-pub type SendFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<MessageAck, TransportError>> + Send + 'a>>;
+pub type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<MessageAck, TransportError>> + Send + 'a>>;
 
 pub trait MessageTransport: Send + Sync {
-    fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope)
-        -> SendFuture<'a>;
+    fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a>;
 }
 
 /// Deterministic transport used by daemon tests. It models successful remote
@@ -227,11 +218,7 @@ impl FakeTransport {
 }
 
 impl MessageTransport for FakeTransport {
-    fn send<'a>(
-        &'a self,
-        target: &'a EndpointAddr,
-        message: &'a MessageEnvelope,
-    ) -> SendFuture<'a> {
+    fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a> {
         Box::pin(async move {
             if encode_frame(message)
                 .map_err(|_| TransportError::MessageTooLarge)?
@@ -240,10 +227,7 @@ impl MessageTransport for FakeTransport {
             {
                 return Err(TransportError::MessageTooLarge);
             }
-            self.sent
-                .lock()
-                .expect("fake transport poisoned")
-                .push(message.clone());
+            self.sent.lock().expect("fake transport poisoned").push(message.clone());
             self.sent_to
                 .lock()
                 .expect("fake transport poisoned")
@@ -285,10 +269,7 @@ struct Kept {
 impl IrohTransport {
     /// Binds with `key` (random when `None`) on `port` (ephemeral when
     /// `None`). Public callers use [`IrohTransport::builder`].
-    pub(crate) async fn bind_with(
-        key: Option<[u8; 32]>,
-        port: Option<u16>,
-    ) -> Result<Self, TransportError> {
+    pub(crate) async fn bind_with(key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
         Self::bind_configured(key, port, &|builder| builder).await
     }
 
@@ -334,9 +315,7 @@ impl IrohTransport {
         // patchbay campaign (wifi, wifi-fades, lte-fades, a deep buffer, slow
         // links, with and without --no-camera) and compare audio first.
         let transport_config = iroh::endpoint::QuicTransportConfig::builder()
-            .congestion_controller_factory(std::sync::Arc::new(
-                noq_proto::congestion::CubicConfig::default(),
-            ))
+            .congestion_controller_factory(std::sync::Arc::new(noq_proto::congestion::CubicConfig::default()))
             .build();
         let mut builder = crate::relay::apply(
             crate::tls::builder()
@@ -381,9 +360,7 @@ impl IrohTransport {
     fn kept(&self, remote: EndpointId) -> Option<Connection> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         match kept.get(&remote) {
-            Some(entry) if entry.connection.close_reason().is_none() => {
-                Some(entry.connection.clone())
-            }
+            Some(entry) if entry.connection.close_reason().is_none() => Some(entry.connection.clone()),
             Some(_) => {
                 kept.remove(&remote);
                 None
@@ -395,9 +372,7 @@ impl IrohTransport {
     /// How long a connection stays open after an exchange of `message`.
     fn idle_after(&self, message: &MessageEnvelope) -> Duration {
         match &message.content {
-            MessageContent::Text { text } if room_call::is_room_call_control(text) => {
-                self.room_idle.max(self.idle)
-            }
+            MessageContent::Text { text } if room_call::is_room_call_control(text) => self.room_idle.max(self.idle),
             _ => self.idle,
         }
     }
@@ -451,10 +426,7 @@ impl IrohTransport {
                 };
                 let Some(kept) = kept.upgrade() else { return };
                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(entry) = kept
-                    .get(&remote)
-                    .filter(|entry| entry.connection.stable_id() == id)
-                else {
+                let Some(entry) = kept.get(&remote).filter(|entry| entry.connection.stable_id() == id) else {
                     return;
                 };
                 if closed || entry.until <= tokio::time::Instant::now() {
@@ -496,11 +468,7 @@ impl IrohTransport {
         service
     }
 
-    pub fn add_side_channel(
-        &self,
-        alpn: &[u8],
-        sender: mpsc::Sender<Connection>,
-    ) -> SideChannelGuard {
+    pub fn add_side_channel(&self, alpn: &[u8], sender: mpsc::Sender<Connection>) -> SideChannelGuard {
         {
             let mut channels = self.side_channels.lock().expect("side channels poisoned");
             channels.insert(alpn.to_vec(), sender);
@@ -527,20 +495,19 @@ impl IrohTransport {
         target: &EndpointAddr,
         alpn: &[u8],
     ) -> Result<(Connection, SendStream, RecvStream), TransportError> {
-        let (connection, send, recv) =
-            connect_attempts(EXCHANGE_ATTEMPTS, EXCHANGE_TIMEOUT, || async {
-                let connection = self
-                    .endpoint
-                    .connect(target.clone(), alpn)
-                    .await
-                    .map_err(|error| TransportError::Failed(error.to_string()))?;
-                let (send, recv) = connection
-                    .open_bi()
-                    .await
-                    .map_err(|error| TransportError::Failed(error.to_string()))?;
-                Ok((connection, send, recv))
-            })
-            .await?;
+        let (connection, send, recv) = connect_attempts(EXCHANGE_ATTEMPTS, EXCHANGE_TIMEOUT, || async {
+            let connection = self
+                .endpoint
+                .connect(target.clone(), alpn)
+                .await
+                .map_err(|error| TransportError::Failed(error.to_string()))?;
+            let (send, recv) = connection
+                .open_bi()
+                .await
+                .map_err(|error| TransportError::Failed(error.to_string()))?;
+            Ok((connection, send, recv))
+        })
+        .await?;
         Ok((connection, send, recv))
     }
 
@@ -550,8 +517,7 @@ impl IrohTransport {
         F: Fn(MessageEnvelope) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Result<MessageAck, TransportError>> + Send + 'static,
     {
-        self.serve_with_peer(move |message, _remote_id| handler(message))
-            .await
+        self.serve_with_peer(move |message, _remote_id| handler(message)).await
     }
 
     /// Like [`Self::serve`], but also gives the handler the sender's dial
@@ -570,10 +536,9 @@ impl IrohTransport {
             let handler = handler.clone();
             async move {
                 let address = match endpoint.remote_info(remote_id).await {
-                    Some(info) => EndpointAddr::from_parts(
-                        remote_id,
-                        info.into_addrs().map(|address| address.into_addr()),
-                    ),
+                    Some(info) => {
+                        EndpointAddr::from_parts(remote_id, info.into_addrs().map(|address| address.into_addr()))
+                    }
                     None => EndpointAddr::new(remote_id),
                 };
                 handler(message, address).await
@@ -591,11 +556,7 @@ impl IrohTransport {
         Fut: Future<Output = Result<MessageAck, TransportError>> + Send + 'static,
     {
         loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or(TransportError::Closed)?;
+            let incoming = self.endpoint.accept().await.ok_or(TransportError::Closed)?;
             let handler = handler.clone();
             let alpn = self.alpn.clone();
             let side_channels = self.side_channels.clone();
@@ -669,8 +630,8 @@ where
         .read_to_end(MAX_FRAME_BYTES + 4)
         .await
         .map_err(|error| TransportError::Failed(error.to_string()))?;
-    let message: MessageEnvelope = decode_frame(&frame)
-        .map_err(|error| TransportError::Failed(format!("invalid message: {error}")))?;
+    let message: MessageEnvelope =
+        decode_frame(&frame).map_err(|error| TransportError::Failed(format!("invalid message: {error}")))?;
     let ack = handler(message, remote_id).await?;
     if let AckStatus::Rejected(error) = &ack.status {
         tracing::info!(target: "idfon.core", remote = %remote_id, code = ?error.code, reason = %error.message, "message rejected");
@@ -679,8 +640,7 @@ where
     send.write_all(&ack_frame)
         .await
         .map_err(|error| TransportError::Failed(error.to_string()))?;
-    send.finish()
-        .map_err(|error| TransportError::Failed(error.to_string()))
+    send.finish().map_err(|error| TransportError::Failed(error.to_string()))
 }
 
 impl IrohTransport {
@@ -820,10 +780,7 @@ impl TransportManager {
     /// on every identity's endpoint: remotes stay on the relay until
     /// [`Self::direct_gate`]'s allow list names them. Empty at first.
     #[cfg(feature = "relay-gate")]
-    pub async fn bind_gated(
-        key: Option<[u8; 32]>,
-        port: Option<u16>,
-    ) -> Result<Self, TransportError> {
+    pub async fn bind_gated(key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
         Self {
             current: RwLock::default(),
             gates: Some(RwLock::default()),
@@ -850,10 +807,7 @@ impl TransportManager {
     }
 
     /// What to apply to `identity`'s endpoint builder: its gate, if any.
-    fn configure(
-        &self,
-        identity: &str,
-    ) -> impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder + Send + Sync {
+    fn configure(&self, identity: &str) -> impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder + Send + Sync {
         #[cfg(feature = "relay-gate")]
         {
             let gate = self.direct_gate(identity);
@@ -894,15 +848,10 @@ impl TransportManager {
             .insert(identity.into(), transport)
     }
 
-    pub async fn add_identity(
-        &self,
-        identity: &str,
-        key: [u8; 32],
-    ) -> Result<String, TransportError> {
+    pub async fn add_identity(&self, identity: &str, key: [u8; 32]) -> Result<String, TransportError> {
         // Extra identities stay ephemeral: the pinned port belongs to the
         // default identity only.
-        let transport =
-            Arc::new(IrohTransport::bind_configured(Some(key), None, &self.configure(identity)).await?);
+        let transport = Arc::new(IrohTransport::bind_configured(Some(key), None, &self.configure(identity)).await?);
         let endpoint_id = transport.endpoint().id().to_string();
         self.install(identity, transport);
         Ok(endpoint_id)
@@ -927,11 +876,7 @@ impl TransportManager {
 
     /// [`Self::serve`] with the sender's dial address
     /// ([`IrohTransport::serve_with_remote_addr`]).
-    pub async fn serve_with_remote_addr<F, Fut>(
-        &self,
-        identity: &str,
-        handler: F,
-    ) -> Result<(), TransportError>
+    pub async fn serve_with_remote_addr<F, Fut>(&self, identity: &str, handler: F) -> Result<(), TransportError>
     where
         F: Fn(MessageEnvelope, EndpointAddr) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Result<MessageAck, TransportError>> + Send + 'static,
@@ -948,13 +893,8 @@ impl TransportManager {
         }
     }
 
-    pub async fn rebind(
-        &self,
-        identity: &str,
-        key: Option<[u8; 32]>,
-    ) -> Result<String, TransportError> {
-        let replacement =
-            Arc::new(IrohTransport::bind_configured(key, None, &self.configure(identity)).await?);
+    pub async fn rebind(&self, identity: &str, key: Option<[u8; 32]>) -> Result<String, TransportError> {
+        let replacement = Arc::new(IrohTransport::bind_configured(key, None, &self.configure(identity)).await?);
         let id = replacement.endpoint().id().to_string();
         if let Some(old) = self.install(identity, replacement) {
             old.endpoint().close().await;
@@ -976,19 +916,13 @@ impl TransportManager {
 }
 
 impl MessageTransport for IrohTransport {
-    fn send<'a>(
-        &'a self,
-        target: &'a EndpointAddr,
-        message: &'a MessageEnvelope,
-    ) -> SendFuture<'a> {
+    fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a> {
         Box::pin(async move {
             let frame = encode_frame(message).map_err(|_| TransportError::MessageTooLarge)?;
             let idle = self.idle_after(message);
             if let Some(connection) = self.kept(target.id) {
                 let started = std::time::Instant::now();
-                match tokio::time::timeout(KEPT_TIMEOUT, exchange(&connection, &frame, message))
-                    .await
-                {
+                match tokio::time::timeout(KEPT_TIMEOUT, exchange(&connection, &frame, message)).await {
                     Ok(result @ (Ok(_) | Err(TransportError::Rejected(_)))) => {
                         tracing::debug!(
                             target: "idfon.core",
@@ -1061,12 +995,10 @@ async fn exchange(
         .read_to_end(MAX_FRAME_BYTES)
         .await
         .map_err(|error| TransportError::Failed(error.to_string()))?;
-    let ack: MessageAck = decode_frame(&ack_frame)
-        .map_err(|error| TransportError::Failed(format!("invalid acknowledgment: {error}")))?;
+    let ack: MessageAck =
+        decode_frame(&ack_frame).map_err(|error| TransportError::Failed(format!("invalid acknowledgment: {error}")))?;
     if ack.message_id != message.message_id {
-        return Err(TransportError::Failed(
-            "acknowledgment message ID mismatch".into(),
-        ));
+        return Err(TransportError::Failed("acknowledgment message ID mismatch".into()));
     }
     match ack.status {
         AckStatus::Rejected(error) => Err(TransportError::Rejected(error)),
@@ -1099,17 +1031,16 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let mut calls = 0u32;
-            let result: Result<u8, TransportError> =
-                connect_attempts(3, Duration::from_millis(50), || {
-                    calls += 1;
-                    async move {
-                        if calls == 1 {
-                            std::future::pending::<()>().await;
-                        }
-                        Ok(7)
+            let result: Result<u8, TransportError> = connect_attempts(3, Duration::from_millis(50), || {
+                calls += 1;
+                async move {
+                    if calls == 1 {
+                        std::future::pending::<()>().await;
                     }
-                })
-                .await;
+                    Ok(7)
+                }
+            })
+            .await;
             assert_eq!(result.unwrap(), 7);
         });
     }
@@ -1124,9 +1055,7 @@ mod tests {
         no_relay();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let manager = TransportManager::bind(Some([1; 32]), None)
-                .await
-                .unwrap();
+            let manager = TransportManager::bind(Some([1; 32]), None).await.unwrap();
             let first = manager.endpoint_id("default").unwrap();
             let second = manager.rebind("default", Some([2; 32])).await.unwrap();
             assert_ne!(first, second);
@@ -1160,9 +1089,7 @@ mod tests {
                     endpoint_id: "endpoint".into(),
                     signature: "sig".into(),
                 },
-                content: MessageContent::Text {
-                    text: "hello".into(),
-                },
+                content: MessageContent::Text { text: "hello".into() },
                 idempotency_key: "key-iroh".into(),
                 capability_ticket: None,
                 conversation: None,
@@ -1171,10 +1098,7 @@ mod tests {
                 context: None,
                 introduction: None,
             };
-            let ack = sender
-                .send(&receiver.endpoint().addr(), &message)
-                .await
-                .unwrap();
+            let ack = sender.send(&receiver.endpoint().addr(), &message).await.unwrap();
             assert_eq!(ack.message_id, message.message_id);
             assert_eq!(ack.status, AckStatus::Accepted);
             task.abort();
@@ -1222,9 +1146,7 @@ mod tests {
                     endpoint_id: "endpoint".into(),
                     signature: "sig".into(),
                 },
-                content: MessageContent::Text {
-                    text: "hello".into(),
-                },
+                content: MessageContent::Text { text: "hello".into() },
                 idempotency_key: "key-rejected".into(),
                 capability_ticket: None,
                 conversation: None,
@@ -1233,10 +1155,7 @@ mod tests {
                 context: None,
                 introduction: None,
             };
-            let error = sender
-                .send(&receiver.endpoint().addr(), &message)
-                .await
-                .unwrap_err();
+            let error = sender.send(&receiver.endpoint().addr(), &message).await.unwrap_err();
             let TransportError::Rejected(error) = error else {
                 panic!("expected a rejection, got {error}");
             };
@@ -1257,9 +1176,7 @@ mod tests {
                 endpoint_id: "endpoint".into(),
                 signature: "sig".into(),
             },
-            content: MessageContent::Text {
-                text: "hello".into(),
-            },
+            content: MessageContent::Text { text: "hello".into() },
             idempotency_key: format!("key-{id}"),
             capability_ticket: None,
             conversation: None,
@@ -1271,9 +1188,7 @@ mod tests {
     }
 
     /// Serve `receiver`, accepting every message.
-    fn accept_all(
-        receiver: &Arc<IrohTransport>,
-    ) -> tokio::task::JoinHandle<Result<(), TransportError>> {
+    fn accept_all(receiver: &Arc<IrohTransport>) -> tokio::task::JoinHandle<Result<(), TransportError>> {
         let receiver = Arc::clone(receiver);
         tokio::spawn(async move {
             receiver
@@ -1376,13 +1291,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let key = [7u8; 32];
-            let first = Arc::new(
-                IrohTransport::builder()
-                    .secret_key(key)
-                    .bind()
-                    .await
-                    .unwrap(),
-            );
+            let first = Arc::new(IrohTransport::builder().secret_key(key).bind().await.unwrap());
             let sender = IrohTransport::builder().bind().await.unwrap();
             let task = accept_all(&first);
             let remote = first.endpoint().id();
@@ -1394,13 +1303,7 @@ mod tests {
             task.abort();
             first.endpoint().close().await;
 
-            let second = Arc::new(
-                IrohTransport::builder()
-                    .secret_key(key)
-                    .bind()
-                    .await
-                    .unwrap(),
-            );
+            let second = Arc::new(IrohTransport::builder().secret_key(key).bind().await.unwrap());
             let task = accept_all(&second);
             let ack = tokio::time::timeout(
                 Duration::from_secs(20),
@@ -1433,9 +1336,7 @@ mod tests {
                 endpoint_id: "endpoint".into(),
                 signature: "sig".into(),
             },
-            content: MessageContent::Text {
-                text: "hello".into(),
-            },
+            content: MessageContent::Text { text: "hello".into() },
             idempotency_key: "key-1".into(),
             capability_ticket: None,
             conversation: None,

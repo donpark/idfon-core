@@ -78,10 +78,7 @@ pub(crate) struct Forward {
 impl Forward {
     /// A video frame from `peer` arrived at `arrival`, stamped `pts_us`.
     pub(crate) fn record(&self, peer: EndpointId, arrival: Instant, pts_us: u64) {
-        lock(&self.measured)
-            .entry(peer)
-            .or_default()
-            .record(arrival, pts_us);
+        lock(&self.measured).entry(peer).or_default().record(arrival, pts_us);
     }
 
     /// The standing queue `viewer` last reported on the path to it, if fresh.
@@ -158,10 +155,7 @@ pub(crate) fn create_track(
 
 /// Publish call `call`'s measurements and sending rate every [`PERIOD`] until
 /// the call or the writer goes.
-pub(crate) fn spawn_reporter(
-    call: u64,
-    writer: iroh_live::ValueWriter<Value>,
-) -> tokio::task::JoinHandle<()> {
+pub(crate) fn spawn_reporter(call: u64, writer: iroh_live::ValueWriter<Value>) -> tokio::task::JoinHandle<()> {
     crate::util::TOKIO_EXECUTOR.spawn(async move {
         let mut interval = tokio::time::interval(PERIOD);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -244,14 +238,15 @@ mod tests {
             viewer.record(sender, start + sent, 1_000 + sent.as_micros() as u64);
         }
         let reports = viewer.take_reports();
-        let wire = reports
-            .get(&sender.to_string())
-            .expect("the sender's entry");
+        let wire = reports.get(&sender.to_string()).expect("the sender's entry");
         assert_eq!((wire.queue_us, wire.frames), (0, 10));
         assert!(viewer.take_reports().is_empty(), "nothing new arrived");
 
         // Across the wire and into the sender's call.
-        let value = Value { peers: reports, sending_bps: None };
+        let value = Value {
+            peers: reports,
+            sending_bps: None,
+        };
         let text = serde_json::to_string(&value).expect("encodes");
         let back: Value = serde_json::from_str(&text).expect("decodes");
         let ours = Forward::default();
@@ -259,11 +254,7 @@ mod tests {
         ours.heard(from, back.peers[&sender.to_string()]);
         let now = Instant::now();
         assert_eq!(ours.queue_to(&from, now), Some(Duration::ZERO));
-        assert_eq!(
-            ours.queue_to(&id(3), now),
-            None,
-            "another viewer reported nothing"
-        );
+        assert_eq!(ours.queue_to(&id(3), now), None, "another viewer reported nothing");
         assert_eq!(
             ours.queue_to(&from, now + FRESH * 2),
             None,

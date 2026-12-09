@@ -93,9 +93,7 @@ impl DeterministicDirector {
     }
 
     pub fn present(&mut self, msg_id: impl Into<String>) {
-        self.log.push(Directive::Present {
-            msg_id: msg_id.into(),
-        });
+        self.log.push(Directive::Present { msg_id: msg_id.into() });
     }
 
     pub fn suppress(&mut self, msg_id: impl Into<String>) {

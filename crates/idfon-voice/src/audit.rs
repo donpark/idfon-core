@@ -54,10 +54,7 @@ pub struct AuditLog {
 
 impl AuditLog {
     pub fn record(&self, utterance: Utterance) {
-        self.entries
-            .lock()
-            .expect("audit log poisoned")
-            .push(utterance);
+        self.entries.lock().expect("audit log poisoned").push(utterance);
     }
 
     pub fn entries(&self) -> Vec<Utterance> {
@@ -87,16 +84,10 @@ mod tests {
             Speaker::System,
         ];
         let tokens: Vec<_> = labels.iter().map(|speaker| speaker.as_str()).collect();
-        assert_eq!(
-            tokens,
-            ["caller", "agent", "director", "voice-service", "system"]
-        );
+        assert_eq!(tokens, ["caller", "agent", "director", "voice-service", "system"]);
         // Distinct tokens (no label collision / forgery).
         assert_eq!(
-            tokens
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
+            tokens.iter().collect::<std::collections::HashSet<_>>().len(),
             tokens.len()
         );
     }

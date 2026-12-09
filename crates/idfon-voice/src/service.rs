@@ -8,8 +8,8 @@
 //! `speak()` wins).
 
 use crate::{
-    AudioFormat, AuditLog, ModelRegistry, PcmChunk, SpeakAuthorizer, SpeakDenied, SpeakPolicy,
-    Speaker, Utterance, VoiceEngine,
+    AudioFormat, AuditLog, ModelRegistry, PcmChunk, SpeakAuthorizer, SpeakDenied, SpeakPolicy, Speaker, Utterance,
+    VoiceEngine,
 };
 use idfon_protocol::Capability;
 
@@ -99,10 +99,7 @@ impl VoiceService {
             .registry
             .resolve(voice)
             .ok_or_else(|| SpeakError::UnknownVoice(voice.to_string()))?;
-        let mut tts = self
-            .engine
-            .tts(&model.voice, self.format)
-            .map_err(SpeakError::Engine)?;
+        let mut tts = self.engine.tts(&model.voice, self.format).map_err(SpeakError::Engine)?;
         // G2P front end: speak written numbers as words; audit keeps the
         // original agent text.
         let spoken = crate::g2p::normalize_for_speech(text);
@@ -167,13 +164,7 @@ mod tests {
             Err(SpeakError::Denied(SpeakDenied::MissingGrant))
         ));
         assert!(matches!(
-            service.speak_turn(
-                &[Capability::VoiceSpeak],
-                "turn-2",
-                "hello",
-                "no-such-voice",
-                0
-            ),
+            service.speak_turn(&[Capability::VoiceSpeak], "turn-2", "hello", "no-such-voice", 0),
             Err(SpeakError::UnknownVoice(_))
         ));
         assert!(service.audit().is_empty());

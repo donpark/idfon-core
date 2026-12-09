@@ -48,12 +48,20 @@ pub struct PolicedBlobs {
 impl PolicedBlobs {
     /// Serves `store` under the process's resolved `bulk` policy.
     pub fn new(store: &Store) -> Self {
-        Self { store: store.clone(), paths: None, hold: HOLD }
+        Self {
+            store: store.clone(),
+            paths: None,
+            hold: HOLD,
+        }
     }
 
     /// Serves `store` under a fixed policy and hold (tests).
     pub fn with_paths(store: &Store, paths: Paths, hold: Duration) -> Self {
-        Self { store: store.clone(), paths: Some(paths), hold }
+        Self {
+            store: store.clone(),
+            paths: Some(paths),
+            hold,
+        }
     }
 
     /// Serves one connection until it closes.

@@ -7,12 +7,7 @@ fn main() -> anyhow::Result<()> {
         .next()
         .ok_or_else(|| anyhow::anyhow!("usage: stream-recorder <TICKET> [SECONDS]"))?;
     let seconds = args.next().map(|s| s.parse()).transpose()?.unwrap_or(15);
-    let stats = idfon_media::live::listen_to_wav(
-        &ticket,
-        std::path::Path::new("stream-recording.wav"),
-        seconds,
-        true,
-    )?;
+    let stats = idfon_media::live::listen_to_wav(&ticket, std::path::Path::new("stream-recording.wav"), seconds, true)?;
     println!("{stats:?}");
     Ok(())
 }

@@ -51,8 +51,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::video_rate::{Link, RateControl, Tuning, FLOOR_BPS, SENT_SPAN, TICK as RATE_TICK};
 use crate::slide_down::SlideDown;
+use crate::video_rate::{Link, RateControl, Tuning, FLOOR_BPS, SENT_SPAN, TICK as RATE_TICK};
 use crate::video_rung::{Rung as LadderRung, SlideUp, Step};
 use crate::LinkSample;
 
@@ -273,10 +273,7 @@ pub fn openh264_ladder() -> Vec<RungModel> {
     call_ladder()
         .into_iter()
         .zip(floors)
-        .map(|(rung, keyframe_floor)| RungModel {
-            keyframe_floor,
-            ..rung
-        })
+        .map(|(rung, keyframe_floor)| RungModel { keyframe_floor, ..rung })
         .collect()
 }
 
@@ -507,11 +504,7 @@ impl Report {
     }
 
     pub fn longest(&self) -> Duration {
-        self.starvations
-            .iter()
-            .map(|s| s.quiet)
-            .max()
-            .unwrap_or_default()
+        self.starvations.iter().map(|s| s.quiet).max().unwrap_or_default()
     }
 }
 
@@ -621,9 +614,7 @@ impl Bottleneck {
 
     /// Takes a packet; false when the buffer is full (dropped).
     fn enqueue(&mut self, packet: Packet) -> bool {
-        if self.queued_bytes + u64::from(packet.bytes)
-            > self.capacity().max(u64::from(MTU + self.model.overhead))
-        {
+        if self.queued_bytes + u64::from(packet.bytes) > self.capacity().max(u64::from(MTU + self.model.overhead)) {
             return false;
         }
         self.queued_bytes += u64::from(packet.bytes);
@@ -638,8 +629,7 @@ impl Bottleneck {
 
     fn step(&mut self, now: Duration, rng: &mut Rng) {
         let depth = (self.model.burst_bytes as f64).max(f64::from(MTU + self.model.overhead));
-        self.tokens =
-            (self.tokens + self.model.rate_bps as f64 / 8.0 * MS.as_secs_f64()).min(depth);
+        self.tokens = (self.tokens + self.model.rate_bps as f64 / 8.0 * MS.as_secs_f64()).min(depth);
         while let Some(head) = self.queue.front() {
             if self.tokens < f64::from(head.bytes) {
                 break;
@@ -764,8 +754,7 @@ impl Playout {
                     self.write(now);
                 }
             }
-            let (Some((&next, _)), Some((&newest, _))) =
-                (self.ahead.first_key_value(), self.ahead.last_key_value())
+            let (Some((&next, _)), Some((&newest, _))) = (self.ahead.first_key_value(), self.ahead.last_key_value())
             else {
                 return;
             };
@@ -1000,10 +989,7 @@ impl<'a> Sim<'a> {
         rungs.sort_by_key(|rung| rung.bitrate);
         let rate = s.policy.rate_control.then(|| {
             let ceiling = rungs.last().map_or(FLOOR_BPS, |rung| rung.bitrate);
-            let start = rungs
-                .get(1)
-                .or(rungs.first())
-                .map_or(ceiling, |rung| rung.bitrate);
+            let start = rungs.get(1).or(rungs.first()).map_or(ceiling, |rung| rung.bitrate);
             RateControl::new(s.policy.rate_start.unwrap_or(start), FLOOR_BPS, ceiling).with_tuning(s.policy.rate_tuning)
         });
         let rate_target = rate.as_ref().map(RateControl::applied);
@@ -1150,18 +1136,14 @@ impl<'a> Sim<'a> {
             if phase < self.s.audio.talk {
                 self.audio_q.push_back(Packet {
                     bytes: self.s.audio.frame_bytes + self.s.link.overhead,
-                    payload: Payload::Audio {
-                        seq: self.audio_seq,
-                    },
+                    payload: Payload::Audio { seq: self.audio_seq },
                     sent_at: self.now,
                 });
                 self.audio_seq += 1;
             } else if phase < self.s.audio.talk + AUDIO_FRAME {
                 self.audio_q.push_back(Packet {
                     bytes: self.s.link.overhead + 8,
-                    payload: Payload::Pause {
-                        seq: self.audio_seq,
-                    },
+                    payload: Payload::Pause { seq: self.audio_seq },
                     sent_at: self.now,
                 });
                 self.audio_seq += 1;
@@ -1170,9 +1152,7 @@ impl<'a> Sim<'a> {
         // Video.
         let model = self.s.encoder;
         let frame_interval = Duration::from_secs(1) / model.fps;
-        let per_gop = (model.gop.as_secs_f64() * f64::from(model.fps))
-            .round()
-            .max(1.0) as u64;
+        let per_gop = (model.gop.as_secs_f64() * f64::from(model.fps)).round().max(1.0) as u64;
         for index in 0..self.encoders.len() {
             let encoder = &self.encoders[index];
             let due = encoder.first_frame + frame_interval * encoder.frames as u32;
@@ -1212,11 +1192,7 @@ impl<'a> Sim<'a> {
                 };
                 self.video_q.push_back(Packet {
                     bytes: size + self.s.link.overhead,
-                    payload: Payload::Video {
-                        rung,
-                        frame,
-                        pts: due,
-                    },
+                    payload: Payload::Video { rung, frame, pts: due },
                     sent_at: self.now,
                 });
             }
@@ -1246,7 +1222,10 @@ impl<'a> Sim<'a> {
             let bps = self
                 .encoders
                 .iter()
-                .map(|encoder| self.rate_target.map_or(encoder.configured, |t| t.min(encoder.configured)))
+                .map(|encoder| {
+                    self.rate_target
+                        .map_or(encoder.configured, |t| t.min(encoder.configured))
+                })
                 .sum::<u64>();
             let depth = 2.0 * f64::from(MTU + self.s.link.overhead);
             self.pace_tokens = (self.pace_tokens + multiple * bps as f64 / 8.0 * MS.as_secs_f64()).min(depth);
@@ -1298,12 +1277,7 @@ impl<'a> Sim<'a> {
 
     /// B: packets land.
     fn receive(&mut self) {
-        while self
-            .link
-            .flying
-            .front()
-            .is_some_and(|(at, _, _)| *at <= self.now)
-        {
+        while self.link.flying.front().is_some_and(|(at, _, _)| *at <= self.now) {
             let (arrived, packet, lost) = self.link.flying.pop_front().expect("front");
             if !lost {
                 self.received_log.push_back((arrived, packet.bytes));
@@ -1411,11 +1385,7 @@ impl<'a> Sim<'a> {
                 .fold((0u64, 0u64), |(sent, lost), (_, _, dropped)| {
                     (sent + 1, lost + u64::from(*dropped))
                 });
-            let bits: u64 = self
-                .sent_log
-                .iter()
-                .map(|(_, bytes, _)| u64::from(*bytes) * 8)
-                .sum();
+            let bits: u64 = self.sent_log.iter().map(|(_, bytes, _)| u64::from(*bytes) * 8).sum();
             while self
                 .received_log
                 .front()
@@ -1441,11 +1411,7 @@ impl<'a> Sim<'a> {
                 acked: Some(acked),
                 rtt_var: self.rtt.var,
                 min_rtt: self.rtt.min.or(Some(self.s.link.rtt)),
-                loss: Some(if sent == 0 {
-                    0.0
-                } else {
-                    lost as f64 / sent as f64
-                }),
+                loss: Some(if sent == 0 { 0.0 } else { lost as f64 / sent as f64 }),
                 delivery: self.sample.delivery,
                 path_generation: 0,
                 relayed: self.s.link.relayed,
@@ -1467,7 +1433,9 @@ impl<'a> Sim<'a> {
                     self.report.rate_changes += 1;
                     if self.s.trace {
                         let var = self.sample.rtt_var.unwrap_or_default();
-                        self.report.rate_log.push((self.now, change.bps, change.reason, change.queue, var));
+                        self.report
+                            .rate_log
+                            .push((self.now, change.bps, change.reason, change.queue, var));
                     }
                 }
             }
@@ -1611,7 +1579,9 @@ mod tests {
                 .fold((Duration::ZERO, 0), |(a, b), (c, d)| (a + c, b + d))
         };
         let (today, rebuilt_today) = starved(DecodeWait::Fixed(DECODE_MAX_DELAY));
-        let (early, rebuilt_early) = starved(DecodeWait::Target { margin: Duration::from_millis(40) });
+        let (early, rebuilt_early) = starved(DecodeWait::Target {
+            margin: Duration::from_millis(40),
+        });
         assert_eq!(rebuilt_today, 0, "the retransmit beats a 250 ms wait");
         assert!(rebuilt_early > 0);
         assert!(today > Duration::from_millis(400), "today starves {today:?}");

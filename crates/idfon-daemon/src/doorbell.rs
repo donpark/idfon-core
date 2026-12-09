@@ -48,7 +48,9 @@ pub fn key_in(text: &str) -> Option<String> {
 /// `IDFON-DOORBELL/1` don't, so a contact that sent one has no doorbell until
 /// their app sends its new key.
 fn usable(key: &str) -> bool {
-    STANDARD.decode(key).is_ok_and(|bytes| idfon_seal::is_public_key(&bytes))
+    STANDARD
+        .decode(key)
+        .is_ok_and(|bytes| idfon_seal::is_public_key(&bytes))
 }
 
 /// A received message from `sender`: keep their doorbell key if it is one.
@@ -98,9 +100,13 @@ pub fn seal(name: &str, account: &idfon_core::IdentityKey, recipient: &str) -> R
 /// Local only (the unix socket, or the app's in-process daemon): a peer
 /// can't reach it. It signs only our own name for the key given.
 pub fn seal_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let fail = |code: ErrorCode, message: String| error_response(request.id.clone(), &request.method, code, message, false);
+    let fail =
+        |code: ErrorCode, message: String| error_response(request.id.clone(), &request.method, code, message, false);
     let Some(key) = request_text(&request.params, "key").filter(|key| usable(key)) else {
-        return fail(ErrorCode::InvalidRequest, "key must be a doorbell key (IDFON-DOORBELL/2)".into());
+        return fail(
+            ErrorCode::InvalidRequest,
+            "key must be a doorbell key (IDFON-DOORBELL/2)".into(),
+        );
     };
     let (name, account) = {
         let state = store.lock().expect("store mutex poisoned");
@@ -140,7 +146,8 @@ struct Ring {
 /// without their key (they never sent one: an older app, or not a phone) or
 /// without an edge (`IDFON_EDGE_URL`).
 pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let fail = |code: ErrorCode, message: String| error_response(request.id.clone(), &request.method, code, message, false);
+    let fail =
+        |code: ErrorCode, message: String| error_response(request.id.clone(), &request.method, code, message, false);
     let ring = {
         let state = store.lock().expect("store mutex poisoned");
         let Some(identity) = state.find_identity(&request_identity(request)) else {
@@ -151,24 +158,40 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
         };
         let Some(peer) = state.peers.iter().find(|peer| {
             peer.identity == identity.id
-                && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == &reference))
+                && (peer.id == reference
+                    || peer.name == reference
+                    || peer.aliases.iter().any(|alias| alias == &reference))
         }) else {
             return fail(ErrorCode::InvalidRequest, "peer not found".into());
         };
         let Some(key) = peer.doorbell_key.clone().filter(|key| usable(key)) else {
             return fail(
                 ErrorCode::InvalidRequest,
-                format!("{} has no doorbell key: their idfon app sends one once it has you as a contact", peer.name),
+                format!(
+                    "{} has no doorbell key: their idfon app sends one once it has you as a contact",
+                    peer.name
+                ),
             );
         };
         let account = match state.identity_key(&identity.id) {
             Ok(account) => account,
             Err(error) => return fail(ErrorCode::Internal, format!("identity key: {error}")),
         };
-        Ring { identity: identity.id.clone(), peer_id: peer.id.clone(), key, name: identity.name.clone(), account }
+        Ring {
+            identity: identity.id.clone(),
+            peer_id: peer.id.clone(),
+            key,
+            name: identity.name.clone(),
+            account,
+        }
     };
     let slot = (ring.identity.clone(), ring.peer_id.clone());
-    if last_rung().lock().expect("doorbell mutex").get(&slot).is_some_and(|at| at.elapsed() < SPACING) {
+    if last_rung()
+        .lock()
+        .expect("doorbell mutex")
+        .get(&slot)
+        .is_some_and(|at| at.elapsed() < SPACING)
+    {
         return success(request, serde_json::json!({"rung": 0, "skipped": "recent"}));
     }
     // `url` overrides the edge, as for `file.publish`.
@@ -207,7 +230,10 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
         _ => None,
     };
     let Some(ticket) = ticket else {
-        return fail(ErrorCode::Internal, "could not issue the statement the edge asks for".into());
+        return fail(
+            ErrorCode::Internal,
+            "could not issue the statement the edge asks for".into(),
+        );
     };
     let caller = idfon_core::CapabilityTicket::decode(&ticket)
         .map(|ticket| ticket.issuer())
@@ -233,8 +259,14 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     if !status.is_success() {
-        let reason = body["error"].as_str().map(str::to_owned).unwrap_or_else(|| status.to_string());
-        return fail(ErrorCode::PeerOffline, format!("the edge refused the doorbell: {reason}"));
+        let reason = body["error"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| status.to_string());
+        return fail(
+            ErrorCode::PeerOffline,
+            format!("the edge refused the doorbell: {reason}"),
+        );
     }
     last_rung().lock().expect("doorbell mutex").insert(slot, Instant::now());
     let rung = body["rung"].as_u64().unwrap_or(0);
@@ -261,7 +293,10 @@ mod tests {
     }
 
     fn now() -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
     }
 
     /// Opens a sealed doorbell as the phone does: (name, sender's peer id).
@@ -307,15 +342,27 @@ mod tests {
             params: serde_json::json!({"key": key, "identity": "default"}),
         };
         let response = seal_request(&request(&public), &store);
-        let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else { panic!("{response:?}") };
+        let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else {
+            panic!("{response:?}")
+        };
         let (name, sender) = open(result["sealed"].as_str().unwrap(), &private).unwrap();
         {
             let state = store.lock().unwrap();
-            let me = state.identities.iter().find(|identity| identity.id == "default").unwrap();
-            assert_eq!((name.as_str(), Some(sender.as_str())), (me.name.as_str(), me.public_key.as_deref()));
+            let me = state
+                .identities
+                .iter()
+                .find(|identity| identity.id == "default")
+                .unwrap();
+            assert_eq!(
+                (name.as_str(), Some(sender.as_str())),
+                (me.name.as_str(), me.public_key.as_deref())
+            );
         }
         let bad = seal_request(&request(&STANDARD.encode([9u8; 32])), &store);
-        assert!(matches!(bad.body, idfon_protocol::ResponseBody::Failure { .. }), "{bad:?}");
+        assert!(
+            matches!(bad.body, idfon_protocol::ResponseBody::Failure { .. }),
+            "{bad:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -324,9 +371,17 @@ mod tests {
         let (_, public) = keypair();
         assert_eq!(key_in(&format!("IDFON-DOORBELL/2\nkey={public}")), Some(public.clone()));
         assert_eq!(key_in("IDFON-DOORBELL/2\nkey=abc"), None);
-        assert_eq!(key_in(&format!("IDFON-DOORBELL/1\nkey={public}")), None, "the X25519-only version");
+        assert_eq!(
+            key_in(&format!("IDFON-DOORBELL/1\nkey={public}")),
+            None,
+            "the X25519-only version"
+        );
         let x25519 = STANDARD.encode([9u8; 32]);
-        assert_eq!(key_in(&format!("IDFON-DOORBELL/2\nkey={x25519}")), None, "a 32-byte key");
+        assert_eq!(
+            key_in(&format!("IDFON-DOORBELL/2\nkey={x25519}")),
+            None,
+            "a 32-byte key"
+        );
         assert_eq!(key_in("hello"), None);
     }
 
@@ -356,10 +411,31 @@ mod tests {
         let (_, public) = keypair();
         let (dir, store, phone) = store_with_phone(None);
         let mut state = store.lock().unwrap();
-        assert!(on_received(&mut state, "default", &phone, &format!("IDFON-DOORBELL/2\nkey={public}")));
+        assert!(on_received(
+            &mut state,
+            "default",
+            &phone,
+            &format!("IDFON-DOORBELL/2\nkey={public}")
+        ));
         assert_eq!(state.peers[0].doorbell_key.as_deref(), Some(public.as_str()));
-        assert!(!on_received(&mut state, "default", &phone, &format!("IDFON-DOORBELL/2\nkey={public}")), "same key");
-        assert!(!on_received(&mut state, "default", &"2".repeat(64), &format!("IDFON-DOORBELL/2\nkey={public}")), "not a contact");
+        assert!(
+            !on_received(
+                &mut state,
+                "default",
+                &phone,
+                &format!("IDFON-DOORBELL/2\nkey={public}")
+            ),
+            "same key"
+        );
+        assert!(
+            !on_received(
+                &mut state,
+                "default",
+                &"2".repeat(64),
+                &format!("IDFON-DOORBELL/2\nkey={public}")
+            ),
+            "not a contact"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -372,14 +448,24 @@ mod tests {
         let (dir, store, phone) = store_with_phone(Some(public));
         let seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::default();
         let recorder = Arc::clone(&seen);
-        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
-            let recorder = Arc::clone(&recorder);
-            async move {
-                let ticket = headers.get("x-idfon-ticket").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-                recorder.lock().unwrap().push((uri.path().to_owned(), ticket, serde_json::from_str(&body).unwrap_or_default()));
-                axum::Json(serde_json::json!({"rung": 1}))
-            }
-        });
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    let ticket = headers
+                        .get("x-idfon-ticket")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    recorder.lock().unwrap().push((
+                        uri.path().to_owned(),
+                        ticket,
+                        serde_json::from_str(&body).unwrap_or_default(),
+                    ));
+                    axum::Json(serde_json::json!({"rung": 1}))
+                }
+            },
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -399,17 +485,33 @@ mod tests {
         let statement = idfon_core::CapabilityTicket::decode(&ticket).unwrap();
         assert_eq!(body["caller_id"], statement.issuer().as_str());
         let expires = statement.expires_at().expect("the statement expires");
-        assert!(expires <= now() + STATEMENT_TTL_SECS && expires > now(), "in ten minutes, not {expires}");
+        assert!(
+            expires <= now() + STATEMENT_TTL_SECS && expires > now(),
+            "in ten minutes, not {expires}"
+        );
         assert!(statement.subject().is_none());
-        assert_eq!(statement.capabilities(), [idfon_protocol::Capability::new(PUSH_DOORBELL)], "doorbells only");
+        assert_eq!(
+            statement.capabilities(),
+            [idfon_protocol::Capability::new(PUSH_DOORBELL)],
+            "doorbells only"
+        );
         let (name, account) = open(body["sealed"].as_str().unwrap(), &private).unwrap();
         {
             let state = store.lock().unwrap();
-            let me = state.identities.iter().find(|identity| identity.id == "default").unwrap();
-            assert_eq!((name.as_str(), Some(account.as_str())), (me.name.as_str(), me.public_key.as_deref()));
+            let me = state
+                .identities
+                .iter()
+                .find(|identity| identity.id == "default")
+                .unwrap();
+            assert_eq!(
+                (name.as_str(), Some(account.as_str())),
+                (me.name.as_str(), me.public_key.as_deref())
+            );
         }
         let again = ring_request(&request("phone"), &store).await;
-        let idfon_protocol::ResponseBody::Success { result, .. } = &again.body else { panic!("{again:?}") };
+        let idfon_protocol::ResponseBody::Success { result, .. } = &again.body else {
+            panic!("{again:?}")
+        };
         assert_eq!(result["skipped"], "recent");
         assert_eq!(seen.lock().unwrap().len(), 1, "no second push within ten minutes");
         let _ = std::fs::remove_dir_all(dir);
@@ -435,7 +537,9 @@ mod tests {
             &store,
         )
         .await;
-        let idfon_protocol::ResponseBody::Failure { error, .. } = &response.body else { panic!("{response:?}") };
+        let idfon_protocol::ResponseBody::Failure { error, .. } = &response.body else {
+            panic!("{response:?}")
+        };
         assert!(error.message.contains("no doorbell key"), "{}", error.message);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -82,9 +82,8 @@ pub fn canonical_method(method: &str) -> &str {
 /// the key is absent.
 pub fn peer_param_key(method: &str) -> Option<&'static str> {
     Some(match method {
-        "peer.add" | "peer.update" | "peer.remove" | "peer.resolve" | "peer.show"
-        | "peer.status" | "peer.device.add" | "peer.device.update" | "peer.device.remove"
-        | "web.url" | "contact.introduce" => "ref",
+        "peer.add" | "peer.update" | "peer.remove" | "peer.resolve" | "peer.show" | "peer.status"
+        | "peer.device.add" | "peer.device.update" | "peer.device.remove" | "web.url" | "contact.introduce" => "ref",
         "message.send" | "mcp.listen" | "live.dial" => "to",
         "access.check" | "access.grant" | "access.revoke" | "access.ticket" => "subject",
         "live.answer" => "from",
@@ -598,7 +597,11 @@ mod tests {
     fn canonical_names_are_not_aliases_and_follow_noun_verb() {
         for (legacy, canonical) in METHOD_ALIASES {
             assert_ne!(legacy, canonical);
-            assert_eq!(canonical_method(canonical), *canonical, "{canonical} is itself an alias");
+            assert_eq!(
+                canonical_method(canonical),
+                *canonical,
+                "{canonical} is itself an alias"
+            );
         }
         for name in TYPED_METHODS {
             assert_eq!(canonical_method(name), *name, "{name} is a legacy alias");
@@ -608,10 +611,13 @@ mod tests {
 
     #[test]
     fn absent_options_are_omitted_not_null() {
-        let request = Request::call("t", &PeerAdd {
-            peer: Some("alice".into()),
-            ..Default::default()
-        });
+        let request = Request::call(
+            "t",
+            &PeerAdd {
+                peer: Some("alice".into()),
+                ..Default::default()
+            },
+        );
         assert_eq!(request.method, "peer.add");
         assert_eq!(request.params, serde_json::json!({"ref": "alice"}));
     }
@@ -626,8 +632,7 @@ mod tests {
         let value = serde_json::to_value(&send).unwrap();
         assert_eq!(value["to"], "bob");
         let parsed: MessageSend =
-            serde_json::from_value(serde_json::json!({"peer": "bob", "idempotency_key": "k"}))
-                .unwrap();
+            serde_json::from_value(serde_json::json!({"peer": "bob", "idempotency_key": "k"})).unwrap();
         assert_eq!(parsed, send);
     }
 

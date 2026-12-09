@@ -142,11 +142,7 @@ pub fn parse_policy<T: FromStr<Err = PolicyParseError>>(name: &str, value: Optio
 impl RelayConfig {
     /// True when this config contributes nothing.
     pub fn is_unset(&self) -> bool {
-        self.urls.is_none()
-            && self.token.is_none()
-            && !self.only
-            && self.bulk.is_none()
-            && self.media.is_none()
+        self.urls.is_none() && self.token.is_none() && !self.only && self.bulk.is_none() && self.media.is_none()
     }
 
     /// The effective file-transfer policy (default [`BulkPolicy::Auto`]).
@@ -175,7 +171,13 @@ impl RelayConfig {
         let only = env_truthy("IDFON_RELAY_ONLY");
         let bulk = parse_policy("IDFON_RELAY_BULK", std::env::var("IDFON_RELAY_BULK").ok());
         let media = parse_policy("IDFON_RELAY_MEDIA", std::env::var("IDFON_RELAY_MEDIA").ok());
-        let config = RelayConfig { urls, token, only, bulk, media };
+        let config = RelayConfig {
+            urls,
+            token,
+            only,
+            bulk,
+            media,
+        };
         (!config.is_unset()).then_some(config)
     }
 
@@ -184,11 +186,16 @@ impl RelayConfig {
     fn from_file() -> Option<RelayConfig> {
         let urls = non_empty(idfon_config::file_value("IDFON_RELAY_URLS"));
         let token = non_empty(idfon_config::file_value("IDFON_RELAY_TOKEN"));
-        let only = idfon_config::file_value("IDFON_RELAY_ONLY")
-            .is_some_and(|value| is_truthy(&value));
+        let only = idfon_config::file_value("IDFON_RELAY_ONLY").is_some_and(|value| is_truthy(&value));
         let bulk = parse_policy("relay.bulk", idfon_config::file_value("IDFON_RELAY_BULK"));
         let media = parse_policy("relay.media", idfon_config::file_value("IDFON_RELAY_MEDIA"));
-        let config = RelayConfig { urls, token, only, bulk, media };
+        let config = RelayConfig {
+            urls,
+            token,
+            only,
+            bulk,
+            media,
+        };
         (!config.is_unset()).then_some(config)
     }
 
@@ -201,7 +208,10 @@ impl RelayConfig {
 
     /// No relay: direct paths only (`urls = "none"`).
     pub fn disabled() -> RelayConfig {
-        RelayConfig { urls: Some(NONE.into()), ..RelayConfig::default() }
+        RelayConfig {
+            urls: Some(NONE.into()),
+            ..RelayConfig::default()
+        }
     }
 }
 
@@ -226,7 +236,11 @@ pub enum RelayError {
 /// has its own slot ([`set_parameter_policy`]), so neither call clears the
 /// other.
 pub fn set_parameter_override(config: RelayConfig) {
-    let config = RelayConfig { bulk: None, media: None, ..config };
+    let config = RelayConfig {
+        bulk: None,
+        media: None,
+        ..config
+    };
     let mut slot = PARAMETER.write().expect("relay parameter poisoned");
     *slot = (!config.is_unset()).then_some(config);
 }
@@ -243,7 +257,11 @@ static POLICY: RwLock<(Option<BulkPolicy>, Option<MediaPolicy>)> = RwLock::new((
 /// The effective relay config: parameter > env > `~/.idfon/relay.conf` > default.
 pub fn resolve() -> RelayConfig {
     let (bulk, media) = *POLICY.read().expect("relay policy poisoned");
-    let policy = RelayConfig { bulk, media, ..RelayConfig::default() };
+    let policy = RelayConfig {
+        bulk,
+        media,
+        ..RelayConfig::default()
+    };
     let parameter = PARAMETER
         .read()
         .expect("relay parameter poisoned")
@@ -257,11 +275,7 @@ pub fn resolve() -> RelayConfig {
     )
 }
 
-fn resolve_from(
-    parameter: Option<RelayConfig>,
-    env: Option<RelayConfig>,
-    file: Option<RelayConfig>,
-) -> RelayConfig {
+fn resolve_from(parameter: Option<RelayConfig>, env: Option<RelayConfig>, file: Option<RelayConfig>) -> RelayConfig {
     let mut config = RelayConfig::default();
     for source in [file, env, parameter].into_iter().flatten() {
         config = config.merged(source);
@@ -325,7 +339,9 @@ pub struct RelayLookup {
 
 impl RelayLookup {
     pub fn new(map: &RelayMap) -> Self {
-        Self { urls: map.urls::<Vec<_>>() }
+        Self {
+            urls: map.urls::<Vec<_>>(),
+        }
     }
 }
 
@@ -372,10 +388,7 @@ fn env_truthy(name: &str) -> bool {
 }
 
 fn is_truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes"
-    )
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
 fn relay_mode_from(urls: &str, token: Option<&str>) -> Result<RelayMode, RelayError> {
@@ -383,11 +396,7 @@ fn relay_mode_from(urls: &str, token: Option<&str>) -> Result<RelayMode, RelayEr
         return Ok(RelayMode::Disabled);
     }
     let invalid = || RelayError::Invalid(urls.to_string());
-    let list: Vec<&str> = urls
-        .split(',')
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .collect();
+    let list: Vec<&str> = urls.split(',').map(str::trim).filter(|url| !url.is_empty()).collect();
     if list.is_empty() {
         return Err(invalid());
     }
@@ -441,8 +450,7 @@ mod tests {
 
     #[test]
     fn plain_http_relays_skip_quic_address_discovery() {
-        let Ok(RelayMode::Custom(map)) =
-            relay_mode_from("http://127.0.0.1:3340, https://relay.example.com", None)
+        let Ok(RelayMode::Custom(map)) = relay_mode_from("http://127.0.0.1:3340, https://relay.example.com", None)
         else {
             panic!("expected RelayMode::Custom");
         };
@@ -498,8 +506,14 @@ mod tests {
 
     #[test]
     fn merge_keeps_lower_policy_fields() {
-        let merged = RelayConfig { bulk: Some(BulkPolicy::Any), ..RelayConfig::default() }
-            .merged(RelayConfig { only: true, ..RelayConfig::default() });
+        let merged = RelayConfig {
+            bulk: Some(BulkPolicy::Any),
+            ..RelayConfig::default()
+        }
+        .merged(RelayConfig {
+            only: true,
+            ..RelayConfig::default()
+        });
         assert_eq!(merged.bulk, Some(BulkPolicy::Any));
         assert!(merged.only);
     }
@@ -515,18 +529,18 @@ mod tests {
 
     #[tokio::test]
     async fn every_id_resolves_to_our_relays() {
-        let RelayMode::Custom(map) = relay_mode_from("https://relay.example:8443", None).unwrap()
-        else {
+        let RelayMode::Custom(map) = relay_mode_from("https://relay.example:8443", None).unwrap() else {
             panic!("expected a custom map");
         };
         let lookup = RelayLookup::new(&map);
         let id = iroh::SecretKey::generate().public();
         let items: Vec<_> = lookup.resolve(id).expect("a result").collect().await;
-        let [Ok(item)] = items.as_slice() else { panic!("one item: {items:?}") };
+        let [Ok(item)] = items.as_slice() else {
+            panic!("one item: {items:?}")
+        };
         assert_eq!(item.endpoint_id(), id);
         let relays: Vec<_> = item.relay_urls().cloned().collect();
         assert_eq!(relays, map.urls::<Vec<_>>());
         assert!(item.ip_addrs().next().is_none());
     }
-
 }

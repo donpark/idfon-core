@@ -15,10 +15,20 @@ use crate::live::{build_endpoint, identity_node, mount_side_channels, MountedNod
 use crate::seam::FileVideoCapture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Quality { Low, Mid, High, Highest }
+pub enum Quality {
+    Low,
+    Mid,
+    High,
+    Highest,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoPreset { P180, P360, P720, P1080 }
+pub enum VideoPreset {
+    P180,
+    P360,
+    P720,
+    P1080,
+}
 
 impl std::str::FromStr for VideoPreset {
     type Err = ();
@@ -42,12 +52,7 @@ pub struct VideoPublisher {
 }
 
 impl VideoPublisher {
-    pub fn start(
-        path: &Path,
-        name: &str,
-        relay: bool,
-        presets: Vec<VideoPreset>,
-    ) -> anyhow::Result<(Self, String)> {
+    pub fn start(path: &Path, name: &str, relay: bool, presets: Vec<VideoPreset>) -> anyhow::Result<(Self, String)> {
         // The daemon dispatches on tokio workers; runtime creation and
         // block_on must happen on a fresh thread (as `LivePublisher::start`).
         let path = path.to_path_buf();
@@ -63,17 +68,26 @@ impl VideoPublisher {
         relay: bool,
         presets: Vec<VideoPreset>,
     ) -> anyhow::Result<(Self, String)> {
-        let presets = if presets.is_empty() { vec![VideoPreset::P720] } else { presets };
+        let presets = if presets.is_empty() {
+            vec![VideoPreset::P720]
+        } else {
+            presets
+        };
         let runtime = tokio::runtime::Runtime::new()?;
         let (live, broadcast, catalog, import_task, ticket) = runtime.block_on(async move {
             let endpoint = build_endpoint(relay).await?;
             let live = MountedNode::spawn(endpoint);
-            let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if matches!(extension.as_str(), "mkv" | "webm" | "ts" | "m2ts" | "flv") {
                 let broadcast_path = live.layout.path(live.node.id(), &name)?;
-                let (_publication, mut raw) = live
-                    .node
-                    .publish_with(broadcast_path, Audience::Granted, |producer| Ok::<_, std::convert::Infallible>(producer.clone()))?;
+                let (_publication, mut raw) =
+                    live.node.publish_with(broadcast_path, Audience::Granted, |producer| {
+                        Ok::<_, std::convert::Infallible>(producer.clone())
+                    })?;
                 let catalog = moq_mux::catalog::Producer::new(&mut raw, moq_mux::catalog::Config::default())?;
                 let reserve = catalog.reserve();
                 let data = std::fs::read(&path)?;
@@ -88,7 +102,9 @@ impl VideoPublisher {
                 let ticket = live.ticket(&name)?;
                 let import_task = tokio::spawn(async move {
                     for chunk in data[first_chunk_len..].chunks(256 * 1024) {
-                        if container.decode(chunk).is_err() { return; }
+                        if container.decode(chunk).is_err() {
+                            return;
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
                     let _ = container.finish();
@@ -104,14 +120,25 @@ impl VideoPublisher {
                 Ok::<_, anyhow::Error>((live, Some(broadcast), None, None, ticket))
             }
         })?;
-        Ok((Self { runtime, live, broadcast, catalog, import_task }, ticket))
+        Ok((
+            Self {
+                runtime,
+                live,
+                broadcast,
+                catalog,
+                import_task,
+            },
+            ticket,
+        ))
     }
 
     pub fn stop(self) {
         // Called from the daemon's tokio workers too: block on (and drop) the
         // runtime on a fresh thread.
         let _ = std::thread::spawn(move || {
-            if let Some(task) = self.import_task { task.abort(); }
+            if let Some(task) = self.import_task {
+                task.abort();
+            }
             drop(self.broadcast);
             drop(self.catalog);
             self.runtime.block_on(self.live.shutdown());
@@ -147,7 +174,9 @@ pub fn listen_to_h264(
             endpoint.close().await;
             result
         })
-    }).join().map_err(|_| anyhow::anyhow!("video listener thread panicked"))?
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("video listener thread panicked"))?
 }
 
 /// Dials `peer_addr` from `transport`'s endpoint (our identity, which the
@@ -168,17 +197,17 @@ pub fn dial_to_peer(
             let peer = addr.id;
             let (node, layout) = identity_node(&transport);
             let call_path = layout.path(node.id(), CALL_NAME)?;
-            let (_publication, broadcast) = node.publish_with(
-                call_path,
-                Audience::peers([peer]),
-                |producer| LocalBroadcast::try_from(producer.clone()),
-            )?;
+            let (_publication, broadcast) = node.publish_with(call_path, Audience::peers([peer]), |producer| {
+                LocalBroadcast::try_from(producer.clone())
+            })?;
             set_file_video(&broadcast, &path).await?;
             let session = node.connect(addr).await.map_err(|err| anyhow::anyhow!("dial: {err}"))?;
             let started = std::time::Instant::now();
             match seconds {
                 Some(seconds) => tokio::time::sleep(std::time::Duration::from_secs(seconds)).await,
-                None => { session.closed().await; }
+                None => {
+                    session.closed().await;
+                }
             }
             let elapsed = started.elapsed().as_millis() as u64;
             drop(broadcast);
@@ -186,18 +215,26 @@ pub fn dial_to_peer(
             node.shutdown().await;
             Ok(elapsed)
         })
-    }).join().map_err(|_| anyhow::anyhow!("video dial thread panicked"))?
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("video dial thread panicked"))?
 }
 
 /// Publishes a video file on `broadcast` as it is: an MP4 (plain or
 /// fragmented) through iroh-live's file publisher, anything else as an
 /// Annex-B H.264 stream.
 async fn set_file_video(broadcast: &LocalBroadcast, path: &Path) -> anyhow::Result<()> {
-    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if matches!(extension.as_str(), "mp4" | "m4v" | "mov" | "cmfv") {
         broadcast.set_media(MediaSpec::file(path, FileEnd::Stop)).await?;
     } else {
-        broadcast.set_encoded_video(EncodedVideo::AnnexB(FileVideoCapture::annexb(path)?.into_annexb_stream()))?;
+        broadcast.set_encoded_video(EncodedVideo::AnnexB(
+            FileVideoCapture::annexb(path)?.into_annexb_stream(),
+        ))?;
     }
     Ok(())
 }
@@ -222,10 +259,16 @@ pub fn answer_to_h264(
             let session = tokio::time::timeout(std::time::Duration::from_secs(wait), async {
                 use n0_future::StreamExt as _;
                 loop {
-                    let Some(session) = accepted.next().await else { anyhow::bail!("live transport shut down"); };
-                    if callers.contains(&session.peer()) { break Ok::<_, anyhow::Error>(session); }
+                    let Some(session) = accepted.next().await else {
+                        anyhow::bail!("live transport shut down");
+                    };
+                    if callers.contains(&session.peer()) {
+                        break Ok::<_, anyhow::Error>(session);
+                    }
                 }
-            }).await.map_err(|_| anyhow::anyhow!("no incoming call within {wait}s"))??;
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("no incoming call within {wait}s"))??;
             let caller = session.peer();
             let subscription = node
                 .subscribe(layout.path(caller, CALL_NAME)?, Reach::Direct(caller))
@@ -238,7 +281,9 @@ pub fn answer_to_h264(
             drop(side);
             result
         })
-    }).join().map_err(|_| anyhow::anyhow!("video answer thread panicked"))?
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("video answer thread panicked"))?
 }
 
 /// Decodes the subscription's video (rendition `wanted` when the catalog has
@@ -260,7 +305,10 @@ async fn record_video(
                     return Ok::<_, anyhow::Error>(catalog);
                 }
             }
-            updates.changed().await.map_err(|_| anyhow::anyhow!("video catalog: broadcast closed"))?;
+            updates
+                .changed()
+                .await
+                .map_err(|_| anyhow::anyhow!("video catalog: broadcast closed"))?;
         }
     })
     .await
@@ -303,7 +351,14 @@ async fn record_video(
         frames += 1;
     }
     std::fs::write(out, &bytes)?;
-    Ok(VideoStats { duration_ms: seconds * 1000, packets: frames, subscribe_ms: 0, out: out.display().to_string(), frames, bytes: bytes.len() as u64 })
+    Ok(VideoStats {
+        duration_ms: seconds * 1000,
+        packets: frames,
+        subscribe_ms: 0,
+        out: out.display().to_string(),
+        frames,
+        bytes: bytes.len() as u64,
+    })
 }
 
 #[derive(Debug, Clone, Default)]

@@ -23,8 +23,7 @@ fn speak(text: &str) -> MockResponse {
 #[test]
 fn a_granted_tool_runs() {
     let provider = MockProvider::new(vec![speak("hi"), MockResponse::Text("done".into())]);
-    let mut director =
-        Director::with_authority(provider, "test", Authority::grant(["speak"]), None, None);
+    let mut director = Director::with_authority(provider, "test", Authority::grant(["speak"]), None, None);
     let turn = director.turn("say hi");
     assert_eq!(turn.envelopes.len(), 1);
     assert!(turn.trace().iter().all(|t| t.kind != "denied"));
@@ -34,13 +33,9 @@ fn a_granted_tool_runs() {
 #[test]
 fn an_ungranted_tool_fails_closed() {
     let provider = MockProvider::new(vec![speak("hi"), MockResponse::Text("done".into())]);
-    let mut director =
-        Director::with_authority(provider, "test", Authority::grant(["decide"]), None, None);
+    let mut director = Director::with_authority(provider, "test", Authority::grant(["decide"]), None, None);
     let turn = director.turn("say hi");
-    assert!(
-        turn.envelopes.is_empty(),
-        "the denied tool must not execute"
-    );
+    assert!(turn.envelopes.is_empty(), "the denied tool must not execute");
     let denied: Vec<_> = turn.trace().iter().filter(|t| t.kind == "denied").collect();
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0].name.as_deref(), Some("speak"));
@@ -59,24 +54,11 @@ fn an_ungranted_tool_fails_closed() {
 /// A spent budget denies the next call; the loop continues.
 #[test]
 fn a_spent_budget_fails_closed() {
-    let provider = MockProvider::new(vec![
-        speak("one"),
-        speak("two"),
-        MockResponse::Text("done".into()),
-    ]);
-    let mut director = Director::with_authority(
-        provider,
-        "test",
-        Authority::grant(["speak"]).with_budget(1),
-        None,
-        None,
-    );
+    let provider = MockProvider::new(vec![speak("one"), speak("two"), MockResponse::Text("done".into())]);
+    let mut director =
+        Director::with_authority(provider, "test", Authority::grant(["speak"]).with_budget(1), None, None);
     let turn = director.turn("say two things");
-    assert_eq!(
-        turn.envelopes.len(),
-        1,
-        "only the first call fits the budget"
-    );
+    assert_eq!(turn.envelopes.len(), 1, "only the first call fits the budget");
     assert!(turn
         .trace()
         .iter()

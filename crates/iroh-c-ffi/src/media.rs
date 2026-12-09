@@ -46,8 +46,8 @@ use n0_future::{boxed::BoxStream, stream::unfold};
 use safer_ffi::prelude::*;
 
 use idfon_media::seam::{
-    audio_frames, video_frames, AudioCapture, AudioInput, AudioPlayback, DeviceAudioCapture,
-    FileAudioCapture, PacedPlayback,
+    audio_frames, video_frames, AudioCapture, AudioInput, AudioPlayback, DeviceAudioCapture, FileAudioCapture,
+    PacedPlayback,
 };
 
 use crate::util::tokio_executor;
@@ -133,12 +133,7 @@ fn redundancy_for(override_mode: u8, codec: AudioCodec, channels: u32, video: bo
 
 /// The call's audio encoding with the redundancy mode applied — the one place
 /// both construction sites (`start_live` and the track rebuild) mirror.
-fn call_options(
-    codec: AudioCodec,
-    sample_rate: u32,
-    channels: u32,
-    video: bool,
-) -> anyhow::Result<AudioOptions> {
+fn call_options(codec: AudioCodec, sample_rate: u32, channels: u32, video: bool) -> anyhow::Result<AudioOptions> {
     let layout = moq_audio::Layout::from_channels(channels)
         .map_err(|err| anyhow::anyhow!("audio channels {channels}: {err}"))?;
     let mut options = AudioOptions::new(sample_rate, layout);
@@ -155,8 +150,8 @@ fn call_options(
             0
         },
     );
-    options.bitrate = (codec == AudioCodec::Opus)
-        .then(|| moq_net::bandwidth::Rate::from_bps(per_channel * u64::from(channels)));
+    options.bitrate =
+        (codec == AudioCodec::Opus).then(|| moq_net::bandwidth::Rate::from_bps(per_channel * u64::from(channels)));
     // Voice: VoIP coding with discontinuous transmission, so silence costs
     // ~nothing on the wire (the old `dtx` knob). Stereo is music mode.
     if codec == AudioCodec::Opus {
@@ -276,11 +271,7 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
         (None, None) => {}
     }
     if let Some(net) = crate::health::network_summary() {
-        line.push(if net.relay {
-            "relay".into()
-        } else {
-            "direct".into()
-        });
+        line.push(if net.relay { "relay".into() } else { "direct".into() });
         if let Some(rtt) = net.rtt_ms {
             line.push(format!("{rtt} ms"));
         }
@@ -369,7 +360,11 @@ impl DecodeWait {
                 self.early = false;
             }
         }
-        if self.early { wait_inside_target(target) } else { DECODE_WAIT_MAX }
+        if self.early {
+            wait_inside_target(target)
+        } else {
+            DECODE_WAIT_MAX
+        }
     }
 }
 
@@ -387,20 +382,13 @@ fn call_renditions(
 ) -> anyhow::Result<Vec<AudioOptions>> {
     let mut renditions = vec![call_options(codec, sample_rate, channels, video)?];
     match codec {
-        AudioCodec::Liquid => renditions.push(call_options(
-            AudioCodec::Opus,
-            sample_rate,
-            channels,
+        AudioCodec::Liquid => renditions.push(call_options(AudioCodec::Opus, sample_rate, channels, video)?),
+        AudioCodec::Opus if moq_audio::external::liquid_available() => renditions.push(call_options(
+            AudioCodec::Liquid,
+            moq_audio::external::liquid::SAMPLE_RATE,
+            1,
             video,
         )?),
-        AudioCodec::Opus if moq_audio::external::liquid_available() => {
-            renditions.push(call_options(
-                AudioCodec::Liquid,
-                moq_audio::external::liquid::SAMPLE_RATE,
-                1,
-                video,
-            )?)
-        }
         _ => {}
     }
     Ok(renditions)
@@ -415,16 +403,14 @@ fn rendition_name(index: usize, options: &AudioOptions) -> String {
     format!("{index}.{codec}")
 }
 
-fn audio_renditions_of(
-    renditions: Vec<AudioOptions>,
-) -> Vec<iroh_live::media::AudioRendition> {
+fn audio_renditions_of(renditions: Vec<AudioOptions>) -> Vec<iroh_live::media::AudioRendition> {
     renditions
         .into_iter()
         .enumerate()
         .map(|(index, options)| {
             let name = rendition_name(index, &options);
-            let encoding = iroh_live::media::AudioEncoding::from(options)
-                .with_group_span(idfon_media::live::AUDIO_GROUP_SPAN);
+            let encoding =
+                iroh_live::media::AudioEncoding::from(options).with_group_span(idfon_media::live::AUDIO_GROUP_SPAN);
             iroh_live::media::AudioRendition::new(name, encoding)
         })
         .collect()
@@ -684,10 +670,7 @@ impl Capture {
         // the encoder pump is starved by network backpressure, so backlog
         // cannot ratchet up to the queue capacity while the pump is blocked.
         // (Queue depth IS latency: capture pushes at the selected sample rate.)
-        let burst = self
-            .max_burst
-            .fetch_max(samples, Ordering::Relaxed)
-            .max(samples);
+        let burst = self.max_burst.fetch_max(samples, Ordering::Relaxed).max(samples);
         let target = (burst * 2).max(rate * 40 / 1_000);
         let excess = q.len().saturating_sub(target);
         // Trim whole frames only: one stray sample dropped from an interleaved
@@ -1019,16 +1002,23 @@ pub(crate) async fn plane() -> anyhow::Result<Arc<MediaPlane>> {
             let endpoint = transport.endpoint().clone();
             let node = Node::new(endpoint.clone(), LiveLayout::default().config());
             let guards = mount_on_identity(&transport, &node);
-            MediaPlane { endpoint, node, accept: Some(SessionAccept::Shared(guards)) }
+            MediaPlane {
+                endpoint,
+                node,
+                accept: Some(SessionAccept::Shared(guards)),
+            }
         }
         None => {
             let endpoint = bind_call_endpoint().await?;
             let node = Node::new(endpoint.clone(), LiveLayout::default().config());
             // Accept side: MoQ for the peers' subscriptions plus the health
             // ALPN (docs/media-adaptation.md §B2.2), on the plane's own endpoint.
-            let router =
-                crate::health::serve(node.mount(Router::builder(endpoint.clone()))).spawn();
-            MediaPlane { endpoint, node, accept: Some(SessionAccept::Owned(router)) }
+            let router = crate::health::serve(node.mount(Router::builder(endpoint.clone()))).spawn();
+            MediaPlane {
+                endpoint,
+                node,
+                accept: Some(SessionAccept::Owned(router)),
+            }
         }
     };
     tracing::info!(target: "idfon.media", id = %plane.endpoint.id().fmt_short(), "media plane started");
@@ -1089,7 +1079,11 @@ pub(crate) struct LegLink {
 impl LegLink {
     /// A new leg is down until its first subscription answers.
     fn new(ticket: String) -> Self {
-        Self { ticket, down_since_ms: AtomicU64::new(mono_ms().max(1)), reported: AtomicBool::new(false) }
+        Self {
+            ticket,
+            down_since_ms: AtomicU64::new(mono_ms().max(1)),
+            reported: AtomicBool::new(false),
+        }
     }
 
     /// The member's publisher answered a subscribe.
@@ -1100,7 +1094,9 @@ impl LegLink {
 
     /// An attempt ended: down from now, unless already down.
     fn down(&self) {
-        let _ = self.down_since_ms.compare_exchange(0, mono_ms().max(1), Ordering::Relaxed, Ordering::Relaxed);
+        let _ = self
+            .down_since_ms
+            .compare_exchange(0, mono_ms().max(1), Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Down for at least `after` at `now` (ms) and not reported yet: reports it.
@@ -1133,27 +1129,15 @@ struct VideoPtsClock {
 }
 
 impl VideoPtsClock {
-    fn map(
-        &mut self,
-        capture_pts_ms: u64,
-        epoch: std::time::Instant,
-        now: std::time::Instant,
-    ) -> u64 {
-        if self.capture_origin_ms.is_none()
-            || self
-                .last_capture_ms
-                .is_some_and(|last| capture_pts_ms < last)
-        {
+    fn map(&mut self, capture_pts_ms: u64, epoch: std::time::Instant, now: std::time::Instant) -> u64 {
+        if self.capture_origin_ms.is_none() || self.last_capture_ms.is_some_and(|last| capture_pts_ms < last) {
             self.capture_origin_ms = Some(capture_pts_ms);
             self.media_origin_us = media_pts_us(epoch, now);
         }
         self.last_capture_ms = Some(capture_pts_ms);
         let capture_origin_ms = self.capture_origin_ms.unwrap_or(capture_pts_ms);
-        self.media_origin_us.saturating_add(
-            capture_pts_ms
-                .saturating_sub(capture_origin_ms)
-                .saturating_mul(1_000),
-        )
+        self.media_origin_us
+            .saturating_add(capture_pts_ms.saturating_sub(capture_origin_ms).saturating_mul(1_000))
     }
 }
 
@@ -1173,37 +1157,40 @@ fn audio_stream(
         std::time::Duration::from_millis(20),
     );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    Box::pin(unfold((capture, queue, ticker), move |(capture, queue, mut ticker)| async move {
-        ticker.tick().await;
-        let now = std::time::Instant::now();
-        // The frame's one allocation: the bytes move into the frame.
-        let mut bytes = Vec::with_capacity(frame_samples * 4);
-        let missing = if capture.sending_audio() {
-            let mut q = queue.lock().ok()?;
-            let available = q.len().min(frame_samples);
-            for _ in 0..frame_samples {
-                bytes.extend_from_slice(&q.pop_front().unwrap_or(0.0).to_le_bytes());
+    Box::pin(unfold(
+        (capture, queue, ticker),
+        move |(capture, queue, mut ticker)| async move {
+            ticker.tick().await;
+            let now = std::time::Instant::now();
+            // The frame's one allocation: the bytes move into the frame.
+            let mut bytes = Vec::with_capacity(frame_samples * 4);
+            let missing = if capture.sending_audio() {
+                let mut q = queue.lock().ok()?;
+                let available = q.len().min(frame_samples);
+                for _ in 0..frame_samples {
+                    bytes.extend_from_slice(&q.pop_front().unwrap_or(0.0).to_le_bytes());
+                }
+                frame_samples - available
+            } else {
+                if let Ok(mut q) = queue.lock() {
+                    q.clear();
+                }
+                bytes.resize(frame_samples * 4, 0);
+                0
+            };
+            if missing > 0 {
+                capture.underruns.fetch_add(missing as u64, Ordering::Relaxed);
+                AUDIO_UNDERRUN_SAMPLES.fetch_add(missing as u64, Ordering::Relaxed);
             }
-            frame_samples - available
-        } else {
-            if let Ok(mut q) = queue.lock() {
-                q.clear();
-            }
-            bytes.resize(frame_samples * 4, 0);
-            0
-        };
-        if missing > 0 {
-            capture.underruns.fetch_add(missing as u64, Ordering::Relaxed);
-            AUDIO_UNDERRUN_SAMPLES.fetch_add(missing as u64, Ordering::Relaxed);
-        }
-        AUDIO_FRAMES_ENCODED.fetch_add(1, Ordering::Relaxed);
-        let pts = media_pts_us(epoch, now);
-        let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
-        Some((
-            AudioFrame::new(timestamp, bytes::Bytes::from(bytes)),
-            (capture, queue, ticker),
-        ))
-    }))
+            AUDIO_FRAMES_ENCODED.fetch_add(1, Ordering::Relaxed);
+            let pts = media_pts_us(epoch, now);
+            let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
+            Some((
+                AudioFrame::new(timestamp, bytes::Bytes::from(bytes)),
+                (capture, queue, ticker),
+            ))
+        },
+    ))
 }
 
 /// The call's camera pump: the newest parked frame, while the call sends video.
@@ -1350,7 +1337,11 @@ fn live_video_rungs_for(codec: VideoCodec) -> Vec<VideoRendition> {
         VideoCodec::H265 => rung("low", 480, 854, 200_000),
         _ => rung("low", 360, 640, 200_000),
     };
-    vec![low, rung("medium", 720, 1_280, 700_000), rung("high", 720, 1_280, 2_000_000)]
+    vec![
+        low,
+        rung("medium", 720, 1_280, 700_000),
+        rung("high", 720, 1_280, 2_000_000),
+    ]
 }
 
 /// The codec the ladder encodes with: HEVC while the remote switch allows it
@@ -1399,7 +1390,15 @@ fn hevc_encoder() -> bool {
 /// a device switch). Stores the config and clears the call's last error on
 /// success; records the error otherwise.
 fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<String> {
-    let LiveConfig { audio, video, push_audio, codec, sample_rate, channels, .. } = config;
+    let LiveConfig {
+        audio,
+        video,
+        push_audio,
+        codec,
+        sample_rate,
+        channels,
+        ..
+    } = config;
     anyhow::ensure!(
         (8_000..=48_000).contains(&sample_rate) && sample_rate.is_multiple_of(50),
         "unsupported live audio sample rate: {sample_rate}"
@@ -1573,9 +1572,7 @@ pub fn media_live_start_with_profile(
         return fail("liquid calls are mono".into());
     }
     if codec == AudioCodec::Liquid && !moq_audio::external::liquid_available() {
-        return fail(
-            "liquid codec unavailable: no implementation registered (media_liquid_register)".into(),
-        );
+        return fail("liquid codec unavailable: no implementation registered (media_liquid_register)".into());
     }
     let source = source.to_str();
     let file = source
@@ -1820,8 +1817,7 @@ pub fn media_live_reconnect() {
 /// a grace window; if frames keep flowing this costs nothing.
 #[ffi_export]
 pub fn media_live_path_changed() {
-    *PATH_CHANGED_AT.lock().unwrap_or_else(|poison| poison.into_inner()) =
-        Some(std::time::Instant::now());
+    *PATH_CHANGED_AT.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(std::time::Instant::now());
 }
 
 /// How long a silent subscription is tolerated before it is rebuilt.
@@ -2042,9 +2038,7 @@ pub fn media_live_subscribe_with_addrs(call: u64, ticket: char_p::Ref<'_>, addrs
     // A ticket names the publisher's id only. The shell holds the contact's
     // dial address (the invite's `addr=`), which dials without discovery.
     let addrs = addrs.to_str();
-    let addr = (!addrs.is_empty())
-        .then(|| known_addr(&ticket, addrs))
-        .flatten();
+    let addr = (!addrs.is_empty()).then(|| known_addr(&ticket, addrs)).flatten();
     let plane = match tokio_executor(plane()) {
         Ok(plane) => plane,
         Err(err) => {
@@ -2332,10 +2326,9 @@ async fn subscribe_decode_once(
                 ips = addr.ip_addrs().count(),
                 "subscribe dial"
             );
-            let dialed =
-                tokio::time::timeout(std::time::Duration::from_secs(8), session.node.connect(addr))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("dial timed out"))??;
+            let dialed = tokio::time::timeout(std::time::Duration::from_secs(8), session.node.connect(addr))
+                .await
+                .map_err(|_| anyhow::anyhow!("dial timed out"))??;
             used_session = Some(dialed);
         }
         let setup_deadline = tokio::time::Instant::now() + SETUP_WINDOW;
@@ -2437,11 +2430,7 @@ async fn subscribe_decode_once(
             {
                 break catalog;
             }
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(100),
-                catalog_watch.changed(),
-            )
-            .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), catalog_watch.changed()).await;
         };
         // A publisher may offer the same audio in several codecs (LiquidCodec + Opus); the subscriber
         // picks, and can switch mid-call (crate::audio_rendition).
@@ -2449,11 +2438,7 @@ async fn subscribe_decode_once(
         let mut policy = crate::audio_rendition::Policy::new();
         let renditions = audio_renditions(&catalog);
         let Some((chosen, reason)) = policy
-            .choose_with_reason(
-                &renditions,
-                preferred.as_deref(),
-                crate::audio_rendition::decodable,
-            )
+            .choose_with_reason(&renditions, preferred.as_deref(), crate::audio_rendition::decodable)
             .map(|(chosen, reason)| (chosen.clone(), reason))
         else {
             anyhow::bail!("broadcast has no audio track this side can decode");
@@ -2524,8 +2509,7 @@ async fn subscribe_decode_once(
         // the bundled device engine is the fallback when no callback is set.
         // LiquidCodec packets carry 80 ms each (and recovering a lost one needs
         // the next): hold a packet plus slack, not Opus's 60 ms.
-        let playout_floor =
-            liquid_track.then_some(std::time::Duration::from_millis(LIQUID_PLAYOUT_FLOOR_MS));
+        let playout_floor = liquid_track.then_some(std::time::Duration::from_millis(LIQUID_PLAYOUT_FLOOR_MS));
         let mut playout_handle: Option<idfon_media::seam::PlayoutHandle> = None;
         // Copied out: the fallback arm awaits, and the guard must not live
         // across it.
@@ -2569,10 +2553,7 @@ async fn subscribe_decode_once(
                     Some(engine) => DevicePlayback::on_engine(engine, input)?,
                     None => DevicePlayback::open(input).await?,
                 };
-                PLAYBACK_ENGINE
-                    .lock()
-                    .unwrap()
-                    .replace(device_playback.engine());
+                PLAYBACK_ENGINE.lock().unwrap().replace(device_playback.engine());
                 let control = device_playback.control();
                 control.set_volume(VOLUME.load(Ordering::Relaxed) as f32 / 100.0);
                 *PLAYBACK_CONTROL.lock().unwrap() = Some(control);
@@ -2587,12 +2568,10 @@ async fn subscribe_decode_once(
         }
         // Match PacedPlayback's target so startup buffering is one hold, not
         // a second delay before the jitter buffer can start draining.
-        let startup_prebuffer_frames: usize = (playout_floor
-            .map_or(idfon_media::seam::PLAYOUT_TARGET_MS, |floor| {
-                floor.as_millis() as u64
-            }) as usize
-            * 48_000)
-            / 1_000;
+        let startup_prebuffer_frames: usize =
+            (playout_floor.map_or(idfon_media::seam::PLAYOUT_TARGET_MS, |floor| floor.as_millis() as u64) as usize
+                * 48_000)
+                / 1_000;
         let mut startup = Vec::new();
         let mut started = false;
         let mut last_arrival = None;
@@ -2617,10 +2596,7 @@ async fn subscribe_decode_once(
         type PendingSwitch = std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = anyhow::Result<(
-                            crate::audio_rendition::Rendition,
-                            moq_audio::decode::Consumer,
-                        )>,
+                        Output = anyhow::Result<(crate::audio_rendition::Rendition, moq_audio::decode::Consumer)>,
                     > + Send,
             >,
         >;
@@ -2637,9 +2613,7 @@ async fn subscribe_decode_once(
                 }
                 return Ok(true);
             }
-            let relay = subscription
-                .serving_link()
-                .is_some_and(|link| link.sample.relayed);
+            let relay = subscription.serving_link().is_some_and(|link| link.sample.relayed);
             // A fresh attempt gets the full window before its first frame: the 500 ms window after a
             // path change is for noticing a stream that went quiet, and a resubscribe needs longer
             // than that to deliver anything, so it used to end every retry before audio could arrive.
@@ -2648,7 +2622,11 @@ async fn subscribe_decode_once(
                 // (no selected path, or the connection closed), or this backstop.
                 let link_dead = path_down.load(Ordering::Relaxed)
                     || peer_conn.as_ref().is_some_and(|conn| conn.close_reason().is_some());
-                if link_dead { std::time::Duration::ZERO } else { PAUSE_BACKSTOP }
+                if link_dead {
+                    std::time::Duration::ZERO
+                } else {
+                    PAUSE_BACKSTOP
+                }
             } else if first_frame_seen {
                 stall_window(call, relay)
             } else {
@@ -2675,9 +2653,7 @@ async fn subscribe_decode_once(
             }
             // Rendition choice: re-checked every 500 ms against the catalog, what this side can
             // decode now, and the network. A change opens the new track alongside the old one.
-            if pending_switch.is_none()
-                && last_choice.elapsed() >= std::time::Duration::from_millis(500)
-            {
+            if pending_switch.is_none() && last_choice.elapsed() >= std::time::Duration::from_millis(500) {
                 last_choice = std::time::Instant::now();
                 {
                     let signals = signals.borrow();
@@ -2688,11 +2664,7 @@ async fn subscribe_decode_once(
                 };
                 let renditions = audio_renditions(&catalog);
                 let want = policy
-                    .choose(
-                        &renditions,
-                        preferred.as_deref(),
-                        crate::audio_rendition::decodable,
-                    )
+                    .choose(&renditions, preferred.as_deref(), crate::audio_rendition::decodable)
                     .filter(|want| want.name != current.name)
                     .cloned();
                 let want_config = want
@@ -2704,13 +2676,8 @@ async fn subscribe_decode_once(
                     let bc = broadcast.clone();
                     let decode = decode.clone();
                     pending_switch = Some(Box::pin(async move {
-                        let consumer = moq_audio::decode::Consumer::new(
-                            &bc,
-                            &want_config,
-                            want.name.clone(),
-                            decode,
-                        )
-                        .await?;
+                        let consumer =
+                            moq_audio::decode::Consumer::new(&bc, &want_config, want.name.clone(), decode).await?;
                         anyhow::Ok((want, consumer))
                     }));
                 }
@@ -2836,8 +2803,9 @@ async fn subscribe_decode_once(
                 .map(|last: std::time::Instant| arrived.duration_since(last).as_micros())
                 .unwrap_or(0);
             let pts_us = frame.timestamp.as_micros().unwrap_or(0);
-            let media_gap_us =
-                expected_pts_us.map(|expected| pts_us.saturating_sub(expected)).unwrap_or(0);
+            let media_gap_us = expected_pts_us
+                .map(|expected| pts_us.saturating_sub(expected))
+                .unwrap_or(0);
             let frame_samples = frame.data.len() / 4;
             let pts_gap_us = frame_pts_gap_us(frame.data.as_ref(), input.channels);
             expected_pts_us = Some(pts_us + pts_gap_us);
@@ -2868,7 +2836,10 @@ async fn subscribe_decode_once(
             crate::health::note_playout_trouble(&trouble);
             media_samples += frame_samples;
             if let Some(timing) = timing.as_deref_mut() {
-                timing.push_str(&format!("{decoded},{arrival_us},{arrival_gap_us},{pts_us},{media_gap_us},{frame_samples},{:.2}\n", playback.buffered().as_secs_f64() * 1_000.0));
+                timing.push_str(&format!(
+                    "{decoded},{arrival_us},{arrival_gap_us},{pts_us},{media_gap_us},{frame_samples},{:.2}\n",
+                    playback.buffered().as_secs_f64() * 1_000.0
+                ));
             }
             if !started {
                 startup.extend_from_slice(&frame.data);
@@ -2898,9 +2869,8 @@ async fn subscribe_decode_once(
                 if buffered > SINK_TARGET_LATENCY && data.len() >= 4 {
                     // Drop whole frames only: a half frame would swap the
                     // channels of every later sample on a stereo call.
-                    let mut excess_samples = (((buffered - SINK_TARGET_LATENCY)
-                        * 48_000.0) as usize)
-                        .min(data.len() / 4);
+                    let mut excess_samples =
+                        (((buffered - SINK_TARGET_LATENCY) * 48_000.0) as usize).min(data.len() / 4);
                     excess_samples -= excess_samples % input.channels as usize;
                     data = &data[excess_samples * 4..];
                 }
@@ -2977,9 +2947,7 @@ async fn next_read(consumer: &mut moq_audio::decode::Consumer) -> Result<Option<
 /// The next decoded frame, skipping the track-boundary events (`Read::Gap`,
 /// `Read::End`) the old consumer folded into its frame stream. `None` when the
 /// track ends.
-async fn next_frame(
-    consumer: &mut moq_audio::decode::Consumer,
-) -> Result<Option<AudioFrame>, moq_audio::Error> {
+async fn next_frame(consumer: &mut moq_audio::decode::Consumer) -> Result<Option<AudioFrame>, moq_audio::Error> {
     loop {
         match consumer.read().await? {
             Some(moq_audio::decode::Read::Frame(frame)) => return Ok(Some(frame)),
@@ -2993,7 +2961,6 @@ async fn next_frame(
 fn frame_pts_gap_us(data: &[u8], channels: u32) -> u128 {
     (data.len() / 4) as u128 * 1_000_000 / (48_000 * channels as u128)
 }
-
 
 /// Stop the call's listen legs (its publication keeps running) and forget its
 /// audio preference. No-op for an unknown call.
@@ -3031,9 +2998,7 @@ fn drain_legs(call: &MediaCall) {
 /// Drop the mixer and the bundled playback engine once no call listens.
 fn release_playback_if_idle() {
     release_mixer_if_idle();
-    let listening = calls()
-        .values()
-        .any(|call| !call.state().subscribers.is_empty());
+    let listening = calls().values().any(|call| !call.state().subscribers.is_empty());
     if !listening {
         PLAYBACK_CONTROL.lock().unwrap().take();
         PLAYBACK_ENGINE.lock().unwrap().take();
@@ -3068,9 +3033,7 @@ pub fn media_live_add_member(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::
         }
     }
     let addrs = addrs.to_str();
-    let addr = (!addrs.is_empty())
-        .then(|| known_addr(&ticket, addrs))
-        .flatten();
+    let addr = (!addrs.is_empty()).then(|| known_addr(&ticket, addrs)).flatten();
     let plane = match tokio_executor(plane()) {
         Ok(plane) => plane,
         Err(err) => {
@@ -3204,8 +3167,7 @@ pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, he
         return;
     };
     let now = std::time::Instant::now();
-    let mut pixels =
-        unsafe { std::slice::from_raw_parts(data, width as usize * height as usize * 4) }.to_vec();
+    let mut pixels = unsafe { std::slice::from_raw_parts(data, width as usize * height as usize * 4) }.to_vec();
     bgra_to_rgba(&mut pixels);
     for capture in rest {
         capture.park_frame(width, height, pixels.clone(), pts_ms, now);
@@ -3274,11 +3236,7 @@ pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
 #[ffi_export]
 pub fn media_audio_set_fec(fec: u8) -> u8 {
     REDUNDANCY.store(
-        if fec != 0 {
-            redundancy::INBAND
-        } else {
-            redundancy::AUTO
-        },
+        if fec != 0 { redundancy::INBAND } else { redundancy::AUTO },
         Ordering::Relaxed,
     );
     let mut rebuilt = false;
@@ -3297,7 +3255,15 @@ pub fn media_audio_set_fec(fec: u8) -> u8 {
 fn rebuild_audio_track(call: &MediaCall) -> bool {
     tokio_executor(async move {
         let setup = lock(&call.live_config).clone();
-        let Some(LiveConfig { audio: true, video, push_audio, file_audio, codec, sample_rate, channels }) = setup
+        let Some(LiveConfig {
+            audio: true,
+            video,
+            push_audio,
+            file_audio,
+            codec,
+            sample_rate,
+            channels,
+        }) = setup
         else {
             return false;
         };
@@ -3358,8 +3324,8 @@ pub fn media_emergency_stop() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioCodec, DECODE_WAIT_MARGIN, DECODE_WAIT_MAX, DECODE_WAIT_MIN, DecodeWait,
-        LIQUID_PLAYOUT_FLOOR_MS, VideoCodec, wait_inside_target,
+        wait_inside_target, AudioCodec, DecodeWait, VideoCodec, DECODE_WAIT_MARGIN, DECODE_WAIT_MAX, DECODE_WAIT_MIN,
+        LIQUID_PLAYOUT_FLOOR_MS,
     };
     use std::sync::Arc;
 
@@ -3433,7 +3399,11 @@ mod tests {
             let endpoint = super::bind_call_endpoint().await.expect("listener endpoint");
             // The layout grant, as a real session: each peer may publish under its own id.
             let node = super::Node::new(endpoint.clone(), super::LiveLayout::default().config());
-            Arc::new(super::MediaPlane { endpoint, node, accept: None })
+            Arc::new(super::MediaPlane {
+                endpoint,
+                node,
+                accept: None,
+            })
         })
     }
 
@@ -3494,7 +3464,11 @@ mod tests {
         link.down();
         let again = link.down_since_ms.load(std::sync::atomic::Ordering::Relaxed);
         link.down();
-        assert_eq!(link.down_since_ms.load(std::sync::atomic::Ordering::Relaxed), again, "a retry keeps the spell's start");
+        assert_eq!(
+            link.down_since_ms.load(std::sync::atomic::Ordering::Relaxed),
+            again,
+            "a retry keeps the spell's start"
+        );
         assert!(!link.take_lost(again + 500, after));
         assert!(link.take_lost(again + 1_000, after), "a new spell is reported again");
     }
@@ -3510,10 +3484,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let (a, b) = (TestCall::open(), TestCall::open());
-        let ticket_a: super::BroadcastTicket =
-            a.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
-        let ticket_b: super::BroadcastTicket =
-            b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket_a: super::BroadcastTicket = a.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket_b: super::BroadcastTicket = b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
         for ticket in [&ticket_a, &ticket_b] {
             assert!(
                 ticket.path().to_string().contains("idfon-live-")
@@ -3531,7 +3503,11 @@ mod tests {
             "a peer outside the call must not see the broadcast"
         );
         // How a caller admits the callee that answered its invite.
-        assert_eq!(super::media_live_admit(a.handle, c"not an id".into()), 1, "garbage admits no one");
+        assert_eq!(
+            super::media_live_admit(a.handle, c"not an id".into()),
+            1,
+            "garbage admits no one"
+        );
         let stranger_id = std::ffi::CString::new(stranger.endpoint.id().to_string()).expect("id");
         assert_eq!(super::media_live_admit(a.handle, stranger_id.as_c_str().into()), 0);
         let subscription = subscribe_within(&stranger, &addr, &ticket_a, 15)
@@ -3617,9 +3593,13 @@ mod tests {
     fn the_video_ladder_keeps_motion_at_every_rung() {
         for (codec, low) in [(VideoCodec::H264, (360, 640)), (VideoCodec::H265, (480, 854))] {
             let ladder = super::live_video_rungs_for(codec);
-            assert_eq!(ladder.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-                       ["low", "medium", "high"]);
-            assert!(ladder.iter().all(|rung| rung.config.codec == codec && rung.rate.is_none()));
+            assert_eq!(
+                ladder.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+                ["low", "medium", "high"]
+            );
+            assert!(ladder
+                .iter()
+                .all(|rung| rung.config.codec == codec && rung.rate.is_none()));
             let size = |i: usize| ladder[i].size.map(|size| (size.width, size.height));
             assert_eq!(size(0), Some(low));
             assert_eq!(size(1), Some((720, 1_280)));
@@ -3643,7 +3623,9 @@ mod tests {
     #[test]
     fn the_ladder_is_h264_until_the_switch_allows_hevc() {
         assert!(!crate::switches::hevc());
-        assert!(super::live_video_rungs().iter().all(|rung| rung.config.codec == VideoCodec::H264));
+        assert!(super::live_video_rungs()
+            .iter()
+            .all(|rung| rung.config.codec == VideoCodec::H264));
     }
 
     #[test]
@@ -3690,17 +3672,32 @@ mod tests {
         call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
         // A direct path going quiet is usually a cell handover that resumes
         // on its own; a relay path has no such behavior.
-        assert_eq!(super::stall_window(&call.call, false), std::time::Duration::from_secs(4));
+        assert_eq!(
+            super::stall_window(&call.call, false),
+            std::time::Duration::from_secs(4)
+        );
         assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_secs(2));
 
         super::media_live_reconnect();
-        assert_eq!(super::stall_window(&call.call, false), std::time::Duration::from_millis(1_500));
-        assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_millis(1_500));
+        assert_eq!(
+            super::stall_window(&call.call, false),
+            std::time::Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            super::stall_window(&call.call, true),
+            std::time::Duration::from_millis(1_500)
+        );
         call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
 
         super::media_live_path_changed();
-        assert_eq!(super::stall_window(&call.call, false), std::time::Duration::from_millis(1_500));
-        assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_millis(1_500));
+        assert_eq!(
+            super::stall_window(&call.call, false),
+            std::time::Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            super::stall_window(&call.call, true),
+            std::time::Duration::from_millis(1_500)
+        );
 
         // The state the shell polls maps to the documented wire values.
         call.call.set_sub_state(super::SUB_RECONNECTING);
@@ -3723,9 +3720,15 @@ mod tests {
         let empty = format!(r#"{{"id":"{id}","addrs":[]}}"#);
 
         assert!(super::known_addr(&ticket, &own).is_some(), "own addresses are used");
-        assert!(super::known_addr(&ticket, &other).is_none(), "foreign addresses are ignored");
+        assert!(
+            super::known_addr(&ticket, &other).is_none(),
+            "foreign addresses are ignored"
+        );
         assert!(super::known_addr(&ticket, "not json").is_none(), "garbage is ignored");
-        assert!(super::known_addr(&ticket, &empty).is_none(), "no addresses, nothing to dial");
+        assert!(
+            super::known_addr(&ticket, &empty).is_none(),
+            "no addresses, nothing to dial"
+        );
     }
 
     #[test]
@@ -3746,15 +3749,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
-        let ticket = super::media_live_start_with_profile(
-            call.handle,
-            1,
-            0,
-            c"push".into(),
-            c"opus".into(),
-            48_000,
-            1,
-        );
+        let ticket = super::media_live_start_with_profile(call.handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 1);
         assert!(!ticket.to_str().is_empty(), "publish");
         // This test thread has no tokio runtime, exactly like the call site.
         assert_eq!(super::media_audio_set_fec(0), 0);
@@ -3775,7 +3770,10 @@ mod tests {
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Opus, 2, false), redundancy::DRED);
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Opus, 1, true), redundancy::DRED);
         assert_eq!(derive(redundancy::AUTO, AudioCodec::Pcm, 1, false), redundancy::OFF);
-        assert_eq!(derive(redundancy::INBAND, AudioCodec::Opus, 2, true), redundancy::INBAND);
+        assert_eq!(
+            derive(redundancy::INBAND, AudioCodec::Opus, 2, true),
+            redundancy::INBAND
+        );
     }
 
     /// The health card's source of truth (docs/media-adaptation.md §C1): two
@@ -3790,27 +3788,20 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
 
-        unsafe extern "C" fn discard(
-            _: *const std::ffi::c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
-        assert_eq!(
-            super::media_audio_set_playback_cb(std::ptr::null(), discard),
-            0
-        );
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
 
-        let ticket_text =
-            call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
         // An id-only ticket resolves through discovery; talk to the publisher
         // directly, the way the invite's `addr=` does, from a separate node.
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         assert_eq!(
-            super::start_listen_leg(&call.call, remote_listener(&call), ticket, Some(publisher_addr(call.handle))),
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&call),
+                ticket,
+                Some(publisher_addr(call.handle))
+            ),
             0,
             "subscribe"
         );
@@ -3821,8 +3812,7 @@ mod tests {
         let decoded_before = super::AUDIO_FRAMES_DECODED.load(std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             let waited = std::time::Instant::now();
-            while super::AUDIO_FRAMES_DECODED.load(std::sync::atomic::Ordering::Relaxed)
-                == decoded_before
+            while super::AUDIO_FRAMES_DECODED.load(std::sync::atomic::Ordering::Relaxed) == decoded_before
                 && waited.elapsed() < std::time::Duration::from_secs(20)
             {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -3837,9 +3827,7 @@ mod tests {
         // Playback starts once the decoder has frames; the record has something
         // to fold from that point (deadlock guard, not a latency budget).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while super::media_live_state(call.handle) != super::SUB_PLAYING
-            && std::time::Instant::now() < deadline
-        {
+        while super::media_live_state(call.handle) != super::SUB_PLAYING && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(
@@ -3851,8 +3839,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1_500));
 
         let live_json = crate::health::media_health_live_report().to_str().to_string();
-        let live: idfon_media::health::CallRecord =
-            serde_json::from_str(&live_json).expect("mid-call record JSON");
+        let live: idfon_media::health::CallRecord = serde_json::from_str(&live_json).expect("mid-call record JSON");
         assert!(live.duration_ms > 0, "mid-call duration: {live_json}");
         assert!(!live.timeline.is_empty(), "mid-call timeline: {live_json}");
         assert!(live.audio.frames > 0, "mid-call audio stats: {live_json}");
@@ -3863,13 +3850,9 @@ mod tests {
 
         super::media_live_stop(call.handle);
         let ended_json = crate::health::media_health_last_report().to_str().to_string();
-        let ended: idfon_media::health::CallRecord =
-            serde_json::from_str(&ended_json).expect("hangup record JSON");
+        let ended: idfon_media::health::CallRecord = serde_json::from_str(&ended_json).expect("hangup record JSON");
         assert!(ended.duration_ms >= live.duration_ms, "{ended_json}");
-        assert!(
-            !ended.timeline.is_empty() && ended.audio.frames > 0,
-            "{ended_json}"
-        );
+        assert!(!ended.timeline.is_empty() && ended.audio.frames > 0, "{ended_json}");
         assert!(
             crate::health::media_health_live_report().to_str().is_empty(),
             "no sampling runs after the stop"
@@ -3892,32 +3875,30 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
-        unsafe extern "C" fn discard(
-            _: *const std::ffi::c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        let ticket_text =
-            call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         assert_eq!(
-            super::start_listen_leg(&call.call, remote_listener(&call), ticket, Some(publisher_addr(call.handle))),
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&call),
+                ticket,
+                Some(publisher_addr(call.handle))
+            ),
             0,
             "subscribe"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while super::media_live_state(call.handle) != super::SUB_PLAYING
-            && std::time::Instant::now() < deadline
-        {
+        while super::media_live_state(call.handle) != super::SUB_PLAYING && std::time::Instant::now() < deadline {
             unsafe { super::media_audio_push_frames(vec![0.05f32; 960].as_ptr(), 960, 1) };
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING, "subscriber never played");
+        assert_eq!(
+            super::media_live_state(call.handle),
+            super::SUB_PLAYING,
+            "subscriber never played"
+        );
 
         super::media_live_stop(call.handle);
         // Past the first backoff (200 ms): the leg is back in `subscribe`.
@@ -3964,22 +3945,22 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
 
-        unsafe extern "C" fn discard(
-            _: *const std::ffi::c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        let ticket_text =
-            call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
-        assert_eq!(ticket.peer(), transport.endpoint().id(), "call is on the identity endpoint");
         assert_eq!(
-            super::start_listen_leg(&call.call, remote_listener(&call), ticket, Some(publisher_addr(call.handle))),
+            ticket.peer(),
+            transport.endpoint().id(),
+            "call is on the identity endpoint"
+        );
+        assert_eq!(
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&call),
+                ticket,
+                Some(publisher_addr(call.handle))
+            ),
             0,
             "subscribe"
         );
@@ -3991,18 +3972,23 @@ mod tests {
             }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while super::media_live_state(call.handle) != super::SUB_PLAYING
-            && std::time::Instant::now() < deadline
-        {
+        while super::media_live_state(call.handle) != super::SUB_PLAYING && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING, "subscriber never played");
+        assert_eq!(
+            super::media_live_state(call.handle),
+            super::SUB_PLAYING,
+            "subscriber never played"
+        );
 
         super::media_live_stop(call.handle);
         super::media_live_unsubscribe(call.handle);
         clear_playback_cb();
         assert!(!super::plane_live(), "the media plane is gone after hangup");
-        assert!(!transport.endpoint().is_closed(), "hangup left the daemon's endpoint open");
+        assert!(
+            !transport.endpoint().is_closed(),
+            "hangup left the daemon's endpoint open"
+        );
 
         let mut client = idfon_client::Client::connect(&socket.to_string_lossy()).expect("connect");
         let shutdown = serde_json::json!({
@@ -4031,21 +4017,9 @@ mod tests {
         let call = TestCall::open();
 
         // No speaker in CI: the shell render callback is a no-op sink.
-        unsafe extern "C" fn discard(
-            _: *const std::ffi::c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
-        assert_eq!(
-            super::media_audio_set_playback_cb(std::ptr::null(), discard),
-            0
-        );
-        let ticket_text =
-            call.publish(true, AudioCodec::Opus, 48_000, 2);
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        let ticket_text = call.publish(true, AudioCodec::Opus, 48_000, 2);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         // Talk to the in-process publisher's address directly, from a separate node.
         let addr = publisher_addr(call.handle);
@@ -4173,13 +4147,7 @@ mod tests {
         unsafe extern "C" fn free(h: *const c_void) {
             drop(unsafe { Box::from_raw(h as *mut f32) });
         }
-        unsafe extern "C" fn encode(
-            _: *const c_void,
-            pcm: *const f32,
-            n: usize,
-            out: *mut u8,
-            cap: usize,
-        ) -> i32 {
+        unsafe extern "C" fn encode(_: *const c_void, pcm: *const f32, n: usize, out: *mut u8, cap: usize) -> i32 {
             assert_eq!(n, 1920);
             assert!(cap >= 4);
             let pcm = unsafe { std::slice::from_raw_parts(pcm, n) };
@@ -4187,13 +4155,7 @@ mod tests {
             unsafe { std::ptr::copy_nonoverlapping(mean.to_le_bytes().as_ptr(), out, 4) };
             4
         }
-        unsafe extern "C" fn decode(
-            h: *const c_void,
-            p: *const u8,
-            len: usize,
-            out: *mut f32,
-            cap: usize,
-        ) -> i32 {
+        unsafe extern "C" fn decode(h: *const c_void, p: *const u8, len: usize, out: *mut f32, cap: usize) -> i32 {
             assert_eq!(len, 4);
             let mut b = [0u8; 4];
             unsafe { std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), 4) };
@@ -4216,31 +4178,10 @@ mod tests {
             out[..1920].fill(v);
             1920
         }
-        unsafe extern "C" fn discard(
-            _: *const c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
-        crate::liquid::media_liquid_register(
-            std::ptr::null(),
-            new,
-            encode,
-            free,
-            new,
-            decode,
-            recover,
-            free,
-            400,
-        );
+        unsafe extern "C" fn discard(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        crate::liquid::media_liquid_register(std::ptr::null(), new, encode, free, new, decode, recover, free, 400);
         assert_eq!(crate::liquid::media_liquid_available(), 1);
-        assert_eq!(
-            super::media_audio_set_playback_cb(std::ptr::null(), discard),
-            0
-        );
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
 
         let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
@@ -4314,20 +4255,12 @@ mod tests {
         assert!(ended.expect("decode"), "watchdog should end the decode");
         assert_eq!(channels, 1, "liquid decodes mono");
         // Output is 48 kHz (resampled from the codec's 24 kHz). Skip the start (silence, then the resampler's ramp).
-        assert!(
-            samples.len() > 48_000,
-            "capture too short: {}",
-            samples.len()
-        );
+        assert!(samples.len() > 48_000, "capture too short: {}", samples.len());
         // The push lasts 3 s of a ~12 s capture: measure 0.5-2.5 s after the signal starts.
-        let first = samples
-            .iter()
-            .position(|s| s.abs() > 1e-3)
-            .expect("decoded signal");
+        let first = samples.iter().position(|s| s.abs() > 1e-3).expect("decoded signal");
         let tail = &samples[first + 24_000..first + 120_000];
         let mean = tail.iter().sum::<f32>() / tail.len() as f32;
-        let at_level =
-            tail.iter().filter(|s| (**s - 0.25).abs() < 0.01).count() as f32 / tail.len() as f32;
+        let at_level = tail.iter().filter(|s| (**s - 0.25).abs() < 0.01).count() as f32 / tail.len() as f32;
         eprintln!(
             "DIAG at_level={at_level:.3} underrun_samples={} overflow_samples={}",
             call.call.capture.underruns.load(Ordering::Relaxed),
@@ -4340,10 +4273,7 @@ mod tests {
             super::AUDIO_SAMPLES_PUSHED.load(Ordering::Relaxed),
             super::AUDIO_FRAMES_ENCODED.load(Ordering::Relaxed),
         );
-        assert!(
-            (mean - 0.25).abs() < 0.01,
-            "steady level should be 0.25, got {mean}"
-        );
+        assert!((mean - 0.25).abs() < 0.01, "steady level should be 0.25, got {mean}");
         assert!(
             at_level > 0.95,
             "nearly every steady sample should decode at 0.25, got {at_level}"
@@ -4369,25 +4299,13 @@ mod tests {
         unsafe extern "C" fn free(h: *const c_void) {
             drop(unsafe { Box::from_raw(h as *mut f32) });
         }
-        unsafe extern "C" fn encode(
-            _: *const c_void,
-            pcm: *const f32,
-            n: usize,
-            out: *mut u8,
-            _: usize,
-        ) -> i32 {
+        unsafe extern "C" fn encode(_: *const c_void, pcm: *const f32, n: usize, out: *mut u8, _: usize) -> i32 {
             let pcm = unsafe { std::slice::from_raw_parts(pcm, n) };
             let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
             unsafe { std::ptr::copy_nonoverlapping(rms.to_le_bytes().as_ptr(), out, 4) };
             4
         }
-        unsafe extern "C" fn decode(
-            h: *const c_void,
-            p: *const u8,
-            _: usize,
-            out: *mut f32,
-            cap: usize,
-        ) -> i32 {
+        unsafe extern "C" fn decode(h: *const c_void, p: *const u8, _: usize, out: *mut f32, cap: usize) -> i32 {
             let mut b = [0u8; 4];
             unsafe { std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), 4) };
             let v = f32::from_le_bytes(b);
@@ -4409,30 +4327,9 @@ mod tests {
             out[..1920].fill(v);
             1920
         }
-        unsafe extern "C" fn discard(
-            _: *const c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
-        crate::liquid::media_liquid_register(
-            std::ptr::null(),
-            new,
-            encode,
-            free,
-            new,
-            decode,
-            recover,
-            free,
-            400,
-        );
-        assert_eq!(
-            super::media_audio_set_playback_cb(std::ptr::null(), discard),
-            0
-        );
+        unsafe extern "C" fn discard(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        crate::liquid::media_liquid_register(std::ptr::null(), new, encode, free, new, decode, recover, free, 400);
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"liquid".into());
 
         let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
@@ -4496,8 +4393,7 @@ mod tests {
                 stop.store(true, Ordering::Relaxed);
             })
         };
-        let (mut samples, mut timing, mut decoded_total, mut channels) =
-            (Vec::new(), String::new(), 0, 0u32);
+        let (mut samples, mut timing, mut decoded_total, mut channels) = (Vec::new(), String::new(), 0, 0u32);
         let mut codec_seen = Vec::new();
         let ended = super::tokio_executor(async {
             let mut stalls = super::LegRetry::default();
@@ -4553,10 +4449,7 @@ mod tests {
 
         // Level per 100 ms window (48 kHz mono) across the tone: no audible hole at the switch.
         let first = samples.iter().position(|s| s.abs() > 1e-3).expect("signal");
-        let last = samples
-            .iter()
-            .rposition(|s| s.abs() > 1e-3)
-            .expect("signal");
+        let last = samples.iter().rposition(|s| s.abs() > 1e-3).expect("signal");
         let windows: Vec<f32> = samples[first + 4_800..last.saturating_sub(4_800)]
             .chunks(4_800)
             .map(|w| (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt())
@@ -4567,15 +4460,8 @@ mod tests {
             windows.len(),
             windows.iter().cloned().fold(f32::MAX, f32::min)
         );
-        assert!(
-            windows.len() > 30,
-            "tone too short: {} windows",
-            windows.len()
-        );
-        assert!(
-            quiet <= 1,
-            "{quiet} silent 100 ms windows around the switch"
-        );
+        assert!(windows.len() > 30, "tone too short: {} windows", windows.len());
+        assert!(quiet <= 1, "{quiet} silent 100 ms windows around the switch");
     }
 
     /// A tone pusher for the e2e tests: `bursts` 80 ms frames of 24 kHz mono at RMS ~0.177, a little
@@ -4639,15 +4525,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
-        unsafe extern "C" fn discard(
-            _: *const std::ffi::c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         register_stand_in_liquid();
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"".into());
@@ -4656,7 +4534,14 @@ mod tests {
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
-        let published: Vec<String> = call.call.state().publication.as_ref().unwrap().broadcast().status()
+        let published: Vec<String> = call
+            .call
+            .state()
+            .publication
+            .as_ref()
+            .unwrap()
+            .broadcast()
+            .status()
             .borrow()
             .renditions
             .keys()
@@ -4683,8 +4568,7 @@ mod tests {
                 stop.store(true, Ordering::Relaxed);
             })
         };
-        let (mut samples, mut timing, mut decoded_total, mut channels) =
-            (Vec::new(), String::new(), 0, 0u32);
+        let (mut samples, mut timing, mut decoded_total, mut channels) = (Vec::new(), String::new(), 0, 0u32);
         let ended = super::tokio_executor(super::subscribe_decode_once(
             &call.call,
             listener.clone(),
@@ -4712,8 +4596,12 @@ mod tests {
         assert!(ended.expect("decode"));
         assert_eq!(codec.as_deref(), Some("opus"), "plays the publisher's first rendition");
         // Opus decodes in 20 ms frames (960 samples at 48 kHz); LiquidCodec in 80 ms ones.
-        let sizes: std::collections::BTreeSet<String> =
-            timing.lines().skip(1).filter_map(|l| l.split(',').nth(5)).map(str::to_string).collect();
+        let sizes: std::collections::BTreeSet<String> = timing
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split(',').nth(5))
+            .map(str::to_string)
+            .collect();
         eprintln!("DIAG decoded frame sizes: {sizes:?}");
         assert!(sizes.contains("960"), "20 ms Opus frames, got {sizes:?}");
     }
@@ -4728,15 +4616,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
-        unsafe extern "C" fn discard(
-            _: *const std::ffi::c_void,
-            _: *const u8,
-            _: usize,
-            _: u32,
-            _: u32,
-            _: u64,
-        ) {
-        }
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"".into());
         let ticket_text = call.publish(true, AudioCodec::Opus, 24_000, 1);
@@ -4766,7 +4646,10 @@ mod tests {
                 }
                 // Close the listener's session from the publisher's side, as a dead path would.
                 let closed_at = super::tokio_executor(async move {
-                    let sessions = { use iroh::Watcher as _; publisher_node.sessions().get() };
+                    let sessions = {
+                        use iroh::Watcher as _;
+                        publisher_node.sessions().get()
+                    };
                     for session in sessions.iter().filter(|s| s.peer() == listener_id) {
                         session.connection().close(0u32.into(), b"test: path died");
                     }
@@ -4789,8 +4672,7 @@ mod tests {
             let listener = listener.clone();
             let leg_call = call.call.clone();
             async move {
-                let (mut samples, mut timing, mut decoded_total, mut channels) =
-                    (Vec::new(), String::new(), 0, 0u32);
+                let (mut samples, mut timing, mut decoded_total, mut channels) = (Vec::new(), String::new(), 0, 0u32);
                 let mut attempt = 0u32;
                 loop {
                     attempt += 1;
@@ -4811,9 +4693,7 @@ mod tests {
                     .await
                     {
                         Ok(_) => break attempt,
-                        Err(_) if attempt < 10 => {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await
-                        }
+                        Err(_) if attempt < 10 => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                         Err(err) => panic!("no recovery after {attempt} attempts: {err:#}"),
                     }
                 }
@@ -4873,7 +4753,10 @@ mod tests {
             ));
             let err = result.expect_err("an unanswered subscribe ends the attempt");
             assert!(
-                matches!(err.downcast_ref::<super::SubscribeEndError>(), Some(super::SubscribeEndError::Transient)),
+                matches!(
+                    err.downcast_ref::<super::SubscribeEndError>(),
+                    Some(super::SubscribeEndError::Transient)
+                ),
                 "{err:#}"
             );
             ended.push(started.elapsed());
@@ -4891,7 +4774,6 @@ mod tests {
         }
         assert_eq!(leg.stalls_in_row, 2, "each counts as a stall");
     }
-
 
     /// Mixed shell output for the group test.
     static GROUP_MIX: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
@@ -4942,10 +4824,18 @@ mod tests {
                 } else {
                     std::net::Ipv6Addr::LOCALHOST.into()
                 };
-                addr.addrs.insert(iroh::TransportAddr::Ip(std::net::SocketAddr::new(ip, socket.port())));
+                addr.addrs
+                    .insert(iroh::TransportAddr::Ip(std::net::SocketAddr::new(ip, socket.port())));
             }
             let addr = serde_json::to_string(&addr).expect("addr json");
-            TonePublisher { endpoint, node, router, _broadcast: broadcast, ticket, addr }
+            TonePublisher {
+                endpoint,
+                node,
+                router,
+                _broadcast: broadcast,
+                ticket,
+                addr,
+            }
         })
     }
 
@@ -4960,15 +4850,24 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         let caller = tone_publisher(440.0);
         let call = TestCall::open();
-        assert_eq!(super::media_live_preconnect(call.handle, c"not a ticket".into(), c"".into()), 1);
+        assert_eq!(
+            super::media_live_preconnect(call.handle, c"not a ticket".into(), c"".into()),
+            1
+        );
         let ticket = std::ffi::CString::new(caller.ticket.clone()).expect("ticket");
         let addr = std::ffi::CString::new(caller.addr.clone()).expect("addr");
-        assert_eq!(super::media_live_preconnect(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()), 0);
+        assert_eq!(
+            super::media_live_preconnect(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()),
+            0
+        );
         let mut sessions = caller.node.sessions();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let session = loop {
             use iroh::Watcher;
-            let accepted = sessions.get().into_iter().find(|session| session.direction() == iroh_live::node::Direction::Accepted);
+            let accepted = sessions
+                .get()
+                .into_iter()
+                .find(|session| session.direction() == iroh_live::node::Direction::Accepted);
             if accepted.is_some() || std::time::Instant::now() >= deadline {
                 break accepted;
             }
@@ -4976,7 +4875,10 @@ mod tests {
         }
         .expect("the callee's warm-up dial reached the caller");
         std::thread::sleep(std::time::Duration::from_secs(2));
-        assert!(session.connection().close_reason().is_none(), "the call holds the warm-up's session");
+        assert!(
+            session.connection().close_reason().is_none(),
+            "the call holds the warm-up's session"
+        );
         assert_eq!(call.members(), 0, "a warm-up subscribes to nothing");
         assert_eq!(super::media_live_state(call.handle), super::SUB_IDLE);
         drop(call);
@@ -5009,9 +4911,10 @@ mod tests {
         ) {
             assert_eq!((rate, channels), (48_000, 1), "one mono 48 kHz stream");
             let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
-            GROUP_MIX.lock().unwrap().extend(
-                bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)),
-            );
+            GROUP_MIX
+                .lock()
+                .unwrap()
+                .extend(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), collect), 0);
         super::media_live_set_audio_preference(call.handle, c"".into());
@@ -5022,11 +4925,17 @@ mod tests {
         for member in &members {
             let ticket = std::ffi::CString::new(member.ticket.clone()).unwrap();
             let addr = std::ffi::CString::new(member.addr.clone()).unwrap();
-            assert_eq!(super::media_live_add_member(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()), 0);
+            assert_eq!(
+                super::media_live_add_member(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()),
+                0
+            );
         }
         // Adding a member twice is refused.
         let again = std::ffi::CString::new(members[0].ticket.clone()).unwrap();
-        assert_eq!(super::media_live_add_member(call.handle, again.as_c_str().into(), c"".into()), 2);
+        assert_eq!(
+            super::media_live_add_member(call.handle, again.as_c_str().into(), c"".into()),
+            2
+        );
         assert_eq!(call.members(), 3);
 
         // Wait for every member's tone, then judge a fresh 1.5 s window.
@@ -5039,7 +4948,10 @@ mod tests {
             if tail.len() == 24_000 && tones.iter().all(|&hz| heard(tail, hz)) {
                 break;
             }
-            assert!(waited.elapsed() < std::time::Duration::from_secs(15), "not every member was heard");
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(15),
+                "not every member was heard"
+            );
         }
         GROUP_MIX.lock().unwrap().clear();
         std::thread::sleep(std::time::Duration::from_millis(1_500));
@@ -5047,7 +4959,10 @@ mod tests {
         let powers: Vec<f32> = tones.iter().map(|&hz| tone_power(&all, hz)).collect();
         eprintln!("DIAG all members: samples={} powers={powers:?}", all.len());
         assert!(all.len() >= 48_000, "the mix kept flowing: {} samples", all.len());
-        assert!(tones.iter().all(|&hz| heard(&all, hz)), "every member in the mix: {powers:?}");
+        assert!(
+            tones.iter().all(|&hz| heard(&all, hz)),
+            "every member in the mix: {powers:?}"
+        );
         // Every member reports a level, named by its ticket as the roster carries it.
         let levels: serde_json::Value =
             serde_json::from_str(super::media_live_member_levels(call.handle).to_str()).expect("levels json");
@@ -5059,7 +4974,10 @@ mod tests {
         // The 660 Hz member leaves, named by its ticket as the room roster carries it.
         let leaving = members[1].ticket.clone();
         let leaving = std::ffi::CString::new(leaving).unwrap();
-        assert_eq!(super::media_live_remove_member(call.handle, leaving.as_c_str().into()), 0);
+        assert_eq!(
+            super::media_live_remove_member(call.handle, leaving.as_c_str().into()),
+            0
+        );
         assert_eq!(call.members(), 2);
         std::thread::sleep(std::time::Duration::from_millis(300));
         GROUP_MIX.lock().unwrap().clear();
@@ -5067,12 +4985,18 @@ mod tests {
         let rest = GROUP_MIX.lock().unwrap().clone();
         let powers: Vec<f32> = tones.iter().map(|&hz| tone_power(&rest, hz)).collect();
         eprintln!("DIAG after one left: samples={} powers={powers:?}", rest.len());
-        assert!(heard(&rest, 440.0) && heard(&rest, 990.0), "the others keep playing: {powers:?}");
+        assert!(
+            heard(&rest, 440.0) && heard(&rest, 990.0),
+            "the others keep playing: {powers:?}"
+        );
         assert!(!heard(&rest, 660.0), "the removed member left the mix: {powers:?}");
 
         super::media_live_unsubscribe(call.handle);
         assert_eq!(call.members(), 0);
-        assert!(super::MIXER.lock().unwrap().is_none(), "the mixer stops with the last leg");
+        assert!(
+            super::MIXER.lock().unwrap().is_none(),
+            "the mixer stops with the last leg"
+        );
         clear_playback_cb();
         for member in members {
             super::tokio_executor(async move {
@@ -5082,7 +5006,6 @@ mod tests {
             });
         }
     }
-
 
     /// A silent talker sends nothing (Opus voice DTX declares the pause). The listener must
     /// hold its one attempt through a silence longer than any stall window, and play what
@@ -5193,7 +5116,6 @@ mod tests {
         assert!(resumed > 5, "audio after the silence played: {resumed} frames");
     }
 
-
     fn start_group_collect() {
         unsafe extern "C" fn collect(
             _: *const std::ffi::c_void,
@@ -5204,9 +5126,10 @@ mod tests {
             _: u64,
         ) {
             let bytes = unsafe { std::slice::from_raw_parts(pcm, len) };
-            GROUP_MIX.lock().unwrap().extend(
-                bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)),
-            );
+            GROUP_MIX
+                .lock()
+                .unwrap()
+                .extend(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
         }
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), collect), 0);
         GROUP_MIX.lock().unwrap().clear();
@@ -5271,29 +5194,47 @@ mod tests {
         for member in &members {
             assert_eq!(add(&call, member), 0);
         }
-        assert!(wait_for_mix(&tones, &[], std::time::Duration::from_secs(15)), "all three heard");
+        assert!(
+            wait_for_mix(&tones, &[], std::time::Duration::from_secs(15)),
+            "all three heard"
+        );
 
         // 1. Churn: drop and re-add one member five times.
         for round in 0..5 {
             assert_eq!(remove(&call, &members[1]), 0, "remove round {round}");
             assert_eq!(remove(&call, &members[1]), 1, "a second remove finds nobody");
-            assert!(wait_for_mix(&[440.0, 990.0], &[660.0], std::time::Duration::from_secs(5)), "gone, round {round}");
+            assert!(
+                wait_for_mix(&[440.0, 990.0], &[660.0], std::time::Duration::from_secs(5)),
+                "gone, round {round}"
+            );
             assert_eq!(add(&call, &members[1]), 0, "re-add round {round}");
         }
-        assert!(wait_for_mix(&tones, &[], std::time::Duration::from_secs(15)), "all three after churn");
+        assert!(
+            wait_for_mix(&tones, &[], std::time::Duration::from_secs(15)),
+            "all three after churn"
+        );
         assert_eq!(call.members(), 3);
 
         // 2. A member whose publisher dies: the others keep playing; removing it works.
         let dead = members.remove(2);
         shutdown_publishers(vec![dead]);
-        assert!(wait_for_mix(&[440.0, 660.0], &[990.0], std::time::Duration::from_secs(10)), "the others play on");
+        assert!(
+            wait_for_mix(&[440.0, 660.0], &[990.0], std::time::Duration::from_secs(10)),
+            "the others play on"
+        );
         assert_eq!(call.members(), 3, "its leg still retries until removed");
 
         // 3. Hand-over: down to one member (straight through), then two again (mixed).
         assert_eq!(remove(&call, &members[1]), 0);
-        assert!(wait_for_mix(&[440.0], &[660.0], std::time::Duration::from_secs(5)), "one member, passed through");
+        assert!(
+            wait_for_mix(&[440.0], &[660.0], std::time::Duration::from_secs(5)),
+            "one member, passed through"
+        );
         assert_eq!(add(&call, &members[1]), 0);
-        assert!(wait_for_mix(&[440.0, 660.0], &[], std::time::Duration::from_secs(10)), "two again, mixed");
+        assert!(
+            wait_for_mix(&[440.0, 660.0], &[], std::time::Duration::from_secs(10)),
+            "two again, mixed"
+        );
 
         // 4. The cap: 11 remote members at most (12 people with this one).
         // Two live members and the dead leg are 3; 8 more make 11.
@@ -5313,7 +5254,6 @@ mod tests {
         shutdown_publishers(vec![extra]);
     }
 
-
     /// A full call: all 11 remote members come through the one mix.
     #[test]
     fn eleven_members_are_all_heard() {
@@ -5331,7 +5271,10 @@ mod tests {
         let heard = wait_for_mix(&tones, &[], std::time::Duration::from_secs(25));
         let mix = GROUP_MIX.lock().unwrap().clone();
         let tail = &mix[mix.len().saturating_sub(24_000)..];
-        let powers: Vec<String> = tones.iter().map(|&hz| format!("{hz}:{:.1e}", tone_power(tail, hz))).collect();
+        let powers: Vec<String> = tones
+            .iter()
+            .map(|&hz| format!("{hz}:{:.1e}", tone_power(tail, hz)))
+            .collect();
         let peak = tail.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         eprintln!("DIAG eleven: peak={peak:.2} {powers:?}");
         assert!(heard, "every member in the mix: {powers:?}");
@@ -5359,8 +5302,7 @@ mod tests {
         let members = vec![tone_publisher(440.0), tone_publisher(660.0)];
         let (a, b) = (TestCall::open(), TestCall::open());
         a.publish(true, AudioCodec::Opus, 48_000, 1);
-        let ticket_b: super::BroadcastTicket =
-            b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket_b: super::BroadcastTicket = b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
         assert_eq!(subscribe(&a, &members[0]), 0);
         assert_eq!(subscribe(&b, &members[1]), 0);
         assert!(
@@ -5409,8 +5351,7 @@ mod tests {
         start_group_collect();
         let member = tone_publisher(440.0);
         let call = TestCall::open();
-        let ticket: super::BroadcastTicket =
-            call.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket: super::BroadcastTicket = call.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
         assert_eq!(subscribe(&call, &member), 0);
         assert!(
             wait_for_mix(&[440.0], &[], std::time::Duration::from_secs(15)),
@@ -5438,7 +5379,11 @@ mod tests {
             "the silence a held call sends is not an underrun"
         );
         assert_eq!(call.members(), 1, "the leg stays");
-        assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING, "and keeps playing");
+        assert_eq!(
+            super::media_live_state(call.handle),
+            super::SUB_PLAYING,
+            "and keeps playing"
+        );
         assert!(call.call.state().publication.is_some(), "the publication stays");
         let listener = remote_listener(&call);
         let addr = publisher_addr(call.handle);
@@ -5482,14 +5427,16 @@ mod tests {
         super::media_call_close(closed);
         for handle in [0, closed, u64::MAX] {
             assert_eq!(super::media_call_set_focus(handle, 1), 1);
-            let ticket =
-                super::media_live_start_with_profile(handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 1);
+            let ticket = super::media_live_start_with_profile(handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 1);
             assert!(ticket.to_str().is_empty());
             assert_eq!(super::media_live_last_error(handle).to_str(), super::STALE_HANDLE);
             super::media_live_stop(handle);
             assert_eq!(super::media_live_state(handle), super::SUB_IDLE);
             assert!(super::media_live_endpoint_addr(handle).to_str().is_empty());
-            assert_eq!(super::media_live_subscribe_with_addrs(handle, c"x".into(), c"".into()), 1);
+            assert_eq!(
+                super::media_live_subscribe_with_addrs(handle, c"x".into(), c"".into()),
+                1
+            );
             assert_eq!(super::media_live_preconnect(handle, c"x".into(), c"".into()), 1);
             assert_eq!(super::media_live_admit(handle, c"x".into()), 1);
             super::media_live_unsubscribe(handle);
@@ -5501,8 +5448,14 @@ mod tests {
             assert!(super::media_live_summary(handle).to_str().is_empty());
             assert_eq!(super::media_live_set_audio_preference(handle, c"opus".into()), 1);
             assert!(crate::video::media_video_start(handle, c"x".into()).to_str().is_empty());
-            assert_eq!(crate::video::media_video_last_error(handle).to_str(), super::STALE_HANDLE);
-            assert_eq!(crate::video::media_video_set_render_cb(handle, std::ptr::null(), ignore), 1);
+            assert_eq!(
+                crate::video::media_video_last_error(handle).to_str(),
+                super::STALE_HANDLE
+            );
+            assert_eq!(
+                crate::video::media_video_set_render_cb(handle, std::ptr::null(), ignore),
+                1
+            );
             crate::video::media_video_clear_render_cb(handle);
             crate::video::media_video_stop(handle);
             super::media_call_close(handle);

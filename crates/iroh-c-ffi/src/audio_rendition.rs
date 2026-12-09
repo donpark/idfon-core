@@ -33,8 +33,7 @@ pub(crate) fn in_publisher_order(mut renditions: Vec<Rendition>) -> Vec<Renditio
         name.split_once('.').and_then(|(index, _)| index.parse().ok())
     }
     renditions.sort_by(|a, b| {
-        (index(&a.name).is_none(), index(&a.name), &a.name)
-            .cmp(&(index(&b.name).is_none(), index(&b.name), &b.name))
+        (index(&a.name).is_none(), index(&a.name), &a.name).cmp(&(index(&b.name).is_none(), index(&b.name), &b.name))
     });
     renditions
 }
@@ -96,8 +95,7 @@ impl Policy {
 
     /// Feed one network sample (`loss` as a fraction, `delivery_bps` when estimated).
     pub fn sample(&mut self, now: Instant, loss: f64, delivery_bps: Option<u64>) {
-        let bad = loss > Self::LOSS
-            || delivery_bps.is_some_and(|bps| bps > 0 && bps < Self::DELIVERY_BPS);
+        let bad = loss > Self::LOSS || delivery_bps.is_some_and(|bps| bps > 0 && bps < Self::DELIVERY_BPS);
         if bad {
             self.good_since = None;
             self.bad_streak += 1;
@@ -170,26 +168,15 @@ mod tests {
     #[test]
     fn follows_the_preference_when_decodable() {
         let p = Policy::new();
-        assert_eq!(
-            p.choose(&ladder(), Some("liquid"), |_| true).unwrap().codec,
-            "liquid"
-        );
-        assert_eq!(
-            p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec,
-            "opus"
-        );
+        assert_eq!(p.choose(&ladder(), Some("liquid"), |_| true).unwrap().codec, "liquid");
+        assert_eq!(p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec, "opus");
     }
 
     #[test]
     fn falls_back_until_the_preferred_codec_can_decode() {
         let p = Policy::new();
         let no_liquid = |c: &str| c != "liquid";
-        assert_eq!(
-            p.choose(&ladder(), Some("liquid"), no_liquid)
-                .unwrap()
-                .codec,
-            "opus"
-        );
+        assert_eq!(p.choose(&ladder(), Some("liquid"), no_liquid).unwrap().codec, "opus");
         assert!(p
             .choose(&[r("0.liquid", "liquid", 3_400)], Some("liquid"), no_liquid)
             .is_none());
@@ -203,19 +190,13 @@ mod tests {
         assert!(!p.constrained(), "one bad sample is not enough");
         p.sample(t0 + Duration::from_millis(500), 0.0, Some(40_000));
         assert!(p.constrained());
-        assert_eq!(
-            p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec,
-            "liquid"
-        );
+        assert_eq!(p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec, "liquid");
         p.sample(t0 + Duration::from_secs(1), 0.0, Some(2_000_000));
         p.sample(t0 + Duration::from_secs(6), 0.0, Some(2_000_000));
         assert!(p.constrained(), "recovery needs 10 s of good samples");
         p.sample(t0 + Duration::from_secs(12), 0.0, Some(2_000_000));
         assert!(!p.constrained());
-        assert_eq!(
-            p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec,
-            "opus"
-        );
+        assert_eq!(p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec, "opus");
     }
 
     #[test]

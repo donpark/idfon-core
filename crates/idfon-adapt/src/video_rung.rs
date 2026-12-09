@@ -180,12 +180,7 @@ impl SlideUp {
     /// A policy for `rungs`, starting from what `link` (the serving link's
     /// latest sample, if any) says about the path, and from `hint`: the rung
     /// the last call with this contact on this network settled on.
-    pub fn new(
-        mut rungs: Vec<Rung>,
-        now: Instant,
-        link: Option<&LinkSample>,
-        hint: Option<&str>,
-    ) -> Self {
+    pub fn new(mut rungs: Vec<Rung>, now: Instant, link: Option<&LinkSample>, hint: Option<&str>) -> Self {
         rungs.sort_by(|a, b| (a.bitrate, &a.name).cmp(&(b.bitrate, &b.name)));
         let (target, start_reason) = start(&rungs, link, hint);
         Self {
@@ -275,7 +270,11 @@ impl SlideUp {
         if skipped {
             self.unclean_at = Some(now);
             self.skips.push_back(now);
-            while self.skips.front().is_some_and(|at| now.duration_since(*at) > SKIP_WINDOW) {
+            while self
+                .skips
+                .front()
+                .is_some_and(|at| now.duration_since(*at) > SKIP_WINDOW)
+            {
                 self.skips.pop_front();
             }
             let severe = self.skips.len() >= SEVERE_SKIPS;
@@ -336,7 +335,11 @@ impl SlideUp {
     pub fn tick(&mut self, now: Instant, network: Option<&LinkSample>) -> Option<Step> {
         if let Some(network) = network {
             let generation = network.path_generation;
-            if self.path_generation.replace(generation).is_some_and(|old| old != generation) {
+            if self
+                .path_generation
+                .replace(generation)
+                .is_some_and(|old| old != generation)
+            {
                 // A new path: what failed on the old one may fit now, and what
                 // played cleanly has to show it again.
                 self.holds.fill(BASE_HOLD);
@@ -358,7 +361,9 @@ impl SlideUp {
                 _ => self.lossy_since = None,
             }
         }
-        if self.landed_at.is_some_and(|at| now.saturating_duration_since(at) >= SETTLED)
+        if self
+            .landed_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= SETTLED)
             && self.playing == Some(self.target)
         {
             self.settled = Some(self.target);
@@ -381,7 +386,10 @@ impl SlideUp {
         if self.left_at[next].is_some_and(|left| now.saturating_duration_since(left) < self.holds[next]) {
             return None;
         }
-        if !self.last_frame.is_some_and(|(at, _)| now.saturating_duration_since(at) < FRESH) {
+        if !self
+            .last_frame
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) < FRESH)
+        {
             return None;
         }
         if let (Some(delivery), Some(bitrate)) = (delivery, self.rungs[next].bitrate) {
@@ -431,13 +439,21 @@ impl SlideUp {
         self.start_rung = None;
         // Back on the rung it shows (a cancelled climb): the hold starts over.
         self.landed_at = (self.playing == Some(to)).then_some(now);
-        Step { from, to, reason, late: None }
+        Step {
+            from,
+            to,
+            reason,
+            late: None,
+        }
     }
 }
 
 impl Step {
     fn late(self, late: Duration) -> Self {
-        Self { late: Some(late), ..self }
+        Self {
+            late: Some(late),
+            ..self
+        }
     }
 }
 
@@ -483,14 +499,27 @@ mod tests {
     fn ladder() -> Vec<Rung> {
         // Out of order on purpose: the policy sorts by bitrate.
         vec![
-            Rung { name: "high".into(), bitrate: Some(2_000_000) },
-            Rung { name: "low".into(), bitrate: Some(250_000) },
-            Rung { name: "medium".into(), bitrate: Some(700_000) },
+            Rung {
+                name: "high".into(),
+                bitrate: Some(2_000_000),
+            },
+            Rung {
+                name: "low".into(),
+                bitrate: Some(250_000),
+            },
+            Rung {
+                name: "medium".into(),
+                bitrate: Some(700_000),
+            },
         ]
     }
 
     fn link(delivery: u64) -> LinkSample {
-        LinkSample { loss: Some(0.0), delivery: Some(delivery), ..Default::default() }
+        LinkSample {
+            loss: Some(0.0),
+            delivery: Some(delivery),
+            ..Default::default()
+        }
     }
 
     /// A measured path: it has a round trip.
@@ -524,7 +553,12 @@ mod tests {
             let mut abr = SlideUp::new(ladder(), now, link.as_ref(), None);
             let name = abr.target_name().to_owned();
             abr.set_playing(Some(&name), now);
-            Self { abr, now, pts: Duration::ZERO, steps: Vec::new() }
+            Self {
+                abr,
+                now,
+                pts: Duration::ZERO,
+                steps: Vec::new(),
+            }
         }
 
         fn run(&mut self, for_: Duration, late: Duration, network: Option<LinkSample>) {
@@ -588,7 +622,11 @@ mod tests {
         sim.run(Duration::from_secs(16), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "high");
         // Frames fall behind by 300 ms and stay there.
-        sim.run(Duration::from_millis(700), Duration::from_millis(300), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(700),
+            Duration::from_millis(300),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "medium");
         assert_eq!(sim.steps.last().unwrap().reason, "late");
     }
@@ -599,7 +637,11 @@ mod tests {
         sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium");
         // 150 ms behind just after the climb: under the steady limit, over the trial's.
-        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
         assert_eq!(sim.steps.last().unwrap().reason, "climb late");
     }
@@ -610,7 +652,11 @@ mod tests {
         sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(1_200_000)));
         assert_eq!(sim.playing(), "medium");
         sim.run(Duration::from_secs(8), Duration::ZERO, Some(link(1_200_000)));
-        sim.run(Duration::from_secs(2), Duration::from_millis(150), Some(link(1_200_000)));
+        sim.run(
+            Duration::from_secs(2),
+            Duration::from_millis(150),
+            Some(link(1_200_000)),
+        );
         assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
     }
 
@@ -619,7 +665,11 @@ mod tests {
         let mut sim = Sim::new();
         sim.run(Duration::from_secs(8), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "high");
-        sim.run(Duration::from_millis(100), Duration::from_millis(1_600), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(100),
+            Duration::from_millis(1_600),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "low");
         assert_eq!(sim.steps.last().unwrap().reason, "very late");
     }
@@ -660,7 +710,10 @@ mod tests {
         let mut sim = Sim::new();
         sim.run(Duration::from_secs(4), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium");
-        let lossy = LinkSample { loss: Some(0.15), ..link(10_000_000) };
+        let lossy = LinkSample {
+            loss: Some(0.15),
+            ..link(10_000_000)
+        };
         sim.run(Duration::from_millis(700), Duration::ZERO, Some(lossy));
         assert_eq!(sim.playing(), "low");
         assert_eq!(sim.steps.last().unwrap().reason, "loss");
@@ -671,7 +724,11 @@ mod tests {
         let mut sim = Sim::new();
         sim.run(Duration::from_secs(8), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "high");
-        sim.run(Duration::from_millis(700), Duration::from_millis(600), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(700),
+            Duration::from_millis(600),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "medium");
         assert_eq!(sim.steps.last().unwrap().reason, "climb late");
         // Back on time, but high now waits 30 s, not 3 s.
@@ -687,7 +744,11 @@ mod tests {
         sim.run(Duration::from_secs(8), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "high");
         // Still late after the drop to medium: medium goes too.
-        sim.run(Duration::from_millis(3_500), Duration::from_millis(600), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(3_500),
+            Duration::from_millis(600),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
         // Back on time: medium now waits 30 s from the drop, not 3 s.
         sim.run(Duration::from_secs(28), Duration::ZERO, Some(link(10_000_000)));
@@ -703,7 +764,11 @@ mod tests {
         assert_eq!(sim.playing(), "medium");
         // Fine for 20 s, then the link degrades: medium was not a failed climb.
         sim.run(Duration::from_secs(20), Duration::ZERO, Some(link(1_200_000)));
-        sim.run(Duration::from_millis(700), Duration::from_millis(600), Some(link(1_200_000)));
+        sim.run(
+            Duration::from_millis(700),
+            Duration::from_millis(600),
+            Some(link(1_200_000)),
+        );
         assert_eq!(sim.playing(), "low");
         // The base hold of clean playback, counted from the last late frame
         // (600 ms after the simulated clock, as the late frames were received
@@ -768,7 +833,11 @@ mod tests {
         let mut sim = Sim::start(Some(path(false, Some(10_000_000))));
         // 150 ms behind from the first frames: the start was a climb that failed.
         sim.run(Duration::from_millis(200), Duration::ZERO, Some(link(10_000_000)));
-        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
         let step = sim.steps.last().unwrap();
         assert_eq!(step.reason, "climb late");
@@ -788,11 +857,19 @@ mod tests {
     fn a_failed_retry_after_a_failed_start_waits_the_failed_hold() {
         let mut sim = Sim::start(Some(path(false, Some(10_000_000))));
         sim.run(Duration::from_millis(200), Duration::ZERO, Some(link(10_000_000)));
-        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
         sim.run(Duration::from_millis(3_500), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
-        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
         sim.run(Duration::from_secs(25), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
@@ -824,7 +901,11 @@ mod tests {
         assert_eq!(sim.playing(), "high");
         assert_eq!(sim.abr.settled_name(), Some("high"));
         // Trouble later moves it down, but only once the lower rung has held.
-        sim.run(Duration::from_millis(700), Duration::from_millis(300), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(700),
+            Duration::from_millis(300),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "medium", "{:?}", sim.steps);
         assert_eq!(sim.abr.settled_name(), Some("high"));
     }
@@ -837,14 +918,22 @@ mod tests {
         let mut sim = Sim::new();
         sim.run(Duration::from_millis(3_200), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium");
-        sim.run(Duration::from_millis(300), Duration::from_millis(150), Some(link(10_000_000)));
+        sim.run(
+            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Some(link(10_000_000)),
+        );
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);
         for _ in 0..8 {
             sim.run(Duration::from_millis(4_950), Duration::ZERO, Some(link(10_000_000)));
             sim.run(FRAME, Duration::from_millis(210), Some(link(10_000_000)));
         }
         assert_ne!(sim.playing(), "low", "{:?}", sim.steps);
-        assert!(sim.steps.iter().filter(|step| step.reason != "clean").count() == 1, "{:?}", sim.steps);
+        assert!(
+            sim.steps.iter().filter(|step| step.reason != "clean").count() == 1,
+            "{:?}",
+            sim.steps
+        );
     }
 
     #[test]
@@ -853,7 +942,10 @@ mod tests {
         sim.run(Duration::from_millis(3_200), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "medium");
         let step = sim.abr.audio_dry(sim.now).expect("drop");
-        assert_eq!((sim.abr.name(step.from), sim.abr.name(step.to), step.reason), ("medium", "low", "audio dry"));
+        assert_eq!(
+            (sim.abr.name(step.from), sim.abr.name(step.to), step.reason),
+            ("medium", "low", "audio dry")
+        );
         // A failed climb: medium waits the failed hold.
         sim.run(Duration::from_secs(25), Duration::ZERO, Some(link(10_000_000)));
         assert_eq!(sim.playing(), "low", "{:?}", sim.steps);

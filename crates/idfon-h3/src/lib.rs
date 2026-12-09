@@ -15,9 +15,7 @@ use std::sync::Arc;
 use axum::Router;
 use http::Method;
 use idfon_core::transport::{IrohTransport, SideChannelGuard, TransportError};
-use iroh::{
-    address_lookup::memory::MemoryLookup, protocol::ProtocolHandler, EndpointAddr, EndpointId,
-};
+use iroh::{address_lookup::memory::MemoryLookup, protocol::ProtocolHandler, EndpointAddr, EndpointId};
 use iroh_h3_axum::IrohAxum;
 use iroh_h3_client::{request::RequestBuilder, IrohH3Client};
 use tokio::sync::mpsc;
@@ -63,10 +61,7 @@ pub fn serve_router(transport: &Arc<IrohTransport>, router: Router) -> H3Server 
             });
         }
     });
-    H3Server {
-        _guard: guard,
-        task,
-    }
+    H3Server { _guard: guard, task }
 }
 
 /// An HTTP/3 client bound to `transport`'s endpoint and identity.
@@ -110,12 +105,7 @@ impl H3Client {
     }
 
     /// Starts an HTTP/3 request with an arbitrary method.
-    pub fn request(
-        &self,
-        method: Method,
-        peer: &EndpointAddr,
-        path: &str,
-    ) -> RequestBuilder<IrohH3Client> {
+    pub fn request(&self, method: Method, peer: &EndpointAddr, path: &str) -> RequestBuilder<IrohH3Client> {
         self.client.request(method, uri(peer.id, path))
     }
 }
@@ -146,11 +136,15 @@ mod tests {
         // Direct on loopback: tests never use a public relay.
         idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
         let server = Arc::new(
-            IrohTransport::builder().secret_key([7; 32]).bind()
+            IrohTransport::builder()
+                .secret_key([7; 32])
+                .bind()
                 .await
                 .expect("server binds"),
         );
-        let client_transport = IrohTransport::builder().secret_key([8; 32]).bind()
+        let client_transport = IrohTransport::builder()
+            .secret_key([8; 32])
+            .bind()
             .await
             .expect("client binds");
         let _ = tokio::time::timeout(Duration::from_secs(5), idfon_core::relay::dialable(server.endpoint())).await;
@@ -163,9 +157,7 @@ mod tests {
         let accept = tokio::spawn(async move {
             let _ = accept_transport
                 .serve(|_| async {
-                    Err::<MessageAck, TransportError>(TransportError::Failed(
-                        "message path unused in h3 test".into(),
-                    ))
+                    Err::<MessageAck, TransportError>(TransportError::Failed("message path unused in h3 test".into()))
                 })
                 .await;
         });

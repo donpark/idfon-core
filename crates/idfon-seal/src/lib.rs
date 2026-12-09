@@ -99,15 +99,19 @@ pub fn public_key(secret: &[u8]) -> Result<Vec<u8>, Error> {
     }
     let mut public = Vec::with_capacity(PUBLIC_KEY_LEN);
     public.extend_from_slice(encapsulation);
-    public.extend_from_slice(x25519.compute_public_key().map_err(|_| Error("not a secret key"))?.as_ref());
+    public.extend_from_slice(
+        x25519
+            .compute_public_key()
+            .map_err(|_| Error("not a secret key"))?
+            .as_ref(),
+    );
     Ok(public)
 }
 
 /// Whether `public` is a well-formed public key (the right length, an
 /// ML-KEM-768 key aws-lc accepts).
 pub fn is_public_key(public: &[u8]) -> bool {
-    public.len() == PUBLIC_KEY_LEN
-        && kem::EncapsulationKey::new(&kem::ML_KEM_768, &public[..ML_KEM_PUBLIC_LEN]).is_ok()
+    public.len() == PUBLIC_KEY_LEN && kem::EncapsulationKey::new(&kem::ML_KEM_768, &public[..ML_KEM_PUBLIC_LEN]).is_ok()
 }
 
 /// Encapsulates to `public`: (ciphertext, shared secret).
@@ -116,15 +120,18 @@ pub fn encapsulate(public: &[u8]) -> Result<(Vec<u8>, [u8; SHARED_SECRET_LEN]), 
         return Err(Error("not a public key"));
     }
     let (ml_kem_public, x25519_public) = public.split_at(ML_KEM_PUBLIC_LEN);
-    let ml_kem = kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public)
-        .map_err(|_| Error("not a public key"))?;
+    let ml_kem = kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public).map_err(|_| Error("not a public key"))?;
     let (ml_kem_ciphertext, ml_kem_shared) = ml_kem.encapsulate().map_err(|_| Error("encapsulation failed"))?;
 
     let ephemeral = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &SystemRandom::new())
         .map_err(|_| Error("encapsulation failed"))?;
-    let x25519_ciphertext = ephemeral.compute_public_key().map_err(|_| Error("encapsulation failed"))?;
-    let x25519_ciphertext: [u8; X25519_LEN] =
-        x25519_ciphertext.as_ref().try_into().map_err(|_| Error("encapsulation failed"))?;
+    let x25519_ciphertext = ephemeral
+        .compute_public_key()
+        .map_err(|_| Error("encapsulation failed"))?;
+    let x25519_ciphertext: [u8; X25519_LEN] = x25519_ciphertext
+        .as_ref()
+        .try_into()
+        .map_err(|_| Error("encapsulation failed"))?;
     // aws-lc refuses a low-order X25519 key (an all-zero shared secret).
     let x25519_shared = agreement::agree_ephemeral(
         ephemeral,
@@ -133,7 +140,12 @@ pub fn encapsulate(public: &[u8]) -> Result<(Vec<u8>, [u8; SHARED_SECRET_LEN]), 
         |shared| Ok(copy32(shared)),
     )?;
 
-    let shared = combine(ml_kem_shared.as_ref(), &x25519_shared, &x25519_ciphertext, x25519_public);
+    let shared = combine(
+        ml_kem_shared.as_ref(),
+        &x25519_shared,
+        &x25519_ciphertext,
+        x25519_public,
+    );
     let mut ciphertext = Vec::with_capacity(CIPHERTEXT_LEN);
     ciphertext.extend_from_slice(ml_kem_ciphertext.as_ref());
     ciphertext.extend_from_slice(&x25519_ciphertext);
@@ -159,7 +171,12 @@ pub fn decapsulate(secret: &[u8], ciphertext: &[u8]) -> Result<[u8; SHARED_SECRE
         |shared| Ok(copy32(shared)),
     )?;
     let x25519_public = x25519.compute_public_key().map_err(|_| Error("not a secret key"))?;
-    Ok(combine(ml_kem_shared.as_ref(), &x25519_shared, x25519_ciphertext, x25519_public.as_ref()))
+    Ok(combine(
+        ml_kem_shared.as_ref(),
+        &x25519_shared,
+        x25519_ciphertext,
+        x25519_public.as_ref(),
+    ))
 }
 
 /// Seals `plaintext` to `public`; only the matching secret key opens it.
@@ -169,8 +186,12 @@ pub fn seal(public: &[u8], info: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Err
     let (ciphertext, shared) = encapsulate(public)?;
     let key = message_key(&shared, info)?;
     let mut body = plaintext.to_vec();
-    key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key([0; 12]), aead::Aad::from(info), &mut body)
-        .map_err(|_| Error("sealing failed"))?;
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key([0; 12]),
+        aead::Aad::from(info),
+        &mut body,
+    )
+    .map_err(|_| Error("sealing failed"))?;
     let mut sealed = ciphertext;
     sealed.extend_from_slice(&body);
     Ok(sealed)
@@ -186,7 +207,11 @@ pub fn open(secret: &[u8], info: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error>
     let key = message_key(&shared, info)?;
     let mut body = body.to_vec();
     let plaintext = key
-        .open_in_place(aead::Nonce::assume_unique_for_key([0; 12]), aead::Aad::from(info), &mut body)
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key([0; 12]),
+            aead::Aad::from(info),
+            &mut body,
+        )
         .map_err(|_| Error("did not open"))?;
     Ok(plaintext.to_vec())
 }
@@ -205,7 +230,13 @@ fn parse_secret(secret: &[u8]) -> Result<(kem::DecapsulationKey, agreement::Priv
 /// X-Wing's combiner: SHA3-256(ss_M || ss_X || ct_X || pk_X || label).
 fn combine(ml_kem_shared: &[u8], x25519_shared: &[u8], x25519_ciphertext: &[u8], x25519_public: &[u8]) -> [u8; 32] {
     let mut context = digest::Context::new(&digest::SHA3_256);
-    for part in [ml_kem_shared, x25519_shared, x25519_ciphertext, x25519_public, XWING_LABEL] {
+    for part in [
+        ml_kem_shared,
+        x25519_shared,
+        x25519_ciphertext,
+        x25519_public,
+        XWING_LABEL,
+    ] {
         context.update(part);
     }
     copy32(context.finish().as_ref())
@@ -215,7 +246,9 @@ fn combine(ml_kem_shared: &[u8], x25519_shared: &[u8], x25519_ciphertext: &[u8],
 fn message_key(shared: &[u8; SHARED_SECRET_LEN], info: &[u8]) -> Result<aead::LessSafeKey, Error> {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(shared);
     let info = [info];
-    let okm = prk.expand(&info, &aead::CHACHA20_POLY1305).map_err(|_| Error("key derivation failed"))?;
+    let okm = prk
+        .expand(&info, &aead::CHACHA20_POLY1305)
+        .map_err(|_| Error("key derivation failed"))?;
     Ok(aead::LessSafeKey::new(aead::UnboundKey::from(okm)))
 }
 

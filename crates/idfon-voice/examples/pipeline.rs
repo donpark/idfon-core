@@ -4,9 +4,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use idfon_voice::{
-    normalize_for_speech, synthesize_to_wav, AudioFormat, StubVoiceEngine, VoiceEngine,
-};
+use idfon_voice::{normalize_for_speech, synthesize_to_wav, AudioFormat, StubVoiceEngine, VoiceEngine};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -20,12 +18,7 @@ fn main() -> Result<()> {
 
     let engine = StubVoiceEngine::new();
     let samples = synthesize_to_wav(&engine, &text, "default", AudioFormat::PCM_24K_MONO, &path)?;
-    println!(
-        "engine={} samples={} path={}",
-        engine.name(),
-        samples,
-        path.display()
-    );
+    println!("engine={} samples={} path={}", engine.name(), samples, path.display());
     println!("normalized={}", normalize_for_speech(&text));
     Ok(())
 }

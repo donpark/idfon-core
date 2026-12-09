@@ -3,10 +3,7 @@
 
 use anyhow::Result;
 
-use crate::{
-    AudioFormat, EndpointEvent, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession,
-    VoiceEngine,
-};
+use crate::{AudioFormat, EndpointEvent, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 
 /// Engine id reported by [`StubVoiceEngine::name`].
 pub const STUB: &str = "stub";
@@ -139,9 +136,7 @@ impl Endpointer for EnergyEndpointer {
         if pcm.is_empty() {
             return Ok(None);
         }
-        let loud = pcm
-            .iter()
-            .any(|sample| sample.unsigned_abs() > self.threshold as u16);
+        let loud = pcm.iter().any(|sample| sample.unsigned_abs() > self.threshold as u16);
         if loud {
             self.quiet_frames = 0;
             if !self.speaking {
@@ -182,10 +177,7 @@ mod tests {
         // 400 ms of silence is not yet end-of-turn.
         assert_eq!(endpointer.push(&[0; 9_600]).unwrap(), None);
         // Crossing 800 ms does.
-        assert_eq!(
-            endpointer.push(&[0; 9_600]).unwrap(),
-            Some(EndpointEvent::SpeechEnded)
-        );
+        assert_eq!(endpointer.push(&[0; 9_600]).unwrap(), Some(EndpointEvent::SpeechEnded));
     }
 
     #[test]

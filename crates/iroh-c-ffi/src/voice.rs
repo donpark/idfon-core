@@ -194,9 +194,7 @@ pub unsafe extern "C" fn idfon_voice_turn_on_frame(
     if outputs.is_null() {
         return std::ptr::null_mut();
     }
-    let outs: [f32; 8] = unsafe { std::slice::from_raw_parts(outputs, 8) }
-        .try_into()
-        .unwrap();
+    let outs: [f32; 8] = unsafe { std::slice::from_raw_parts(outputs, 8) }.try_into().unwrap();
     if !out_audio.is_null() {
         unsafe { *out_audio = std::ptr::null_mut() };
     }
@@ -243,11 +241,7 @@ pub unsafe extern "C" fn idfon_voice_turn_free_audio(ptr: *mut f32, len: usize) 
 ///
 /// `text` is NULL or a NUL-terminated string.
 #[no_mangle]
-pub unsafe extern "C" fn idfon_voice_is_cancellable(
-    text: *const c_char,
-    playing: u8,
-    in_tool_window: u8,
-) -> u8 {
+pub unsafe extern "C" fn idfon_voice_is_cancellable(text: *const c_char, playing: u8, in_tool_window: u8) -> u8 {
     if text.is_null() {
         return 0;
     }
@@ -332,12 +326,9 @@ mod turn_tests {
     /// would otherwise silently fall back to the tuned defaults.
     #[test]
     fn student_traits_decider_is_a_threshold_override() {
-        let traits: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/student.traits.json"
-        ))
-        .unwrap();
-        let th: idfon_voice::turns::Thresholds =
-            serde_json::from_value(traits["decider"].clone()).unwrap();
+        let traits: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/student.traits.json")).unwrap();
+        let th: idfon_voice::turns::Thresholds = serde_json::from_value(traits["decider"].clone()).unwrap();
         assert_eq!(th.ep_thr, 0.85);
         assert_eq!(th.barge_thr, 0.4);
         assert_eq!(th.bc_thr, 0.4);
@@ -377,11 +368,7 @@ mod turn_tests {
         assert!(!evs.is_null());
         let text = unsafe { CStr::from_ptr(evs) }.to_str().unwrap().to_string();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(v["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["kind"] == "FRAME"));
+        assert!(v["events"].as_array().unwrap().iter().any(|e| e["kind"] == "FRAME"));
         assert_eq!(v["final"], false);
         assert_eq!(v["reset"], false);
         unsafe { drop(CString::from_raw(evs)) };
@@ -438,9 +425,7 @@ mod engine {
             Ok(transcript) => transcript,
             Err(error) => format!("error:{error:#}"),
         };
-        CString::new(text)
-            .unwrap_or_default()
-            .into_raw()
+        CString::new(text).unwrap_or_default().into_raw()
     }
 
     fn run() -> Result<String> {

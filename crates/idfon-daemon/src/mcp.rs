@@ -21,20 +21,14 @@ use idfon_protocol::{Capability, ErrorCode, Request, Response};
 use iroh::EndpointAddr;
 use tokio::process::Command;
 
-use crate::{
-    error_response, has_grant, request_text, resolved_identity_id, success, Store, TransportMode,
-};
+use crate::{error_response, has_grant, request_text, resolved_identity_id, success, Store, TransportMode};
 
 pub const MCP_ALPN: &[u8] = idfon_core::alpn::MCP;
 
 /// Registers the inbound relay on one identity's transport. Called once per
 /// identity at daemon startup; the served command is resolved per connection
 /// so `mcp.configure` takes effect without re-registering the ALPN.
-pub async fn spawn_inbound(
-    manager: Arc<TransportManager>,
-    store: Arc<Mutex<Store>>,
-    identity: String,
-) {
+pub async fn spawn_inbound(manager: Arc<TransportManager>, store: Arc<Mutex<Store>>, identity: String) {
     let Some(transport) = manager.current(&identity) else {
         return;
     };
@@ -55,20 +49,13 @@ pub async fn spawn_inbound(
     });
 }
 
-async fn inbound(
-    connection: iroh::endpoint::Connection,
-    store: &Arc<Mutex<Store>>,
-    identity: &str,
-) -> Result<()> {
+async fn inbound(connection: iroh::endpoint::Connection, store: &Arc<Mutex<Store>>, identity: &str) -> Result<()> {
     let remote = connection.remote_id().to_string();
     if !inbound_allowed(store, identity, &remote) {
         connection.close(1u32.into(), b"mcp.transport not granted");
         return Ok(());
     }
-    let command = store
-        .lock()
-        .expect("store mutex poisoned")
-        .configured_mcp_command();
+    let command = store.lock().expect("store mutex poisoned").configured_mcp_command();
     let Some(command) = command else {
         connection.close(2u32.into(), b"mcp server not configured");
         return Ok(());
@@ -110,11 +97,7 @@ fn inbound_allowed(store: &Arc<Mutex<Store>>, identity: &str, remote_endpoint_id
 
 /// `mcp.listen` — opens `<data_dir>/mcp/<peer>.sock`, waiting for one local
 /// connection. Outbound authorization checks this daemon's own grant.
-pub fn listen(
-    request: &Request,
-    store: &Arc<Mutex<Store>>,
-    transport: Option<&Arc<TransportMode>>,
-) -> Response {
+pub fn listen(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return crate::transport_not_ready(request);
     };
@@ -189,27 +172,13 @@ pub fn listen(
     };
     let directory = data_dir.join("mcp");
     if let Err(error) = std::fs::create_dir_all(&directory) {
-        return error_response(
-            request.id.clone(),
-            method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
+        return error_response(request.id.clone(), method, ErrorCode::Internal, error.to_string(), true);
     }
     let path = directory.join(format!("{}.sock", peer_socket_name(&peer_id)));
     let _ = std::fs::remove_file(&path);
     let listener = match tokio::net::UnixListener::bind(&path) {
         Ok(listener) => listener,
-        Err(error) => {
-            return error_response(
-                request.id.clone(),
-                method,
-                ErrorCode::Internal,
-                error.to_string(),
-                true,
-            )
-        }
+        Err(error) => return error_response(request.id.clone(), method, ErrorCode::Internal, error.to_string(), true),
     };
     let manager = Arc::clone(manager);
     let identity = identity.clone();

@@ -16,11 +16,8 @@ pub fn normalize_for_speech(text: &str) -> String {
     while index < chars.len() {
         let character = chars[index];
         let at_word_start = index == 0 || !chars[index - 1].is_alphanumeric();
-        let signed = character == '-'
-            && at_word_start
-            && chars
-                .get(index + 1)
-                .is_some_and(|next| next.is_ascii_digit());
+        let signed =
+            character == '-' && at_word_start && chars.get(index + 1).is_some_and(|next| next.is_ascii_digit());
         if character.is_ascii_digit() || signed {
             let mut token = String::new();
             if signed {
@@ -74,11 +71,7 @@ pub fn number_token_to_words(token: &str) -> Option<String> {
         words = format!("minus {words}");
     }
     if let Some(fraction) = fraction {
-        let digits: Vec<String> = fraction
-            .chars()
-            .filter_map(digit_word)
-            .map(str::to_string)
-            .collect();
+        let digits: Vec<String> = fraction.chars().filter_map(digit_word).map(str::to_string).collect();
         if digits.is_empty() {
             return None;
         }
@@ -184,20 +177,14 @@ mod tests {
             number_token_to_words("1234").as_deref(),
             Some("one thousand two hundred thirty-four")
         );
-        assert_eq!(
-            number_token_to_words("3.14").as_deref(),
-            Some("three point one four")
-        );
+        assert_eq!(number_token_to_words("3.14").as_deref(), Some("three point one four"));
         assert_eq!(number_token_to_words("-7").as_deref(), Some("minus seven"));
         assert_eq!(number_token_to_words("abc"), None);
     }
 
     #[test]
     fn numbers_embedded_in_text_are_normalized() {
-        assert_eq!(
-            normalize_for_speech("Two plus 2 is 4."),
-            "Two plus two is four."
-        );
+        assert_eq!(normalize_for_speech("Two plus 2 is 4."), "Two plus two is four.");
         assert_eq!(
             normalize_for_speech("Order 12, ship 3.5 kg."),
             "Order twelve, ship three point five kg."

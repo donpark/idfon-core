@@ -158,7 +158,11 @@ fn args() -> Result<Args> {
         bail!("--pair, --relay and --out are required");
     }
     if args.cond.is_empty() {
-        args.cond = if args.switch_at.is_some() { "wifi".into() } else { bail!("--cond is required") };
+        args.cond = if args.switch_at.is_some() {
+            "wifi".into()
+        } else {
+            bail!("--cond is required")
+        };
     }
     Ok(args)
 }
@@ -207,9 +211,10 @@ fn condition(name: &str) -> Result<LinkCondition> {
         // (2026-12-04, with either loss rule); with shorter bursts, a
         // side that sends fewer packets waits longer for each burst to end.
         other => match other.strip_suffix("-fades") {
-            Some(base) => {
-                condition(base)?.jitter_ms(0).loss_pct(0.0).label(Box::leak(other.to_string().into_boxed_str()))
-            }
+            Some(base) => condition(base)?
+                .jitter_ms(0)
+                .loss_pct(0.0)
+                .label(Box::leak(other.to_string().into_boxed_str())),
             _ => bail!("unknown condition {other}"),
         },
     })
@@ -225,7 +230,11 @@ fn event(out: &Path, name: &str, extra: serde_json::Value) {
     if let (Some(line), Some(extra)) = (line.as_object_mut(), extra.as_object()) {
         line.extend(extra.clone());
     }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(out.join("events.jsonl")).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out.join("events.jsonl"))
+        .unwrap();
     writeln!(file, "{line}").unwrap();
 }
 
@@ -244,7 +253,10 @@ fn describe(cond: &LinkCondition) -> serde_json::Value {
 fn main() -> Result<()> {
     patchbay::init_userns()?;
     let args = args()?;
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args))
 }
 
 async fn run(args: Args) -> Result<()> {
@@ -269,22 +281,35 @@ async fn run(args: Args) -> Result<()> {
     // reordered packets, QUIC called 12-28% of them lost, and the rate sank to its floor.
     let after = args
         .switch_at
-        .map(|_| condition("lte").map(|lte| match args.jitter_ms {
-            Some(ms) => lte.jitter_ms(ms),
-            None => lte,
-        }))
+        .map(|_| {
+            condition("lte").map(|lte| match args.jitter_ms {
+                Some(ms) => lte.jitter_ms(ms),
+                None => lte,
+            })
+        })
         .transpose()?;
 
     let lab = Lab::new().await?;
-    let ip = if args.dual_stack { IpSupport::DualStack } else { IpSupport::V4Only };
+    let ip = if args.dual_stack {
+        IpSupport::DualStack
+    } else {
+        IpSupport::V4Only
+    };
     let router = |name: &'static str, preset: RouterPreset| {
         let lab = &lab;
         async move { lab.add_router(name).preset(preset).ip_support(ip).build().await }
     };
     let dc = router("dc", RouterPreset::PublicV4).await?;
-    let home = if args.nat { RouterPreset::Home } else { RouterPreset::PublicV4 };
+    let home = if args.nat {
+        RouterPreset::Home
+    } else {
+        RouterPreset::PublicV4
+    };
     let (net_a, lte) = if args.switch_at.is_some() {
-        (router("wifi", RouterPreset::Home).await?, Some(router("lte", RouterPreset::IspCgnat).await?))
+        (
+            router("wifi", RouterPreset::Home).await?,
+            Some(router("lte", RouterPreset::IspCgnat).await?),
+        )
     } else {
         (router("net-a", home).await?, None)
     };
@@ -293,7 +318,10 @@ async fn run(args: Args) -> Result<()> {
     let a = lab.add_device("a").iface("eth0", net_a.id()).build().await?;
     let b = lab.add_device("b").iface("eth0", net_b.id()).build().await?;
     for dev in [&a, &b] {
-        dev.iface("eth0").context("eth0")?.set_condition(cond, LinkDirection::Egress).await?;
+        dev.iface("eth0")
+            .context("eth0")?
+            .set_condition(cond, LinkDirection::Egress)
+            .await?;
     }
     if args.extra_addrs > 0 {
         for (side, dev) in [(1, &a), (2, &b)] {
@@ -302,9 +330,16 @@ async fn run(args: Args) -> Result<()> {
                  for k in $(seq 1 {}); do ip addr add 10.250.{side}.$k/32 dev extra0; done",
                 args.extra_addrs
             );
-            let status = spawn(dev, Path::new("/bin/bash"), &["-c", &script], &[], &out, &format!("extra-{side}"))?
-                .wait()
-                .await?;
+            let status = spawn(
+                dev,
+                Path::new("/bin/bash"),
+                &["-c", &script],
+                &[],
+                &out,
+                &format!("extra-{side}"),
+            )?
+            .wait()
+            .await?;
             anyhow::ensure!(status.success(), "adding extra addresses failed: {status}");
         }
     }
@@ -333,7 +368,11 @@ async fn run(args: Args) -> Result<()> {
     // Our relay, HTTP on 3340, or HTTPS on 3443 with `--tls` (relay protocol
     // v3; relay_urls must equal the URL the endpoints dial).
     let relay_ip = relay.ip().context("relay has no IPv4")?;
-    let tls = if args.tls { Some(lab_certs(&out, relay_ip)?) } else { None };
+    let tls = if args.tls {
+        Some(lab_certs(&out, relay_ip)?)
+    } else {
+        None
+    };
     let (relay_url, relay_port) = match tls {
         Some(_) => (format!("https://{relay_ip}:{RELAY_TLS_PORT}"), RELAY_TLS_PORT),
         None => (format!("http://{relay_ip}:{RELAY_PORT}"), RELAY_PORT),
@@ -357,9 +396,15 @@ async fn run(args: Args) -> Result<()> {
     }
     std::fs::write(&relay_cfg, relay_toml)?;
     let cfg_path = relay_cfg.to_str().context("relay config path")?;
-    let relay_args: &[&str] = if tls.is_some() { &["--config-path", cfg_path] } else { &["--dev", "--config-path", cfg_path] };
+    let relay_args: &[&str] = if tls.is_some() {
+        &["--config-path", cfg_path]
+    } else {
+        &["--dev", "--config-path", cfg_path]
+    };
     let mut relay_proc = spawn(&relay, &args.relay, relay_args, &[], &out, "relay")?;
-    wait_tcp(&a, relay_ip, relay_port).await.context("relay not reachable")?;
+    wait_tcp(&a, relay_ip, relay_port)
+        .await
+        .context("relay not reachable")?;
     event(&out, "relay ready", serde_json::json!({}));
 
     let mut queues = Vec::new();
@@ -369,9 +414,23 @@ async fn run(args: Args) -> Result<()> {
         if args.ping {
             let target = other.ip().context("no IPv4 to ping")?.to_string();
             let ping_args = ["-D", "-n", "-i", "0.02", target.as_str()];
-            queues.push(spawn(dev, Path::new("/usr/bin/ping"), &ping_args, &[], &out, &format!("ping-{name}"))?);
+            queues.push(spawn(
+                dev,
+                Path::new("/usr/bin/ping"),
+                &ping_args,
+                &[],
+                &out,
+                &format!("ping-{name}"),
+            )?);
         }
-        queues.push(spawn(dev, Path::new("/bin/bash"), &["-c", QUEUE_LOOP], &[], &out, &format!("queue-{name}"))?);
+        queues.push(spawn(
+            dev,
+            Path::new("/bin/bash"),
+            &["-c", QUEUE_LOOP],
+            &[],
+            &out,
+            &format!("queue-{name}"),
+        )?);
         if args.cond.ends_with("-fades") {
             let delay = match cond.jitter_ms {
                 0 => format!("{}ms", cond.latency_ms),
@@ -383,7 +442,14 @@ async fn run(args: Args) -> Result<()> {
                 let side = u32::from(name == "b");
                 fades = format!("RANDOM={}; {fades}", u32::from(seed) * 2 + side);
             }
-            queues.push(spawn(dev, Path::new("/bin/bash"), &["-c", &fades], &[], &out, &format!("fades-{name}"))?);
+            queues.push(spawn(
+                dev,
+                Path::new("/bin/bash"),
+                &["-c", &fades],
+                &[],
+                &out,
+                &format!("fades-{name}"),
+            )?);
         }
     }
 
@@ -424,7 +490,10 @@ async fn run(args: Args) -> Result<()> {
         event(&out, "switch begin", serde_json::json!({}));
         let iface = a.iface("eth0").context("eth0")?;
         iface.replug(lte.id()).await?;
-        a.iface("eth0").context("eth0")?.set_condition(after, LinkDirection::Egress).await?;
+        a.iface("eth0")
+            .context("eth0")?
+            .set_condition(after, LinkDirection::Egress)
+            .await?;
         event(&out, "switch done", serde_json::json!({}));
     }
 
@@ -452,7 +521,10 @@ async fn run(args: Args) -> Result<()> {
     }
     let _ = relay_proc.kill().await;
     // A hung side writes no result: fail the run so a campaign notices.
-    anyhow::ensure!(failed.is_empty(), "side(s) {failed:?} failed; their results are missing");
+    anyhow::ensure!(
+        failed.is_empty(),
+        "side(s) {failed:?} failed; their results are missing"
+    );
     Ok(())
 }
 
@@ -460,7 +532,8 @@ async fn run(args: Args) -> Result<()> {
 /// tbf child (handle 10:) is the bottleneck; its backlog is the queue. Also
 /// `tcp <wall ms> <bytes>`: the Send-Q of this side's TCP connections to the
 /// relay, where a relayed call queues above the tbf.
-const QUEUE_LOOP: &str = "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
+const QUEUE_LOOP: &str =
+    "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
     echo \"tcp $t $(ss -tnH '( dport = :3340 )' | awk '{s+=$3} END {print s+0}')\"; sleep 0.05; done";
 
 /// A `-fades` condition's fades on one side's uplink: every 4-12 s, all
@@ -532,10 +605,21 @@ fn lab_certs(out: &Path, ip: Ipv4Addr) -> Result<LabCerts> {
             bail!("openssl {} failed", step[0]);
         }
     }
-    Ok(LabCerts { cert: dir.join("relay.crt"), key: dir.join("relay.key"), ca: dir.join("ca.pem") })
+    Ok(LabCerts {
+        cert: dir.join("relay.crt"),
+        key: dir.join("relay.key"),
+        ca: dir.join("ca.pem"),
+    })
 }
 
-fn spawn(dev: &Device, bin: &Path, args: &[&str], env: &[(&str, String)], out: &Path, name: &str) -> Result<tokio::process::Child> {
+fn spawn(
+    dev: &Device,
+    bin: &Path,
+    args: &[&str],
+    env: &[(&str, String)],
+    out: &Path,
+    name: &str,
+) -> Result<tokio::process::Child> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())

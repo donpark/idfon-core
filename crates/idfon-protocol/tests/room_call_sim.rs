@@ -199,7 +199,10 @@ impl<'a> Sim<'a> {
             for a in 0..sc.members {
                 for b in 0..sc.members {
                     if partition.side.contains(&a) != partition.side.contains(&b) {
-                        sim.schedule(partition.from_ms + sc.loss_detect_ms, Event::PeerLost { at: a, peer: b });
+                        sim.schedule(
+                            partition.from_ms + sc.loss_detect_ms,
+                            Event::PeerLost { at: a, peer: b },
+                        );
                     }
                 }
             }
@@ -228,9 +231,11 @@ impl<'a> Sim<'a> {
 
     fn partitioned(&self, a: usize, b: usize) -> bool {
         !self.healed
-            && self.sc.partitions.iter().any(|p| {
-                (p.from_ms..p.until_ms).contains(&self.now) && (p.side.contains(&a) != p.side.contains(&b))
-            })
+            && self
+                .sc
+                .partitions
+                .iter()
+                .any(|p| (p.from_ms..p.until_ms).contains(&self.now) && (p.side.contains(&a) != p.side.contains(&b)))
     }
 
     fn send(&mut self, from: usize, to: usize, text: String) {
@@ -245,10 +250,21 @@ impl<'a> Sim<'a> {
             self.log(format!("{} -> {} PARTITIONED {}", name(from), name(to), summary(&text)));
             return;
         }
-        let copies = if !self.healed && self.rng.chance(self.sc.duplicate) { 2 } else { 1 };
+        let copies = if !self.healed && self.rng.chance(self.sc.duplicate) {
+            2
+        } else {
+            1
+        };
         for _ in 0..copies {
             let latency = self.rng.range(self.sc.latency_ms.0, self.sc.latency_ms.1);
-            self.schedule(self.now + latency, Event::Deliver { from, to, text: text.clone() });
+            self.schedule(
+                self.now + latency,
+                Event::Deliver {
+                    from,
+                    to,
+                    text: text.clone(),
+                },
+            );
         }
     }
 
@@ -298,7 +314,9 @@ impl<'a> Sim<'a> {
             }
             self.queue.pop();
             self.now = at;
-            let Some(event) = self.events[index].take() else { continue };
+            let Some(event) = self.events[index].take() else {
+                continue;
+            };
             match event {
                 Event::Deliver { from, to, text } => {
                     if !self.members[to].alive {
@@ -389,7 +407,13 @@ impl<'a> Sim<'a> {
 
     /// Run the script, heal the network, settle, and judge.
     fn judge(&mut self) -> Result<(), String> {
-        let end = self.sc.script.iter().map(|(t, _, _)| *t).max().unwrap_or(0)
+        let end = self
+            .sc
+            .script
+            .iter()
+            .map(|(t, _, _)| *t)
+            .max()
+            .unwrap_or(0)
             .max(self.sc.partitions.iter().map(|p| p.until_ms).max().unwrap_or(0));
         self.run(end + 1);
         self.healed = true;
@@ -412,7 +436,11 @@ impl<'a> Sim<'a> {
         // With mismatched rooms nobody sees everyone; each member's view is capped.
         for &i in &alive {
             if self.members[i].call.people() > MAX_CALL_MEMBERS {
-                problems.push(format!("{} sees {} people in the call (max {MAX_CALL_MEMBERS})", name(i), self.members[i].call.people()));
+                problems.push(format!(
+                    "{} sees {} people in the call (max {MAX_CALL_MEMBERS})",
+                    name(i),
+                    self.members[i].call.people()
+                ));
             }
         }
         let call_ids: BTreeSet<Option<String>> = alive
@@ -449,15 +477,25 @@ impl<'a> Sim<'a> {
                 if !m.playing.is_empty() {
                     problems.push(format!("{} plays {:?} while out of the call", m.id, m.playing));
                 }
-                if full_views && m.wants_in && !(m.call.refused == Some(Refusal::Full) && joined.len() >= MAX_CALL_MEMBERS) {
+                if full_views
+                    && m.wants_in
+                    && !(m.call.refused == Some(Refusal::Full) && joined.len() >= MAX_CALL_MEMBERS)
+                {
                     problems.push(format!("{} wants in but is out (refused {:?})", m.id, m.call.refused));
                 }
             }
             if reachable.is_empty() && self.sc.auto_close && m.call.call_id.is_some() {
-                problems.push(format!("{} keeps session {:?} in an empty auto-close room", m.id, m.call.call_id));
+                problems.push(format!(
+                    "{} keeps session {:?} in an empty auto-close room",
+                    m.id, m.call.call_id
+                ));
             }
         }
-        if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("\n"))
+        }
     }
 }
 
@@ -490,8 +528,16 @@ fn random_scenario(seed: u64) -> Scenario {
     let mut sc = Scenario::new("random", members);
     sc.auto_close = rng.chance(0.7);
     sc.latency_ms = (rng.range(1, 50), rng.range(50, 800));
-    sc.loss = if rng.chance(0.5) { rng.below(25) as f64 / 100.0 } else { 0.0 };
-    sc.duplicate = if rng.chance(0.3) { rng.below(15) as f64 / 100.0 } else { 0.0 };
+    sc.loss = if rng.chance(0.5) {
+        rng.below(25) as f64 / 100.0
+    } else {
+        0.0
+    };
+    sc.duplicate = if rng.chance(0.3) {
+        rng.below(15) as f64 / 100.0
+    } else {
+        0.0
+    };
     sc.loss_detect_ms = rng.range(1_000, 15_000);
     if rng.chance(0.3) {
         sc.skew_ms = rng.range(1_000, 300_000);
@@ -513,7 +559,11 @@ fn random_scenario(seed: u64) -> Scenario {
     if rng.chance(0.25) {
         let from = rng.below(horizon);
         let side = (0..members).filter(|_| rng.chance(0.5)).collect();
-        sc.partitions.push(Partition { from_ms: from, until_ms: from + rng.range(1_000, 80_000), side });
+        sc.partitions.push(Partition {
+            from_ms: from,
+            until_ms: from + rng.range(1_000, 80_000),
+            side,
+        });
     }
     let actions = rng.range(1, members as u64 * 4);
     for _ in 0..actions {
@@ -622,7 +672,11 @@ fn lossy_network() {
 #[test]
 fn a_partition_heals() {
     let mut sc = Scenario::new("partition", 6);
-    sc.partitions.push(Partition { from_ms: 0, until_ms: 10_000, side: [0, 1, 2].into() });
+    sc.partitions.push(Partition {
+        from_ms: 0,
+        until_ms: 10_000,
+        side: [0, 1, 2].into(),
+    });
     joins(&mut sc, &(0..6).map(|w| (w as u64 * 100, w)).collect::<Vec<_>>());
     check(&sc, 8);
 }
@@ -633,10 +687,17 @@ fn a_partition_heals() {
 #[test]
 fn a_partition_after_the_first_minute_heals_by_probes() {
     let mut sc = Scenario::new("partition, probes", 4);
-    sc.partitions.push(Partition { from_ms: 70_000, until_ms: 100_000, side: [0, 1].into() });
+    sc.partitions.push(Partition {
+        from_ms: 70_000,
+        until_ms: 100_000,
+        side: [0, 1].into(),
+    });
     sc.settle_ms = PROBE_MS + 10_000;
     joins(&mut sc, &(0..4).map(|w| (w as u64 * 100, w)).collect::<Vec<_>>());
-    assert!(100_000 + sc.settle_ms < 60_000 + REFRESH_MS, "judged before a refresh could heal it");
+    assert!(
+        100_000 + sc.settle_ms < 60_000 + REFRESH_MS,
+        "judged before a refresh could heal it"
+    );
     check(&sc, 12);
 }
 
@@ -645,7 +706,8 @@ fn the_last_two_leave_together() {
     let mut sc = Scenario::new("empty", 3);
     sc.settle_ms = 3_000; // lossless: converges without refresh or expiry
     joins(&mut sc, &[(0, 0), (500, 1), (1_000, 2)]);
-    sc.script.extend([(5_000, 0, Act::Leave), (5_000, 1, Act::Leave), (5_001, 2, Act::Leave)]);
+    sc.script
+        .extend([(5_000, 0, Act::Leave), (5_000, 1, Act::Leave), (5_001, 2, Act::Leave)]);
     check(&sc, 9);
 }
 
@@ -666,14 +728,18 @@ fn rejoin_quickly_after_leaving() {
     sc.settle_ms = 3_000; // lossless: converges without refresh or expiry
     joins(&mut sc, &[(0, 0), (100, 1), (200, 2)]);
     for k in 0..10 {
-        sc.script.push((1_000 + k * 150, 1, if k % 2 == 0 { Act::Leave } else { Act::Join }));
+        sc.script
+            .push((1_000 + k * 150, 1, if k % 2 == 0 { Act::Leave } else { Act::Join }));
     }
     check(&sc, 11);
 }
 
 #[test]
 fn random_runs() {
-    let runs: u64 = std::env::var("ROOM_CALL_SIM_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
+    let runs: u64 = std::env::var("ROOM_CALL_SIM_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000);
     if let Some(seed) = std::env::var("ROOM_CALL_SIM_SEED").ok().and_then(|v| v.parse().ok()) {
         return check(&random_scenario(seed), seed);
     }

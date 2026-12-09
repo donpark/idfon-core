@@ -69,13 +69,25 @@ pub fn state_decision(state_logits: [f32; 4], hazard: f64, prev: i32, theta: f64
         if hazard >= theta {
             return SPEAK;
         }
-        return if p[HOLD as usize] > p[LISTEN as usize] { HOLD } else { LISTEN };
+        return if p[HOLD as usize] > p[LISTEN as usize] {
+            HOLD
+        } else {
+            LISTEN
+        };
     }
     if prev == SPEAK {
-        return if p[SPEAK as usize] >= p[LISTEN as usize].max(p[HOLD as usize]) { SPEAK } else { LISTEN };
+        return if p[SPEAK as usize] >= p[LISTEN as usize].max(p[HOLD as usize]) {
+            SPEAK
+        } else {
+            LISTEN
+        };
     }
     if prev == BACKCHANNEL {
-        return if p[BACKCHANNEL as usize] == pmax { BACKCHANNEL } else { LISTEN };
+        return if p[BACKCHANNEL as usize] == pmax {
+            BACKCHANNEL
+        } else {
+            LISTEN
+        };
     }
     LISTEN
 }
@@ -292,9 +304,8 @@ impl TurnSession {
             self.pending_reset = false;
             if let Some(seed) = seed {
                 // a barge-in: the new turn starts with the user's speech so far (I-02)
-                self.voiced_ms = frame_energy(&seed).iter().filter(|e| **e > VAD_DB as f32).count() as f64
-                    * FRAME_S
-                    * 1e3;
+                self.voiced_ms =
+                    frame_energy(&seed).iter().filter(|e| **e > VAD_DB as f32).count() as f64 * FRAME_S * 1e3;
                 self.in_turn = self.voiced_ms > 0.0;
                 self.turn_u = seed;
             }
@@ -355,16 +366,15 @@ impl TurnSession {
     /// One frame's decision (rules.on_frame). `outputs` = the 8-vector
     /// (state logits x4, hazard, yield, bc, p_end); `left` = the hop's frames after
     /// this one (a barge's onset counts to the hop's end).
-    pub fn on_frame(
-        &mut self,
-        mode: &str,
-        outputs: [f32; 8],
-        act_db: f64,
-        left: usize,
-    ) -> FrameDecision {
+    pub fn on_frame(&mut self, mode: &str, outputs: [f32; 8], act_db: f64, left: usize) -> FrameDecision {
         let mut events = Vec::new();
         let slog = [outputs[0], outputs[1], outputs[2], outputs[3]];
-        let (haz, yp, bcp, pep) = (outputs[4] as f64, outputs[5] as f64, outputs[6] as f64, outputs[7] as f64);
+        let (haz, yp, bcp, pep) = (
+            outputs[4] as f64,
+            outputs[5] as f64,
+            outputs[6] as f64,
+            outputs[7] as f64,
+        );
         let st = state_decision(slog, haz, self.prev_state, self.th.theta);
         let voiced = act_db > VAD_DB;
 

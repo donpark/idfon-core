@@ -16,9 +16,7 @@ unsafe fn read_cstr(value: *const c_char) -> String {
     if value.is_null() {
         String::new()
     } else {
-        unsafe { CStr::from_ptr(value) }
-            .to_string_lossy()
-            .into_owned()
+        unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
     }
 }
 
@@ -178,9 +176,7 @@ pub unsafe extern "C" fn idfon_director_turn(ptr: *mut c_void, text: *const c_ch
         return std::ptr::null_mut();
     }
     let director = unsafe { &mut *(ptr as *mut Director) };
-    let prompt = unsafe { CStr::from_ptr(text) }
-        .to_string_lossy()
-        .into_owned();
+    let prompt = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
     let result = director.turn(&prompt);
     match serde_json::to_string(&result) {
         Ok(json) => to_c(json),
@@ -196,18 +192,14 @@ pub unsafe extern "C" fn idfon_director_turn(ptr: *mut c_void, text: *const c_ch
 /// `ptr` must come from `idfon_director_new*`; `input_json` must be a valid
 /// NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn idfon_director_turn_input(
-    ptr: *mut c_void,
-    input_json: *const c_char,
-) -> *mut c_char {
+pub unsafe extern "C" fn idfon_director_turn_input(ptr: *mut c_void, input_json: *const c_char) -> *mut c_char {
     if ptr.is_null() || input_json.is_null() {
         return std::ptr::null_mut();
     }
-    let input: crate::turn_input::TurnInput =
-        match serde_json::from_str(&unsafe { read_cstr(input_json) }) {
-            Ok(input) => input,
-            Err(_) => return std::ptr::null_mut(),
-        };
+    let input: crate::turn_input::TurnInput = match serde_json::from_str(&unsafe { read_cstr(input_json) }) {
+        Ok(input) => input,
+        Err(_) => return std::ptr::null_mut(),
+    };
     let director = unsafe { &mut *(ptr as *mut Director) };
     let result = director.turn_input(&input);
     match serde_json::to_string(&result) {

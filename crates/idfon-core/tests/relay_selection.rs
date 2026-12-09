@@ -13,7 +13,11 @@ const ALPN: &[u8] = b"idfon-test/relay-selection/0";
 
 /// Relay-only, so the relay is the only path.
 async fn bind(relay: &RelayUrl) -> Endpoint {
-    let config = RelayConfig { urls: Some(relay.to_string()), only: true, ..RelayConfig::default() };
+    let config = RelayConfig {
+        urls: Some(relay.to_string()),
+        only: true,
+        ..RelayConfig::default()
+    };
     apply(idfon_core::tls::builder(), &config)
         .unwrap()
         .ca_tls_config(CaTlsConfig::insecure_skip_verify())
@@ -25,7 +29,9 @@ async fn bind(relay: &RelayUrl) -> Endpoint {
 
 async fn serve(relay: &RelayUrl) -> Endpoint {
     let server = bind(relay).await;
-    tokio::time::timeout(Duration::from_secs(10), server.online()).await.expect("online");
+    tokio::time::timeout(Duration::from_secs(10), server.online())
+        .await
+        .expect("online");
     let accept = server.clone();
     tokio::spawn(async move {
         while let Some(incoming) = accept.accept().await {
@@ -73,7 +79,10 @@ async fn a_peer_on_another_relay_is_never_reached_through_it() {
         client.connect(stale_addr(&server, &other), ALPN),
     )
     .await;
-    assert!(!matches!(result, Ok(Ok(_))), "connected through a relay outside the map");
+    assert!(
+        !matches!(result, Ok(Ok(_))),
+        "connected through a relay outside the map"
+    );
     client.close().await;
     server.close().await;
 }

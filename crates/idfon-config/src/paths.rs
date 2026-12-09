@@ -64,8 +64,8 @@ pub fn data_dir(profile: Option<&str>) -> PathBuf {
         return under(home(), "daemon", profile);
     }
     if cfg!(target_os = "macos") {
-        let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join("Library/Application Support/Idfon");
+        let support =
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Idfon");
         return under(support, "daemon", profile);
     }
     under(home(), "daemon", profile)
@@ -141,7 +141,10 @@ mod tests {
     #[test]
     fn home_prefers_idfon_home() {
         assert_eq!(home_from(Some("/x".into()), Some("/h".into())), PathBuf::from("/x"));
-        assert_eq!(home_from(Some("".into()), Some("/h".into())), PathBuf::from("/h/.idfon"));
+        assert_eq!(
+            home_from(Some("".into()), Some("/h".into())),
+            PathBuf::from("/h/.idfon")
+        );
         assert_eq!(home_from(None, Some("/h".into())), PathBuf::from("/h/.idfon"));
     }
 
