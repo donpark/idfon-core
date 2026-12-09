@@ -283,6 +283,39 @@ second message to one within 30 s waits out those 5 s.
 a loop of `idfon --json send <peer> --text …` + `operation wait` against two
 daemons with `RUST_LOG=idfon=debug`.
 
+## One phone can't reach the other for ~50 s after it relaunched (2026-12-08, FIXED)
+
+**Symptom.** A group call: the callee got the ring but took many seconds to
+join, then heard nothing for a while. Its daemon logged `connect timed out`
+on every ALPN (messages, room controls, call media) to the caller for about
+50 s, while the caller's connections to it worked at once. The caller had
+relaunched its app since their last contact; the callee's phone had slept
+through it.
+
+**Cause.** iroh (`RemoteStateActor`), reproduced in the lab; that the
+callee held such a connection is inferred, not seen in its log. A connection
+to the caller's old address (still open: Apple's monotonic clock stops while
+the device sleeps, so idle timers barely ran) keeps the dead path and its
+last RTT, so the path selector keeps it as the remote's selected path, and
+iroh sent every new connection's QUIC Initials only to the selected path.
+Nothing selected again until the old connection idled out (15–30 s of awake
+time). Incoming connections from the caller didn't help: with traffic every
+10 s (room controls) the lab repro never recovered.
+
+**Fix.** Our iroh fork (`2284b924`): Initials go to the selected path first
+and to every other known path too, and closing the connection that holds the
+selected path selects again from the paths still open. Fork tests:
+`connect_after_remote_restart_with_stale_connection`,
+`stale_selected_path_reselected_when_its_connection_closes`. A kept message
+connection to the dead address still costs one 5 s `KEPT_TIMEOUT` before the
+fresh dial, which now connects at once.
+
+**Diagnosis recipe.** `crates/idfon-core/examples/stale_path.rs` reproduces
+it with two real `IrohTransport`s on loopback (`--hold-side --dial-in every`
+never recovered before the fix; 5.1 s after, the kept-connection timeout).
+`RUST_LOG=iroh::socket::remote_map=trace` shows where the Initials go
+(`sending datagram to the selected path and all known paths`).
+
 ## Changed crates/ but the running daemon didn't change (2026-10-14, gotcha)
 
 `idfond` is a **launcher**: the daemon core lives in `libiroh_c_ffi.dylib`,

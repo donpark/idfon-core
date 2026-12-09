@@ -57,4 +57,5 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 iroh = { version = "1.6", features = ["test-utils"] }
 iroh-relay = { version = "1.6", features = ["server", "test-utils"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
