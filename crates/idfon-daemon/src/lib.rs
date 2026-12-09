@@ -30,6 +30,7 @@ mod diag_views;
 mod doorbell;
 mod introductions;
 mod live;
+mod markdown;
 mod mcp;
 mod peer_path;
 mod relay_auth;
@@ -3056,6 +3057,7 @@ fn dispatch_with_transport(
         "request.accept" => request_accept(&request, store),
         "request.decline" => request_decline(&request, store),
         "request.unblock" => request_unblock(&request, store),
+        "markdown.render" => markdown::dispatch(&request),
         "daemon.status" => {
             let state = store.lock().expect("store mutex poisoned");
             let identity = state.find_identity(&request_identity(&request));

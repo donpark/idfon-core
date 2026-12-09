@@ -11,7 +11,7 @@ Call signaling between peers rides messages and has its own page:
 ## Transport
 
 Unix domain socket (path ≤ ~104 bytes: device sandbox paths fit without the
-longer `/tmp` fallback). Framing: 4-byte little-endian length prefix +
+longer `/tmp` fallback). Framing: 4-byte big-endian length prefix +
 JSON body; one request frame expects one response frame (the daemon may send
 multiple response frames for `event.list` with `follow: true` and for `event.wait`
 while it holds the request until a match or timeout).
@@ -505,6 +505,12 @@ content-addressed URL is the artifact; the free tier is `blob.put`
 `url` defaults to `IDFON_EDGE_URL`; `token` defaults to `IDFON_FILES_TOKEN`,
 then `IDFON_EDGE_TOKEN`. The edge verifies the body against the hash, so the
 URL is also the integrity check.
+
+### Pages
+
+| method | params | result |
+|---|---|---|
+| `markdown.render` | `{ text, base }` (`base` = the page's absolute URL; text up to 5 MB) | `{ html, title, description }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; `title` from front matter, else the first `#` heading, else the URL's last path part (idfon-home `docs/markdown-web.md` §5.4, §6) |
 
 ### Policy
 

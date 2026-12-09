@@ -136,6 +136,10 @@ methods! {
     "daemon.status" => DaemonStatus {}
     "daemon.shutdown" => DaemonShutdown {}
 
+    // Pages: Markdown to sanitized HTML for the reader (idfon-home
+    // docs/markdown-web.md). `base` is the page's absolute URL.
+    "markdown.render" => MarkdownRender { pub text: String, pub base: String }
+
     // Identity: one you (identities became tags, 2026-11-24).
     "identity.list" => IdentityList {}
     "identity.rename" => IdentityRename {
