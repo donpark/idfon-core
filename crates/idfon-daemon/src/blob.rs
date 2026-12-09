@@ -540,7 +540,17 @@ async fn fetch_with(
     // used to eat that as a 1s sleep). Close it deliberately; the cache file is
     // already durable, so a failure (or a stuck shutdown) must not fail the
     // fetch or hang the request.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), store.shutdown()).await;
+    //
+    // Wait for idle first. A stopped transfer counted up to 64 items (about
+    // 512 KiB) that the store's import task had not written yet. That task
+    // writes them after the stop and records the partial entry in the
+    // database. If `shutdown` closes the database first, nothing is recorded
+    // and the next fetch starts from zero.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        store.wait_idle().await.ok();
+        store.shutdown().await
+    })
+    .await;
     result
 }
 
