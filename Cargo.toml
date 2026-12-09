@@ -71,10 +71,10 @@ strip = "symbols"
 # Keep idfon-sdk's and idfon-edge's [patch] on the same revs: they build these
 # crates by path.
 [patch.crates-io]
-iroh = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
-iroh-base = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
-iroh-dns = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
-iroh-relay = { git = "https://github.com/donpark/iroh", rev = "95d8244e3c2c46726282e4d8735e2f5781686b03" }
+iroh = { git = "https://github.com/donpark/iroh", rev = "2284b9248612d27261ad859610125d3547ab8e48" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "2284b9248612d27261ad859610125d3547ab8e48" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "2284b9248612d27261ad859610125d3547ab8e48" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "2284b9248612d27261ad859610125d3547ab8e48" }
 noq = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
 noq-proto = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
 noq-udp = { git = "https://github.com/donpark/noq", rev = "96d1a77b0bf643d2052a4b2c1c543543ff99aa92" }
