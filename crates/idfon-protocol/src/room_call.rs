@@ -256,6 +256,21 @@ struct Seen {
     inc: u64,
     seq: u64,
     at_ms: u64,
+    /// Controls accepted from this sender (stale ones aren't counted).
+    #[serde(default)]
+    heard: u64,
+}
+
+/// What this side has heard from one member of the call, for diagnostics:
+/// a dropped member's count and last time say whether its refreshes stopped
+/// or never came. Not part of the roster, so it changes no event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Heard {
+    pub peer: String,
+    /// Controls accepted from it: joins, refreshes, replies.
+    pub controls: u64,
+    /// When the last one arrived, in ms (0: never).
+    pub last_ms: u64,
 }
 
 /// One room's call session, as this member sees it.
@@ -294,6 +309,9 @@ pub struct RoomCall {
     inc: u64,
     #[serde(default)]
     last_refresh_ms: u64,
+    /// Refreshes this side has sent.
+    #[serde(default)]
+    refreshes_sent: u64,
     #[serde(default, skip)]
     last_withdrawn: Option<LocalJoin>,
 }
@@ -315,6 +333,7 @@ impl RoomCall {
             next_seq: 0,
             inc: 0,
             last_refresh_ms: 0,
+            refreshes_sent: 0,
             last_withdrawn: None,
         }
     }
@@ -429,18 +448,8 @@ impl RoomCall {
     /// Call about once a second.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let stale: Vec<String> = self
-            .members
-            .keys()
-            .filter(|peer| {
-                self.seen
-                    .get(*peer)
-                    .is_none_or(|seen| now_ms.saturating_sub(seen.at_ms) > EXPIRE_MS)
-            })
-            .cloned()
-            .collect();
-        for peer in stale {
-            effects.extend(self.remove(&peer));
+        for stale in self.expiring(now_ms) {
+            effects.extend(self.remove(&stale.peer));
         }
         let members = &self.members;
         self.seen
@@ -457,11 +466,46 @@ impl RoomCall {
         if self.joined.is_some() && now_ms.saturating_sub(self.last_refresh_ms) >= REFRESH_MS {
             self.last_refresh_ms = now_ms;
             if let Some(control) = self.join_control(true, now_ms) {
+                self.refreshes_sent += 1;
                 effects.push(Effect::SendRoom(control.encode()));
             }
         }
         effects.extend(self.end_if_empty());
         effects
+    }
+
+    /// Members not heard for [`EXPIRE_MS`] at `now_ms`, which [`Self::tick`]
+    /// drops then, with what was heard from each.
+    pub fn expiring(&self, now_ms: u64) -> Vec<Heard> {
+        self.heard()
+            .into_iter()
+            .filter(|heard| {
+                self.seen
+                    .get(&heard.peer)
+                    .is_none_or(|seen| now_ms.saturating_sub(seen.at_ms) > EXPIRE_MS)
+            })
+            .collect()
+    }
+
+    /// What this side has heard from each member, by peer id.
+    pub fn heard(&self) -> Vec<Heard> {
+        self.members
+            .keys()
+            .map(|peer| {
+                let seen = self.seen.get(peer);
+                Heard {
+                    peer: peer.clone(),
+                    controls: seen.map_or(0, |seen| seen.heard),
+                    last_ms: seen.map_or(0, |seen| seen.at_ms),
+                }
+            })
+            .collect()
+    }
+
+    /// Refreshes this side has sent, and when it last sent one, in ms (0:
+    /// never).
+    pub fn refreshes(&self) -> (u64, u64) {
+        (self.refreshes_sent, self.last_refresh_ms)
     }
 
     /// A control from `sender` at `now_ms`. The caller has already checked
@@ -479,11 +523,15 @@ impl RoomCall {
             if stale {
                 return Vec::new();
             }
-            self.seen.insert(sender.to_string(), Seen { inc: control.inc, seq: control.seq, at_ms: now_ms });
-        } else {
-            let (inc, seq) = self.seen.get(sender).map_or((0, 0), |seen| (seen.inc, seen.seq));
-            self.seen.insert(sender.to_string(), Seen { inc, seq, at_ms: now_ms });
         }
+        let known = self.seen.get(sender).copied();
+        let heard = known.map_or(0, |seen| seen.heard) + 1;
+        let (inc, seq) = if control.seq != 0 {
+            (control.inc, control.seq)
+        } else {
+            known.map_or((0, 0), |seen| (seen.inc, seen.seq))
+        };
+        self.seen.insert(sender.to_string(), Seen { inc, seq, at_ms: now_ms, heard });
         match control.action {
             RoomCallAction::Join => self.receive_join(sender, control, now_ms),
             RoomCallAction::Leave => {
@@ -670,6 +718,31 @@ mod tests {
         b.receive("a", &leave, 2_100);
         b.receive("a", &join, 2_200);
         assert!(b.members.is_empty(), "the stale join stays dead");
+    }
+
+    #[test]
+    fn the_call_counts_what_it_heard_and_sent() {
+        let mut b = RoomCall::new("r", "b", false);
+        let mut a = RoomCall::new("r", "a", false);
+        b.join(local("b"), 0, || "c1".into());
+        let join = sent(&a.join(local("a"), 0, || "c1".into()));
+        b.receive("a", &join, 10);
+        b.receive("a", &join, 20);
+        let refresh = sent(&a.tick(REFRESH_MS));
+        b.receive("a", &refresh, REFRESH_MS + 10);
+        let heard = b.heard();
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].controls, heard[0].last_ms), (2, REFRESH_MS + 10), "the repeated join isn't counted");
+        assert_eq!(a.refreshes(), (1, REFRESH_MS));
+        b.tick(REFRESH_MS + 20);
+        assert_eq!(b.refreshes().0, 1, "b refreshed once too");
+        // Silent past the expiry: listed with its count, then dropped.
+        let late = REFRESH_MS + 10 + EXPIRE_MS + 1;
+        let expiring = b.expiring(late);
+        assert_eq!(expiring.len(), 1);
+        assert_eq!(expiring[0].controls, 2);
+        b.tick(late);
+        assert!(b.members.is_empty() && b.expiring(late).is_empty());
     }
 
     #[test]

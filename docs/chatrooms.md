@@ -224,6 +224,12 @@ ride the room's channel, members join and leave with `room.call.join` /
 `room.call.join` answers `{ call, started }`: `started` when this join began the
 room's call (none was known), so the app tells the room with a durable
 `room.send` that a call started (members' phones get it even asleep).
+`room.call.status` answers `{ call, liveness }`. `liveness` holds the 10 s
+refreshes behind the roster: `refreshes_sent`, `last_sent_ago_ms`, and per
+member `controls` heard and `last_ago_ms`. It is for diagnostics only, so no
+event carries it. The refreshes themselves log at debug and carry no trace id.
+A member that stops refreshing for 35 s is dropped with one info line, `room
+call member expired`, which gives its count and last time heard.
 Media is the app's: it subscribes to and drops members from that roster and
 mixes them (`iroh-c-ffi/src/mixer.rs`); 1:1 calls bypass the mixer. A call holds
 at most 12 members, chosen deterministically by (join time, peer id). Group

@@ -130,19 +130,67 @@ fn owner_only(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     options
 }
 
+/// A log file that reaches this size is cut to its newest [`LOG_KEEP_BYTES`],
+/// so a process that runs for days (a 10 h room, a served agent) can't fill
+/// the disk. Cut in place, under the same name: the apps' pruners know only
+/// `idfon-<pid>.log` and `idfon-app-<pid>.log`, and only at launch.
+const LOG_CAP_BYTES: u64 = 16 << 20;
+const LOG_KEEP_BYTES: u64 = 8 << 20;
+
+/// Open `path` to append one event, first cutting it to its newest `keep`
+/// bytes when it has reached `cap`.
+fn open_log(path: &Path, cap: u64, keep: u64) -> std::io::Result<std::fs::File> {
+    let open = || owner_only(std::fs::OpenOptions::new().create(true).append(true)).open(path);
+    let file = open()?;
+    if file.metadata()?.len() < cap {
+        return Ok(file);
+    }
+    drop(file);
+    static CUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _cutting = CUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Another writer may have cut it while this one waited.
+    if std::fs::metadata(path)?.len() >= cap {
+        let _ = keep_tail(path, keep);
+    }
+    open()
+}
+
+/// Rewrite `path` as its last `keep` bytes, from the first whole line, after
+/// a line saying so.
+fn keep_tail(path: &Path, keep: u64) -> std::io::Result<()> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut source = std::fs::File::open(path)?;
+    let len = source.metadata()?.len();
+    source.seek(SeekFrom::Start(len.saturating_sub(keep)))?;
+    let mut source = std::io::BufReader::new(source);
+    if len > keep {
+        source.read_until(b'\n', &mut Vec::new())?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".cut");
+    let cut = PathBuf::from(name);
+    let written = (|| {
+        let mut out =
+            owner_only(std::fs::OpenOptions::new().create(true).write(true).truncate(true)).open(&cut)?;
+        writeln!(out, "[idfon-telemetry] log reached {len} bytes: kept the newest {keep}")?;
+        std::io::copy(&mut source, &mut out)?;
+        std::fs::rename(&cut, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&cut);
+    }
+    written
+}
+
 /// Installs the subscriber; `true` when this call won. Idempotent.
 fn install(service: &str, sink: Sink, default_filter: &str) -> bool {
     let filter = filter(default_filter);
     let writer = move || -> Box<dyn Write + Send> {
         match &sink {
             Sink::Stderr => Box::new(std::io::stderr()),
-            Sink::File(path) => Box::new(
-                owner_only(std::fs::OpenOptions::new().create(true).append(true))
-                    .open(path)
-                    .unwrap_or_else(|_| {
-                        std::fs::File::create("/dev/null").expect("/dev/null unavailable")
-                    }),
-            ),
+            Sink::File(path) => Box::new(open_log(path, LOG_CAP_BYTES, LOG_KEEP_BYTES).unwrap_or_else(|_| {
+                std::fs::File::create("/dev/null").expect("/dev/null unavailable")
+            })),
         }
     };
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -229,6 +277,27 @@ fn init_otlp(service: &str, endpoint: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_log_keeps_its_newest_whole_lines() {
+        let dir = std::env::temp_dir().join(format!("idfon-telemetry-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("idfon-1.log");
+        let _ = std::fs::remove_file(&path);
+        for line in 0..300 {
+            writeln!(open_log(&path, 4000, 1000).unwrap(), "line {line:04} {}", "x".repeat(20)).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        // 31-byte lines: cut each time the file reaches 4000 bytes.
+        assert!(text.len() < 4000 + 31, "capped: {} bytes", text.len());
+        let first = text.lines().next().unwrap();
+        assert!(first.starts_with("[idfon-telemetry] log reached"), "says it was cut: {first}");
+        let kept: Vec<&str> = text.lines().skip(1).collect();
+        assert!(kept.iter().all(|line| line.len() == 30 && line.starts_with("line ")), "whole lines only");
+        assert_eq!(*kept.last().unwrap(), format!("line 0299 {}", "x".repeat(20)), "newest kept");
+        assert!(!dir.join("idfon-1.log.cut").exists(), "no leftover");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn install_is_first_wins() {

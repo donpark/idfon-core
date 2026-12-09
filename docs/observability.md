@@ -177,7 +177,8 @@ partial (status is on the reply/status events, not a measured duration).
    (unsigned W3C-traceparent shape, so attaching/echoing it never invalidates
    the sender's signature) and an optional `trace=` line on `IDFON-A2A/1`
    payloads. The daemon mints a trace per outbound flow (a caller-supplied
-   `trace` param wins); the holder reads inbound traces, logs them on the seam
+   `trace` param wins), except for room call controls: a room's 10 s refreshes
+   join nothing, so they carry no trace and log at debug. The holder reads inbound traces, logs them on the seam
    events, and echoes them onto replies/status; the daemon logs them on receive.
    The `telemetry` capability is advertised (see P2); explicitly acting on a
    peer's advertised mode is still deferred (§10).
