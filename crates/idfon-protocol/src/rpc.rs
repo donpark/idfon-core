@@ -137,8 +137,14 @@ methods! {
     "daemon.shutdown" => DaemonShutdown {}
 
     // Pages: Markdown to sanitized HTML for the reader (idfon-home
-    // docs/markdown-web.md). `base` is the page's absolute URL.
-    "markdown.render" => MarkdownRender { pub text: String, pub base: String }
+    // docs/markdown-web.md). `base` is the page's absolute URL;
+    // `appearance` ("light" or "dark") keeps that appearance's images.
+    "markdown.render" => MarkdownRender {
+        pub text: String,
+        pub base: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub appearance: Option<String>,
+    }
 
     // Identity: one you (identities became tags, 2026-11-24).
     "identity.list" => IdentityList {}

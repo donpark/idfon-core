@@ -21,7 +21,8 @@ pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// Front matter larger than this is ignored (§5.4 suggests 64 KB).
 const MAX_FRONT_MATTER: usize = 64 * 1024;
 
-/// `markdown.render { text, base }` → `{ html, title, description }`.
+/// `markdown.render { text, base, appearance? }` →
+/// `{ html, title, description, prev, next }`.
 pub(crate) fn dispatch(request: &Request) -> Response {
     let invalid = |message: &str| {
         error_response(
@@ -39,11 +40,41 @@ pub(crate) fn dispatch(request: &Request) -> Response {
     if text.len() > MAX_BYTES {
         return invalid("the page is larger than 5 MB");
     }
-    let page = render(&text, &base);
+    let appearance = match request_text(&request.params, "appearance").as_deref() {
+        Some("light") => Some(Appearance::Light),
+        Some("dark") => Some(Appearance::Dark),
+        _ => None,
+    };
+    let page = render(&text, &base, appearance);
     success(
         request,
-        serde_json::json!({"html": page.html, "title": page.title, "description": page.description}),
+        serde_json::json!({
+            "html": page.html,
+            "title": page.title,
+            "description": page.description,
+            "prev": page.prev,
+            "next": page.next,
+        }),
     )
+}
+
+/// Light or dark: which of a page's paired images to keep.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    /// GitHub's markers (§5.6): an image whose URL ends in the other
+    /// appearance's fragment is left out.
+    fn hides(self, url: &str) -> bool {
+        let other = match self {
+            Appearance::Light => "#gh-dark-mode-only",
+            Appearance::Dark => "#gh-light-mode-only",
+        };
+        url.ends_with(other)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -55,11 +86,16 @@ pub struct Rendered {
     pub title: String,
     /// Front-matter `description`, if any.
     pub description: Option<String>,
+    /// Front-matter `urlPrev` and `urlNext`, absolute, http or https only
+    /// (§5.5): the pages before and after this one.
+    pub prev: Option<String>,
+    pub next: Option<String>,
 }
 
 /// Renders `text` as the page at `base`. Relative links and images resolve
-/// against `base`.
-pub fn render(text: &str, base: &Url) -> Rendered {
+/// against `base`. With an `appearance`, images marked for the other one
+/// are left out; without one, both stay.
+pub fn render(text: &str, base: &Url, appearance: Option<Appearance>) -> Rendered {
     let mut options = Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
@@ -81,14 +117,19 @@ pub fn render(text: &str, base: &Url) -> Rendered {
 
     let mut front_matter = None;
     let mut heading = None;
+    let mut hidden = Vec::new();
     for node in root.descendants() {
         match &node.data().value {
             NodeValue::FrontMatter(raw) if front_matter.is_none() => front_matter = Some(raw.clone()),
             NodeValue::Heading(NodeHeading { level: 1, .. }) if heading.is_none() => {
                 heading = Some(plain_text(node));
             }
+            NodeValue::Image(link) if appearance.is_some_and(|a| a.hides(&link.url)) => hidden.push(node),
             _ => {}
         }
+    }
+    for node in hidden {
+        node.detach();
     }
     let fields = front_matter.as_deref().map(front_matter_fields).unwrap_or_default();
     let field = |name: &str| {
@@ -101,6 +142,12 @@ pub fn render(text: &str, base: &Url) -> Rendered {
     let title = field("title")
         .or(heading.filter(|heading| !heading.is_empty()))
         .unwrap_or_else(|| last_path_part(base));
+    let page_url = |name: &str| {
+        field(name)
+            .and_then(|url| base.join(&url).ok())
+            .filter(|url| matches!(url.scheme(), "https" | "http"))
+            .map(String::from)
+    };
 
     let mut html = String::new();
     // Writing into a String cannot fail.
@@ -109,6 +156,8 @@ pub fn render(text: &str, base: &Url) -> Rendered {
         html,
         title,
         description: field("description"),
+        prev: page_url("urlPrev"),
+        next: page_url("urlNext"),
     }
 }
 
@@ -195,7 +244,15 @@ mod tests {
     use super::*;
 
     fn page(text: &str) -> Rendered {
-        render(text, &Url::parse("https://idfon.net/files/help/calls.md").unwrap())
+        page_in(text, None)
+    }
+
+    fn page_in(text: &str, appearance: Option<Appearance>) -> Rendered {
+        render(
+            text,
+            &Url::parse("https://idfon.net/files/help/calls.md").unwrap(),
+            appearance,
+        )
     }
 
     #[test]
@@ -283,5 +340,36 @@ mod tests {
         let out = page("| a | b |\n| - | - |\n| 1 | 2 |\n\n- [x] done\n");
         assert!(out.html.contains("<table>"), "{}", out.html);
         assert!(out.html.contains("checkbox"), "{}", out.html);
+    }
+
+    #[test]
+    fn prev_and_next_come_from_front_matter() {
+        let out = page("---\nurlPrev: \"add-contacts.md\"\nurlNext: https://idfon.com/x.md\n---\n\nText\n");
+        assert_eq!(
+            out.prev.as_deref(),
+            Some("https://idfon.net/files/help/add-contacts.md")
+        );
+        assert_eq!(out.next.as_deref(), Some("https://idfon.com/x.md"));
+
+        let out = page("---\nurlPrev: javascript:alert(1)\nurlNext: mailto:a@b.c\n---\n\nText\n");
+        assert_eq!((out.prev, out.next), (None, None));
+        assert_eq!(page("Text\n").next, None);
+    }
+
+    #[test]
+    fn appearance_keeps_its_own_images() {
+        let text = "![Chats](shots/chats-light.png#gh-light-mode-only)\
+                    ![Chats](shots/chats-dark.png#gh-dark-mode-only) ![Plain](shots/x.png)\n";
+        let light = page_in(text, Some(Appearance::Light)).html;
+        assert!(light.contains("chats-light.png#gh-light-mode-only"), "{light}");
+        assert!(!light.contains("chats-dark"), "{light}");
+        assert!(light.contains("shots/x.png"), "{light}");
+
+        let dark = page_in(text, Some(Appearance::Dark)).html;
+        assert!(dark.contains("chats-dark.png"), "{dark}");
+        assert!(!dark.contains("chats-light"), "{dark}");
+
+        let both = page(text).html;
+        assert!(both.contains("chats-light") && both.contains("chats-dark"), "{both}");
     }
 }
