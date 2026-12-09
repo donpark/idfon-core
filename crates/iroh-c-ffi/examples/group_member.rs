@@ -4,7 +4,8 @@
 //! publishes a tone, joins the room's call through `idfon room call join`,
 //! follows `room call status` and keeps the mix matched to the roster
 //! (`media_live_add_member` / `media_live_remove_member` on one call handle
-//! from `media_call_open`), and records the mix
+//! from `media_call_open`), reports members whose link stayed down
+//! (`media_live_take_lost_members` to `room.call.peer_lost`), and records the mix
 //! from the playback callback. At the end it reports which tones it heard.
 //!
 //! ```text
@@ -325,6 +326,7 @@ fn main() {
     };
     let mut left = false;
     let mut rejoins = 0usize;
+    let mut lost_reported = 0usize;
     let mut judge = Judge::default();
     let mut last_report = Instant::now();
     while Instant::now() < deadline {
@@ -346,6 +348,16 @@ fn main() {
             }
         }
         if !left {
+            // Members whose link stayed down: tell the daemon, as the apps do.
+            let lost: Vec<String> =
+                serde_json::from_str(&take_string(media::media_live_take_lost_members(media_call))).unwrap_or_default();
+            for ticket in lost {
+                let Some(peer) = playing.iter().find(|(_, t)| **t == ticket).map(|(p, _)| p.clone()) else { continue };
+                eprintln!("[group_member {}] member lost {}", args.hz, &peer[..8]);
+                lost_reported += 1;
+                let params = serde_json::json!({"room": args.room, "peer": peer}).to_string();
+                cli(&args, &["rpc", "room.call.peer_lost", &params]);
+            }
             let status = cli(&args, &["room", "call", "status", &args.room]);
             // The daemon forgot us (it restarted) while we still want in: re-join
             // with the same broadcast, as the apps do.
@@ -412,6 +424,7 @@ fn main() {
         && args.expect_members.is_none_or(|n| n == members_final);
     let mut line = serde_json::json!({
         "hz": args.hz, "heard": report, "members_max": members_max, "members_final": members_final, "rejoins": rejoins,
+        "lost_reported": lost_reported,
         "mix_samples": judge.samples, "left": left, "ok": ok,
     });
     if let serde_json::Value::Object(gaps) = judge.report() {

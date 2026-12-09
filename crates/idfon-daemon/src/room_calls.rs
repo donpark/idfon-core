@@ -7,13 +7,15 @@
 //!
 //! The state machine's sends go out as ordinary room or direct messages with
 //! `conversation` = the room id, but time-bound (`is_time_bound` in lib.rs):
-//! neither end stores, saves or announces them, since each refresh replaces
-//! the last within 10 s. Received controls arrive on a path that has no
+//! neither end stores, saves or announces them, since the next refresh
+//! replaces each. Received controls arrive on a path that has no
 //! transport (the receiver dispatches over a fake one), so their replies wait
 //! in an outbox that drains on the live transport, recorded when the identity
 //! comes online. Media is the app's: every change is published as a
 //! `room.call.updated` event carrying the roster, and the app subscribes to or
-//! drops members from it.
+//! drops members from it. A member whose media link stays down is reported
+//! back (`room.call.peer_lost`): that is how a dead phone leaves a room whose
+//! members play each other, since refreshes come only every 2 min.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,7 +205,7 @@ pub(super) fn on_received(
     let before = call_json(call, false);
     let effects = call.receive(sender, &control, now_ms());
     let call = call.clone();
-    // A refresh that changes nothing is the 10 s steady state: debug only.
+    // A refresh that changes nothing is the steady state: debug only.
     let changed = call_json(&call, false) != before;
     info_unless!(!changed, target: "idfon.daemon", room = %room.id, sender = %sender, action = ?control.action, people = call.people(), "room call control");
     apply(state, identity, &call, effects, Some(before));
@@ -368,9 +370,15 @@ pub(super) fn leave(
     success(request, serde_json::json!({ "call": call_json(&call, call.call_id.is_none()) }))
 }
 
-/// `room.call.peer_lost { room, peer }`: the app lost a member's media
-/// transport; counts as that member leaving.
-pub(super) fn peer_lost(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+/// `room.call.peer_lost { room, peer }`: the app's media link to a member
+/// stayed down (`media_live_take_lost_members`). Counts as that member
+/// leaving, here only; the call probes it, and a member still alive answers
+/// and is back.
+pub(super) fn peer_lost(
+    request: &Request,
+    store: &Arc<Mutex<Store>>,
+    transport: Option<&Arc<TransportMode>>,
+) -> Response {
     let peer = request_text(&request.params, "peer").unwrap_or_default();
     let mut state = store.lock().expect("store mutex poisoned");
     let (identity, room) = match find_room(request, &state) {
@@ -381,11 +389,24 @@ pub(super) fn peer_lost(request: &Request, store: &Arc<Mutex<Store>>) -> Respons
         return success(request, serde_json::json!({ "call": null }));
     };
     let before = call_json(call, false);
-    let effects = call.peer_lost(&peer, now_ms());
+    let heard = call.heard().into_iter().find(|heard| heard.peer == peer);
+    let now = now_ms();
+    tracing::info!(
+        target: "idfon.daemon",
+        room = %room.id,
+        peer = %peer,
+        member = heard.is_some(),
+        last_heard_ago_ms = heard.filter(|heard| heard.last_ms > 0).map(|heard| now.saturating_sub(heard.last_ms)),
+        "room call member lost (media link down)"
+    );
+    let effects = call.peer_lost(&peer, now);
     let call = call.clone();
     apply(&mut state, &identity, &call, effects, Some(before));
     drop(state);
-    flush_live(store);
+    match transport {
+        Some(transport) => flush(store, transport),
+        None => flush_live(store),
+    }
     success(request, serde_json::json!({ "call": call_json(&call, call.call_id.is_none()) }))
 }
 
@@ -402,9 +423,9 @@ pub(super) fn status(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     success(request, serde_json::json!({ "call": call, "liveness": liveness }))
 }
 
-/// The refreshes behind the roster, for diagnostics (`room.call.status`
-/// only: they change every 10 s, so no event carries them). Ages in ms;
-/// `null`: never.
+/// The refreshes behind the roster, and the members lost by media still
+/// being probed, for diagnostics (`room.call.status` only: they change with
+/// every refresh, so no event carries them). Ages in ms; `null`: never.
 fn liveness_json(call: &RoomCall, now: u64) -> serde_json::Value {
     let ago = |at: u64| (at > 0).then(|| now.saturating_sub(at));
     let (sent, last_sent) = call.refreshes();
@@ -423,6 +444,7 @@ fn liveness_json(call: &RoomCall, now: u64) -> serde_json::Value {
         "refreshes_sent": sent,
         "last_sent_ago_ms": ago(last_sent),
         "heard": heard,
+        "probing": call.lost().collect::<Vec<_>>(),
     })
 }
 

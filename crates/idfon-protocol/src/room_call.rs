@@ -28,16 +28,23 @@
 //!   directly with its own join (`reply=1`), so a late joiner learns the
 //!   roster without a roster service.
 //! - **Leave** goes to the room. Losing a member's media transport counts as
-//!   one locally.
+//!   one locally, and the lost member is probed: a direct join every
+//!   [`PROBE_MS`] that a live member answers, so a loss on our side (a tunnel,
+//!   a stuck leg) heals in seconds instead of waiting for a refresh.
 //! - **Order.** Each sender's controls carry an increasing `seq`; a receiver
 //!   drops anything not newer than the last it saw from that sender, so a
 //!   join delayed behind its own leave cannot resurrect the member. `seq`
 //!   compares only within one incarnation (`inc`): a member that restarts,
 //!   even with its clock set back, starts a new one and is heard at once.
-//! - **Refresh and expiry.** A joined member re-sends its join every
+//! - **Refresh and expiry.** A joined member re-announces its join
+//!   [`ANNOUNCE_AFTER_JOIN_MS`] after joining (everyone answers, so a join or
+//!   answer lost at the start heals within seconds), then re-sends it every
 //!   [`REFRESH_MS`] as a reply; whoever did not know it answers. Members not
 //!   heard for [`EXPIRE_MS`] are dropped. Together they heal lost joins and
-//!   leaves, partitions, and crashes nobody noticed.
+//!   leaves, partitions, and crashes nobody noticed. The refresh is slow on
+//!   purpose (idfon-home #128: at 10 s it was ~80% of a quiet room's data):
+//!   while members play each other, a dead phone leaves through its media
+//!   transport (above), not through expiry.
 //! - **Glare.** Sessions started at once resolve to the lexically smallest
 //!   `call_id`; members of the other one re-join under it.
 //! - **Cap: 12 people, by join time.** Every member orders the call by
@@ -63,10 +70,17 @@ pub const LIVE_PREFIX: &str = "IDFON-LIVE/1\n";
 
 /// People a call holds at most, including this member.
 pub const MAX_CALL_MEMBERS: usize = 12;
-/// How often a joined member re-announces itself.
-pub const REFRESH_MS: u64 = 10_000;
-/// How long a member may go unheard before it is dropped.
-pub const EXPIRE_MS: u64 = 35_000;
+/// How often a joined member re-announces itself, once its first minute is over.
+pub const REFRESH_MS: u64 = 120_000;
+/// How long a member may go unheard before it is dropped: two refreshes and
+/// a margin, so one lost refresh drops nobody.
+pub const EXPIRE_MS: u64 = 300_000;
+/// After joining, a member re-announces at these ages (answered by everyone):
+/// a join or an answer lost around the join heals here, not at a refresh.
+pub const ANNOUNCE_AFTER_JOIN_MS: [u64; 3] = [10_000, 30_000, 60_000];
+/// How often a member lost by its media transport is probed, for
+/// [`EXPIRE_MS`] after the loss.
+pub const PROBE_MS: u64 = 30_000;
 /// How long a sender's last `seq` is kept after it is gone.
 const SEEN_KEEP_MS: u64 = 10 * 60_000;
 
@@ -309,9 +323,13 @@ pub struct RoomCall {
     inc: u64,
     #[serde(default)]
     last_refresh_ms: u64,
-    /// Refreshes this side has sent.
+    /// Refreshes this side has sent (re-announcements included).
     #[serde(default)]
     refreshes_sent: u64,
+    /// Members dropped because their media transport was lost, still probed:
+    /// peer id to (lost at, last probe), in ms.
+    #[serde(default)]
+    lost: BTreeMap<String, (u64, u64)>,
     #[serde(default, skip)]
     last_withdrawn: Option<LocalJoin>,
 }
@@ -334,6 +352,7 @@ impl RoomCall {
             inc: 0,
             last_refresh_ms: 0,
             refreshes_sent: 0,
+            lost: BTreeMap::new(),
             last_withdrawn: None,
         }
     }
@@ -421,6 +440,7 @@ impl RoomCall {
             return Vec::new();
         };
         self.last_withdrawn = Some(local);
+        self.lost.clear();
         let mut effects: Vec<Effect> = self.members.keys().cloned().map(Effect::Unsubscribe).collect();
         if let Some(call_id) = self.call_id.clone() {
             effects.push(Effect::SendRoom(self.control(RoomCallAction::Leave, &call_id, now_ms).encode()));
@@ -428,12 +448,41 @@ impl RoomCall {
         effects
     }
 
-    /// A member's media transport is gone (every consumer of that peer
-    /// closed): drop it here. If it is still alive, its next refresh brings it back.
-    pub fn peer_lost(&mut self, peer: &str, _now_ms: u64) -> Vec<Effect> {
+    /// A member's media transport is gone (the app saw its link stay down):
+    /// drop it here, and probe it with a direct join at once and every
+    /// [`PROBE_MS`]. A member still alive answers and is back; a dead one is
+    /// forgotten [`EXPIRE_MS`] after the loss.
+    pub fn peer_lost(&mut self, peer: &str, now_ms: u64) -> Vec<Effect> {
+        let was_member = self.members.contains_key(peer);
         let mut effects = self.remove(peer);
+        if was_member && self.joined.is_some() {
+            self.lost.insert(peer.to_string(), (now_ms, now_ms));
+            effects.extend(self.probe(peer, now_ms));
+        }
         effects.extend(self.end_if_empty());
         effects
+    }
+
+    /// A direct join to `peer`, as an announcement: a member that hears it answers.
+    fn probe(&mut self, peer: &str, now_ms: u64) -> Option<Effect> {
+        let join = self.join_control(false, now_ms)?;
+        Some(Effect::SendDirect { peer: peer.to_string(), text: join.encode() })
+    }
+
+    /// What this member's clock asks it to announce now: `Some(false)` for a
+    /// re-announcement in its first minute (everyone answers), `Some(true)`
+    /// for a steady refresh (answered only by whoever did not know it).
+    fn refresh_due(&self, now_ms: u64) -> Option<bool> {
+        let age = now_ms.saturating_sub(self.since);
+        for step in ANNOUNCE_AFTER_JOIN_MS {
+            if age < step {
+                return None;
+            }
+            if self.last_refresh_ms < self.since.saturating_add(step) {
+                return Some(false);
+            }
+        }
+        (now_ms.saturating_sub(self.last_refresh_ms) >= REFRESH_MS).then_some(true)
     }
 
     fn remove(&mut self, peer: &str) -> Vec<Effect> {
@@ -463,15 +512,36 @@ impl RoomCall {
                 effects.extend(self.join(local, now_ms, move || call_id.unwrap_or_else(|| format!("call-{me}-{now_ms}"))));
             }
         }
-        if self.joined.is_some() && now_ms.saturating_sub(self.last_refresh_ms) >= REFRESH_MS {
-            self.last_refresh_ms = now_ms;
-            if let Some(control) = self.join_control(true, now_ms) {
-                self.refreshes_sent += 1;
-                effects.push(Effect::SendRoom(control.encode()));
+        if self.joined.is_some() {
+            if let Some(reply) = self.refresh_due(now_ms) {
+                self.last_refresh_ms = now_ms;
+                if let Some(control) = self.join_control(reply, now_ms) {
+                    self.refreshes_sent += 1;
+                    effects.push(Effect::SendRoom(control.encode()));
+                }
             }
+        }
+        // Probe the members lost by media: forget them once probing ran out.
+        self.lost.retain(|_, (lost_at, _)| now_ms.saturating_sub(*lost_at) <= EXPIRE_MS);
+        let due: Vec<String> = self
+            .lost
+            .iter()
+            .filter(|(_, (_, probed))| now_ms.saturating_sub(*probed) >= PROBE_MS)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in due {
+            if let Some(entry) = self.lost.get_mut(&peer) {
+                entry.1 = now_ms;
+            }
+            effects.extend(self.probe(&peer, now_ms));
         }
         effects.extend(self.end_if_empty());
         effects
+    }
+
+    /// Members lost by their media transport and still being probed.
+    pub fn lost(&self) -> impl Iterator<Item = &str> {
+        self.lost.keys().map(String::as_str)
     }
 
     /// Members not heard for [`EXPIRE_MS`] at `now_ms`, which [`Self::tick`]
@@ -532,6 +602,8 @@ impl RoomCall {
             known.map_or((0, 0), |seen| (seen.inc, seen.seq))
         };
         self.seen.insert(sender.to_string(), Seen { inc, seq, at_ms: now_ms, heard });
+        // Heard from: no longer probed (a join re-adds it, a leave ends it).
+        self.lost.remove(sender);
         match control.action {
             RoomCallAction::Join => self.receive_join(sender, control, now_ms),
             RoomCallAction::Leave => {
@@ -757,6 +829,74 @@ mod tests {
         let refresh = sent(&a.tick(EXPIRE_MS + 200));
         b.receive("a", &refresh, EXPIRE_MS + 300);
         assert_eq!(b.members.len(), 1, "back on its refresh");
+    }
+
+    fn direct(effects: &[Effect], to: &str) -> Option<RoomCallControl> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::SendDirect { peer, text } if peer == to => RoomCallControl::decode(text),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_first_minute_re_announces_then_refreshes_slowly() {
+        let mut a = RoomCall::new("r", "a", false);
+        a.join(local("a"), 0, || "c1".into());
+        let mut sends = Vec::new();
+        for now in (1_000..=420_000).step_by(1_000) {
+            for effect in a.tick(now) {
+                if let Effect::SendRoom(text) = effect {
+                    sends.push((now, RoomCallControl::decode(&text).unwrap().reply));
+                }
+            }
+        }
+        assert_eq!(
+            sends,
+            [(10_000, false), (30_000, false), (60_000, false), (180_000, true), (300_000, true), (420_000, true)],
+            "announced (answered by all) in the first minute, then a refresh every {REFRESH_MS} ms"
+        );
+        assert_eq!(a.refreshes().0, 6);
+    }
+
+    #[test]
+    fn a_member_lost_by_media_is_probed_and_comes_back() {
+        let mut a = RoomCall::new("r", "a", false);
+        let mut b = RoomCall::new("r", "b", false);
+        b.join(local("b"), 0, || "c1".into());
+        let join = sent(&a.join(local("a"), 0, || "c1".into()));
+        b.receive("a", &join, 10);
+        // b's link to a stays down: a is dropped and probed at once.
+        let effects = b.peer_lost("a", 1_000);
+        assert!(effects.contains(&Effect::Unsubscribe("a".into())));
+        assert!(b.members.is_empty());
+        let probe = direct(&effects, "a").expect("a probe to a");
+        assert!(!probe.reply, "an announcement: a live member answers it");
+        assert_eq!(b.lost().collect::<Vec<_>>(), ["a"]);
+        // a is alive (the loss was b's): it answers and is back.
+        let answer = direct(&a.receive("b", &probe, 1_100), "b").expect("a answers the probe");
+        let effects = b.receive("a", &answer, 1_200);
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::Subscribe(member) if member.peer == "a")));
+        assert!(b.members.contains_key("a"));
+        assert_eq!(b.lost().count(), 0, "heard from: no longer probed");
+    }
+
+    #[test]
+    fn a_dead_member_is_probed_until_expiry_then_forgotten() {
+        let mut a = RoomCall::new("r", "a", false);
+        let mut b = RoomCall::new("r", "b", false);
+        b.join(local("b"), 0, || "c1".into());
+        let join = sent(&a.join(local("a"), 0, || "c1".into()));
+        b.receive("a", &join, 10);
+        b.peer_lost("a", 1_000);
+        let mut probes = 1;
+        for now in (2_000..=1_000 + EXPIRE_MS + 60_000).step_by(1_000) {
+            probes += usize::from(direct(&b.tick(now), "a").is_some());
+        }
+        assert_eq!(probes as u64, EXPIRE_MS / PROBE_MS + 1, "one at the loss, then every {PROBE_MS} ms");
+        assert_eq!(b.lost().count(), 0, "forgotten after {EXPIRE_MS} ms");
+        // A loss reported for someone not on the roster probes nobody.
+        assert!(direct(&b.peer_lost("x", 400_000), "x").is_none());
+        assert_eq!(b.lost().count(), 0);
     }
 
     #[test]

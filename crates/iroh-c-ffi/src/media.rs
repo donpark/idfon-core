@@ -1059,6 +1059,61 @@ async fn bind_call_endpoint() -> anyhow::Result<Endpoint> {
 struct Subscriber {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// Whether the member answers (`media_live_take_lost_members`).
+    link: Arc<LegLink>,
+}
+
+/// A group member counts as lost once its leg has been down this long.
+///
+/// Room refreshes come every 2 min, so in a room whose members play each
+/// other, this is how a dead phone leaves (idfon-home #128): the app reports
+/// it with `room.call.peer_lost`, and a member that was only unreachable for
+/// a moment answers the daemon's probe and comes back. A handover recovers
+/// in well under this; a leg that never came up (a member already gone when
+/// added) counts from its start.
+const LEG_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether one leg's member answers: down since a monotonic time (ms since
+/// [`mono_ms`]'s epoch, 0 while up), and whether that down spell was reported.
+#[derive(Debug)]
+pub(crate) struct LegLink {
+    /// The member's broadcast ticket, as the room roster carries it.
+    ticket: String,
+    down_since_ms: AtomicU64,
+    reported: AtomicBool,
+}
+
+impl LegLink {
+    /// A new leg is down until its first subscription answers.
+    fn new(ticket: String) -> Self {
+        Self { ticket, down_since_ms: AtomicU64::new(mono_ms().max(1)), reported: AtomicBool::new(false) }
+    }
+
+    /// The member's publisher answered a subscribe.
+    fn up(&self) {
+        self.down_since_ms.store(0, Ordering::Relaxed);
+        self.reported.store(false, Ordering::Relaxed);
+    }
+
+    /// An attempt ended: down from now, unless already down.
+    fn down(&self) {
+        let _ = self.down_since_ms.compare_exchange(0, mono_ms().max(1), Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Down for at least `after` at `now` (ms) and not reported yet: reports it.
+    fn take_lost(&self, now: u64, after: std::time::Duration) -> bool {
+        let since = self.down_since_ms.load(Ordering::Relaxed);
+        since != 0
+            && now.saturating_sub(since) >= after.as_millis() as u64
+            && !self.reported.swap(true, Ordering::Relaxed)
+    }
+}
+
+/// Monotonic ms since the first call (never a wall clock: a clock change
+/// must not make a leg look down for hours).
+fn mono_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 fn media_pts_us(epoch: std::time::Instant, now: std::time::Instant) -> u64 {
@@ -1813,6 +1868,8 @@ pub(crate) struct LegRetry {
     /// the publisher's cache drops the group, a fresh subscription may never
     /// see the pause marker again.
     pub(crate) paused: bool,
+    /// The leg's link state, marked up when a subscription answers.
+    pub(crate) link: Option<Arc<LegLink>>,
 }
 
 impl LegRetry {
@@ -2009,6 +2066,8 @@ fn start_listen_leg(
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     let leg_call = call.clone();
+    let link = Arc::new(LegLink::new(ticket.to_string()));
+    let leg_link = link.clone();
     // A dedicated thread drives the leg on the shared executor's runtime, so
     // the plane's node and this subscription share one reactor.
     let runtime = crate::util::TOKIO_EXECUTOR.handle().clone();
@@ -2025,8 +2084,8 @@ fn start_listen_leg(
             let mut decoded_total = 0usize;
             let capture_started = std::time::Instant::now();
             let mut attempt = 0u32;
-            // Stalls and a declared pause, carried across attempts.
-            let mut leg = LegRetry::default();
+            // Stalls, a declared pause and the link state, carried across attempts.
+            let mut leg = LegRetry { link: Some(leg_link.clone()), ..LegRetry::default() };
             let result: anyhow::Result<()>;
             loop {
                 if thread_stop.load(Ordering::Relaxed) {
@@ -2058,6 +2117,7 @@ fn start_listen_leg(
                         break;
                     }
                     Err(e) => {
+                        leg_link.down();
                         // Every failed attempt while the call is up is
                         // transient. An early track end is the publisher
                         // restarting; a dial/setup failure is the network
@@ -2112,6 +2172,7 @@ fn start_listen_leg(
     let subscriber = Subscriber {
         stop,
         handle: Some(handle),
+        link,
     };
     let replaced = {
         let mut state = call.state();
@@ -2293,6 +2354,10 @@ async fn subscribe_decode_once(
         };
         if let Some(serving) = subscription.session() {
             used_session = Some(serving);
+        }
+        // The member's publisher answered: its link is up.
+        if let Some(link) = &leg.link {
+            link.up();
         }
         // `path_down`: the selected path closed and no other path has been
         // selected since. It does not end the attempt (iroh opens, closes and
@@ -3052,6 +3117,33 @@ pub fn media_live_remove_member(call: u64, peer: char_p::Ref<'_>) -> u8 {
     0
 }
 
+/// Members of this group call whose link has been down for
+/// [`LEG_LOST_AFTER`] (20 s): a JSON array of their broadcast tickets (as the
+/// room roster carries them). Each down spell is reported once; a member is
+/// reported again only after its link came back up and went down again. The
+/// app passes each to `room.call.peer_lost`. `[]` for an unknown call. Cheap;
+/// poll it with the levels.
+#[ffi_export]
+pub fn media_live_take_lost_members(call: u64) -> char_p::Box {
+    let lost: Vec<String> = match lookup(call) {
+        Some(call) => {
+            let now = mono_ms();
+            let state = call.state();
+            state
+                .subscribers
+                .values()
+                .filter(|leg| leg.link.take_lost(now, LEG_LOST_AFTER))
+                .map(|leg| leg.link.ticket.clone())
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    serde_json::to_string(&lost)
+        .unwrap_or_else(|_| "[]".into())
+        .try_into()
+        .unwrap_or_else(|_| char_p::new("[]"))
+}
+
 /// Each remote member's audio level in this call, for speaking indicators:
 /// JSON `{"<broadcast ticket>": level}` (the ticket the room roster carries),
 /// level a smoothed RMS in 0..1 (speech is roughly 0.02 and up; 0 while the
@@ -3381,6 +3473,27 @@ mod tests {
         assert!(!leg.stalled(false, false, false), "the first real stall resubscribes");
         assert!(!leg.stalled(true, false, false), "a pause between doesn't count");
         assert!(leg.stalled(false, false, false), "the second real stall redials");
+    }
+
+    /// A member is lost once its leg stays down `LEG_LOST_AFTER`, reported
+    /// once per down spell; a leg that never came up counts from its start.
+    #[test]
+    fn a_leg_down_long_enough_is_reported_once() {
+        let after = std::time::Duration::from_millis(1_000);
+        let link = super::LegLink::new("ilv1:m".into());
+        let start = link.down_since_ms.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(start > 0, "down until its first subscription answers");
+        assert!(!link.take_lost(start + 999, after));
+        assert!(link.take_lost(start + 1_000, after), "never came up: lost");
+        assert!(!link.take_lost(start + 5_000, after), "reported once");
+        link.up();
+        assert!(!link.take_lost(start + 60_000, after), "up");
+        link.down();
+        let again = link.down_since_ms.load(std::sync::atomic::Ordering::Relaxed);
+        link.down();
+        assert_eq!(link.down_since_ms.load(std::sync::atomic::Ordering::Relaxed), again, "a retry keeps the spell's start");
+        assert!(!link.take_lost(again + 500, after));
+        assert!(link.take_lost(again + 1_000, after), "a new spell is reported again");
     }
 
     /// Security review 2026-11-26 C2: the node admits every peer, so a call's
