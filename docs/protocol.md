@@ -510,7 +510,7 @@ URL is also the integrity check.
 
 | method | params | result |
 |---|---|---|
-| `markdown.render` | `{ text, base }` (`base` = the page's absolute URL; text up to 5 MB) | `{ html, title, description }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; `title` from front matter, else the first `#` heading, else the URL's last path part (idfon-home `docs/markdown-web.md` §5.4, §6) |
+| `markdown.render` | `{ text, base, appearance? }` (`base` = the page's absolute URL; text up to 5 MB; `appearance` = `light` or `dark`) | `{ html, title, description, prev, next }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; with `appearance`, images whose URL ends in the other one's `#gh-light-mode-only` / `#gh-dark-mode-only` are left out; `title` from front matter, else the first `#` heading, else the URL's last path part; `prev`/`next` = front-matter `urlPrev`/`urlNext`, absolute, http/https only (idfon-home `docs/markdown-web.md` §5.4–§5.6, §6) |
 
 ### Policy
 
