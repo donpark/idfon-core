@@ -216,10 +216,10 @@ fn audio_renditions(catalog: &iroh_live::media::Catalog) -> Vec<crate::audio_ren
 }
 
 /// A human status for one call, for checking the adaptive heuristics rather than reading IDs: one line
-/// for the incoming video (rendition, resolution, frame rate, hardware or software decode, the rendition's
-/// bitrate) and one for the call (audio codecs each way, direct or relay, round trip, loss, the delivery-rate
-/// estimate adaptation acts on). Empty when nothing is live or the call is unknown. E.g.
-/// `high 720p · 30 fps · HW decode · 1.5 Mbps` / `LiquidCodec · direct · 10 ms · 0% loss · 4.8 Mbps avail`.
+/// for the incoming video (rendition, resolution, codec, frame rate, hardware or software decode, the
+/// rendition's bitrate) and one for the call (audio codecs each way, direct or relay, round trip, loss,
+/// the delivery-rate estimate adaptation acts on). Empty when nothing is live or the call is unknown. E.g.
+/// `high 720p · HEVC · 30 fps · HW decode · 1.5 Mbps` / `LiquidCodec · direct · 10 ms · 0% loss · 4.8 Mbps avail`.
 ///
 /// The video line and the codecs are the call's own; the path and its
 /// signals are the process-wide health attachment's (the newest call's leg).
@@ -243,6 +243,9 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
             Some(name) => format!("{name} {p}"),
             None => p,
         });
+        if let Some(codec) = v.codec {
+            video.push(codec.into());
+        }
         if let Some(fps) = v.fps {
             video.push(format!("{} fps", fps.round() as u32));
         }
