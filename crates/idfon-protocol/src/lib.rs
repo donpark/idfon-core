@@ -696,6 +696,23 @@ pub struct VoiceRoute {
     /// Which side runs text-to-speech. Same defaulting rules as [`Self::stt`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts: Option<VoiceHalf>,
+    /// How a caller starts a session with this holder (idfon-home
+    /// docs/contact-verbs.md): absent = [`VoiceVerb::Call`]. Signed, since
+    /// `talk` opens the caller's mic without a ring. See [`Self::talks`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<VoiceVerb>,
+}
+
+/// The live verb a holder declares for its voice (idfon-home
+/// docs/contact-verbs.md §3.2). Broadcast holders are played, whatever this
+/// says.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceVerb {
+    /// It rings and the holder answers; the caller ends with End.
+    Call,
+    /// No ring: the caller's mic opens at once; the caller ends with Stop.
+    Talk,
 }
 
 /// Which side of a call owns one half of the speech pipeline. Lets a
@@ -710,6 +727,12 @@ pub enum VoiceHalf {
 }
 
 impl VoiceRoute {
+    /// Whether a caller starts this holder with Talk (no ring) rather than a
+    /// call. Never for `broadcast`, which is played.
+    pub fn talks(&self) -> bool {
+        self.mode != VoiceMode::Broadcast && self.verb == Some(VoiceVerb::Talk)
+    }
+
     /// Effective STT ownership, defaulting by mode.
     pub fn stt_side(&self) -> VoiceHalf {
         self.stt.unwrap_or(match self.mode {
@@ -1257,6 +1280,30 @@ mod hybrid_route_tests {
         let json = serde_json::to_string(&route).unwrap();
         let back: VoiceRoute = serde_json::from_str(&json).unwrap();
         assert_eq!(back, route);
+    }
+
+    /// A holder declares Talk with `"verb": "talk"`; absent is a call, and a
+    /// broadcast holder is played whatever it declares.
+    #[test]
+    fn verb_talk_is_declared_and_broadcast_never_talks() {
+        let talk: VoiceRoute =
+            serde_json::from_str(r#"{"mode":"server-cascade","verb":"talk"}"#).unwrap();
+        assert_eq!(talk.verb, Some(VoiceVerb::Talk));
+        assert!(talk.talks());
+
+        let plain: VoiceRoute = serde_json::from_str(r#"{"mode":"server-cascade"}"#).unwrap();
+        assert_eq!(plain.verb, None);
+        assert!(!plain.talks());
+        // Absent stays absent on the wire, so old tickets sign the same.
+        assert!(!serde_json::to_string(&plain).unwrap().contains("verb"));
+
+        let call: VoiceRoute =
+            serde_json::from_str(r#"{"mode":"native-duplex","verb":"call"}"#).unwrap();
+        assert!(!call.talks());
+
+        let radio: VoiceRoute =
+            serde_json::from_str(r#"{"mode":"broadcast","verb":"talk"}"#).unwrap();
+        assert!(!radio.talks());
     }
 
     #[test]
