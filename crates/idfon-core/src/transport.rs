@@ -13,7 +13,8 @@ use tokio::{
 };
 
 use idfon_protocol::{
-    decode_frame, encode_frame, AckStatus, ApiError, MessageAck, MessageEnvelope, MAX_FRAME_BYTES,
+    decode_frame, encode_frame, room_call, AckStatus, ApiError, MessageAck, MessageContent,
+    MessageEnvelope, MAX_FRAME_BYTES,
 };
 use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
@@ -39,9 +40,16 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// hybrid post-quantum handshake and iroh's path discovery per message, and in
 /// a group call every member messages every other one each 10 s (room-call
 /// refresh), which also churned paths enough to leak memory in noq. Longer
-/// than that refresh, so a room keeps one connection per member; short,
-/// because iroh keeps an open connection alive with a ping every 5 s.
+/// than the call's first-minute announcements; short, because iroh keeps an
+/// open connection alive with a ping every 5 s.
 const MESSAGE_IDLE: Duration = Duration::from_secs(30);
+
+/// How long a connection stays open after a room-call control: past the
+/// call's steady refresh ([`room_call::REFRESH_MS`]), so a room keeps one
+/// connection per member. Dialing fresh for each 2-minute refresh (a hybrid
+/// post-quantum handshake plus path discovery) cost a quiet room's daemon
+/// ~4 KB/s each way, against ~0.4 KB/s for keeping it open.
+const ROOM_CALL_IDLE: Duration = Duration::from_millis(room_call::REFRESH_MS + 30_000);
 
 /// A bound on one exchange over a kept connection. A dead one (the remote
 /// restarted, the path went away) falls back to fresh dials, as a hung dial
@@ -259,16 +267,19 @@ pub struct IrohTransport {
     side_channels: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<Connection>>>>,
     gossip: Arc<Mutex<Option<Arc<GossipService>>>>,
     /// Message connections kept for the next send to the same remote, each
-    /// closed after [`MESSAGE_IDLE`] without one.
+    /// closed once idle ([`MESSAGE_IDLE`], [`ROOM_CALL_IDLE`]).
     kept: Arc<Mutex<HashMap<EndpointId, Kept>>>,
     /// [`MESSAGE_IDLE`], shorter in tests.
     idle: Duration,
+    /// [`ROOM_CALL_IDLE`], shorter in tests.
+    room_idle: Duration,
 }
 
-/// A message connection kept open, and when it last carried an exchange.
+/// A message connection kept open, and when it closes unless another
+/// exchange extends it.
 struct Kept {
     connection: Connection,
-    used: tokio::time::Instant,
+    until: tokio::time::Instant,
 }
 
 impl IrohTransport {
@@ -362,6 +373,7 @@ impl IrohTransport {
             gossip: Arc::new(Mutex::new(None)),
             kept: Arc::new(Mutex::new(HashMap::new())),
             idle: MESSAGE_IDLE,
+            room_idle: ROOM_CALL_IDLE,
         })
     }
 
@@ -380,18 +392,28 @@ impl IrohTransport {
         }
     }
 
+    /// How long a connection stays open after an exchange of `message`.
+    fn idle_after(&self, message: &MessageEnvelope) -> Duration {
+        match &message.content {
+            MessageContent::Text { text } if room_call::is_room_call_control(text) => {
+                self.room_idle.max(self.idle)
+            }
+            _ => self.idle,
+        }
+    }
+
     /// Keep `connection` for the next message to its remote, after an
-    /// exchange on it. One per remote: when another is kept already, this one
-    /// closes, as every connection did before (no in-flight exchange on the
-    /// kept one is cut).
-    fn keep(&self, connection: Connection) {
+    /// exchange on it, for at least `idle` more. One per remote: when another
+    /// is kept already, this one closes, as every connection did before (no
+    /// in-flight exchange on the kept one is cut).
+    fn keep(&self, connection: Connection, idle: Duration) {
         let remote = connection.remote_id();
-        let now = tokio::time::Instant::now();
+        let until = tokio::time::Instant::now() + idle;
         {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             match kept.get_mut(&remote) {
                 Some(entry) if entry.connection.stable_id() == connection.stable_id() => {
-                    entry.used = now;
+                    entry.until = entry.until.max(until);
                     return;
                 }
                 Some(entry) if entry.connection.close_reason().is_none() => {
@@ -403,7 +425,7 @@ impl IrohTransport {
                         remote,
                         Kept {
                             connection: connection.clone(),
-                            used: now,
+                            until,
                         },
                     );
                 }
@@ -412,7 +434,6 @@ impl IrohTransport {
         // Close it once idle, and forget it once closed. Weak: a dropped
         // transport takes its connections down with its endpoint.
         let kept = Arc::downgrade(&self.kept);
-        let idle = self.idle;
         let id = connection.stable_id();
         tokio::spawn(async move {
             loop {
@@ -420,7 +441,7 @@ impl IrohTransport {
                     let Some(kept) = kept.upgrade() else { return };
                     let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
                     match kept.get(&remote) {
-                        Some(entry) if entry.connection.stable_id() == id => entry.used + idle,
+                        Some(entry) if entry.connection.stable_id() == id => entry.until,
                         _ => return,
                     }
                 };
@@ -436,7 +457,7 @@ impl IrohTransport {
                 else {
                     return;
                 };
-                if closed || entry.used + idle <= tokio::time::Instant::now() {
+                if closed || entry.until <= tokio::time::Instant::now() {
                     kept.remove(&remote);
                     connection.close(0u8.into(), b"idle");
                     return;
@@ -962,6 +983,7 @@ impl MessageTransport for IrohTransport {
     ) -> SendFuture<'a> {
         Box::pin(async move {
             let frame = encode_frame(message).map_err(|_| TransportError::MessageTooLarge)?;
+            let idle = self.idle_after(message);
             if let Some(connection) = self.kept(target.id) {
                 let started = std::time::Instant::now();
                 match tokio::time::timeout(KEPT_TIMEOUT, exchange(&connection, &frame, message))
@@ -974,7 +996,7 @@ impl MessageTransport for IrohTransport {
                             total_ms = started.elapsed().as_millis() as u64,
                             "message exchange on a kept connection"
                         );
-                        self.keep(connection);
+                        self.keep(connection, idle);
                         return result;
                     }
                     failed => {
@@ -1009,7 +1031,7 @@ impl MessageTransport for IrohTransport {
                             total_ms = started.elapsed().as_millis() as u64,
                             "message exchange timings"
                         );
-                        self.keep(connection);
+                        self.keep(connection, idle);
                     }
                     Err(_) => connection.close(0u8.into(), b"exchange failed"),
                 }
@@ -1307,6 +1329,38 @@ mod tests {
             let connection = sender.kept(remote).expect("kept");
             tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(sender.kept(remote).is_none(), "forgotten");
+            assert!(connection.close_reason().is_some(), "and closed");
+            task.abort();
+            sender.endpoint().close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// A room-call control keeps its connection past the call's refresh, so
+    /// the next refresh rides it instead of a fresh handshake; a chat message
+    /// after it does not shorten that.
+    #[test]
+    fn a_room_call_control_keeps_its_connection_longer() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let mut sender = IrohTransport::builder().bind().await.unwrap();
+            sender.idle = Duration::from_millis(200);
+            sender.room_idle = Duration::from_millis(1_500);
+            let task = accept_all(&receiver);
+            let (addr, remote) = (receiver.endpoint().addr(), receiver.endpoint().id());
+            let mut control = text_message("control");
+            control.content = MessageContent::Text {
+                text: format!("{}action=refresh\nroom=r\ncall_id=c", room_call::LIVE_PREFIX),
+            };
+            sender.send(&addr, &control).await.unwrap();
+            sender.send(&addr, &text_message("chat")).await.unwrap();
+            let connection = sender.kept(remote).expect("kept");
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(sender.kept(remote).is_some(), "still kept past the plain idle");
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert!(sender.kept(remote).is_none(), "forgotten after the room idle");
             assert!(connection.close_reason().is_some(), "and closed");
             task.abort();
             sender.endpoint().close().await;

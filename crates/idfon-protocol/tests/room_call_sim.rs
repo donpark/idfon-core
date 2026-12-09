@@ -5,8 +5,10 @@
 //! lose a member's state, restarts, simultaneous starts, cap races, and room
 //! member lists that disagree. Each member's sends fan out to its own view of
 //! the room, and a receiver drops controls from senders outside its view, as
-//! the daemon does. After the scripted chaos the network heals and time runs
-//! on; then invariants are judged:
+//! the daemon does. A member playing someone it can no longer reach (a crash,
+//! or a partition between them) reports that member lost after a delay, as
+//! the apps do when a media link stays down. After the scripted chaos the
+//! network heals and time runs on; then invariants are judged:
 //!
 //! 1. Everyone in the call shares one `call_id`.
 //! 2. Everyone in the call has everyone else in the call on its roster, and
@@ -24,14 +26,15 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use idfon_protocol::room_call::{
-    Effect, LocalJoin, Refusal, RoomCall, RoomCallControl, MAX_CALL_MEMBERS,
+    Effect, LocalJoin, Refusal, RoomCall, RoomCallControl, EXPIRE_MS, MAX_CALL_MEMBERS, PROBE_MS, REFRESH_MS,
 };
 
 const ROOM: &str = "r_sim";
 /// Ticks every member gets, in ms.
 const TICK_MS: u64 = 1_000;
-/// How long the healed network runs before judging.
-const SETTLE_MS: u64 = 90_000;
+/// How long the healed network runs before judging: past an expiry and two
+/// refreshes, so every heal path has run.
+const SETTLE_MS: u64 = EXPIRE_MS + 2 * REFRESH_MS + 10_000;
 
 struct Rng(u64);
 
@@ -189,6 +192,17 @@ impl<'a> Sim<'a> {
         }
         for (at, who, act) in &sc.script {
             sim.schedule(*at, Event::Act(*who, act.clone()));
+        }
+        // A partition cuts media too: each side reports the other lost
+        // (`PeerLost` checks the cut still holds and the leg exists).
+        for partition in &sc.partitions {
+            for a in 0..sc.members {
+                for b in 0..sc.members {
+                    if partition.side.contains(&a) != partition.side.contains(&b) {
+                        sim.schedule(partition.from_ms + sc.loss_detect_ms, Event::PeerLost { at: a, peer: b });
+                    }
+                }
+            }
         }
         for i in 0..sc.members {
             let phase = sim.rng.below(TICK_MS);
@@ -360,7 +374,8 @@ impl<'a> Sim<'a> {
                     self.schedule(self.now + TICK_MS, Event::Tick(who));
                 }
                 Event::PeerLost { at, peer } => {
-                    if self.members[at].alive && !self.members[peer].alive {
+                    let unreachable = !self.members[peer].alive || self.partitioned(at, peer);
+                    if self.members[at].alive && unreachable && self.members[at].playing.contains(&name(peer)) {
                         self.log(format!("{} lost {}'s media", name(at), name(peer)));
                         let now = self.clock(at);
                         let effects = self.members[at].call.peer_lost(&name(peer), now);
@@ -610,6 +625,19 @@ fn a_partition_heals() {
     sc.partitions.push(Partition { from_ms: 0, until_ms: 10_000, side: [0, 1, 2].into() });
     joins(&mut sc, &(0..6).map(|w| (w as u64 * 100, w)).collect::<Vec<_>>());
     check(&sc, 8);
+}
+
+/// Both sides of a cut report each other lost; once it heals, the probes
+/// bring everyone back before any refresh is due (judged at 140 s; the next
+/// refresh after the first minute's announcements is at 180 s).
+#[test]
+fn a_partition_after_the_first_minute_heals_by_probes() {
+    let mut sc = Scenario::new("partition, probes", 4);
+    sc.partitions.push(Partition { from_ms: 70_000, until_ms: 100_000, side: [0, 1].into() });
+    sc.settle_ms = PROBE_MS + 10_000;
+    joins(&mut sc, &(0..4).map(|w| (w as u64 * 100, w)).collect::<Vec<_>>());
+    assert!(100_000 + sc.settle_ms < 60_000 + REFRESH_MS, "judged before a refresh could heal it");
+    check(&sc, 12);
 }
 
 #[test]

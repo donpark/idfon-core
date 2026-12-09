@@ -10,9 +10,9 @@ use std::{
 };
 
 /// Logs at info, or at debug when `$quiet`: for a room call control
-/// (`is_time_bound`). A room refreshes every member every 10 s, and at info
-/// those sends and receipts grew a quiet 4-member room's log by ~3 MB/h,
-/// which nothing trims until the next launch.
+/// (`is_time_bound`). A room refreshed every member every 10 s (now every
+/// 2 min), and at info those sends and receipts grew a quiet 4-member room's
+/// log by ~3 MB/h, which nothing trims until the next launch.
 macro_rules! info_unless {
     ($quiet:expr, $($arg:tt)+) => {
         if $quiet {
@@ -3146,7 +3146,7 @@ fn dispatch_with_transport(
         "room.call.join" => room_calls::join(&request, store, transport),
         "room.call.leave" => room_calls::leave(&request, store, transport),
         "room.call.status" => room_calls::status(&request, store),
-        "room.call.peer_lost" => room_calls::peer_lost(&request, store),
+        "room.call.peer_lost" => room_calls::peer_lost(&request, store, transport),
         "operation.get" => operation_get(&request, store),
         "operation.wait" => operation_wait(&request, store),
         "operation.cancel" => operation_cancel(&request, store),
@@ -4179,13 +4179,13 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 /// A time-bound send: a group-call control (`IDFON-LIVE/1` with `room=`).
-/// The next refresh replaces it within 10 s, and a member unheard for 35 s
-/// is dropped, so it skips what a chat message needs. Sent: no idempotency
-/// lookup, no operation, no events, no saves. Received: no duplicate index,
-/// operation, event or save (the room's call drops stale and repeated
-/// controls by sequence number). Each 10 s refresh used to be stored on
-/// both ends and saved up to four times, so a long group call grew the state
-/// until saving it stalled the daemon.
+/// The next refresh replaces it, and a member unheard for long is dropped
+/// (`room_call::REFRESH_MS`, `EXPIRE_MS`), so it skips what a chat message
+/// needs. Sent: no idempotency lookup, no operation, no events, no saves.
+/// Received: no duplicate index, operation, event or save (the room's call
+/// drops stale and repeated controls by sequence number). Each refresh (then
+/// every 10 s) used to be stored on both ends and saved up to four times, so
+/// a long group call grew the state until saving it stalled the daemon.
 fn is_time_bound(text: &str) -> bool {
     idfon_protocol::room_call::is_room_call_control(text)
 }
@@ -4554,7 +4554,7 @@ fn send_message(
     // Correlation id for the logical send. A caller-supplied `trace` wins;
     // otherwise mint one so every outbound flow is joinable end to end. A
     // room call control (time-bound) gets none unless the caller gave one:
-    // its 10 s refreshes join nothing.
+    // its refreshes join nothing.
     envelope.trace = request_text(&request.params, "trace")
         .or_else(|| (!time_bound).then(idfon_core::new_traceparent));
     // Advertise this process's telemetry participation alongside the trace.
@@ -13098,6 +13098,19 @@ mod tests {
         route();
         assert_eq!(status(0)["people"], 3, "a ignores a join from outside its room");
         assert!(!members_of(0).contains(&nodes[3].peer_id));
+
+        // b's media link to c stays down: b drops c and probes it. c is
+        // alive, answers the probe, and is back.
+        let probing = |me: usize| {
+            rpc(&nodes[me], "room.call.status", serde_json::json!({"room": "r_call"}))["liveness"]["probing"].clone()
+        };
+        let lost = rpc(&nodes[1], "room.call.peer_lost", serde_json::json!({"room": "r_call", "peer": nodes[2].peer_id}));
+        assert_eq!(lost["call"]["people"], 2, "b dropped c: {lost}");
+        assert_eq!(probing(1), serde_json::json!([nodes[2].peer_id]));
+        route();
+        assert_eq!(members_of(1), ids(&[0, 2]), "c answered b's probe");
+        assert_eq!(probing(1), serde_json::json!([]));
+        assert_eq!(members_of(2), ids(&[0, 1]), "c never lost b");
 
         // b leaves; a and c drop it.
         rpc(&nodes[1], "room.call.leave", serde_json::json!({"room": "r_call"}));

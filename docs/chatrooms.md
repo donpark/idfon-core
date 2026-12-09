@@ -224,12 +224,24 @@ ride the room's channel, members join and leave with `room.call.join` /
 `room.call.join` answers `{ call, started }`: `started` when this join began the
 room's call (none was known), so the app tells the room with a durable
 `room.send` that a call started (members' phones get it even asleep).
-`room.call.status` answers `{ call, liveness }`. `liveness` holds the 10 s
-refreshes behind the roster: `refreshes_sent`, `last_sent_ago_ms`, and per
-member `controls` heard and `last_ago_ms`. It is for diagnostics only, so no
-event carries it. The refreshes themselves log at debug and carry no trace id.
-A member that stops refreshing for 35 s is dropped with one info line, `room
-call member expired`, which gives its count and last time heard.
+Room control is event-driven (idfon-home #128): a member announces its join
+and leave at once, re-announces 10, 30 and 60 s after joining (everyone
+answers, so a join lost at the start heals there), then refreshes every 2 min.
+A connection that carried a room control stays open 2.5 min (other messages:
+30 s), so each refresh rides it instead of a fresh handshake.
+A member unheard for 5 min is dropped with one info line, `room call member
+expired`, which gives its count and last time heard. While members play each
+other, a dead phone leaves sooner, through its media: the apps poll
+`media_live_take_lost_members` (a member whose link stayed down 20 s) and
+report it with `room.call.peer_lost { room, peer }`. That drops the member on
+this side only (info line `room call member lost`) and probes it with a direct
+join every 30 s for 5 min; a member still alive answers and is back, so a loss
+on our side (a tunnel) heals within 30 s of the network returning.
+`room.call.status` answers `{ call, liveness }`. `liveness` holds the
+refreshes behind the roster: `refreshes_sent`, `last_sent_ago_ms`, per member
+`controls` heard and `last_ago_ms`, and `probing` (members lost by media). It
+is for diagnostics only, so no event carries it. The refreshes themselves log
+at debug and carry no trace id.
 Media is the app's: it subscribes to and drops members from that roster and
 mixes them (`iroh-c-ffi/src/mixer.rs`); 1:1 calls bypass the mixer. A call holds
 at most 12 members, chosen deterministically by (join time, peer id). Group
