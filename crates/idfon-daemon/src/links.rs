@@ -79,11 +79,30 @@ impl Failure {
 /// An endpoint address (iroh `EndpointAddr` JSON) cut to its relay URLs. A
 /// public link always carries this, `relay-gate` or not (unlike
 /// `card_address`, which strips only in `relay-gate` builds).
-fn relay_only(endpoint_addr: &str) -> Result<String, Failure> {
+/// Without a relay URL the published card couldn't be dialed, so that is
+/// `missing`'s failure, never an address-less card.
+fn relay_only(endpoint_addr: &str, missing: impl FnOnce() -> Failure) -> Result<String, Failure> {
     let mut addr: iroh::EndpointAddr = serde_json::from_str(endpoint_addr)
         .map_err(|_| Failure::invalid("the card's address is not an endpoint address"))?;
     addr.addrs.retain(|addr| addr.is_relay());
+    if addr.addrs.is_empty() {
+        return Err(missing());
+    }
     Ok(serde_json::to_string(&addr).expect("endpoint address serializes"))
+}
+
+/// Our own endpoint has no relay yet (just started, or offline): retry soon.
+fn no_relay_yet() -> Failure {
+    Failure {
+        code: ErrorCode::PeerOffline,
+        message: "not connected to a relay yet; try again in a moment".into(),
+        retryable: true,
+    }
+}
+
+/// A stored contact address without a relay URL (an old or direct-only card).
+fn subject_has_no_relay() -> Failure {
+    Failure::invalid("this contact's card has no relay address, so a short link couldn't reach them")
 }
 
 /// One `POST` to the edge: as which identity, under which ref, and what.
@@ -120,7 +139,7 @@ fn card_publish(
     }
     let mut card = crate::contact_ticket_value(state, transport, &identity.id, false)
         .ok_or_else(|| Failure::invalid("identity has no bound endpoint"))?;
-    card.endpoint_addr = relay_only(&card.endpoint_addr)?;
+    card.endpoint_addr = relay_only(&card.endpoint_addr, no_relay_yet)?;
     Ok(Publish {
         identity: identity.id.clone(),
         account,
@@ -161,7 +180,7 @@ fn intro_publish(state: &Store, text: &str) -> Result<Publish, Failure> {
         return Err(Failure::invalid(format!("the introduction does not verify: {error}")));
     }
     let (identity, account) = (identity.id.clone(), intro.introducer.clone());
-    link.contact.endpoint_addr = relay_only(&link.contact.endpoint_addr)?;
+    link.contact.endpoint_addr = relay_only(&link.contact.endpoint_addr, subject_has_no_relay)?;
     Ok(Publish {
         identity,
         account,
@@ -431,6 +450,24 @@ mod tests {
             .with_ip_addr("203.0.113.7:4433".parse().unwrap())
             .with_ip_addr("192.168.1.20:4433".parse().unwrap());
         serde_json::to_string(&addr).unwrap()
+    }
+
+    #[test]
+    fn an_address_without_a_relay_is_refused_not_published() {
+        let endpoint = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let ip_only =
+            serde_json::to_string(&EndpointAddr::new(endpoint).with_ip_addr("203.0.113.7:4433".parse().unwrap()))
+                .unwrap();
+        let own = relay_only(&ip_only, no_relay_yet).expect_err("own card refused");
+        assert!(own.retryable && own.code == ErrorCode::PeerOffline, "{}", own.message);
+        let theirs = relay_only(&ip_only, subject_has_no_relay).expect_err("intro refused");
+        assert!(!theirs.retryable && theirs.code == ErrorCode::InvalidRequest);
+        let bare = serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap();
+        assert!(
+            relay_only(&bare, no_relay_yet).is_err(),
+            "an empty address is refused too"
+        );
+        assert_relay_only(&relay_only(&full_addr(endpoint), no_relay_yet).ok().unwrap());
     }
 
     /// The address kept the relay URL and lost every IP.
