@@ -1352,9 +1352,129 @@ async fn serve(
 
 /// Per-request canonicalization (`rpc::normalize_request`: legacy method
 /// names and the `peer` param), then [`route_identity`]. Idempotent.
-fn prepare_request(request: &mut Request, store: &Arc<Mutex<Store>>) -> Result<(), Ambiguous> {
+fn prepare_request(request: &mut Request, store: &Arc<Mutex<Store>>) -> Result<(), Refused> {
     idfon_protocol::rpc::normalize_request(request);
-    route_identity(request, &store.lock().expect("store mutex poisoned"))
+    let state = store.lock().expect("store mutex poisoned");
+    qualified_refs(request, &state)?;
+    Ok(route_identity(request, &state)?)
+}
+
+/// Why [`prepare_request`] can't route a request.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// See [`Ambiguous`].
+    Ambiguous,
+    /// Contact references naming different cards (`bob@anonymous` beside
+    /// `ann@default`), or a card other than the request's `identity`.
+    MixedCards,
+}
+
+impl From<Ambiguous> for Refused {
+    fn from(_: Ambiguous) -> Self {
+        Refused::Ambiguous
+    }
+}
+
+/// The params that hold contact references.
+const CONTACT_REF_PARAMS: [&str; 6] = ["to", "peer", "subject", "from", "ref", "peer_id"];
+
+/// The params whose card a request acts as, first present wins: the same
+/// targets [`routed_identity`] routes by. Other contact params (the contact
+/// being introduced, say) only pick which of your records of them is meant.
+fn acting_ref_params(method: &str) -> &'static [&'static str] {
+    match method {
+        "contact.introduce" => &["to", "ref"],
+        "peer.doorbell" | "session.start" | "blob.put" | "blob.get" => &["peer"],
+        "policy.set" | "policy.dry_run" => &["subject"],
+        "room.create" | "room.update" => &["members"],
+        "request.unblock" => &["peer_id"],
+        _ => match idfon_protocol::rpc::peer_param_key(method) {
+            Some("ref") => &["ref"],
+            Some("to") => &["to"],
+            Some("subject") => &["subject"],
+            Some("from") => &["from"],
+            _ => &[],
+        },
+    }
+}
+
+/// Rule 3 (idfon-home docs/identity-cards.md): someone who holds two of your
+/// cards is two contacts, one per card, so a reference may name the card:
+/// `<ref>@<identity>` (`bob@anonymous`). This strips the card from every
+/// contact param (and each of `members`), and a request without `identity`
+/// acts as the card its target names ([`acting_ref_params`]). A suffix that
+/// is no identity of yours, or a reference that already names a contact as
+/// written, is left alone (names may hold `@`). Cards that disagree are
+/// [`Refused::MixedCards`], and the request is left as it was.
+fn qualified_refs(request: &mut Request, state: &Store) -> Result<(), Refused> {
+    let Some(params) = request.params.as_object() else {
+        return Ok(());
+    };
+    let split = |text: &str| -> Option<(String, String)> {
+        let (reference, identity) = text.rsplit_once('@')?;
+        let qualified = !reference.is_empty()
+            && state.identities.iter().any(|item| item.id == identity)
+            && !state.peers.iter().any(|peer| peer_matches(peer, text));
+        qualified.then(|| (reference.to_owned(), identity.to_owned()))
+    };
+    // Every (param, member index, plain ref, card) to rewrite.
+    let mut found: Vec<(&'static str, Option<usize>, String, String)> = Vec::new();
+    for key in CONTACT_REF_PARAMS {
+        if let Some((reference, identity)) = params.get(key).and_then(serde_json::Value::as_str).and_then(split) {
+            found.push((key, None, reference, identity));
+        }
+    }
+    for (index, member) in params
+        .get("members")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some((reference, identity)) = member.as_str().and_then(split) {
+            found.push(("members", Some(index), reference, identity));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let acting_key = acting_ref_params(&request.method)
+        .iter()
+        .find(|key| params.get(**key).is_some_and(|value| !value.is_null()));
+    let mut acting: Option<&str> = None;
+    for (key, _, _, identity) in &found {
+        if Some(key) != acting_key {
+            continue;
+        }
+        match acting {
+            Some(existing) if existing != identity => return Err(Refused::MixedCards),
+            _ => acting = Some(identity),
+        }
+    }
+    let explicit = params
+        .get("identity")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if let (Some(explicit), Some(acting)) = (explicit.as_deref(), acting) {
+        if explicit != acting {
+            return Err(Refused::MixedCards);
+        }
+    }
+    let acting = acting.map(str::to_owned);
+    let found: Vec<(&'static str, Option<usize>, String)> = found
+        .into_iter()
+        .map(|(key, index, reference, _)| (key, index, reference))
+        .collect();
+    for (key, index, reference) in found {
+        match index {
+            Some(index) => request.params[key][index] = serde_json::Value::String(reference),
+            None => request.params[key] = serde_json::Value::String(reference),
+        }
+    }
+    if let (Some(acting), None) = (acting, explicit) {
+        request.params["identity"] = serde_json::Value::String(acting);
+    }
+    Ok(())
 }
 
 /// A request without `identity` aimed at a contact (or room, key, request)
@@ -3415,14 +3535,27 @@ fn dispatch_with_transport(
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
 ) -> Response {
-    if prepare_request(&mut request, store).is_err() {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::AmbiguousPeer,
-            "more than one of your identities knows this contact; pass identity".into(),
-            false,
-        );
+    match prepare_request(&mut request, store) {
+        Ok(()) => {}
+        Err(Refused::Ambiguous) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::AmbiguousPeer,
+                "more than one of your identities knows this contact; pass identity, or name the card (<ref>@<identity>)"
+                    .into(),
+                false,
+            );
+        }
+        Err(Refused::MixedCards) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                "contact references name different cards of yours".into(),
+                false,
+            );
+        }
     }
     if let Err(error) = validate_request(&request) {
         let (code, message) = match error {
@@ -14536,6 +14669,100 @@ mod tests {
     /// another; a reference both identities know is refused until the
     /// caller picks one. Lists answer for every identity, each item naming
     /// its own.
+    /// Rule 3: a reference naming the card (`bo-id@anonymous`) reaches the
+    /// contact of that card, for someone who holds both of yours.
+    #[test]
+    fn contact_refs_may_name_the_card() {
+        let dir = temp_dir("qualified-refs");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer("ann-id", "default", "Ann"));
+            state.peers.push(test_peer("bo-id", "default", "Bo"));
+            state.peers.push(test_peer("bo-id", "anonymous", "Bo"));
+            state.peers.push(test_peer("cy-id", "default", "cy@anonymous"));
+        }
+        let prepared = |method: &str, params: serde_json::Value| -> (Result<(), Refused>, serde_json::Value) {
+            let mut request = rpc(method, params);
+            let result = prepare_request(&mut request, &store);
+            (result, request.params)
+        };
+        let (ok, params) = prepared("message.send", serde_json::json!({"to": "bo-id@anonymous"}));
+        assert_eq!(ok, Ok(()));
+        assert_eq!(params["to"], "bo-id");
+        assert_eq!(params["identity"], "anonymous");
+        let (_, params) = prepared("message.send", serde_json::json!({"to": "Bo@default"}));
+        assert_eq!(
+            (params["to"].as_str(), params["identity"].as_str()),
+            (Some("Bo"), Some("default"))
+        );
+        // Any contact param, and each member.
+        for (method, key) in [
+            ("live.dial", "peer"),
+            ("live.answer", "from"),
+            ("access.grant", "subject"),
+            ("peer.update", "ref"),
+            ("blob.put", "peer"),
+            ("request.unblock", "peer_id"),
+        ] {
+            let (ok, params) = prepared(method, serde_json::json!({key: "bo-id@anonymous"}));
+            assert_eq!(ok, Ok(()), "{method}");
+            assert_eq!(params[key], "bo-id", "{method}");
+            assert_eq!(params["identity"], "anonymous", "{method}");
+        }
+        let (ok, params) = prepared("room.create", serde_json::json!({"members": ["bo-id@anonymous", "x"]}));
+        assert_eq!(ok, Ok(()));
+        assert_eq!(params["members"], serde_json::json!(["bo-id", "x"]));
+        assert_eq!(params["identity"], "anonymous");
+        // The card acts only from the target: the contact introduced into a
+        // chat doesn't pick which you introduces them.
+        let (_, params) = prepared(
+            "contact.introduce",
+            serde_json::json!({"to": "Ann", "ref": "bo-id@anonymous"}),
+        );
+        assert_eq!(params["ref"], "bo-id");
+        assert_eq!(params["identity"], "default");
+        // Not a card: an unknown suffix, or a name that holds `@`.
+        let (_, params) = prepared("message.send", serde_json::json!({"to": "bo-id@work"}));
+        assert_eq!(params["to"], "bo-id@work");
+        let (_, params) = prepared("message.send", serde_json::json!({"to": "cy@anonymous"}));
+        assert_eq!(
+            (params["to"].as_str(), params["identity"].as_str()),
+            (Some("cy@anonymous"), Some("default"))
+        );
+        // Cards that disagree are refused, and the request is left as it was.
+        let (refused, params) = prepared(
+            "room.create",
+            serde_json::json!({"members": ["bo-id@anonymous", "Ann@default"]}),
+        );
+        assert_eq!(refused, Err(Refused::MixedCards));
+        assert_eq!(params["members"][0], "bo-id@anonymous");
+        let (refused, _) = prepared(
+            "message.send",
+            serde_json::json!({"to": "bo-id@anonymous", "identity": "default"}),
+        );
+        assert_eq!(refused, Err(Refused::MixedCards));
+        let refused = dispatch(
+            rpc(
+                "message.send",
+                serde_json::json!({"to": "bo-id@anonymous", "identity": "default", "text": "hi", "idempotency_key": "k"}),
+            ),
+            &store,
+        );
+        assert!(
+            matches!(&refused.body, ResponseBody::Failure { error, .. } if error.code == ErrorCode::InvalidRequest),
+            "{refused:?}"
+        );
+        // Prepared twice (serve, then dispatch): the same result.
+        let mut twice = rpc("message.send", serde_json::json!({"to": "bo-id@anonymous"}));
+        prepare_request(&mut twice, &store).unwrap();
+        prepare_request(&mut twice, &store).unwrap();
+        assert_eq!(
+            (twice.params["to"].as_str(), twice.params["identity"].as_str()),
+            (Some("bo-id"), Some("anonymous"))
+        );
+    }
+
     #[test]
     fn requests_act_as_the_contacts_identity() {
         let dir = temp_dir("routing");
@@ -14604,7 +14831,11 @@ mod tests {
             Some("default".into())
         );
         let mut to_bo = rpc("message.send", serde_json::json!({"to": "Bo"}));
-        assert_eq!(prepare_request(&mut to_bo, &store), Err(Ambiguous), "known to both");
+        assert_eq!(
+            prepare_request(&mut to_bo, &store),
+            Err(Refused::Ambiguous),
+            "known to both"
+        );
         let refused = dispatch(
             rpc(
                 "message.send",
@@ -14622,7 +14853,7 @@ mod tests {
             "picked"
         );
         let mut both_know = rpc("room.create", serde_json::json!({"members": ["Bo"]}));
-        assert_eq!(prepare_request(&mut both_know, &store), Err(Ambiguous));
+        assert_eq!(prepare_request(&mut both_know, &store), Err(Refused::Ambiguous));
         assert_eq!(
             routed("room.create", serde_json::json!({"members": ["Ann", "Stella"]})),
             None,

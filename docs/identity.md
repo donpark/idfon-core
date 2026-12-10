@@ -32,7 +32,17 @@ key. Requests don't name an identity:
   `doorbell.seal` (the contact whose key it is).
 - **A reference both identities know is refused** (`AmbiguousPeer`, "pass
   identity"): the same person can be a contact of both, and acting as
-  either could answer one card's thread as the other. Pass `identity`.
+  either could answer one card's thread as the other. Pass `identity`, or
+  name the card in the reference.
+- **A reference may name the card: `<ref>@<identity>`** (`bob@anonymous`),
+  in any contact param (`to`, `peer`, `subject`, `from`, `ref`, `peer_id`)
+  and in each of `members` (`qualified_refs`). The daemon strips the card,
+  and a request without `identity` acts as the card its target names; a
+  contact being introduced only picks which record of them is meant. A
+  suffix that is no identity of yours, or a reference that already names a
+  contact as written, is left alone. Cards that disagree with each other or
+  with `identity` are refused (`InvalidRequest`). The iPhone app keys each
+  card's thread with such a person this way.
 - **Anything else** acts as `default`.
 - **Lists answer for every identity** unless `identity` narrows them:
   `peer.list`, `event.list`/`event.wait`, `room.list`, `request.list`,
