@@ -8166,6 +8166,13 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
 fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let after = request.params.get("after").and_then(serde_json::Value::as_str);
     let kind = request.params.get("type").and_then(serde_json::Value::as_str);
+    // `types`: any of several (an app waits on messages and contact changes
+    // in one loop, so every screen hears that the contact list changed).
+    let kinds: Option<Vec<&str>> = request
+        .params
+        .get("types")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| list.iter().filter_map(serde_json::Value::as_str).collect());
     let peer = request.params.get("peer").and_then(serde_json::Value::as_str);
     let state = store.lock().expect("store mutex poisoned");
     if let (Some(after), Some(oldest)) = (after, state.events.first()) {
@@ -8189,6 +8196,7 @@ fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .filter(|event| {
             after.is_none_or(|cursor| event.cursor.as_str() > cursor)
                 && kind.is_none_or(|value| event.r#type == value)
+                && kinds.as_ref().is_none_or(|list| list.contains(&event.r#type.as_str()))
                 && peer.is_none_or(|value| event.data.get("peer_id").and_then(serde_json::Value::as_str) == Some(value))
         })
         .cloned()
@@ -10720,6 +10728,36 @@ mod tests {
             panic!("{show:?}")
         };
         assert!(result.get("path").is_none(), "{result}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `types` matches any listed type, so one wait sees messages and
+    /// contact changes (the apps refresh every contact list on the latter).
+    #[test]
+    fn event_types_match_any_listed_type() {
+        let dir = temp_dir("event-types");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let add = rpc_call(&store, "peer.add", serde_json::json!({"id": "peer-1", "name": "Alice"}));
+        assert!(add.ok, "{add:?}");
+        let remove = rpc_call(&store, "peer.remove", serde_json::json!({"ref": "peer-1"}));
+        assert!(remove.ok, "{remove:?}");
+        let types = |list: serde_json::Value| -> Vec<String> {
+            let response = rpc_call(&store, "event.list", serde_json::json!({"types": list}));
+            result_of(&response)["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            types(serde_json::json!(["message.received", "peer.created", "peer.removed", "peer.updated"])),
+            ["peer.created", "peer.removed"]
+        );
+        assert_eq!(types(serde_json::json!(["peer.removed"])), ["peer.removed"]);
+        assert!(types(serde_json::json!(["message.received"])).is_empty());
+        let waited = rpc_call(&store, "event.wait", serde_json::json!({"types": ["peer.removed"], "timeout_ms": 0}));
+        assert_eq!(result_of(&waited)["events"][0]["type"], "peer.removed");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
