@@ -245,6 +245,12 @@ async fn publish(
             "reset and delete are for your own card's link; an introduction gets a new link every time",
         ));
     }
+    if link.is_none() && !delete {
+        // Our own card goes public: its identity's endpoint must run (the
+        // anonymous one starts on first hand-out).
+        crate::hand_out_card(store, transport, &request_identity(request))
+            .map_err(|error| Failure::internal(format!("starting the identity's endpoint: {error}")))?;
+    }
     let plan = {
         let state = store.lock().expect("store mutex poisoned");
         match &link {
@@ -510,6 +516,8 @@ mod tests {
                 public_key: None,
                 active: false,
                 share: None,
+                anonymous: false,
+                handed_out: false,
             });
             let data_dir = state.data_dir.clone();
             state.ensure_identity_keys(&data_dir).unwrap();
@@ -653,6 +661,63 @@ mod tests {
             expires <= now() + STATEMENT_TTL_SECS && expires > now(),
             "within ten minutes, not {expires}"
         );
+    }
+
+    /// Linkability: the anonymous identity's card link names only that
+    /// identity (its account in the path, its statement, its endpoint and its
+    /// "Anonymous (3f9a2c)" name), nothing of the named one; publishing it
+    /// marks the card handed out.
+    #[tokio::test]
+    async fn the_anonymous_card_link_carries_nothing_of_the_named_identity() {
+        let node = Node::new("anonymous-card");
+        let (named, anonymous_account, anonymous_name) = {
+            let mut state = node.store.lock().unwrap();
+            let endpoint = iroh::SecretKey::from_bytes(&state.endpoint_key("anonymous").unwrap().to_bytes()).public();
+            let TransportMode::Fake(fake) = node.transport.as_ref() else {
+                unreachable!("Node uses the fake transport")
+            };
+            fake.set_endpoint_ticket("anonymous", full_addr(endpoint).into_bytes());
+            let anonymous = state.identities.iter_mut().find(|item| item.anonymous).unwrap();
+            anonymous.endpoint_id = Some(endpoint.to_string());
+            assert!(!anonymous.handed_out);
+            let anonymous = (anonymous.public_key.clone().unwrap(), anonymous.name.clone());
+            let named = state.find_identity("default").unwrap().clone();
+            let named = [
+                named.public_key.unwrap(),
+                named.endpoint_id.unwrap(),
+                named.name,
+                idfon_core::account_alias(&node_key(&state)),
+            ];
+            (named, anonymous.0, anonymous.1)
+        };
+        let (base, seen) = edge(published).await;
+        ok(node
+            .link(Some(base), serde_json::json!({"identity": "anonymous"}))
+            .await);
+        let (path, ticket, _, body) = seen.lock().unwrap()[0].clone();
+        assert_eq!(path, format!("/{anonymous_account}/_links/card"));
+        assert_statement(&ticket, &anonymous_account);
+        let link = idfon_protocol::vcf::add_link_from_str(body["link"].as_str().unwrap()).unwrap();
+        assert_eq!(link.contact.account_id, anonymous_account);
+        assert_eq!(link.contact.label.as_deref(), Some(anonymous_name.as_str()));
+        let card = serde_json::to_string(&link.contact).unwrap();
+        for value in &named {
+            assert!(
+                !card.contains(value.as_str()),
+                "the card names the named identity: {card}"
+            );
+            assert!(
+                !path.contains(value.as_str()),
+                "the path names the named identity: {path}"
+            );
+        }
+        let state = node.store.lock().unwrap();
+        assert!(state.find_identity("anonymous").unwrap().handed_out, "handed out");
+    }
+
+    /// The named identity's account id.
+    fn node_key(state: &Store) -> String {
+        state.find_identity("default").unwrap().public_key.clone().unwrap()
     }
 
     /// The own card goes out relay-only (whether or not `relay-gate` is

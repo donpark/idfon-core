@@ -95,14 +95,16 @@ session identity.
 
 | method | params | result |
 |---|---|---|
-One you: identities are tags on contacts now (2026-11-24, `docs/identity.md`).
+Two identities, the named one (`default`) and the anonymous one; other
+selves are tags on contacts (`docs/identity.md`). A request aimed at a
+contact acts as the identity that contact is bound to; `identity` overrides.
 
 | method | params | result |
 |---|---|---|
-| `identity.list` | — | `{ identities: [{id, name, active, public_key, endpoint_id, share?}] }` — one entry, `default`; `share: "ask"` when set (absent = ok) |
-| `identity.rename` | `{ name }` | your name (what your card shows) |
+| `identity.list` | — | `{ identities: [{id, name, active, public_key, endpoint_id, share?, anonymous?, handed_out?}] }` — `default` (`active: true`), then `anonymous` (`anonymous: true`; `handed_out: true` once its card went out); `share: "ask"` when set (absent = ok) |
+| `identity.rename` | `{ name }` | your name (what your named card shows); refused for the anonymous identity |
 | `identity.update` | `{ share }` | `{ identity, share }` — your sharing preference, `"ask"` (Ask Before Sharing My Card) or `"ok"`; your card carries it (see "Introductions") |
-| `identity.create`, `identity.delete` | — | refused |
+| `identity.create`, `identity.delete` | — | refused (the pair is fixed) |
 
 ### Tags and visibility
 
@@ -154,7 +156,7 @@ values fold into `ring_score` once (`ring_score_v1`).
 
 | method | params | result |
 |---|---|---|
-| `peer.list` | — | `{ peers: [Peer] }`; Peer = `{id, identity, name, aliases, endpoint_id, endpoint_addr, ring_score?, introduced_by?, share?, ...}` |
+| `peer.list` | `{ identity? }` | `{ peers: [Peer] }`, every identity's unless `identity` narrows it; Peer = `{id, identity, name, aliases, endpoint_id, endpoint_addr, ring_score?, introduced_by?, share?, ...}` |
 | `peer.add` | `{ ref, id, name, endpoint_id, endpoint_addr, aliases, ring_score?, mcp_ticket?, contact_ticket?, intro? }` | `{ peer }` |
 
 `introduced_by` = `{ peer_id, name, issued, note?, mutual }`: who introduced
@@ -187,7 +189,7 @@ direct? }` returns the bare ticket, with the same address rule.
 
 | method | params | result |
 |---|---|---|
-| `contact.export` | `{ ref?, identity?, direct? }` | `{ vcard, link }`; `ref` exports that saved peer, omitted exports an identity's own card (`identity` names the line by id or name, default `default`); `link` is the `idfon://add/<base64url>` deep link. `relay-gate` builds put only the relay URL in the card's address: `direct: true` keeps our own IP addresses (Nearby, test tools), and a saved peer's IPs are never included |
+| `contact.export` | `{ ref?, identity?, direct? }` | `{ vcard, link }`; `ref` exports that saved peer, omitted exports an identity's own card (`identity` names the line by id or name, default `default`; the anonymous identity's endpoint starts and it is marked `handed_out`); `link` is the `idfon://add/<base64url>` deep link. `relay-gate` builds put only the relay URL in the card's address: `direct: true` keeps our own IP addresses (Nearby, test tools), and a saved peer's IPs are never included |
 | `contact.import` | `{ text, identity? }` | `{ peers: [Peer] }`; upserts each idfon card (aborts on a card that fails validation; idempotent); a card whose `URL` add link carries an `intro` is added with it |
 
 #### Short links
@@ -352,7 +354,7 @@ as `contact.request` (see "Contact requests").
 
 | method | params | result |
 |---|---|---|
-| `event.list` | `{ follow?, after?, type?, types?, peer? }` | `{ events: [Event] }` (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. |
+| `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. |
 | `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event, or `{ events: [] }` on timeout (success — not an error) |
 
 ### Operations
@@ -501,8 +503,8 @@ fetch).
 
 | method | params | result |
 |---|---|---|
-| `blob.put` | `{ resource_id, bytes: [..] \| bytes_b64, append, finish }` | `{ identity, resource_id, size_bytes, content_hash, blob_ticket }` — chunks stage in `data_dir/staging/`, the ticket is the artifact; `bytes_b64` (standard base64) is a third of the array's size |
-| `blob.get` | `{ resource_id, blob_ticket, offset?, length?, encoding?, max_bytes? }` | `{ bytes: [..], total_size }`, or `{ bytes_b64, total_size }` with `encoding: "base64"` — chunked fetch; the ticket is required. The first chunk downloads the whole blob (cached under `blobs-fetched/`); later chunks read their range. A fetch fails after 30 s without progress, not after 30 s in all. With `max_bytes`, a blob that turns out larger stops the transfer (`invalid_request`, not retryable): automatic downloads pass a little more than the envelope's size |
+| `blob.put` | `{ resource_id, bytes: [..] \| bytes_b64, append, finish, peer? }` | `{ identity, resource_id, size_bytes, content_hash, blob_ticket }` — chunks stage in `data_dir/staging/`, the ticket is the artifact; `bytes_b64` (standard base64) is a third of the array's size |
+| `blob.get` | `{ resource_id, blob_ticket, offset?, length?, encoding?, max_bytes?, peer? }` | `{ bytes: [..], total_size }`, or `{ bytes_b64, total_size }` with `encoding: "base64"` — chunked fetch; the ticket is required. The first chunk downloads the whole blob (cached under `blobs-fetched/`); later chunks read their range. A fetch fails after 30 s without progress, not after 30 s in all. With `max_bytes`, a blob that turns out larger stops the transfer (`invalid_request`, not retryable): automatic downloads pass a little more than the envelope's size |
 | `blob.progress` | `{ blob_ticket }` | `{ state: "fetching", received }` while a `blob.get` downloads it (`received` counts what a stopped fetch left), `{ state: "cached", total_size }` once it is cached, else `{ state: "idle" }` — for a progress bar while the first chunk blocks |
 | `blob.cancel` | `{ blob_ticket }` | `{ cancelled }` — stops the fetch of that blob under way; its `blob.get` answers `cancelled` (not retryable). What came down stays under `blobs-fetched/`, so the next `blob.get` downloads only the rest. `cancelled: false` when none was running |
 | `live.publish` | `{ file, loop?, relay?, name? }` | `{ ticket, id }` — broadcast; ticket is a bearer capability |

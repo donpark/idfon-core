@@ -67,6 +67,13 @@ use tokio::{
 };
 
 const DEFAULT_TRANSPORT: &str = "iroh";
+/// The named identity: your name, your contacts so far. Requests that name
+/// no contact act as it.
+const DEFAULT_IDENTITY: &str = "default";
+/// The anonymous identity (idfon-home docs/identity-cards.md "Nearby and the
+/// anonymous card"): its own key, endpoint, doorbell key and name, so its
+/// card links to nothing else of yours. Its endpoint starts on first use.
+const ANONYMOUS_IDENTITY: &str = "anonymous";
 const EVENT_RETENTION: usize = 1000;
 // Per-response cap for events.compact: the app's host-result budget is 256 KiB,
 // so a full-history response eventually exceeds it and wedges delivery (the
@@ -320,6 +327,14 @@ fn endpoint_key_in(data_dir: &Path, identity_id: &str) -> io::Result<idfon_core:
     }
 }
 
+/// The anonymous identity's name: "Anonymous (3f9a2c)", the first six
+/// characters of its public key, as the apps name a nameless contact
+/// "Someone (3f9a2c)".
+fn anonymous_name(public_key: &str) -> String {
+    let short: String = public_key.chars().take(6).collect::<String>().to_ascii_lowercase();
+    format!("Anonymous ({short})")
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Store {
     identities: Vec<Identity>,
@@ -372,8 +387,9 @@ struct Store {
     /// 2026-11-24); kept so old stores still parse.
     #[serde(default)]
     presets_v1: bool,
-    /// One-shot marker: every identity collapsed into `default`, the others
-    /// becoming tags (see `ensure_single_identity`).
+    /// Legacy one-shot marker of the 2026-11-24 collapse into `default`.
+    /// The collapse now runs on every load for any identity outside the
+    /// fixed pair (`ensure_identity_pair`); kept so old stores still parse.
     #[serde(default)]
     single_identity_v1: bool,
     /// What contacts with each tag can't see of you (docs/identity.md).
@@ -498,8 +514,7 @@ impl Store {
             if let Some(snapshot) = snapshot {
                 let mut store: Self = serde_json::from_str(&snapshot).map_err(io::Error::other)?;
                 store.data_dir = data_dir.to_path_buf();
-                store.ensure_single_identity(data_dir)?;
-                store.ensure_identity_keys(data_dir)?;
+                store.ensure_identity_pair(data_dir)?;
                 store.ensure_call_mode_auto(data_dir)?;
                 store.ensure_ring_scores(data_dir)?;
                 return Ok(store);
@@ -510,8 +525,7 @@ impl Store {
             Ok(bytes) => {
                 let mut store: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 store.data_dir = data_dir.to_path_buf();
-                store.ensure_single_identity(data_dir)?;
-                store.ensure_identity_keys(data_dir)?;
+                store.ensure_identity_pair(data_dir)?;
                 store.ensure_call_mode_auto(data_dir)?;
                 store.ensure_ring_scores(data_dir)?;
                 Ok(store)
@@ -519,12 +533,14 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let store = Self {
                     identities: vec![Identity {
-                        id: "default".into(),
+                        id: DEFAULT_IDENTITY.into(),
                         name: "Default".into(),
                         endpoint_id: None,
                         public_key: None,
                         active: true,
                         share: None,
+                        anonymous: false,
+                        handed_out: false,
                     }],
                     peers: Vec::new(),
                     operations: Vec::new(),
@@ -555,8 +571,7 @@ impl Store {
                     direct_gates: None,
                 };
                 let mut store = store;
-                store.ensure_identity_keys(data_dir)?;
-                store.save(data_dir)?;
+                store.ensure_identity_pair(data_dir)?;
                 Ok(store)
             }
             Err(error) => Err(error),
@@ -599,29 +614,78 @@ impl Store {
         self.save(data_dir)
     }
 
+    /// The fixed pair (2026-12-09): the named identity `default` and the
+    /// anonymous one, each with its key; the anonymous identity is named
+    /// "Anonymous (3f9a2c)" after its key. Any other identity collapses into
+    /// `default` ([`Self::collapse_other_identities`]). Saves.
+    fn ensure_identity_pair(&mut self, data_dir: &Path) -> io::Result<()> {
+        self.single_identity_v1 = true;
+        self.presets_v1 = true;
+        if !self.identities.iter().any(|identity| identity.id == DEFAULT_IDENTITY) {
+            self.identities.insert(
+                0,
+                Identity {
+                    id: DEFAULT_IDENTITY.into(),
+                    name: "Default".into(),
+                    endpoint_id: None,
+                    public_key: None,
+                    active: true,
+                    share: None,
+                    anonymous: false,
+                    handed_out: false,
+                },
+            );
+        }
+        self.collapse_other_identities();
+        if !self.identities.iter().any(|identity| identity.id == ANONYMOUS_IDENTITY) {
+            self.identities.push(Identity {
+                id: ANONYMOUS_IDENTITY.into(),
+                name: String::new(),
+                endpoint_id: None,
+                public_key: None,
+                active: false,
+                share: None,
+                anonymous: true,
+                handed_out: false,
+            });
+        }
+        for identity in &mut self.identities {
+            identity.active = identity.id == DEFAULT_IDENTITY;
+            identity.anonymous = identity.id == ANONYMOUS_IDENTITY;
+        }
+        // Saves.
+        self.ensure_identity_keys(data_dir)?;
+        let anonymous = self
+            .identities
+            .iter_mut()
+            .find(|identity| identity.id == ANONYMOUS_IDENTITY)
+            .expect("the anonymous identity was just ensured");
+        let name = anonymous_name(anonymous.public_key.as_deref().unwrap_or_default());
+        if anonymous.name != name {
+            anonymous.name = name;
+            self.save(data_dir)?;
+        }
+        Ok(())
+    }
+
     /// 2026-11-24 (Don): identities are tags that decide what a contact can
-    /// see of you, not separate selves. Collapse every identity into
-    /// `default` — one endpoint. Each other identity's contacts move to
+    /// see of you, not separate selves. Collapse every identity other than
+    /// the pair into `default`. Each other identity's contacts move to
     /// `default` tagged with that identity's name (merged when the same
     /// contact was under both), and its grants, rooms, events, operations,
     /// policies and sessions follow. Its key files stay on disk but no longer
     /// bind, so contacts who knew you only through that identity must add
-    /// you again (docs/identity.md; no users yet).
-    fn ensure_single_identity(&mut self, data_dir: &Path) -> io::Result<()> {
-        if self.single_identity_v1 {
-            return Ok(());
-        }
-        self.single_identity_v1 = true;
-        self.presets_v1 = true;
-        if !self.identities.iter().any(|identity| identity.id == "default") {
-            return self.save(data_dir);
-        }
+    /// you again (docs/identity.md; no users yet). The caller saves.
+    fn collapse_other_identities(&mut self) {
         let others: Vec<(String, String)> = self
             .identities
             .iter()
-            .filter(|identity| identity.id != "default")
+            .filter(|identity| identity.id != DEFAULT_IDENTITY && identity.id != ANONYMOUS_IDENTITY)
             .map(|identity| (identity.id.clone(), identity.name.clone()))
             .collect();
+        if others.is_empty() {
+            return;
+        }
         for (id, tag) in &others {
             let moving: Vec<idfon_protocol::Peer> =
                 self.peers.iter().filter(|peer| &peer.identity == id).cloned().collect();
@@ -697,11 +761,8 @@ impl Store {
                 });
             }
         }
-        self.identities.retain(|identity| identity.id == "default");
-        for identity in &mut self.identities {
-            identity.active = true;
-        }
-        self.save(data_dir)
+        self.identities
+            .retain(|identity| identity.id == DEFAULT_IDENTITY || identity.id == ANONYMOUS_IDENTITY);
     }
 
     fn ensure_identity_keys(&mut self, data_dir: &Path) -> io::Result<()> {
@@ -789,6 +850,8 @@ impl Store {
             return;
         };
         for identity in &self.identities {
+            // Gates exist for every identity, bound or not (the anonymous
+            // one binds later); `None` only when the manager is ungated.
             let Some(gate) = manager.direct_gate(&identity.id) else {
                 return;
             };
@@ -862,6 +925,16 @@ impl Store {
     fn find_identity(&self, reference: &str) -> Option<&Identity> {
         self.identity_index(reference).map(|index| &self.identities[index])
     }
+
+    /// Whether `identity`'s endpoint should run: always for the named
+    /// identity; for the anonymous one once its card was handed out or a
+    /// contact is bound to it.
+    fn identity_in_use(&self, identity: &str) -> bool {
+        self.identities.iter().any(|item| {
+            item.id == identity
+                && (!item.anonymous || item.handed_out || self.peers.iter().any(|peer| peer.identity == item.id))
+        })
+    }
 }
 
 /// Daemon configuration for [`run`]/[`run_blocking`]. `transport` defaults
@@ -889,17 +962,19 @@ struct Live {
 
 static LIVE: RwLock<Option<Live>> = RwLock::new(None);
 
-/// The active identity's transport of the daemon running in this process,
-/// once its endpoints are bound; `None` without one (or with the fake
-/// transport). In-process packagings (iOS, and the mac app once it hosts the
-/// daemon) put call media on this endpoint rather than one of their own: a
-/// webhook-mode relay admits only known endpoint ids (idfon-edge
-/// docs/relay-auth.md), and the identity endpoint is one.
-pub fn in_process_transport() -> Option<Arc<IrohTransport>> {
+/// `identity`'s transport in the daemon running in this process, once its
+/// endpoint is bound; `None` without one (or with the fake transport).
+/// In-process packagings (iOS, and the mac app once it hosts the daemon) put
+/// a call's media on the endpoint of the identity the call's contact is
+/// bound to, rather than one of their own: a webhook-mode relay admits only
+/// known endpoint ids (idfon-edge docs/relay-auth.md), and the identity
+/// endpoint is one, and a call with an anonymous contact must not show them
+/// the named identity's endpoint. An identity with a contact runs from
+/// startup or from the moment the contact is added, so a call never needs to
+/// start one.
+pub fn in_process_transport(identity: &str) -> Option<Arc<IrohTransport>> {
     let live = LIVE.read().ok()?.clone()?;
-    let transport = live.transport?;
-    let identity = active_identity(&live.store);
-    transport.current_transport(&identity)
+    live.transport?.current_transport(identity)
 }
 
 /// Registers [`LIVE`] while a `run` is active and clears it on exit (panic
@@ -946,13 +1021,8 @@ pub fn request_json(payload: &[u8]) -> io::Result<(Vec<u8>, bool)> {
             let Some(live) = live else {
                 return Err(io::Error::new(io::ErrorKind::NotConnected, "feature set not started"));
             };
-            let mut session_identity = active_identity(&live.store);
-            live.runtime.block_on(handle_request(
-                request,
-                &live.store,
-                live.transport.as_ref(),
-                &mut session_identity,
-            ))?
+            live.runtime
+                .block_on(handle_request(request, &live.store, live.transport.as_ref()))?
         }
         Err(error) => encode_json(&error_response(
             "unknown".into(),
@@ -1056,11 +1126,13 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // key so their endpoint id — and peers' records — do not change.
     let bound_keys: Vec<(String, [u8; 32])> = {
         let state = store.lock().expect("store mutex poisoned");
-        // D20: every identity is live at once — all endpoints bind at startup
-        // (`IDFON_LAZY_IDENTITIES` no longer gates this).
+        // The named identity always binds; the anonymous one only once
+        // someone can reach it (`Store::identity_in_use`), so a phone that
+        // never hands its card out pays no second relay connection.
         state
             .identities
             .iter()
+            .filter(|identity| state.identity_in_use(&identity.id))
             .filter_map(|identity| {
                 state
                     .endpoint_key(&identity.id)
@@ -1100,19 +1172,9 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
     // Blobs from an earlier run stay fetchable: serve the store on every
     // identity endpoint now, not only after this run's first `put`.
-    if data_dir.join("blobs").is_dir() {
-        if let TransportMode::Iroh(manager) = transport.as_ref() {
-            for (identity, _) in &bound_keys {
-                if let Some(identity_transport) = manager.current(identity) {
-                    let root = data_dir.join("blobs");
-                    // Off the daemon runtime: the blob worker blocks on its own.
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(error) = blob::run_serve(root, identity_transport) {
-                            tracing::warn!(target: "idfon.blob", error = %error, "serving stored blobs failed");
-                        }
-                    });
-                }
-            }
+    if let TransportMode::Iroh(manager) = transport.as_ref() {
+        for (identity, _) in &bound_keys {
+            serve_stored_blobs(&data_dir, manager, identity);
         }
     }
     // Relay auto-enrollment (idfon-edge/docs/relay-auth.md §6): keeps every identity and
@@ -1197,7 +1259,6 @@ async fn serve(
     transport: Arc<TransportMode>,
     shutdown: Arc<tokio::sync::Notify>,
 ) -> io::Result<()> {
-    let mut session_identity = active_identity(&store);
     loop {
         let Some(frame) = read_frame(&mut stream).await? else {
             return Ok(());
@@ -1216,7 +1277,7 @@ async fn serve(
                 continue;
             }
         };
-        with_session_identity(&mut request, &session_identity);
+        prepare_request(&mut request, &store);
         if request.method == "event.list"
             && request
                 .params
@@ -1250,39 +1311,155 @@ async fn serve(
             shutdown.notify_waiters();
             return Ok(());
         }
-        let payload = handle_request(request, &store, Some(&transport), &mut session_identity).await?;
+        let payload = handle_request(request, &store, Some(&transport)).await?;
         write_frame(&mut stream, &payload).await?
     }
 }
 
 /// Per-request canonicalization (`rpc::normalize_request`: legacy method
-/// names and the `peer` param) and identity defaulting: an explicit
-/// `identity` param wins,
-/// otherwise the session identity fills both (`__identity` carries the
-/// resolved value for handlers). Idempotent.
-fn with_session_identity(request: &mut Request, session_identity: &str) {
+/// names and the `peer` param), then [`route_identity`]. Idempotent.
+fn prepare_request(request: &mut Request, store: &Arc<Mutex<Store>>) {
     idfon_protocol::rpc::normalize_request(request);
-    if let Some(params) = request.params.as_object_mut() {
-        for key in ["identity", "__identity"] {
-            // An explicit `null` counts as absent, like a missing key.
-            if params.get(key).is_none_or(serde_json::Value::is_null) {
-                params.insert(key.into(), serde_json::Value::String(session_identity.to_owned()));
-            }
-        }
+    route_identity(request, &store.lock().expect("store mutex poisoned"));
+}
+
+/// Identity follows the contact (idfon-home docs/identity-cards.md
+/// "Identity follows the card"): an explicit `identity` param wins; a request
+/// aimed at a contact, a room or a contact request acts as the identity that
+/// one is bound to ([`routed_identity`]), filled in here. Anything else
+/// carries no `identity`: handlers act as `default` ([`request_identity`]),
+/// and lists answer for every identity, each item naming its own.
+fn route_identity(request: &mut Request, state: &Store) {
+    let Some(params) = request.params.as_object() else {
+        return;
+    };
+    // An explicit `null` counts as absent, like a missing key.
+    if params.get("identity").is_some_and(|value| !value.is_null()) {
+        return;
+    }
+    if let Some(identity) = routed_identity(state, &request.method, &request.params) {
+        request.params["identity"] = serde_json::Value::String(identity);
     }
 }
 
-/// The persisted active identity (`identity use` survives restarts, so every
-/// connection — and every in-process request — starts from it); an explicit
-/// `--identity` param still overrides per request.
-fn active_identity(store: &Arc<Mutex<Store>>) -> String {
-    let state = store.lock().expect("store mutex poisoned");
-    state
-        .identities
-        .iter()
-        .find(|identity| identity.active)
-        .map(|identity| identity.id.clone())
-        .unwrap_or_else(|| String::from("default"))
+/// The identity a request without `identity` acts as, from what it is aimed
+/// at: the contact (`to`, `ref`, `subject`, `from`, `peer`), the room, the
+/// held contact request or blocked sender, or the contact whose doorbell
+/// key is being sealed to. `None` when it names none of these, or when the
+/// reference matches contacts of more than one identity (then `default`;
+/// pass `identity` to pick).
+fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| request_text(params, key).filter(|value| !value.is_empty());
+    let room = || {
+        let room = text("room")?;
+        one_identity(
+            state
+                .rooms
+                .iter()
+                .filter(|item| room_matches(item, &room))
+                .map(|item| &item.identity),
+        )
+    };
+    let peer = |key: &str| {
+        let reference = text(key)?;
+        one_identity(
+            state
+                .peers
+                .iter()
+                .filter(|peer| peer_matches(peer, &reference))
+                .map(|peer| &peer.identity),
+        )
+    };
+    match method {
+        // Lists and lookups answer for every identity; `peer.add` binds to
+        // the contact's existing identity itself (`peer_add`).
+        "peer.add" | "peer.resolve" | "peer.show" | "peer.status" | "event.list" | "event.wait" | "contact.import" => {
+            None
+        }
+        "room.send"
+        | "room.leave"
+        | "room.update"
+        | "room.join"
+        | "room.call.join"
+        | "room.call.leave"
+        | "room.call.status"
+        | "room.call.peer_lost" => room(),
+        // A new room acts as its members' identity when they share one.
+        "room.create" => {
+            let members: Vec<String> = params
+                .get("members")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            one_identity(
+                state
+                    .peers
+                    .iter()
+                    .filter(|peer| members.iter().any(|member| peer_matches(peer, member)))
+                    .map(|peer| &peer.identity),
+            )
+        }
+        "request.accept" | "request.decline" => {
+            let id = text("request_id")?;
+            one_identity(
+                state
+                    .contact_requests
+                    .iter()
+                    .filter(|held| held.request_id == id)
+                    .map(|held| &held.identity),
+            )
+        }
+        "request.unblock" => {
+            let id = text("peer_id")?;
+            one_identity(
+                state
+                    .blocked_senders
+                    .iter()
+                    .filter(|blocked| blocked.peer_id == id)
+                    .map(|blocked| &blocked.identity),
+            )
+        }
+        // The doorbell is sealed by the identity the key's owner knows.
+        "doorbell.seal" => {
+            let key = text("key")?;
+            one_identity(
+                state
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.doorbell_key.as_deref() == Some(key.as_str()))
+                    .map(|peer| &peer.identity),
+            )
+        }
+        // The token is for the chat it goes to (`to`); else the subject's.
+        "contact.introduce" => peer("to").or_else(|| peer("ref")),
+        "peer.doorbell" | "session.start" | "blob.put" | "blob.get" => peer("peer"),
+        "policy.set" | "policy.dry_run" => peer("subject"),
+        _ => idfon_protocol::rpc::peer_param_key(method).and_then(peer),
+    }
+}
+
+/// The single identity among `identities`; `None` for none or several.
+fn one_identity<'a>(identities: impl Iterator<Item = &'a String>) -> Option<String> {
+    let mut found: Option<&String> = None;
+    for identity in identities {
+        match found {
+            Some(existing) if existing != identity => return None,
+            _ => found = Some(identity),
+        }
+    }
+    found.cloned()
+}
+
+/// Whether `reference` names `peer`: its id, name, an alias, or one of its
+/// endpoint ids.
+fn peer_matches(peer: &idfon_protocol::Peer, reference: &str) -> bool {
+    peer.id == reference
+        || peer.name == reference
+        || peer.aliases.iter().any(|alias| alias == reference)
+        || peer.knows_endpoint(reference)
 }
 
 /// One request through the feature pipeline — identity defaulting, the
@@ -1299,9 +1476,8 @@ async fn handle_request(
     mut request: Request,
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
-    session_identity: &mut String,
 ) -> io::Result<Vec<u8>> {
-    with_session_identity(&mut request, session_identity);
+    prepare_request(&mut request, store);
     if request.method == "event.wait" {
         let timeout = request
             .params
@@ -1354,12 +1530,12 @@ async fn handle_request(
         ));
     }
     if request.method == "gateway.start" {
-        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
+        let identity = request_identity(&request);
         let response = gateway_start(&request, store, transport, &identity).await;
         return encode_json(&response).map_err(io::Error::other);
     }
     if request.method == "gateway.stop" {
-        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
+        let identity = request_identity(&request);
         return encode_json(&gateway_stop(&request, &identity)).map_err(io::Error::other);
     }
     if request.method == "web.url" {
@@ -1369,44 +1545,27 @@ async fn handle_request(
         return encode_json(&files_publish(&request).await).map_err(io::Error::other);
     }
     if request.method == "peer.doorbell" {
-        let mut request = request.clone();
-        if request_text(&request.params, "identity").is_none() {
-            request.params["identity"] = serde_json::Value::String(session_identity.clone());
-        }
         return encode_json(&doorbell::ring_request(&request, store).await).map_err(io::Error::other);
     }
     if request.method == "contact.link" {
-        let mut request = request.clone();
-        if request_text(&request.params, "identity").is_none() {
-            request.params["identity"] = serde_json::Value::String(session_identity.clone());
-        }
         return encode_json(&links::link_request(&request, store, transport).await).map_err(io::Error::other);
     }
     if request.method == "contact.resolve" {
         return encode_json(&links::resolve_request(&request).await).map_err(io::Error::other);
     }
     if request.method == "doorbell.seal" {
-        let mut request = request.clone();
-        if request_text(&request.params, "identity").is_none() {
-            request.params["identity"] = serde_json::Value::String(session_identity.clone());
-        }
         return encode_json(&doorbell::seal_request(&request, store)).map_err(io::Error::other);
     }
     if request.method == "provider.start" {
-        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
+        let identity = request_identity(&request);
         let response = provider_start(&request, store, transport, &identity).await;
         return encode_json(&response).map_err(io::Error::other);
     }
     if request.method == "provider.stop" {
-        let identity = request_text(&request.params, "identity").unwrap_or_else(|| session_identity.clone());
+        let identity = request_identity(&request);
         return encode_json(&provider_stop(&request, &identity)).map_err(io::Error::other);
     }
-    let response = dispatch_with_transport(request.clone(), store, transport);
-    if request.method == "identity.use" && response.ok {
-        if let Some(identity) = request_text(&request.params, "name") {
-            *session_identity = identity;
-        }
-    }
+    let response = dispatch_with_transport(request, store, transport);
     encode_json(&response).map_err(io::Error::other)
 }
 
@@ -1799,8 +1958,8 @@ fn spawn_receiver(
 
 /// Wires the per-identity background work for an already-bound transport:
 /// message receiver, MCP inbound relay, gossip, and rooms. Called at startup
-/// for the bound set and from `identity.use` when a lazily-bound identity
-/// comes online; a no-op for the fake transport.
+/// for the bound set and from `ensure_identity_live` when a lazily-bound
+/// identity comes online; a no-op for the fake transport.
 fn wire_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identity: String) {
     let TransportMode::Iroh(manager) = transport.as_ref() else {
         return;
@@ -1853,6 +2012,109 @@ fn wire_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identi
             });
         }
     });
+}
+
+/// Serves the blob store an earlier run left on `identity`'s endpoint, so
+/// the tickets it minted keep working. A no-op without stored blobs.
+fn serve_stored_blobs(data_dir: &Path, manager: &idfon_core::transport::TransportManager, identity: &str) {
+    let root = data_dir.join("blobs");
+    if !root.is_dir() {
+        return;
+    }
+    let Some(identity_transport) = manager.current(identity) else {
+        return;
+    };
+    // Off the daemon runtime: the blob worker blocks on its own.
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = blob::run_serve(root, identity_transport) {
+            tracing::warn!(target: "idfon.blob", error = %error, "serving stored blobs failed");
+        }
+    });
+}
+
+/// Serializes first binds: two first uses at once would bind an identity
+/// twice.
+static IDENTITY_BIND: Mutex<()> = Mutex::new(());
+
+/// Starts `identity`'s endpoint if it isn't running, with everything startup
+/// wires for a bound identity: receiver, MCP relay, gossip and rooms, own
+/// device sync, stored blobs, its direct-path gate and relay admission. The
+/// anonymous identity starts here on first use. A no-op once bound, and for
+/// the fake transport. Blocks on the daemon runtime (multi-thread).
+fn ensure_identity_live(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>, identity: &str) -> io::Result<()> {
+    let TransportMode::Iroh(manager) = transport.as_ref() else {
+        return Ok(());
+    };
+    if manager.current(identity).is_some() {
+        return Ok(());
+    }
+    let _bind = IDENTITY_BIND.lock().unwrap_or_else(|poison| poison.into_inner());
+    if manager.current(identity).is_some() {
+        return Ok(());
+    }
+    let (key, data_dir) = {
+        let state = store.lock().expect("store mutex poisoned");
+        if !state.identities.iter().any(|item| item.id == identity) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown identity"));
+        }
+        (state.endpoint_key(identity)?, state.data_dir.clone())
+    };
+    let endpoint_id = transport.ensure_identity(identity, key.secret_bytes())?;
+    {
+        let mut state = store.lock().expect("store mutex poisoned");
+        if let Some(item) = state.identities.iter_mut().find(|item| item.id == identity) {
+            item.endpoint_id = endpoint_id;
+        }
+        // Also fills the new endpoint's direct-path gate.
+        state.save(&data_dir)?;
+    }
+    // wire_identity locks the store itself: never call it holding the lock.
+    wire_identity(Arc::clone(transport), Arc::clone(store), identity.to_owned());
+    block_on_runtime(wire_sync_identity(
+        Arc::clone(transport),
+        Arc::clone(store),
+        identity.to_owned(),
+    ));
+    serve_stored_blobs(&data_dir, manager, identity);
+    // Its endpoint id is now one to admit at the relay.
+    relay_auth::poke();
+    tracing::info!(target: "idfon.daemon", identity, "identity endpoint started");
+    Ok(())
+}
+
+/// Before an identity's own card leaves the device (`contact.export`,
+/// `contact.ticket`, `contact.link`): its endpoint runs, and the anonymous
+/// identity records that its card is out, so its endpoint starts with the
+/// daemon from then on. An unknown identity is left to the caller's lookup.
+fn hand_out_card(
+    store: &Arc<Mutex<Store>>,
+    transport: Option<&Arc<TransportMode>>,
+    identity_ref: &str,
+) -> io::Result<()> {
+    let Some(transport) = transport else {
+        return Ok(());
+    };
+    let identity = {
+        let state = store.lock().expect("store mutex poisoned");
+        match state.find_identity(identity_ref) {
+            Some(identity) => identity.id.clone(),
+            None => return Ok(()),
+        }
+    };
+    ensure_identity_live(store, transport, &identity)?;
+    let mut state = store.lock().expect("store mutex poisoned");
+    let data_dir = state.data_dir.clone();
+    match state
+        .identities
+        .iter_mut()
+        .find(|item| item.id == identity && item.anonymous && !item.handed_out)
+    {
+        Some(item) => {
+            item.handed_out = true;
+            state.save(&data_dir)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Resolves the request's `identity` param to the stored identity id (same
@@ -1925,7 +2187,8 @@ fn live_dial_dispatch(
         );
     };
     let state = store.lock().expect("store mutex poisoned");
-    let identity_id = send_identity_id(&state, request, &to);
+    // The contact's identity (`route_identity`) or an explicit one.
+    let identity_id = identity_id_of(&state, &request_identity(request));
     let Some(peer) = state.peers.iter().find(|peer| {
         peer.identity == identity_id
             && (peer.id == to
@@ -2083,8 +2346,20 @@ fn peer_card(peer: &idfon_protocol::Peer) -> Option<idfon_protocol::ContactTicke
 /// `X-IDFON-TICKET` and the `idfon://add/<base64url>` deep link that survives
 /// an AirDrop round-trip through the Contacts app (docs/contact-exchange.md).
 fn contact_export(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
+    let reference = request_text(&request.params, "ref");
+    if reference.is_none() {
+        if let Err(error) = hand_out_card(store, transport, &request_identity(request)) {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::Internal,
+                error.to_string(),
+                true,
+            );
+        }
+    }
     let state = store.lock().expect("store mutex poisoned");
-    let ticket = match request_text(&request.params, "ref") {
+    let ticket = match reference {
         None => {
             // An identity's own card: `identity` names the line by id or name
             // (like `status`), defaulting to `default`.
@@ -2187,8 +2462,18 @@ fn contact_ticket(request: &Request, store: &Arc<Mutex<Store>>, transport: Optio
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
-    let state = store.lock().expect("store mutex poisoned");
     let identity = request_identity(request);
+    if let Err(error) = hand_out_card(store, Some(transport), &identity) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::Internal,
+            error.to_string(),
+            true,
+        );
+    }
+    let state = store.lock().expect("store mutex poisoned");
+    let identity = identity_id_of(&state, &identity);
     match contact_ticket_value(&state, Some(transport), &identity, request_direct(request)) {
         Some(ticket) => success(
             request,
@@ -2996,8 +3281,6 @@ const RELAY_ENROLL_MUTATIONS: &[&str] = &[
     "peer.device.update",
     "peer.device.remove",
     "peer.remove",
-    "identity.create",
-    "identity.delete",
     "event.merge",
 ];
 
@@ -3025,7 +3308,7 @@ fn dispatch_with_transport(
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
 ) -> Response {
-    idfon_protocol::rpc::normalize_request(&mut request);
+    prepare_request(&mut request, store);
     if let Err(error) = validate_request(&request) {
         let (code, message) = match error {
             idfon_protocol::ProtocolError::InvalidVersion(version) => (
@@ -3216,13 +3499,13 @@ fn dispatch_with_transport(
         "live.list" => live::live_publishers(&request),
         "policy.set" => policy_set(&request, store),
         "policy.dry_run" => policy_dry_run(&request, store),
-        // Identities are tags now (2026-11-24, docs/identity.md): there is
-        // one you, with one endpoint.
+        // Two identities, fixed (2026-12-09): the named one and the
+        // anonymous one. Other selves are tags (docs/identity.md).
         "identity.create" => error_response(
             request.id.clone(),
             &request.method,
             ErrorCode::InvalidRequest,
-            "there is one identity now; tag contacts instead (tag.set, peer.update tags)".into(),
+            "you have two identities, your named one and your anonymous one; tag contacts instead (tag.set, peer.update tags)".into(),
             false,
         ),
         "identity.rename" => identity_rename(&request, store),
@@ -3231,77 +3514,9 @@ fn dispatch_with_transport(
             request.id.clone(),
             &request.method,
             ErrorCode::InvalidRequest,
-            "the only identity can't be deleted; delete all data instead".into(),
+            "your named and anonymous identities can't be deleted; delete all data instead".into(),
             false,
         ),
-        "identity.use" => {
-            let name = request.params.get("name").and_then(serde_json::Value::as_str);
-            let mut state = store.lock().expect("store mutex poisoned");
-            let Some(identity_id) = name
-                .and_then(|name| state.find_identity(name))
-                .map(|identity| identity.id.clone())
-            else {
-                return error_response(
-                    request.id,
-                    &request.method,
-                    ErrorCode::InvalidRequest,
-                    "identity not found".into(),
-                    false,
-                );
-            };
-            for identity in &mut state.identities {
-                identity.active = identity.id == identity_id;
-            }
-            let key = match state.endpoint_key(&identity_id) {
-                Ok(key) => key,
-                Err(error) => {
-                    return error_response(
-                        request.id,
-                        &request.method,
-                        ErrorCode::Internal,
-                        error.to_string(),
-                        false,
-                    )
-                }
-            };
-            let Some(transport) = transport else {
-                return transport_not_ready(&request);
-            };
-            let endpoint_id = match transport.ensure_identity(&identity_id, key.secret_bytes()) {
-                Ok(endpoint_id) => endpoint_id,
-                Err(error) => {
-                    return error_response(
-                        request.id,
-                        &request.method,
-                        ErrorCode::Internal,
-                        error.to_string(),
-                        true,
-                    )
-                }
-            };
-            if let Some(endpoint_id) = endpoint_id {
-                if let Some(identity) = state.identities.iter_mut().find(|identity| identity.id == identity_id) {
-                    identity.endpoint_id = Some(endpoint_id);
-                }
-            }
-            let data_dir = state.data_dir.clone();
-            if let Err(error) = state.save(&data_dir) {
-                return error_response(
-                    request.id,
-                    &request.method,
-                    ErrorCode::Internal,
-                    error.to_string(),
-                    true,
-                );
-            }
-            // wire_identity locks the store itself (room_calls::
-            // set_live_transport); holding it here deadlocked the daemon.
-            drop(state);
-            // On lazy (mobile) startup this is the first bind for the
-            // identity; wire the receiver/relay/gossip/rooms startup skipped.
-            wire_identity(Arc::clone(transport), Arc::clone(store), identity_id.clone());
-            success(&request, serde_json::json!({"identity": name, "active": true}))
-        }
         "peer.resolve" => {
             let reference = request.params.get("ref").and_then(serde_json::Value::as_str);
             let state = store.lock().expect("store mutex poisoned");
@@ -3403,6 +3618,16 @@ fn add_tag(tags: &mut Vec<String>, tag: &str) {
 /// override, else hidden when any of their tags hides it, else the default
 /// (shown unless turned off). docs/identity.md.
 fn peer_sees(state: &Store, peer: &idfon_protocol::Peer, aspect: &str) -> bool {
+    // Linkability: a contact of the anonymous identity sees no photo and no
+    // presence, whatever the settings. The named identity's photo, or online
+    // and offline times that match it, would tie the two cards together.
+    if state
+        .identities
+        .iter()
+        .any(|identity| identity.anonymous && identity.id == peer.identity)
+    {
+        return false;
+    }
     if let Some(choice) = peer.visibility.as_ref().and_then(|v| v.choice(aspect)) {
         return choice;
     }
@@ -3419,24 +3644,6 @@ fn identity_id_of(state: &Store, identity_ref: &str) -> String {
     state
         .find_identity(identity_ref)
         .map_or_else(|| identity_ref.to_owned(), |identity| identity.id.clone())
-}
-
-/// D20: a send rides the relationship's line. An explicit `identity` param
-/// wins; otherwise the target peer's stored identity routes the send —
-/// identity is fixed at contact-add (§11), so the peer record carries it.
-/// Ambiguous or unknown targets fall back to `default` (pass `identity`
-/// explicitly when one ref names contacts under several identities — A9).
-fn send_identity_id(state: &Store, request: &Request, to: &str) -> String {
-    if let Some(identity_ref) = request_text(&request.params, "identity") {
-        return identity_id_of(state, &identity_ref);
-    }
-    let mut matches = state.peers.iter().filter(|peer| {
-        peer.id == to || peer.name == to || peer.aliases.iter().any(|alias| alias == to) || peer.knows_endpoint(to)
-    });
-    match (matches.next(), matches.next()) {
-        (Some(peer), None) => peer.identity.clone(),
-        _ => "default".into(),
-    }
 }
 
 /// Ensures a peer carries its derived account handle (`blake3(peer.id)`) as an
@@ -3877,14 +4084,15 @@ fn room_join(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Ar
 }
 
 /// `room.list` — rooms for the calling identity.
+/// `room.list { identity? }`: every identity's rooms (each names its
+/// `identity`), or one identity's.
 fn room_list(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let identity_ref = request_identity(request);
     let state = store.lock().expect("store mutex poisoned");
-    let identity_id = identity_id_of(&state, &identity_ref);
+    let identity_id = request_text(&request.params, "identity").map(|identity| identity_id_of(&state, &identity));
     let rooms: Vec<idfon_protocol::Room> = state
         .rooms
         .iter()
-        .filter(|room| room.identity == identity_id)
+        .filter(|room| identity_id.as_deref().is_none_or(|identity| room.identity == identity))
         .cloned()
         .collect();
     success(request, serde_json::json!({ "rooms": rooms }))
@@ -4138,13 +4346,8 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         return transport_not_ready(request);
     };
     let to = request_text(&request.params, "to");
-    let identity_id = match &to {
-        Some(target) => {
-            let state = store.lock().expect("store mutex poisoned");
-            send_identity_id(&state, request, target)
-        }
-        None => "default".into(),
-    };
+    // The contact's identity (`route_identity`) or an explicit one.
+    let identity_id = identity_id_of(&store.lock().expect("store mutex poisoned"), &request_identity(request));
     let text = request_text(&request.params, "text");
     let key = request_text(&request.params, "idempotency_key");
     let conversation = request
@@ -4308,7 +4511,9 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         None
     } else {
         state.operations.iter().find(|operation| {
-            operation.target.as_deref() == Some(peer.id.as_str()) && operation.idempotency_key.as_deref() == Some(&key)
+            operation.identity == identity.id
+                && operation.target.as_deref() == Some(peer.id.as_str())
+                && operation.idempotency_key.as_deref() == Some(&key)
         })
     };
     if let Some(existing) = existing {
@@ -4898,14 +5103,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     state.operations.push(operation.clone());
     state.trim_history();
     let cursor = format!("cur_{:020}", next_event_number(&state.events));
-    let identity = request_text(&request.params, "identity").unwrap_or_else(|| {
-        state
-            .identities
-            .iter()
-            .find(|identity| identity.active)
-            .map(|identity| identity.id.clone())
-            .unwrap_or_default()
-    });
+    let identity = receiving_identity.clone();
     state.events.push(idfon_protocol::Event {
         event_id: format!("evt_{}", envelope.message_id),
         cursor,
@@ -5610,15 +5808,23 @@ fn capability_ticket_issue(request: &Request, store: &Arc<Mutex<Store>>) -> Resp
     let ticket_id = request_text(&request.params, "ticket_id").unwrap_or_else(|| format!("ticket-{}", now()));
     let expires_at = request_text(&request.params, "expires_at");
     let state = store.lock().expect("store mutex poisoned");
-    let key = state.identity_key(&identity).map_err(|error| error.to_string());
-    let Ok(key) = key else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "identity not found".into(),
-            false,
-        );
+    // Minted under the named identity's own key, or refused: never another
+    // identity's (an anonymous contact must not see the named key).
+    let key = state
+        .find_identity(&identity)
+        .ok_or_else(|| "unknown identity".to_owned())
+        .and_then(|identity| state.identity_key(&identity.id).map_err(|error| error.to_string()));
+    let key = match key {
+        Ok(key) => key,
+        Err(message) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                format!("identity not found: {message}"),
+                false,
+            )
+        }
     };
     let conversation = request_text(&request.params, "conversation");
     let path_scope = request_text(&request.params, "path_scope");
@@ -5688,15 +5894,9 @@ fn capability_ticket_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Res
 }
 
 fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(identity) = request.params.get("identity").and_then(serde_json::Value::as_str) else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "identity is required".into(),
-            false,
-        );
-    };
+    // The subject's identity (`route_identity`), else `default`.
+    let identity = request_identity(request);
+    let identity = identity.as_str();
     let Some(subject) = request.params.get("subject").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
@@ -5773,15 +5973,9 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(identity) = request.params.get("identity").and_then(serde_json::Value::as_str) else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "identity is required".into(),
-            false,
-        );
-    };
+    // The subject's identity (`route_identity`), else `default`.
+    let identity = request_identity(request);
+    let identity = identity.as_str();
     let Some(subject) = request.params.get("subject").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
@@ -5840,15 +6034,9 @@ fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn access_check(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(identity) = request.params.get("identity").and_then(serde_json::Value::as_str) else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "identity is required".into(),
-            false,
-        );
-    };
+    // The subject's identity (`route_identity`), else `default`.
+    let identity = request_identity(request);
+    let identity = identity.as_str();
     let Some(subject) = request.params.get("subject").and_then(serde_json::Value::as_str) else {
         return error_response(
             request.id.clone(),
@@ -5890,15 +6078,8 @@ fn media_capability(kind: &idfon_protocol::MediaKind) -> idfon_protocol::Capabil
 }
 
 fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(identity_ref) = request_text(&request.params, "identity") else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "identity is required".into(),
-            false,
-        );
-    };
+    // The peer's identity (`route_identity`), else `default`.
+    let identity_ref = request_identity(request);
     let Some(peer) = request_text(&request.params, "peer") else {
         return error_response(
             request.id.clone(),
@@ -6522,7 +6703,7 @@ fn media_sessions(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let required = ["id", "identity", "subject", "mode", "delivery"];
+    let required = ["id", "subject", "mode", "delivery"];
     if required
         .iter()
         .any(|field| request.params.get(*field).and_then(serde_json::Value::as_str).is_none())
@@ -6531,7 +6712,7 @@ fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             request.id.clone(),
             &request.method,
             ErrorCode::InvalidRequest,
-            "id, identity, subject, mode, and delivery are required".into(),
+            "id, subject, mode, and delivery are required".into(),
             false,
         );
     }
@@ -6570,7 +6751,7 @@ fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         + 1;
     let policy = idfon_protocol::LocalPolicy {
         id: id.into(),
-        identity: request.params["identity"].as_str().unwrap().into(),
+        identity: request_identity(request),
         subject: request.params["subject"].as_str().unwrap().into(),
         mode: request.params["mode"].as_str().unwrap().into(),
         delivery: request.params["delivery"].as_str().unwrap().into(),
@@ -6685,7 +6866,7 @@ fn identity_rename(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let identity_ref = request_text(&request.params, "identity").unwrap_or_default();
+    let identity_ref = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     let Some(index) = state.identity_index(&identity_ref) else {
         return error_response(
@@ -6696,6 +6877,15 @@ fn identity_rename(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
+    if state.identities[index].anonymous {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "the anonymous identity's name comes from its key and can't change".into(),
+            false,
+        );
+    }
     if state
         .identities
         .iter()
@@ -6833,7 +7023,6 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         // folds FN into it), so cards name themselves.
         .or_else(|| device_ticket.as_ref().and_then(|ticket| ticket.label.clone()))
         .unwrap_or_else(|| id.clone());
-    let identity = request_identity(request);
     let ring_score = match requested_ring_score(request) {
         Ok(score) => score.flatten(),
         Err(response) => return response,
@@ -6847,6 +7036,29 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         .filter(|value| !value.is_null())
         .and_then(|value| idfon_protocol::Introduction::from_value(value).ok());
     let mut state = store.lock().expect("store mutex poisoned");
+    // The identity the contact is bound to: `identity` when given (the card
+    // you handed them in return); else the one they are already bound to,
+    // so re-adding a card keeps the binding; else `default`.
+    let identity = match request_text(&request.params, "identity") {
+        Some(identity) => identity_id_of(&state, &identity),
+        None => one_identity(
+            state
+                .peers
+                .iter()
+                .filter(|peer| peer.id == id)
+                .map(|peer| &peer.identity),
+        )
+        .unwrap_or_else(|| DEFAULT_IDENTITY.into()),
+    };
+    if !state.identities.iter().any(|item| item.id == identity) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "unknown identity".into(),
+            false,
+        );
+    }
     if state
         .peers
         .iter()
@@ -6964,10 +7176,12 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             discover,
         });
     }
+    // One of our own identities' cards: pair the two locally. An identity
+    // not bound yet has no endpoint id and matches nothing.
     if let Some(remote) = state
         .identities
         .iter()
-        .find(|candidate| candidate.endpoint_id.as_deref() == peer.endpoint_id.as_deref())
+        .find(|candidate| candidate.endpoint_id.is_some() && candidate.endpoint_id == peer.endpoint_id)
         .cloned()
     {
         if let Some(source) = state
@@ -7053,6 +7267,14 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             error.to_string(),
             true,
         );
+    }
+    drop(state);
+    // A contact bound to the anonymous identity reaches it on its own
+    // endpoint, which starts now if it hasn't.
+    if let Some(transport) = transport {
+        if let Err(error) = ensure_identity_live(store, transport, &peer.identity) {
+            tracing::warn!(target: "idfon.daemon", identity = %peer.identity, error = %error, "starting the contact's identity endpoint failed");
+        }
     }
     success(request, serde_json::json!({"peer": peer}))
 }
@@ -7226,6 +7448,8 @@ fn visibility_audience(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         );
     }
     let state = store.lock().expect("store mutex poisoned");
+    // `peer_sees` leaves out every contact of the anonymous identity: the
+    // apps send your photo and presence to this list only.
     let peers: Vec<&str> = state
         .peers
         .iter()
@@ -8525,7 +8749,6 @@ mod tests {
                 },
                 &store,
                 None,
-                &mut String::from("default"),
             ))
             .unwrap();
         let response: Response = serde_json::from_slice(&frame).unwrap();
@@ -8566,7 +8789,6 @@ mod tests {
                     },
                     &store,
                     None,
-                    &mut identity.clone(),
                 ))
                 .unwrap();
             let response: Response = serde_json::from_slice(&frame).unwrap();
@@ -8599,9 +8821,7 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let call = |request: Request| -> Response {
-            let frame = runtime
-                .block_on(handle_request(request, &store, None, &mut String::from("default")))
-                .unwrap();
+            let frame = runtime.block_on(handle_request(request, &store, None)).unwrap();
             serde_json::from_slice(&frame).unwrap()
         };
         let add = call(Request::call(
@@ -8659,12 +8879,23 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_store_has_one_identity() {
-        let dir = temp_dir("one-identity");
+    fn a_fresh_store_has_the_named_and_the_anonymous_identity() {
+        let dir = temp_dir("identity-pair");
         let store = Store::load(&dir).unwrap();
-        assert_eq!(store.identities.len(), 1, "no Work/Personal/Private presets");
-        assert_eq!(store.identities[0].id, "default");
-        assert!(store.identities[0].active);
+        assert_eq!(store.identities.len(), 2, "no Work/Personal/Private presets");
+        let (named, anonymous) = (&store.identities[0], &store.identities[1]);
+        assert_eq!(named.id, "default");
+        assert!(named.active && !named.anonymous);
+        assert_eq!(anonymous.id, "anonymous");
+        assert!(anonymous.anonymous && !anonymous.active && !anonymous.handed_out);
+        let key = anonymous.public_key.clone().unwrap();
+        assert_ne!(Some(&key), named.public_key.as_ref(), "its own key");
+        assert_eq!(anonymous.name, format!("Anonymous ({})", &key[..6]));
+        assert!(dir.join("identity-anonymous.key").is_file());
+        // The JSON keeps the flags out for the named identity.
+        let listed = serde_json::to_value(&store.identities).unwrap();
+        assert!(listed[0].get("anonymous").is_none());
+        assert_eq!(listed[1]["anonymous"], true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8683,6 +8914,8 @@ mod tests {
                 public_key: None,
                 active: false,
                 share: None,
+                anonymous: false,
+                handed_out: false,
             });
         }
         store.peers.push(test_peer("alice", "default", "Alice"));
@@ -8702,7 +8935,8 @@ mod tests {
         store.save(&dir).unwrap();
 
         let store = Store::load(&dir).unwrap();
-        assert_eq!(store.identities.len(), 1);
+        assert_eq!(store.identities.len(), 2, "the pair stays");
+        assert_eq!(store.identities[1].id, "anonymous");
         assert!(store.peers.iter().all(|peer| peer.identity == "default"));
         let alice: Vec<_> = store.peers.iter().filter(|peer| peer.id == "alice").collect();
         assert_eq!(alice.len(), 1, "merged");
@@ -8735,7 +8969,7 @@ mod tests {
         };
         assert!(!call("identity.create").ok);
         assert!(!call("identity.delete").ok);
-        assert_eq!(store.lock().unwrap().identities.len(), 1);
+        assert_eq!(store.lock().unwrap().identities.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9106,6 +9340,8 @@ mod tests {
                 public_key: None,
                 active: false,
                 share: None,
+                anonymous: false,
+                handed_out: false,
             });
             let data_dir = state.data_dir.clone();
             state.ensure_identity_keys(&data_dir).unwrap();
@@ -10691,7 +10927,8 @@ mod tests {
         );
         assert!(add.ok, "{add:?}");
         let state = Store::load(&dir).unwrap();
-        assert_eq!(state.identities.len(), 1);
+        assert_eq!(state.identities.len(), 2, "the named and the anonymous identity");
+        assert_eq!(state.peers[0].identity, "default");
         assert!(state.peers[0].aliases.iter().any(|alias| alias == "alice@work"));
         assert!(state.peers[0].aliases.contains(&idfon_core::account_alias("peer-1")));
         assert_eq!(state.peers[0].tags, vec!["Work".to_string()]);
@@ -10751,12 +10988,21 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            types(serde_json::json!(["message.received", "peer.created", "peer.removed", "peer.updated"])),
+            types(serde_json::json!([
+                "message.received",
+                "peer.created",
+                "peer.removed",
+                "peer.updated"
+            ])),
             ["peer.created", "peer.removed"]
         );
         assert_eq!(types(serde_json::json!(["peer.removed"])), ["peer.removed"]);
         assert!(types(serde_json::json!(["message.received"])).is_empty());
-        let waited = rpc_call(&store, "event.wait", serde_json::json!({"types": ["peer.removed"], "timeout_ms": 0}));
+        let waited = rpc_call(
+            &store,
+            "event.wait",
+            serde_json::json!({"types": ["peer.removed"], "timeout_ms": 0}),
+        );
         assert_eq!(result_of(&waited)["events"][0]["type"], "peer.removed");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -11457,6 +11703,8 @@ mod tests {
             public_key: Some(key.peer_id()),
             active: true,
             share: None,
+            anonymous: false,
+            handed_out: false,
         });
         let envelope = idfon_core::sign_state_sync(&key, key.peer_id(), "batch-1".into(), vec![event]);
         let request = || Request {
@@ -11532,6 +11780,8 @@ mod tests {
             public_key: Some(own.clone()),
             active: true,
             share: None,
+            anonymous: false,
+            handed_out: false,
         });
         let peer = |id: &str, endpoint: &str| idfon_protocol::Peer {
             doorbell_key: None,
@@ -11966,7 +12216,7 @@ mod tests {
         assert!(dir.join("state.db").is_file());
         std::fs::remove_file(dir.join("state.json")).unwrap();
         let restored = Store::load(&dir).unwrap();
-        assert_eq!(restored.identities.len(), 1); // one you (identities are tags)
+        assert_eq!(restored.identities.len(), 2); // named + anonymous
         assert_eq!(restored.identities[0].id, "default");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -11975,7 +12225,7 @@ mod tests {
     fn first_load_creates_default_identity_and_persists_it() {
         let dir = temp_dir("identity");
         let store = Store::load(&dir).unwrap();
-        assert_eq!(store.identities.len(), 1); // one you (identities are tags)
+        assert_eq!(store.identities.len(), 2); // named + anonymous
         assert_eq!(store.identities[0].id, "default");
         assert!(store.identities[0].public_key.is_some());
         assert!(dir.join("state.json").is_file());
@@ -13644,5 +13894,602 @@ mod tests {
             a.peer_id,
             "the record stays"
         );
+    }
+
+    fn rpc(method: &str, params: serde_json::Value) -> Request {
+        Request {
+            version: PROTOCOL_VERSION,
+            id: method.into(),
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// What can tie a card to an identity: its account id (public key), the
+    /// account handle derived from it, its endpoint id, and its name.
+    fn identifiers(identity: &Identity) -> Vec<String> {
+        let key = identity.public_key.clone().unwrap();
+        vec![
+            idfon_core::account_alias(&key),
+            key,
+            identity.endpoint_id.clone().unwrap(),
+            identity.name.clone(),
+        ]
+    }
+
+    /// Linkability and the anonymous endpoint's lazy start: a fresh store has
+    /// both identities with the anonymous endpoint down; exporting its card
+    /// starts it and marks it handed out, which survives a reload and makes it
+    /// start with the daemon. Each identity's card (`contact.export`, its
+    /// vCard and link, and `contact.ticket`) carries nothing of the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_anonymous_card_starts_its_endpoint_and_names_nothing_else() {
+        no_relay();
+        let dir = temp_dir("anonymous-card");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let key = store.lock().unwrap().endpoint_key("default").unwrap();
+        let transport = Arc::new(
+            TransportMode::new("iroh", Some(key.secret_bytes()), None)
+                .await
+                .unwrap(),
+        );
+        let TransportMode::Iroh(manager) = transport.as_ref() else {
+            unreachable!("an iroh transport")
+        };
+        {
+            let mut state = store.lock().unwrap();
+            state.identities[0].endpoint_id = manager.endpoint_id("default");
+            assert!(state.identity_in_use("default"));
+            assert!(!state.identity_in_use("anonymous"), "nobody holds the anonymous card");
+            assert!(state.find_identity("anonymous").unwrap().endpoint_id.is_none());
+        }
+        assert!(
+            manager.current("anonymous").is_none(),
+            "not bound before its card goes out"
+        );
+
+        // Every form the card leaves in, as one text, and the card itself.
+        let export = |identity: &str| -> (String, idfon_protocol::ContactTicket) {
+            let exported = result_of(&dispatch_with_transport(
+                rpc("contact.export", serde_json::json!({"identity": identity})),
+                &store,
+                Some(&transport),
+            ));
+            let ticket = result_of(&dispatch_with_transport(
+                rpc("contact.ticket", serde_json::json!({"identity": identity})),
+                &store,
+                Some(&transport),
+            ));
+            let card = idfon_protocol::vcf::add_link_from_str(exported["link"].as_str().unwrap())
+                .unwrap()
+                .contact;
+            let vcard = idfon_protocol::vcf::vcard_add_links(exported["vcard"].as_str().unwrap()).unwrap();
+            assert_eq!(vcard.len(), 1);
+            let text = [
+                exported.to_string(),
+                ticket.to_string(),
+                serde_json::to_string(&card).unwrap(),
+                serde_json::to_string(&vcard[0].contact).unwrap(),
+            ]
+            .join("\n");
+            (text, card)
+        };
+        let (anonymous_text, anonymous_card) = export("anonymous");
+        assert!(manager.current("anonymous").is_some(), "its card went out: bound");
+        let (named, anonymous) = {
+            let state = store.lock().unwrap();
+            let anonymous = state.find_identity("anonymous").unwrap().clone();
+            assert!(anonymous.handed_out);
+            assert_eq!(anonymous.endpoint_id, manager.endpoint_id("anonymous"));
+            (state.find_identity("default").unwrap().clone(), anonymous)
+        };
+        assert_eq!(Some(&anonymous_card.account_id), anonymous.public_key.as_ref());
+        assert_eq!(Some(&anonymous_card.endpoint_id), anonymous.endpoint_id.as_ref());
+        assert_eq!(anonymous_card.label.as_deref(), Some(anonymous.name.as_str()));
+        let (named_text, named_card) = export("default");
+        assert_eq!(Some(&named_card.account_id), named.public_key.as_ref());
+        for value in identifiers(&named) {
+            assert!(!anonymous_text.contains(&value), "the anonymous card names {value}");
+        }
+        for value in identifiers(&anonymous) {
+            assert!(!named_text.contains(&value), "the named card names {value}");
+        }
+
+        let reloaded = Store::load(&dir).unwrap();
+        assert!(reloaded.find_identity("anonymous").unwrap().handed_out, "persists");
+        assert!(reloaded.identity_in_use("anonymous"), "starts with the daemon now");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Linkability: a message to a contact bound to the anonymous identity
+    /// leaves from the anonymous endpoint (the QUIC remote the contact sees)
+    /// and is signed by the anonymous key. Adding that contact starts the
+    /// anonymous endpoint.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_to_an_anonymous_contact_leave_as_the_anonymous_identity() {
+        no_relay();
+        let dir = temp_dir("anonymous-send");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let key = store.lock().unwrap().endpoint_key("default").unwrap();
+        let transport = Arc::new(
+            TransportMode::new("iroh", Some(key.secret_bytes()), None)
+                .await
+                .unwrap(),
+        );
+        let TransportMode::Iroh(manager) = transport.as_ref() else {
+            unreachable!("an iroh transport")
+        };
+        {
+            let mut state = store.lock().unwrap();
+            state.identities[0].endpoint_id = manager.endpoint_id("default");
+            // As at startup: saves allow direct paths to contacts.
+            #[cfg(feature = "relay-gate")]
+            {
+                state.direct_gates = Some(DirectGates(Arc::clone(manager)));
+            }
+        }
+
+        // Stella's phone: records each message and who connected to send it.
+        let phone = Arc::new(IrohTransport::builder().secret_key([61; 32]).bind().await.unwrap());
+        let _ = tokio::time::timeout(Duration::from_secs(5), idfon_core::relay::dialable(phone.endpoint())).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let serving = Arc::clone(&phone);
+        let accept = tokio::spawn(async move {
+            let _ = serving
+                .serve_with_remote_addr(move |message, remote| {
+                    let tx = tx.clone();
+                    async move {
+                        let ack = idfon_protocol::MessageAck {
+                            message_id: message.message_id.clone(),
+                            status: idfon_protocol::AckStatus::Accepted,
+                        };
+                        let _ = tx.send((message, remote.id));
+                        Ok(ack)
+                    }
+                })
+                .await;
+        });
+
+        let stella = idfon_core::IdentityKey::generate();
+        let added = dispatch_with_transport(
+            rpc(
+                "peer.add",
+                serde_json::json!({
+                    "identity": "anonymous",
+                    "id": stella.peer_id(),
+                    "name": "Stella",
+                    "endpoint_id": phone.endpoint().id().to_string(),
+                    "endpoint_addr": serde_json::to_string(&phone.endpoint().addr()).unwrap(),
+                }),
+            ),
+            &store,
+            Some(&transport),
+        );
+        assert_eq!(result_of(&added)["peer"]["identity"], "anonymous");
+        assert!(
+            manager.current("anonymous").is_some(),
+            "her contact started the endpoint"
+        );
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: "anonymous".into(),
+            subject: stella.peer_id(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+
+        // No `identity`: the contact's decides.
+        let sent = dispatch_with_transport(
+            rpc(
+                "message.send",
+                serde_json::json!({"to": "Stella", "text": "hi", "idempotency_key": "k1"}),
+            ),
+            &store,
+            Some(&transport),
+        );
+        assert!(sent.ok, "{sent:?}");
+        let (envelope, remote) = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("delivered")
+            .expect("one message");
+        idfon_core::verify_message(&envelope).unwrap();
+        let state = store.lock().unwrap();
+        let anonymous = state.find_identity("anonymous").unwrap();
+        let named = state.find_identity("default").unwrap();
+        assert_eq!(
+            Some(&envelope.sender.peer_id),
+            anonymous.public_key.as_ref(),
+            "signed anonymously"
+        );
+        assert_eq!(Some(&envelope.sender.endpoint_id), anonymous.endpoint_id.as_ref());
+        assert_eq!(
+            Some(remote.to_string()),
+            anonymous.endpoint_id.clone(),
+            "from the anonymous endpoint"
+        );
+        assert_ne!(Some(remote.to_string()), named.endpoint_id.clone());
+        assert_ne!(Some(&envelope.sender.peer_id), named.public_key.as_ref());
+        assert!(state.operations.iter().any(
+            |operation| operation.identity == "anonymous" && operation.target.as_deref() == Some(&stella.peer_id())
+        ));
+        drop(state);
+        accept.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Identity follows the contact: a request aimed at a contact, a room or
+    /// a held request acts as that one's identity unless `identity` names
+    /// another; a reference both identities know falls back to `default`.
+    /// Lists answer for every identity, each item naming its own.
+    #[test]
+    fn requests_act_as_the_contacts_identity() {
+        let dir = temp_dir("routing");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer("ann-id", "default", "Ann"));
+            state.peers.push(test_peer("stella-id", "anonymous", "Stella"));
+            state.peers.push(test_peer("bo-id", "default", "Bo"));
+            state.peers.push(test_peer("bo-id", "anonymous", "Bo"));
+            state.rooms.push(
+                serde_json::from_value(
+                    serde_json::json!({"id": "r1", "identity": "anonymous", "members": ["stella-id"]}),
+                )
+                .unwrap(),
+            );
+            push_event(
+                &mut state,
+                "default",
+                "evt_a".into(),
+                "message.received",
+                serde_json::json!({"peer_id": "ann-id"}),
+            );
+            push_event(
+                &mut state,
+                "anonymous",
+                "evt_s".into(),
+                "message.received",
+                serde_json::json!({"peer_id": "stella-id"}),
+            );
+        }
+        let routed = |method: &str, params: serde_json::Value| -> Option<String> {
+            let mut request = rpc(method, params);
+            prepare_request(&mut request, &store);
+            request
+                .params
+                .get("identity")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let anonymous = Some("anonymous".to_owned());
+        assert_eq!(routed("message.send", serde_json::json!({"to": "Stella"})), anonymous);
+        assert_eq!(routed("live.dial", serde_json::json!({"peer": "stella-id"})), anonymous);
+        assert_eq!(routed("live.answer", serde_json::json!({"from": "Stella"})), anonymous);
+        assert_eq!(
+            routed("access.grant", serde_json::json!({"subject": "stella-id"})),
+            anonymous
+        );
+        assert_eq!(
+            routed("access.ticket", serde_json::json!({"subject": "stella-id"})),
+            anonymous
+        );
+        assert_eq!(
+            routed("peer.doorbell", serde_json::json!({"peer": "Stella"})),
+            anonymous
+        );
+        assert_eq!(routed("peer.update", serde_json::json!({"ref": "Stella"})), anonymous);
+        assert_eq!(routed("blob.put", serde_json::json!({"peer": "Stella"})), anonymous);
+        assert_eq!(routed("room.send", serde_json::json!({"room": "r1"})), anonymous);
+        assert_eq!(
+            routed("room.create", serde_json::json!({"members": ["Stella"]})),
+            anonymous
+        );
+        assert_eq!(
+            routed("message.send", serde_json::json!({"to": "Ann"})),
+            Some("default".into())
+        );
+        assert_eq!(
+            routed("message.send", serde_json::json!({"to": "Bo"})),
+            None,
+            "known to both: default"
+        );
+        assert_eq!(
+            routed("room.create", serde_json::json!({"members": ["Ann", "Stella"]})),
+            None
+        );
+        assert_eq!(
+            routed(
+                "message.send",
+                serde_json::json!({"to": "Stella", "identity": "default"})
+            ),
+            Some("default".into()),
+            "an explicit identity wins"
+        );
+        for method in ["peer.list", "event.list", "room.list", "request.list", "daemon.status"] {
+            assert_eq!(
+                routed(method, serde_json::json!({"peer": "stella-id"})),
+                None,
+                "{method}"
+            );
+        }
+
+        let call = |method: &str, params: serde_json::Value| result_of(&dispatch(rpc(method, params), &store));
+        let ids = |list: &serde_json::Value, key: &str| -> Vec<String> {
+            list[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}:{}",
+                        item["identity"].as_str().unwrap(),
+                        item["id"].as_str().or(item["event_id"].as_str()).unwrap()
+                    )
+                })
+                .collect()
+        };
+        let peers = ids(&call("peer.list", serde_json::json!({})), "peers");
+        assert!(
+            peers.contains(&"default:ann-id".into()) && peers.contains(&"anonymous:stella-id".into()),
+            "{peers:?}"
+        );
+        let mine = ids(
+            &call("peer.list", serde_json::json!({"identity": "anonymous"})),
+            "peers",
+        );
+        assert_eq!(mine, ["anonymous:stella-id", "anonymous:bo-id"]);
+        let events = ids(&call("event.list", serde_json::json!({})), "events");
+        assert_eq!(events, ["default:evt_a", "anonymous:evt_s"]);
+        let events = ids(
+            &call("event.list", serde_json::json!({"identity": "anonymous"})),
+            "events",
+        );
+        assert_eq!(events, ["anonymous:evt_s"]);
+        assert_eq!(
+            ids(&call("room.list", serde_json::json!({})), "rooms"),
+            ["anonymous:r1"]
+        );
+        assert_eq!(
+            call("daemon.status", serde_json::json!({}))["identity"]["id"],
+            "default"
+        );
+        let listed = call("identity.list", serde_json::json!({}));
+        assert_eq!(listed["identities"][1]["anonymous"], true);
+
+        // A grant to her lands on her identity.
+        call(
+            "access.grant",
+            serde_json::json!({"subject": "stella-id", "capability": "message.send"}),
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .grants
+            .iter()
+            .any(|grant| grant.identity == "anonymous" && grant.subject == "stella-id"));
+        // Re-adding her card keeps her binding; a new contact binds to `default`.
+        let readded = call("peer.add", serde_json::json!({"id": "stella-id", "name": "Stella"}));
+        assert_eq!(readded["peer"]["identity"], "anonymous");
+        let new = call("peer.add", serde_json::json!({"id": "cy-id", "name": "Cy"}));
+        assert_eq!(new["peer"]["identity"], "default");
+        assert!(!store
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .any(|peer| peer.id == "stella-id" && peer.identity == "default"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Inbound authorization is per identity: a contact of the named identity
+    /// who reaches the anonymous identity is a stranger there (their text is
+    /// held as a contact request, their file refused), and a contact of the
+    /// anonymous identity is a stranger to the named one. Answering a call
+    /// looks only at the answering identity's contacts.
+    #[test]
+    fn a_contact_of_one_identity_is_a_stranger_to_the_other() {
+        let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public().to_string();
+        let dir = temp_dir("inbound-per-identity");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (ann, stella) = (idfon_core::IdentityKey::generate(), idfon_core::IdentityKey::generate());
+        let (ann_endpoint, stella_endpoint) = (endpoint(71), endpoint(72));
+        {
+            let mut state = store.lock().unwrap();
+            for (key, identity, name, endpoint) in [
+                (&ann, "default", "Ann", &ann_endpoint),
+                (&stella, "anonymous", "Stella", &stella_endpoint),
+            ] {
+                let mut peer = test_peer(&key.peer_id(), identity, name);
+                peer.endpoint_id = Some(endpoint.clone());
+                state.peers.push(peer);
+                state.grants.push(idfon_protocol::CapabilityGrant {
+                    capability: idfon_protocol::Capability::MessageReceive,
+                    identity: identity.into(),
+                    subject: key.peer_id(),
+                    conversation: None,
+                    active_at: "0".into(),
+                    expires_at: None,
+                    revision: 1,
+                    revoked_at: None,
+                });
+            }
+        }
+        let receive = |from: &idfon_core::IdentityKey, to: &str, id: &str, text: &str| {
+            let envelope = idfon_core::sign_message(
+                from,
+                "endpoint-x",
+                id,
+                idfon_protocol::MessageContent::Text { text: text.into() },
+                id,
+                None,
+            )
+            .unwrap();
+            let mut params = serde_json::to_value(envelope).unwrap();
+            params["identity"] = to.into();
+            dispatch(rpc("message.receive", params), &store)
+        };
+        assert_eq!(result_of(&receive(&ann, "default", "m1", "hi"))["status"], "delivered");
+        assert_eq!(
+            result_of(&receive(&stella, "anonymous", "m2", "hi"))["status"],
+            "delivered"
+        );
+        assert_eq!(result_of(&receive(&ann, "anonymous", "m3", "hi"))["status"], "held");
+        assert_eq!(result_of(&receive(&stella, "default", "m4", "hi"))["status"], "held");
+        assert!(
+            !receive(&ann, "anonymous", "m5", "IDFON-FILE/1\nname=a.txt").ok,
+            "a stranger's file is refused"
+        );
+        let state = store.lock().unwrap();
+        let held: Vec<(&str, &str)> = state
+            .contact_requests
+            .iter()
+            .map(|held| (held.identity.as_str(), held.peer_id.as_str()))
+            .collect();
+        assert!(held.contains(&("anonymous", ann.peer_id().as_str())), "{held:?}");
+        assert!(held.contains(&("default", stella.peer_id().as_str())), "{held:?}");
+        let received: Vec<(&str, &str)> = state
+            .events
+            .iter()
+            .filter(|event| event.r#type == "message.received")
+            .map(|event| (event.identity.as_str(), event.data["peer_id"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            received,
+            [
+                ("default", ann.peer_id().as_str()),
+                ("anonymous", stella.peer_id().as_str())
+            ]
+        );
+        assert_eq!(answer_callers(&state, "anonymous", None).unwrap(), [stella_endpoint]);
+        assert_eq!(answer_callers(&state, "default", None).unwrap(), [ann_endpoint]);
+        assert_eq!(
+            answer_callers(&state, "anonymous", Some("Ann")).unwrap_err().0,
+            ErrorCode::InvalidRequest
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Security review H10, per identity: each identity's endpoint allows
+    /// direct paths to its own contacts only, the anonymous one's included
+    /// before it binds.
+    #[cfg(feature = "relay-gate")]
+    #[tokio::test]
+    async fn direct_paths_are_per_identity() {
+        let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public();
+        let (ann, stella) = (endpoint(81), endpoint(82));
+        let dir = temp_dir("direct-gates-per-identity");
+        let mut store = Store::load(&dir).unwrap();
+        let mut ann_peer = test_peer("ann-account", "default", "Ann");
+        ann_peer.endpoint_id = Some(ann.to_string());
+        let mut stella_peer = test_peer("stella-account", "anonymous", "Stella");
+        stella_peer.endpoint_id = Some(stella.to_string());
+        store.peers.extend([ann_peer, stella_peer]);
+        let manager = Arc::new(
+            idfon_core::transport::TransportManager::bind_gated(None, None)
+                .await
+                .unwrap(),
+        );
+        store.direct_gates = Some(DirectGates(Arc::clone(&manager)));
+        store.save(&dir).unwrap();
+        let (named, anonymous) = (
+            manager.direct_gate("default").unwrap(),
+            manager.direct_gate("anonymous").unwrap(),
+        );
+        assert!(named.is_allowed(&ann) && !named.is_allowed(&stella));
+        assert!(anonymous.is_allowed(&stella) && !anonymous.is_allowed(&ann));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Linkability: the apps send your photo and presence only to
+    /// `visibility.audience`, which never lists a contact of the anonymous
+    /// identity, whatever the settings or their own override say.
+    #[test]
+    fn the_anonymous_identitys_contacts_see_no_photo_or_presence() {
+        let dir = temp_dir("audience");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer("ann-id", "default", "Ann"));
+            let mut stella = test_peer("stella-id", "anonymous", "Stella");
+            stella.visibility = Some(idfon_protocol::Visibility {
+                presence: Some(true),
+                photo: Some(true),
+            });
+            state.peers.push(stella);
+        }
+        assert!(
+            dispatch(
+                rpc("visibility.set", serde_json::json!({"presence": true, "photo": true})),
+                &store
+            )
+            .ok
+        );
+        for aspect in ["photo", "presence"] {
+            let audience = result_of(&dispatch(
+                rpc("visibility.audience", serde_json::json!({"aspect": aspect})),
+                &store,
+            ));
+            assert_eq!(audience["peers"], serde_json::json!(["ann-id"]), "{aspect}");
+        }
+        assert!(
+            !dispatch(
+                rpc("visibility.audience", serde_json::json!({"aspect": "name"})),
+                &store
+            )
+            .ok
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Linkability: `access.ticket` for the anonymous identity (named, or
+    /// routed by a subject bound to it) is minted under the anonymous key,
+    /// and fails rather than falling back to another identity's key.
+    #[test]
+    fn access_tickets_mint_under_the_identitys_own_key_or_fail() {
+        let dir = temp_dir("ticket-identity");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .peers
+            .push(test_peer(&"5".repeat(64), "anonymous", "Stella"));
+        let (named, anonymous) = {
+            let state = store.lock().unwrap();
+            (
+                state.find_identity("default").unwrap().public_key.clone().unwrap(),
+                state.find_identity("anonymous").unwrap().public_key.clone().unwrap(),
+            )
+        };
+        let issuer = |params: serde_json::Value| -> Result<String, String> {
+            match dispatch(rpc("access.ticket", params), &store).body {
+                ResponseBody::Success { result, .. } => {
+                    Ok(idfon_core::CapabilityTicket::decode(result["ticket"].as_str().unwrap())
+                        .unwrap()
+                        .issuer())
+                }
+                ResponseBody::Failure { error, .. } => Err(error.message),
+            }
+        };
+        assert_eq!(
+            issuer(serde_json::json!({"identity": "anonymous"})),
+            Ok(anonymous.clone())
+        );
+        assert_eq!(
+            issuer(serde_json::json!({"subject": "5".repeat(64)})),
+            Ok(anonymous.clone())
+        );
+        assert_eq!(issuer(serde_json::json!({})), Ok(named.clone()));
+        assert!(
+            issuer(serde_json::json!({"identity": "work"})).is_err(),
+            "no such identity"
+        );
+        std::fs::remove_file(dir.join("identity-anonymous.key")).unwrap();
+        let missing = issuer(serde_json::json!({"identity": "anonymous"}));
+        assert!(missing.is_err(), "no fallback to the named key: {missing:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

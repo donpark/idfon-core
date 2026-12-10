@@ -124,6 +124,28 @@ reach, design the authorization first and add a negative test.
   `allowing_a_remote_mid_connection_goes_direct` (idfon-core
   `tests/direct_gate.rs`), `saving_allows_direct_paths_to_contacts_only`
   (idfon-daemon).
+- **Nothing ties the anonymous identity to the named one.** The daemon
+  holds two identities, `default` and `anonymous` (`docs/identity.md`), each
+  with its own key and endpoint. A contact is bound to one; whatever is aimed
+  at them acts as it (`route_identity`): no wire message, card, link, ticket,
+  doorbell or call from one identity may carry the other's account id,
+  endpoint id, key or name, and inbound traffic on one identity's endpoint is
+  judged against that identity's contacts only. Never route by a session or
+  "active" identity, never fall back to `default`'s key or endpoint for an
+  anonymous request (fail instead), never send photo or presence to a contact
+  of the anonymous identity (`peer_sees`), and give every new request aimed
+  at a contact a `routed_identity` arm. iOS call media rides the call's
+  identity's endpoint (`media_call_set_identity`). Tests:
+  `the_anonymous_card_starts_its_endpoint_and_names_nothing_else`,
+  `messages_to_an_anonymous_contact_leave_as_the_anonymous_identity`,
+  `requests_act_as_the_contacts_identity`,
+  `a_contact_of_one_identity_is_a_stranger_to_the_other`,
+  `the_anonymous_identitys_contacts_see_no_photo_or_presence`,
+  `access_tickets_mint_under_the_identitys_own_key_or_fail`,
+  `the_anonymous_card_link_carries_nothing_of_the_named_identity`,
+  `a_doorbell_to_an_anonymous_contact_rings_as_the_anonymous_identity`,
+  `live_call_rides_the_in_process_identity_endpoint` (iroh-c-ffi), and
+  `direct_paths_are_per_identity` (`--features relay-gate`).
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

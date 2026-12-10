@@ -34,7 +34,7 @@ kept because it records decisions; **design** = not all implemented.
 | `relay-config.md` | relay selection at runtime — parameter (flags / app launch args / FFI / `IDFON_RELAY_*`) > configuration (app Relay settings, `~/.idfon/relay.conf`), no default (bind fails); our relays only (no n0 relays or DNS); who honors it and why the vendored libs must be re-staged (as-built) | configuring a relay, changing relay without a binary rebuild, precedence questions |
 | `config.md` | where idfon keeps things (home, daemon data, socket, `config.toml`), profiles, every setting and its env var, the `/tmp` data migration, `idfon config path`/`show` (as-built) | finding a file, adding a setting, running a second daemon, or debugging "wrong identity" |
 | `chatrooms.md` | rooms, direct fan-out, gossip |
-| `identity.md` | one you: identities collapsed into tags on contacts, what each tag lets contacts see (presence, photo), introductions and Ask Before Sharing My Card (the automation rules), the migration |
+| `identity.md` | the named and the anonymous identity, routing by contact (identity follows the card), the anonymous endpoint's lazy start, tags on contacts and what each lets contacts see (presence, photo), introductions and Ask Before Sharing My Card (the automation rules), the migration |
 | `chat-envelopes.md` | typing, read receipts, reactions, edits, presence, profile photos, doorbell keys, knocks, cards, group invites, introduction notices, sharing preferences: the app-to-app envelopes and how they name a message; group links (the plain-text join request) |
 | `mcp-transport.md` | idfon as an MCP transport binding (implemented) |
 

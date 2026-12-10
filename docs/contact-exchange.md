@@ -40,7 +40,7 @@ app "Share Contact Card"                                      ▼
 | Short links (`https://idfon.net/c/<slug>`): `contact.link` publishes a relay-only card or introduction link to the edge, `contact.resolve` reads one back into its add link | daemon (`docs/protocol.md` "Short links"; idfon-home `docs/public-links.md`) |
 | CLI `idfon contact export [--peer REF] [--direct] [--out F]` / `idfon contact import [FILE\|-]` | `crates/idfon-cli` |
 | `idfon://add/<base64url>` verb | `IdfonURL` (both apps); iOS `SceneDelegate`, mac `AppDelegate` |
-| My Card (QR + Share + Save to Contacts) | iOS Contacts tab → Add menu → "My Card"; mac sidebar → "My Card…" (exports the active identity's card) |
+| My Card (QR + Share + Save to Contacts) | iOS Contacts tab → Add menu → "My Card"; mac sidebar → "My Card…" (exports the named identity's card; `identity: "anonymous"` exports the anonymous one) |
 | Share an identity's card (any line) | iOS Identities list → tap a row (swipe "Ticket" copies the raw ticket token); mac sidebar → identity submenu → "Share Contact Card…" |
 | QR scan | iOS Add menu → "Scan QR Code" (mac has no scanner; show the code and let the phone scan); the scanner decodes the whole envelope, so `capability`/`auth` ride along like a tapped link |
 | `.vcf` document open ("Open in idfon") | `CFBundleDocumentTypes` (`public.vcard`) in both Info.plists |

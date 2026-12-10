@@ -366,6 +366,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Linkability: a doorbell for a contact of the anonymous identity (the
+    /// app passes only their key) is sealed as the anonymous identity:
+    /// signed by its key, carrying its "Anonymous (3f9a2c)" name, never the
+    /// named identity's.
+    #[test]
+    fn a_doorbell_to_an_anonymous_contact_rings_as_the_anonymous_identity() {
+        let (private, public) = keypair();
+        let (dir, store, _) = store_with_phone(None);
+        {
+            let mut state = store.lock().unwrap();
+            let mut stranger: idfon_protocol::Peer = serde_json::from_value(serde_json::json!({
+                "id": "2".repeat(64), "identity": "anonymous", "name": "stranger", "endpoint_id": null, "aliases": []
+            }))
+            .unwrap();
+            stranger.doorbell_key = Some(public.clone());
+            state.peers.push(stranger);
+        }
+        let mut request = Request {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: "seal".into(),
+            method: "doorbell.seal".into(),
+            params: serde_json::json!({"key": public}),
+        };
+        crate::prepare_request(&mut request, &store);
+        assert_eq!(request.params["identity"], "anonymous", "routed by the key's contact");
+        let response = seal_request(&request, &store);
+        let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else {
+            panic!("{response:?}")
+        };
+        let (name, sender) = open(result["sealed"].as_str().unwrap(), &private).unwrap();
+        let state = store.lock().unwrap();
+        let anonymous = state.find_identity("anonymous").unwrap();
+        let named = state.find_identity("default").unwrap();
+        assert_eq!(Some(sender.as_str()), anonymous.public_key.as_deref());
+        assert_eq!(name, anonymous.name);
+        assert_ne!(Some(sender.as_str()), named.public_key.as_deref());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn key_envelopes_parse_and_bad_keys_do_not() {
         let (_, public) = keypair();

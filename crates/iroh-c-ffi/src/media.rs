@@ -558,6 +558,10 @@ pub(crate) struct MediaCall {
     /// would otherwise shut down as soon as the dial returned. Released when
     /// the call closes.
     warm_plane: Mutex<Option<Arc<MediaPlane>>>,
+    /// The identity the call runs as: the one the call's contact (or room)
+    /// is bound to (`media_call_set_identity`; `default` until set). With
+    /// the daemon in this process, its media rides that identity's endpoint.
+    identity: Mutex<String>,
 }
 
 /// What a call runs on the media plane, under one lock.
@@ -722,7 +726,13 @@ impl MediaCall {
             forward: crate::forward::Forward::default(),
             video: crate::video::CallVideo::new(),
             warm_plane: Mutex::new(None),
+            identity: Mutex::new(DEFAULT_IDENTITY.to_owned()),
         }
+    }
+
+    /// The identity the call runs as (see [`MediaCall::identity`]).
+    pub(crate) fn identity(&self) -> String {
+        lock(&self.identity).clone()
     }
 
     fn state(&self) -> MutexGuard<'_, CallState> {
@@ -815,6 +825,37 @@ pub fn media_call_open(call_id: char_p::Ref<'_>) -> u64 {
     id
 }
 
+/// The daemon's named identity, the one a call runs as until the shell
+/// says otherwise.
+const DEFAULT_IDENTITY: &str = "default";
+
+/// Set the identity `call` runs as: the one its contact (`peer.list`'s
+/// `identity`) or room is bound to. With the daemon in this process (iOS),
+/// the call's media then rides that identity's endpoint, so a contact of the
+/// anonymous identity never sees the named identity's endpoint in a ticket
+/// or on a connection. Set it right after `media_call_open`, before the call
+/// publishes, preconnects or subscribes. Returns 0, 1 for an unknown call or
+/// an empty identity, or 2 once the call is on a media plane.
+#[ffi_export]
+pub fn media_call_set_identity(call: u64, identity: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    let identity = identity.to_str().trim();
+    if identity.is_empty() {
+        return 1;
+    }
+    {
+        let state = call.state();
+        if state.publication.is_some() || !state.subscribers.is_empty() || lock(&call.warm_plane).is_some() {
+            return 2;
+        }
+    }
+    *lock(&call.identity) = identity.to_owned();
+    tracing::info!(target: "idfon.media", call = call.id, identity, "media call identity");
+    0
+}
+
 /// Close a call: stop its publication, listen legs and incoming video, and
 /// drop the handle. The media plane shuts down once no call uses it.
 /// Idempotent; a stale handle is a no-op.
@@ -854,10 +895,11 @@ pub fn media_call_set_focus(call: u64, focused: u8) -> u8 {
 
 // --- The media plane --------------------------------------------------------
 
-/// The media plane every call shares: one endpoint and node, so a peer's
-/// publish and subscribe ride one session, and on iOS one set of side-channel
-/// mounts on the identity endpoint. Held by each publication, listen leg and
-/// video watch (`Arc`); the last one to end shuts it down.
+/// The media plane the calls of one identity share: one endpoint and node,
+/// so a peer's publish and subscribe ride one session, and on iOS one set of
+/// side-channel mounts on that identity's endpoint. Held by each
+/// publication, listen leg and video watch (`Arc`); the last one to end
+/// shuts it down.
 pub(crate) struct MediaPlane {
     pub(crate) endpoint: Endpoint,
     pub(crate) node: Node,
@@ -971,33 +1013,40 @@ pub(crate) fn call_publication(call: u64) -> Option<(Node, LocalBroadcast, BTree
     ))
 }
 
-/// The plane every call shares, alive while anything holds it.
-static PLANE: Mutex<Weak<MediaPlane>> = Mutex::new(Weak::new());
-/// Serializes building the plane: two would mount the same ALPNs twice on the
+/// Each identity's plane, alive while anything holds it. Calls of one
+/// identity share a plane; two identities never do, so a contact of one
+/// never reaches the other's endpoint through a call.
+static PLANES: Mutex<BTreeMap<String, Weak<MediaPlane>>> = Mutex::new(BTreeMap::new());
+/// Serializes building a plane: two would mount the same ALPNs twice on the
 /// identity endpoint.
 static PLANE_INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Whether the media plane is up.
+/// Whether any media plane is up.
 #[cfg(test)]
 fn plane_live() -> bool {
-    lock(&PLANE).upgrade().is_some()
+    lock(&PLANES).values().any(|plane| plane.upgrade().is_some())
 }
 
-/// The media plane, building it if nothing holds one. Runs on the shared
-/// executor's runtime (the node's tasks live there).
-pub(crate) async fn plane() -> anyhow::Result<Arc<MediaPlane>> {
-    if let Some(plane) = lock(&PLANE).upgrade() {
+fn live_plane(identity: &str) -> Option<Arc<MediaPlane>> {
+    lock(&PLANES).get(identity).and_then(Weak::upgrade)
+}
+
+/// `identity`'s media plane, building it if nothing holds one. Runs on the
+/// shared executor's runtime (the node's tasks live there).
+pub(crate) async fn plane(identity: &str) -> anyhow::Result<Arc<MediaPlane>> {
+    if let Some(plane) = live_plane(identity) {
         return Ok(plane);
     }
     let _building = PLANE_INIT.lock().await;
-    if let Some(plane) = lock(&PLANE).upgrade() {
+    if let Some(plane) = live_plane(identity) {
         return Ok(plane);
     }
     apply_media_paths();
-    // One endpoint per device: with the daemon in this process (iOS), calls
-    // ride the active identity's endpoint, which the relay admits; otherwise
-    // (the mac app, whose daemon is a child process) the plane binds its own.
-    let plane = match idfon_daemon::in_process_transport() {
+    // One endpoint per identity: with the daemon in this process (iOS),
+    // calls ride the endpoint of the identity the call runs as, which the
+    // relay admits; otherwise (the mac app, whose daemon is a child process)
+    // the plane binds its own.
+    let plane = match idfon_daemon::in_process_transport(identity) {
         Some(transport) => {
             let endpoint = transport.endpoint().clone();
             let node = Node::new(endpoint.clone(), LiveLayout::default().config());
@@ -1021,9 +1070,11 @@ pub(crate) async fn plane() -> anyhow::Result<Arc<MediaPlane>> {
             }
         }
     };
-    tracing::info!(target: "idfon.media", id = %plane.endpoint.id().fmt_short(), "media plane started");
+    tracing::info!(target: "idfon.media", id = %plane.endpoint.id().fmt_short(), identity, "media plane started");
     let plane = Arc::new(plane);
-    *lock(&PLANE) = Arc::downgrade(&plane);
+    let mut planes = lock(&PLANES);
+    planes.retain(|_, plane| plane.strong_count() > 0);
+    planes.insert(identity.to_owned(), Arc::downgrade(&plane));
     Ok(plane)
 }
 
@@ -1429,7 +1480,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         crate::switches::refresh();
         let setup_started = std::time::Instant::now();
         tracing::info!(target: "idfon.media", "live endpoint setup begin");
-        let plane = plane().await?;
+        let plane = plane(&call.identity()).await?;
         tracing::info!(target: "idfon.media", elapsed_ms = setup_started.elapsed().as_millis() as u64, "live endpoint setup returned");
         // Start a shared near-zero media timeline only after endpoint setup;
         // MoQ consumers expect track PTS to begin near the start of publish.
@@ -1981,7 +2032,7 @@ pub fn media_live_preconnect(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::
         .unwrap_or_else(|| EndpointAddr::from(ticket.peer()));
     crate::util::TOKIO_EXECUTOR.spawn(async move {
         let started = std::time::Instant::now();
-        let plane = match plane().await {
+        let plane = match plane(&call.identity()).await {
             Ok(plane) => plane,
             Err(err) => {
                 tracing::warn!(target: "idfon.media", call = call.id, "preconnect: no media plane: {err:#}");
@@ -2039,7 +2090,7 @@ pub fn media_live_subscribe_with_addrs(call: u64, ticket: char_p::Ref<'_>, addrs
     // dial address (the invite's `addr=`), which dials without discovery.
     let addrs = addrs.to_str();
     let addr = (!addrs.is_empty()).then(|| known_addr(&ticket, addrs)).flatten();
-    let plane = match tokio_executor(plane()) {
+    let plane = match tokio_executor(plane(&call.identity())) {
         Ok(plane) => plane,
         Err(err) => {
             call.set_sub_state(SUB_FAILED);
@@ -3034,7 +3085,7 @@ pub fn media_live_add_member(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::
     }
     let addrs = addrs.to_str();
     let addr = (!addrs.is_empty()).then(|| known_addr(&ticket, addrs)).flatten();
-    let plane = match tokio_executor(plane()) {
+    let plane = match tokio_executor(plane(&call.identity())) {
         Ok(plane) => plane,
         Err(err) => {
             call.set_error(Some(format!("{err:#}")));
@@ -3915,10 +3966,12 @@ mod tests {
         clear_playback_cb();
     }
 
-    /// One endpoint per device: with the daemon running in this process (as on
-    /// iOS), a call publishes on the active identity's endpoint (which a
-    /// webhook-mode relay admits), a separate node can subscribe to it, and
-    /// hanging up unmounts the call without closing the daemon's endpoint.
+    /// One endpoint per identity: with the daemon running in this process (as
+    /// on iOS), a call publishes on the endpoint of the identity it runs as
+    /// (which a webhook-mode relay admits), a separate node can subscribe to
+    /// it, and hanging up unmounts the call without closing the daemon's
+    /// endpoint. A call as the anonymous identity rides the anonymous
+    /// endpoint, never the named one (linkability).
     #[test]
     fn live_call_rides_the_in_process_identity_endpoint() {
         let _guard = crate::util::MEDIA_TEST_GUARD
@@ -3938,7 +3991,7 @@ mod tests {
         let daemon = std::thread::spawn(move || idfon_daemon::run_blocking(config));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let transport = loop {
-            if let Some(transport) = idfon_daemon::in_process_transport() {
+            if let Some(transport) = idfon_daemon::in_process_transport("default") {
                 break transport;
             }
             assert!(std::time::Instant::now() < deadline, "daemon never bound");
@@ -3989,6 +4042,40 @@ mod tests {
             !transport.endpoint().is_closed(),
             "hangup left the daemon's endpoint open"
         );
+
+        // A call with a contact of the anonymous identity, once its card is
+        // out (which starts its endpoint).
+        assert!(
+            idfon_daemon::in_process_transport("anonymous").is_none(),
+            "the anonymous endpoint waits for its card to go out"
+        );
+        let export = serde_json::json!({
+            "version": idfon_protocol::PROTOCOL_VERSION,
+            "id": "export",
+            "method": "contact.export",
+            "params": {"identity": "anonymous"},
+        });
+        let (_, ok) = idfon_daemon::request_json(export.to_string().as_bytes()).expect("export");
+        assert!(ok, "the anonymous card exports");
+        let anonymous = idfon_daemon::in_process_transport("anonymous").expect("anonymous endpoint started");
+        let anonymous_call = TestCall::open();
+        assert_eq!(
+            super::media_call_set_identity(anonymous_call.handle, c"anonymous".into()),
+            0
+        );
+        let ticket: super::BroadcastTicket = anonymous_call
+            .publish(true, AudioCodec::Opus, 48_000, 1)
+            .parse()
+            .expect("ticket");
+        assert_eq!(ticket.peer(), anonymous.endpoint().id(), "on the anonymous endpoint");
+        assert_ne!(ticket.peer(), transport.endpoint().id(), "never on the named one");
+        assert_eq!(
+            super::media_call_set_identity(anonymous_call.handle, c"default".into()),
+            2,
+            "a publishing call keeps its identity"
+        );
+        drop(anonymous_call);
+        assert!(!super::plane_live(), "the anonymous plane goes with its call");
 
         let mut client = idfon_client::Client::connect(&socket.to_string_lossy()).expect("connect");
         let shutdown = serde_json::json!({

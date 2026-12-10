@@ -528,6 +528,8 @@ mod tests {
             public_key: None,
             active: true,
             share: None,
+            anonymous: false,
+            handed_out: false,
         }
     }
 
