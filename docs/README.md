@@ -13,7 +13,7 @@ kept because it records decisions; **design** = not all implemented.
 | `../AGENTS.md` | repository working rules, the **security invariants** (state sync own-account only, call media members-only, remote handlers check the QUIC remote id; each with its guard test) and the iOS shipping checklist (gated IPA, credentials, build numbers, upload verification, TestFlight push smoke test) | shipping an iOS update, checking agent workflow rules, or touching sync, call media, or any remote-reachable handler |
 | `communication-model.md` | identities, peers, messages, grants | anything about the core model |
 | `daemon.md` | why there is a daemon at all; the daemon as packaging of the feature functions | questioning the process model |
-| `protocol.md` | daemon JSON IPC methods/params, contact requests (unknown senders), introductions (the signed token, `contact.introduce`/`contact.inspect`) | adding/changing an RPC or a client |
+| `protocol.md` | daemon JSON IPC methods/params, contact requests (unknown senders), introductions (the signed token, `contact.introduce`/`contact.inspect`), short links (`contact.link`/`contact.resolve`) | adding/changing an RPC or a client |
 | `live-control.md` | the 1:1 call control envelope (`IDFON-LIVE/1`): actions, fields, flows, the call id, the two codecs (Rust `idfon_protocol::live_control`, Swift IdfonShared) and their shared conformance vectors | changing call signaling, or adding a call-control field |
 | `build.md` | which subprojects to rebuild after a change; the Rust/FFI target dirs; `pnpm build`/`pnpm voice build` orchestration; build-time options (`IDFON_TTS_PHONON`) | touching a shared crate or the c-ffi crate, unsure what needs rebuilding, building/cleaning everything, or toggling a build-time option |
 

@@ -29,6 +29,7 @@ mod build_info;
 mod diag_views;
 mod doorbell;
 mod introductions;
+mod links;
 mod live;
 mod markdown;
 mod mcp;
@@ -1373,6 +1374,16 @@ async fn handle_request(
             request.params["identity"] = serde_json::Value::String(session_identity.clone());
         }
         return encode_json(&doorbell::ring_request(&request, store).await).map_err(io::Error::other);
+    }
+    if request.method == "contact.link" {
+        let mut request = request.clone();
+        if request_text(&request.params, "identity").is_none() {
+            request.params["identity"] = serde_json::Value::String(session_identity.clone());
+        }
+        return encode_json(&links::link_request(&request, store, transport).await).map_err(io::Error::other);
+    }
+    if request.method == "contact.resolve" {
+        return encode_json(&links::resolve_request(&request).await).map_err(io::Error::other);
     }
     if request.method == "doorbell.seal" {
         let mut request = request.clone();
