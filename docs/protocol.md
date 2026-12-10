@@ -338,6 +338,11 @@ an `IDFON-ARTIFACT/1` envelope publishes a durable result and an `IDFON-REF/1`
 envelope asks about part of one. A message body may carry reply text followed by
 one or more trailing `IDFON-*/1` envelopes; see `docs/idfon-artifacts.md`.
 
+Contact changes surface the same way: `peer.created`, `peer.updated` and
+`peer.removed`, each with `data: { peer }`, whichever client made the change.
+The apps wait on these together with `message.received` (`types`) and refresh
+every list that keeps a copy of the contacts.
+
 ### Events
 
 Events are persisted per identity, FIFO, with monotonically increasing
@@ -347,7 +352,7 @@ as `contact.request` (see "Contact requests").
 
 | method | params | result |
 |---|---|---|
-| `event.list` | `{ follow?, after?, type?, peer? }` | `{ events: [Event] }`; Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. |
+| `event.list` | `{ follow?, after?, type?, types?, peer? }` | `{ events: [Event] }` (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. |
 | `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event, or `{ events: [] }` on timeout (success — not an error) |
 
 ### Operations
