@@ -25,10 +25,14 @@ key. Requests don't name an identity:
   identity that one is bound to (`route_identity`): `message.send`,
   `live.dial`, `live.answer`, `peer.update`/`remove`/`device.*`,
   `access.*` (`subject`), `peer.doorbell`, `session.start`, `blob.put` and
-  `blob.get` (optional `peer`), `room.*` (the room's), `request.accept`/
-  `decline`, `request.unblock`, `contact.introduce` (`to`, else `ref`),
-  `policy.*` (`subject`), and `doorbell.seal` (the contact whose key it is).
-  A reference both identities know falls back to `default`.
+  `blob.get` (optional `peer`; else the contact whose endpoint the ticket
+  names), `room.*` (the room's), `room.create` (the identity every member
+  knows), `request.accept`/`decline`, `request.unblock`,
+  `contact.introduce` (`to`, else `ref`), `policy.*` (`subject`), and
+  `doorbell.seal` (the contact whose key it is).
+- **A reference both identities know is refused** (`AmbiguousPeer`, "pass
+  identity"): the same person can be a contact of both, and acting as
+  either could answer one card's thread as the other. Pass `identity`.
 - **Anything else** acts as `default`.
 - **Lists answer for every identity** unless `identity` narrows them:
   `peer.list`, `event.list`/`event.wait`, `room.list`, `request.list`,
@@ -37,7 +41,12 @@ key. Requests don't name an identity:
 - **`peer.add`** binds the new contact to `identity` when given (the card you
   handed them); without it, a contact you already have keeps their binding,
   and a new one binds to `default`. Adding a contact of the anonymous
-  identity starts its endpoint.
+  identity starts its endpoint; if it can't start, the add fails (the
+  contact stays stored; retry the add). Adding one of your own cards under
+  the other identity is refused.
+- **A group is one identity** (`room.create`/`room.update`): every member
+  must know it. A member only the other identity knows is refused by name
+  ("Ann knows a different you; leave them out or make a separate group").
 
 **The anonymous endpoint starts on first use.** At startup only `default`
 binds, and `anonymous` too once its card has been handed out
@@ -57,10 +66,28 @@ presence (`visibility.audience` leaves them out whatever the settings), and
 anything signed by the named key (`access.ticket` for `anonymous` mints
 under the anonymous key or fails).
 
+**What one endpoint never gives out of the other's:**
+
+- **Blobs.** One store backs both endpoints, but each serves only the blobs
+  put for it (a `served-<endpoint>-<hash>` tag); any other hash is refused
+  the same way, held or not. `blob.put` mints the ticket on the identity's
+  endpoint, so pass `peer` (or `identity`) on every chunk; `message.send`
+  refuses a file whose ticket names the other identity's endpoint.
+- **The health probe:** only the named identity's call plane answers it.
+- **Queued sends:** a message on one endpoint resends only that identity's
+  queue to the sender.
+- **State sync** carries one identity's events, to your own devices only;
+  events about the other identity, or a new identity, never merge.
+- **Relay admission** labels endpoints by kind (`self`, `contact`,
+  `contact device`), never by name.
+- **Duplicates** are tracked per identity: the same sender writing to both
+  cards with one key is two messages.
+
 **Calls on iOS** ride the in-process daemon's endpoint of the identity the
-call runs as: the app calls `media_call_set_identity(call, identity)` after
-`media_call_open`, with the contact's or room's `identity` (`default` until
-set).
+call runs as: the app calls `media_call_set_identity(call, identity)` right
+after `media_call_open`, with the contact's or room's `identity` (`default`
+until set). The first plane taken for the call (publish, subscribe or a
+ringing preconnect) fixes it; a later set returns 2.
 
 ## Tags
 

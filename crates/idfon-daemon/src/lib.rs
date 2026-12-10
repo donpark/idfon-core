@@ -453,6 +453,10 @@ const HISTORY_FLOOR_SECS: u64 = 15;
 /// What the receive path remembers of a message to drop repeats.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ReceivedKey {
+    /// The identity it arrived at: a sender who knows both of your cards
+    /// writes to each on its own, and one must not swallow the other.
+    #[serde(default = "default_identity_id")]
+    identity: String,
     peer_id: String,
     idempotency_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,9 +468,21 @@ struct ReceivedKey {
     at: u64,
 }
 
+fn default_identity_id() -> String {
+    DEFAULT_IDENTITY.into()
+}
+
 impl ReceivedKey {
-    fn new(peer_id: &str, idempotency_key: &str, conversation: Option<&str>, message_id: &str, text: &str) -> Self {
+    fn new(
+        identity: &str,
+        peer_id: &str,
+        idempotency_key: &str,
+        conversation: Option<&str>,
+        message_id: &str,
+        text: &str,
+    ) -> Self {
         Self {
+            identity: identity.into(),
             peer_id: peer_id.into(),
             idempotency_key: idempotency_key.into(),
             conversation: conversation.map(str::to_owned),
@@ -914,11 +930,14 @@ impl Store {
         format!("msg_{}", self.message_counter)
     }
 
-    /// Index of the identity `reference` names: its id or its display name.
+    /// Index of the identity `reference` names: its id, else its display
+    /// name. Ids first: a named identity once renamed "anonymous" must not
+    /// answer for the anonymous one.
     fn identity_index(&self, reference: &str) -> Option<usize> {
         self.identities
             .iter()
-            .position(|identity| identity.id == reference || identity.name == reference)
+            .position(|identity| identity.id == reference)
+            .or_else(|| self.identities.iter().position(|identity| identity.name == reference))
     }
 
     /// The identity `reference` names: its id or its display name.
@@ -1141,7 +1160,13 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             })
             .collect()
     };
-    for (identity, key) in bound_keys.iter().filter(|(id, _)| id != "default") {
+    // On iroh, the other identities start below through
+    // `ensure_identity_live`, the path a first use takes: in-process callers
+    // are served from here on, and one handing the anonymous card out now
+    // would otherwise bind its endpoint a second time.
+    let iroh = matches!(transport.as_ref(), TransportMode::Iroh(_));
+    let (wired_here, started_live): (Vec<_>, Vec<_>) = bound_keys.iter().partition(|(id, _)| !iroh || id == "default");
+    for (identity, key) in wired_here.iter().filter(|(id, _)| id != "default") {
         transport.add_identity(identity, *key).await?;
     }
     if let TransportMode::Iroh(manager) = transport.as_ref() {
@@ -1165,18 +1190,26 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // `mcp.configure` value), so runtime configuration needs no
     // re-registration. The env var keeps the C ABI unchanged (same precedent
     // as IDFON_IDLE_EXIT_SECS).
-    for (identity, _) in &bound_keys {
+    for (identity, _) in &wired_here {
         wire_identity(Arc::clone(&transport), Arc::clone(&store), identity.clone());
         wire_sync_identity(Arc::clone(&transport), Arc::clone(&store), identity.clone()).await;
     }
-    resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
     // Blobs from an earlier run stay fetchable: serve the store on every
     // identity endpoint now, not only after this run's first `put`.
     if let TransportMode::Iroh(manager) = transport.as_ref() {
-        for (identity, _) in &bound_keys {
+        for (identity, _) in &wired_here {
             serve_stored_blobs(&data_dir, manager, identity);
         }
     }
+    for (identity, _) in started_live {
+        let (store, transport, identity) = (Arc::clone(&store), Arc::clone(&transport), identity.clone());
+        // On a runtime worker: it blocks in place.
+        let started = tokio::spawn(async move { ensure_identity_live(&store, &transport, &identity) }).await;
+        if let Ok(Err(error)) | Err(error) = started.map_err(io::Error::other) {
+            tracing::warn!(target: "idfon.daemon", "an identity endpoint did not start: {error}");
+        }
+    }
+    resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
     // Relay auto-enrollment (idfon-edge/docs/relay-auth.md §6): keeps every identity and
     // peer device endpoint admitted at the relay's auth service. No-op unless
     // IDFON_RELAY_ENROLL_URL is set.
@@ -1277,7 +1310,8 @@ async fn serve(
                 continue;
             }
         };
-        prepare_request(&mut request, &store);
+        // An ambiguous target is refused by the dispatch below.
+        let _ = prepare_request(&mut request, &store);
         if request.method == "event.list"
             && request
                 .params
@@ -1318,41 +1352,52 @@ async fn serve(
 
 /// Per-request canonicalization (`rpc::normalize_request`: legacy method
 /// names and the `peer` param), then [`route_identity`]. Idempotent.
-fn prepare_request(request: &mut Request, store: &Arc<Mutex<Store>>) {
+fn prepare_request(request: &mut Request, store: &Arc<Mutex<Store>>) -> Result<(), Ambiguous> {
     idfon_protocol::rpc::normalize_request(request);
-    route_identity(request, &store.lock().expect("store mutex poisoned"));
+    route_identity(request, &store.lock().expect("store mutex poisoned"))
 }
+
+/// A request without `identity` aimed at a contact (or room, key, request)
+/// that more than one of your identities knows: acting as either could
+/// answer one card's thread as the other, so the caller must pick.
+#[derive(Debug, PartialEq)]
+struct Ambiguous;
+
+/// Where a request is aimed, for [`routed_identity`]: `None` at nothing
+/// bound to an identity, else the one identity, or [`Ambiguous`].
+type Route = Option<Result<String, Ambiguous>>;
 
 /// Identity follows the contact (idfon-home docs/identity-cards.md
 /// "Identity follows the card"): an explicit `identity` param wins; a request
 /// aimed at a contact, a room or a contact request acts as the identity that
 /// one is bound to ([`routed_identity`]), filled in here. Anything else
 /// carries no `identity`: handlers act as `default` ([`request_identity`]),
-/// and lists answer for every identity, each item naming its own.
-fn route_identity(request: &mut Request, state: &Store) {
+/// and lists answer for every identity, each item naming its own. A target
+/// more than one identity knows is [`Ambiguous`]: pass `identity`.
+fn route_identity(request: &mut Request, state: &Store) -> Result<(), Ambiguous> {
     let Some(params) = request.params.as_object() else {
-        return;
+        return Ok(());
     };
     // An explicit `null` counts as absent, like a missing key.
     if params.get("identity").is_some_and(|value| !value.is_null()) {
-        return;
+        return Ok(());
     }
-    if let Some(identity) = routed_identity(state, &request.method, &request.params) {
+    if let Some(identity) = routed_identity(state, &request.method, &request.params).transpose()? {
         request.params["identity"] = serde_json::Value::String(identity);
     }
+    Ok(())
 }
 
 /// The identity a request without `identity` acts as, from what it is aimed
 /// at: the contact (`to`, `ref`, `subject`, `from`, `peer`), the room, the
 /// held contact request or blocked sender, or the contact whose doorbell
-/// key is being sealed to. `None` when it names none of these, or when the
-/// reference matches contacts of more than one identity (then `default`;
-/// pass `identity` to pick).
-fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> Option<String> {
+/// key is being sealed to. `None` when it names none of these; [`Ambiguous`]
+/// when the reference matches contacts of more than one identity.
+fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> Route {
     let text = |key: &str| request_text(params, key).filter(|value| !value.is_empty());
     let room = || {
         let room = text("room")?;
-        one_identity(
+        route_of(
             state
                 .rooms
                 .iter()
@@ -1362,7 +1407,7 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> O
     };
     let peer = |key: &str| {
         let reference = text(key)?;
-        one_identity(
+        route_of(
             state
                 .peers
                 .iter()
@@ -1384,27 +1429,36 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> O
         | "room.call.leave"
         | "room.call.status"
         | "room.call.peer_lost" => room(),
-        // A new room acts as its members' identity when they share one.
+        // A new room acts as the one identity every member knows; members
+        // that know both leave the choice open (`room_create` refuses a mix).
         "room.create" => {
-            let members: Vec<String> = params
+            let mut shared: Option<Vec<&String>> = None;
+            for member in params
                 .get("members")
                 .and_then(serde_json::Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            one_identity(
-                state
+            {
+                let known: Vec<&String> = state
                     .peers
                     .iter()
-                    .filter(|peer| members.iter().any(|member| peer_matches(peer, member)))
-                    .map(|peer| &peer.identity),
-            )
+                    .filter(|peer| peer_matches(peer, member))
+                    .map(|peer| &peer.identity)
+                    .collect();
+                if known.is_empty() {
+                    continue;
+                }
+                shared = Some(match shared {
+                    None => known,
+                    Some(shared) => shared.into_iter().filter(|identity| known.contains(identity)).collect(),
+                });
+            }
+            route_of(shared?.into_iter())
         }
         "request.accept" | "request.decline" => {
             let id = text("request_id")?;
-            one_identity(
+            route_of(
                 state
                     .contact_requests
                     .iter()
@@ -1414,7 +1468,7 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> O
         }
         "request.unblock" => {
             let id = text("peer_id")?;
-            one_identity(
+            route_of(
                 state
                     .blocked_senders
                     .iter()
@@ -1425,7 +1479,7 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> O
         // The doorbell is sealed by the identity the key's owner knows.
         "doorbell.seal" => {
             let key = text("key")?;
-            one_identity(
+            route_of(
                 state
                     .peers
                     .iter()
@@ -1435,10 +1489,34 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> O
         }
         // The token is for the chat it goes to (`to`); else the subject's.
         "contact.introduce" => peer("to").or_else(|| peer("ref")),
-        "peer.doorbell" | "session.start" | "blob.put" | "blob.get" => peer("peer"),
+        "peer.doorbell" | "session.start" | "blob.put" => peer("peer"),
+        // A fetch dials from the identity that knows the blob's sender.
+        "blob.get" => peer("peer").or_else(|| {
+            let ticket: iroh_blobs::ticket::BlobTicket = text("blob_ticket")?.parse().ok()?;
+            let provider = ticket.addr().id.to_string();
+            route_of(
+                state
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.knows_endpoint(&provider))
+                    .map(|peer| &peer.identity),
+            )
+        }),
         "policy.set" | "policy.dry_run" => peer("subject"),
         _ => idfon_protocol::rpc::peer_param_key(method).and_then(peer),
     }
+}
+
+/// The [`Route`] for the identities a target's matches are bound to.
+fn route_of<'a>(identities: impl Iterator<Item = &'a String>) -> Route {
+    let mut found: Option<&String> = None;
+    for identity in identities {
+        match found {
+            Some(existing) if existing != identity => return Some(Err(Ambiguous)),
+            _ => found = Some(identity),
+        }
+    }
+    found.cloned().map(Ok)
 }
 
 /// The single identity among `identities`; `None` for none or several.
@@ -1477,7 +1555,8 @@ async fn handle_request(
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
 ) -> io::Result<Vec<u8>> {
-    prepare_request(&mut request, store);
+    // An ambiguous target is refused by the dispatch below.
+    let _ = prepare_request(&mut request, store);
     if request.method == "event.wait" {
         let timeout = request
             .params
@@ -1607,7 +1686,7 @@ async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Stor
                             "sync endpoint is not an enrolled account device",
                         ));
                     }
-                    let added = merge_state_events(&store, &envelope)?;
+                    let added = merge_state_events(&store, &identity, &envelope)?;
                     let response =
                         serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
                     send.write_all(&response).await.map_err(io::Error::other)?;
@@ -1651,10 +1730,10 @@ fn sync_sender_allowed(state: &Store, identity: &str, account_id: &str, remote: 
     clippy::result_large_err,
     reason = "the Err is the RPC Response the handler returns as is"
 )]
-fn merge_synced_events(state: &mut Store, events: &[idfon_protocol::Event]) -> Result<usize, Response> {
+fn merge_synced_events(state: &mut Store, identity: &str, events: &[idfon_protocol::Event]) -> Result<usize, Response> {
     let mut added = 0;
     for event in events {
-        if state.events.iter().any(|existing| existing.event_id == event.event_id) {
+        if !synced_for(event, identity) || state.events.iter().any(|existing| existing.event_id == event.event_id) {
             continue;
         }
         apply_state_event(state, event)?;
@@ -1671,9 +1750,29 @@ fn merge_synced_events(state: &mut Store, events: &[idfon_protocol::Event]) -> R
     Ok(added)
 }
 
-fn merge_state_events(store: &Arc<Mutex<Store>>, envelope: &idfon_protocol::StateSyncEnvelope) -> io::Result<usize> {
+/// Whether a synced event is about `identity` alone, the identity whose
+/// devices sync it: each device has its own anonymous identity, so another
+/// identity's events (or a new identity) never come across.
+fn synced_for(event: &idfon_protocol::Event, identity: &str) -> bool {
+    event.identity == identity
+        && event.r#type != "identity.created"
+        && event.data.as_object().is_none_or(|data| {
+            data.values().all(|value| {
+                value
+                    .get("identity")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|inner| inner == identity)
+            })
+        })
+}
+
+fn merge_state_events(
+    store: &Arc<Mutex<Store>>,
+    identity: &str,
+    envelope: &idfon_protocol::StateSyncEnvelope,
+) -> io::Result<usize> {
     let mut state = store.lock().expect("store mutex poisoned");
-    let added = merge_synced_events(&mut state, &envelope.events)
+    let added = merge_synced_events(&mut state, identity, &envelope.events)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state event"))?;
     let data_dir = state.data_dir.clone();
     state.save(&data_dir)?;
@@ -1720,7 +1819,7 @@ fn refused(error: &io::Error) -> bool {
 /// instead: delivered now, an invite or hang-up from a call long over would
 /// act on the call the peer is in now.
 fn resume_pending_operations(store: Arc<Mutex<Store>>, transport: Arc<TransportMode>) {
-    resume_queued(&store, &transport, None, true, 4);
+    resume_queued(&store, &transport, None, None, true, 4);
 }
 
 /// Re-attempt the outbox: queued sends (only `target`'s when given; `stale`
@@ -1732,6 +1831,7 @@ fn resume_queued(
     store: &Arc<Mutex<Store>>,
     transport: &Arc<TransportMode>,
     target: Option<&str>,
+    identity: Option<&str>,
     stale: bool,
     attempts: usize,
 ) -> usize {
@@ -1746,6 +1846,7 @@ fn resume_queued(
                 waiting
                     && operation.outbound.is_some()
                     && target.is_none_or(|target| operation.target.as_deref() == Some(target))
+                    && identity.is_none_or(|identity| operation.identity == identity)
             })
             .map(|operation| {
                 (
@@ -1888,9 +1989,9 @@ fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Opt
     let resumed = match targets {
         Some(targets) => targets
             .iter()
-            .map(|target| resume_queued(store, transport, Some(target), false, 2))
+            .map(|target| resume_queued(store, transport, Some(target), None, false, 2))
             .sum(),
-        None => resume_queued(store, transport, None, false, 2),
+        None => resume_queued(store, transport, None, None, false, 2),
     };
     success(request, serde_json::json!({"resumed": resumed}))
 }
@@ -1921,7 +2022,7 @@ fn spawn_receiver(
                         .flatten();
                     let mut params = serde_json::to_value(message)
                         .map_err(|error| idfon_core::transport::TransportError::Failed(error.to_string()))?;
-                    params["identity"] = serde_json::Value::String(identity);
+                    params["identity"] = serde_json::Value::String(identity.clone());
                     if let Some(remote_addr) = remote_addr {
                         params[REMOTE_ADDR_PARAM] = serde_json::Value::String(remote_addr);
                     }
@@ -1932,8 +2033,11 @@ fn spawn_receiver(
                         params,
                     };
                     let response = dispatch(request, &store);
+                    // Only what waits on this identity: resending the other
+                    // card's queue the moment this one hears from someone
+                    // who knows both would tie the two together in time.
                     if response.ok && !sender.is_empty() {
-                        resume_queued(&store, &transport, Some(&sender), false, 2);
+                        resume_queued(&store, &transport, Some(&sender), Some(&identity), false, 2);
                     }
                     match response.body {
                         ResponseBody::Success { result, .. } => Ok(idfon_protocol::MessageAck {
@@ -2065,8 +2169,11 @@ fn ensure_identity_live(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode
         if let Some(item) = state.identities.iter_mut().find(|item| item.id == identity) {
             item.endpoint_id = endpoint_id;
         }
-        // Also fills the new endpoint's direct-path gate.
-        state.save(&data_dir)?;
+        // Also fills the new endpoint's direct-path gate. A failed save
+        // must not leave the endpoint bound but deaf: wire it anyway.
+        if let Err(error) = state.save(&data_dir) {
+            tracing::warn!(target: "idfon.daemon", identity, "identity endpoint started unsaved: {error}");
+        }
     }
     // wire_identity locks the store itself: never call it holding the lock.
     wire_identity(Arc::clone(transport), Arc::clone(store), identity.to_owned());
@@ -3308,7 +3415,15 @@ fn dispatch_with_transport(
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
 ) -> Response {
-    prepare_request(&mut request, store);
+    if prepare_request(&mut request, store).is_err() {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::AmbiguousPeer,
+            "more than one of your identities knows this contact; pass identity".into(),
+            false,
+        );
+    }
     if let Err(error) = validate_request(&request) {
         let (code, message) = match error {
             idfon_protocol::ProtocolError::InvalidVersion(version) => (
@@ -3704,6 +3819,58 @@ fn resolve_peer_id(state: &Store, identity_id: &str, peer_ref: &str) -> String {
         .unwrap_or_else(|| peer_ref.to_owned())
 }
 
+/// Rule 2 (idfon-home docs/identity-cards.md): a group acts as one of your
+/// identities, so each member must know that one. A group of Ann (who knows
+/// your anonymous card) and Bob (who knows your name) would show each the
+/// other card. The names of the members only another identity knows; refs
+/// that name no contact are not counted.
+fn members_knowing_another_you(state: &Store, identity_id: &str, member_refs: &[String]) -> Vec<String> {
+    member_refs
+        .iter()
+        .filter_map(|member_ref| {
+            let mut other = None;
+            for peer in state.peers.iter().filter(|peer| peer_matches(peer, member_ref)) {
+                if peer.identity == identity_id {
+                    return None;
+                }
+                other.get_or_insert_with(|| {
+                    if peer.name.is_empty() {
+                        member_ref.clone()
+                    } else {
+                        peer.name.clone()
+                    }
+                });
+            }
+            other
+        })
+        .collect()
+}
+
+/// The refusal for [`members_knowing_another_you`], or `None` when every
+/// member knows `identity_id`.
+fn refuse_mixed_identities(
+    request: &Request,
+    state: &Store,
+    identity_id: &str,
+    member_refs: &[String],
+) -> Option<Response> {
+    let others = members_knowing_another_you(state, identity_id, member_refs);
+    if others.is_empty() {
+        return None;
+    }
+    let verb = if others.len() == 1 { "knows" } else { "know" };
+    Some(error_response(
+        request.id.clone(),
+        &request.method,
+        ErrorCode::InvalidRequest,
+        format!(
+            "mixed identities: {} {verb} a different you; leave them out or make a separate group",
+            others.join(", ")
+        ),
+        false,
+    ))
+}
+
 fn room_matches(room: &idfon_protocol::Room, room_ref: &str) -> bool {
     room.id == room_ref || room.name.as_deref() == Some(room_ref)
 }
@@ -3980,6 +4147,9 @@ fn room_create(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
             false,
         );
     }
+    if let Some(response) = refuse_mixed_identities(request, &state, &identity_id, &member_refs) {
+        return response;
+    }
     if state
         .rooms
         .iter()
@@ -4120,6 +4290,12 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
             });
     let mut state = store.lock().expect("store mutex poisoned");
     let identity_id = identity_id_of(&state, &identity_ref);
+    if let Some(response) = member_refs
+        .as_ref()
+        .and_then(|refs| refuse_mixed_identities(request, &state, &identity_id, refs))
+    {
+        return response;
+    }
     let members = member_refs.map(|refs| {
         refs.iter()
             .map(|member_ref| resolve_peer_id(&state, &identity_id, member_ref))
@@ -4205,6 +4381,24 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
     }
     success(request, serde_json::json!({ "removed": removed }))
+}
+
+/// The other identity whose endpoint a blob ticket in `text` names, when
+/// `identity` sends it: the receiver would fetch from that endpoint and
+/// learn both are yours. `blob.put` with `peer` (or `identity`) mints the
+/// ticket on the right one.
+fn ticket_from_another_identity(state: &Store, identity: &str, text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("ticket="))
+        .filter_map(|ticket| ticket.parse::<iroh_blobs::ticket::BlobTicket>().ok())
+        .find_map(|ticket| {
+            let provider = ticket.addr().id.to_string();
+            state
+                .identities
+                .iter()
+                .find(|other| other.id != identity && other.endpoint_id.as_deref() == Some(provider.as_str()))
+                .map(|other| other.id.clone())
+        })
 }
 
 /// A time-bound send: a group-call control (`IDFON-LIVE/1` with `room=`).
@@ -4418,6 +4612,19 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             )
         }
     };
+    if let Some(other) = ticket_from_another_identity(&state, &identity.id, &text) {
+        tracing::warn!(target: "idfon.daemon", identity = %identity.id, other = %other, "message send refused: a file ticket names another identity's endpoint");
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            format!(
+                "this file was stored as your {other} identity; send it again as {}",
+                identity.id
+            ),
+            false,
+        );
+    }
     let peer = match state.peers.iter().find(|peer| {
         peer.identity == identity.id
             && (peer.id == to || peer.name == to || peer.aliases.iter().any(|alias| alias == &to))
@@ -5047,7 +5254,8 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         );
     }
     if let Some(existing) = state.received.iter().find(|known| {
-        known.peer_id == envelope.sender.peer_id
+        known.identity == receiving_identity
+            && known.peer_id == envelope.sender.peer_id
             && known.idempotency_key == envelope.idempotency_key
             && known.conversation == envelope.conversation
     }) {
@@ -5094,6 +5302,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         durable: false,
     };
     state.received.push(ReceivedKey::new(
+        &receiving_identity,
         &envelope.sender.peer_id,
         &envelope.idempotency_key,
         envelope.conversation.as_deref(),
@@ -5552,7 +5761,8 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .filter(|message| conversation.is_none() || message.conversation == conversation)
     {
         if state.received.iter().any(|known| {
-            known.peer_id == held.peer_id
+            known.identity == identity
+                && known.peer_id == held.peer_id
                 && known.idempotency_key == message.idempotency_key
                 && known.conversation == message.conversation
         }) {
@@ -5561,6 +5771,7 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         // Into the receive path's duplicate index; the signature was
         // verified when the message was held.
         state.received.push(ReceivedKey::new(
+            &identity,
             &held.peer_id,
             &message.idempotency_key,
             message.conversation.as_deref(),
@@ -7152,6 +7363,24 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         peer.instant_call = instant_call;
     }
     ensure_account_alias(&mut peer);
+    // Your own anonymous card under the named identity (or the other way
+    // round) would pair the two below: refuse it.
+    let own = state.identities.iter().find(|candidate| {
+        (candidate.endpoint_id.is_some() && candidate.endpoint_id == peer.endpoint_id)
+            || candidate.public_key.as_deref() == Some(peer.id.as_str())
+    });
+    if let Some(own) = own {
+        let bound = state.identities.iter().find(|candidate| candidate.id == peer.identity);
+        if own.id != peer.identity && (own.anonymous || bound.is_some_and(|bound| bound.anonymous)) {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                "that is your own card; your two cards stay apart".into(),
+                false,
+            );
+        }
+    }
     // Adding someone deliberately overrides an earlier block of their requests.
     state
         .blocked_senders
@@ -7270,10 +7499,18 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
     }
     drop(state);
     // A contact bound to the anonymous identity reaches it on its own
-    // endpoint, which starts now if it hasn't.
+    // endpoint, which starts now if it hasn't. The contact is stored either
+    // way; a retry of the same add starts the endpoint again.
     if let Some(transport) = transport {
         if let Err(error) = ensure_identity_live(store, transport, &peer.identity) {
             tracing::warn!(target: "idfon.daemon", identity = %peer.identity, error = %error, "starting the contact's identity endpoint failed");
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::Internal,
+                format!("contact added, but its identity's endpoint did not start: {error}"),
+                true,
+            );
         }
     }
     success(request, serde_json::json!({"peer": peer}))
@@ -7951,9 +8188,13 @@ fn compact_identities(store: &Arc<Mutex<Store>>) -> Vec<u8> {
         if name.len() > u16::MAX as usize {
             return Vec::new();
         }
+        let id = identity.id.as_bytes();
         payload.extend_from_slice(&(name.len() as u16).to_be_bytes());
         payload.extend_from_slice(name);
         payload.push(if identity.active { 1 } else { 0 });
+        // Last: the id peers and events name (`default`, `anonymous`).
+        payload.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        payload.extend_from_slice(id);
     }
     payload
 }
@@ -7973,13 +8214,18 @@ fn compact_peers(store: &Arc<Mutex<Store>>, identity: Option<&str>) -> Vec<u8> {
     for peer in peers {
         let name = peer.name.as_bytes();
         let endpoint = peer.endpoint_id.as_deref().unwrap_or("").as_bytes();
-        if name.len() > u16::MAX as usize || endpoint.len() > u16::MAX as usize {
+        let identity = peer.identity.as_bytes();
+        if name.len() > u16::MAX as usize || endpoint.len() > u16::MAX as usize || identity.len() > u16::MAX as usize {
             continue;
         }
         payload.extend_from_slice(&(name.len() as u16).to_be_bytes());
         payload.extend_from_slice(name);
         payload.extend_from_slice(&(endpoint.len() as u16).to_be_bytes());
         payload.extend_from_slice(endpoint);
+        // The identity the contact is bound to: the same person can be a
+        // contact of both.
+        payload.extend_from_slice(&(identity.len() as u16).to_be_bytes());
+        payload.extend_from_slice(identity);
     }
     payload
 }
@@ -8024,6 +8270,9 @@ fn compact_events(store: &Arc<Mutex<Store>>, after: Option<&str>, identity: Opti
             // invites from the initial drain instead of replaying calls from
             // past sessions (app relaunches reset the GUI cursor).
             event.timestamp.as_bytes(),
+            // 7th: the identity it happened to (`peer_id` alone can be a
+            // contact of both).
+            event.identity.as_bytes(),
         ];
         if fields.iter().any(|value| value.len() > u16::MAX as usize) {
             // ponytail: skipped rather than wedging the stream; pathological
@@ -8103,6 +8352,16 @@ fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
                 false,
             );
         };
+        // Your history goes to your own devices (the same account) only.
+        if peer.id != account_id {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                "event.sync goes to your own devices only".into(),
+                false,
+            );
+        }
         let key = match state.identity_key(&identity) {
             Ok(key) => key,
             Err(error) => {
@@ -8115,7 +8374,12 @@ fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
                 )
             }
         };
-        let events = state.events.clone();
+        let events: Vec<idfon_protocol::Event> = state
+            .events
+            .iter()
+            .filter(|event| synced_for(event, &identity))
+            .cloned()
+            .collect();
         let batch_id = format!("{}-{}", identity, events.len());
         (
             identity,
@@ -8257,7 +8521,12 @@ fn events_merge(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         );
     }
     let mut state = store.lock().expect("store mutex poisoned");
-    if !own_account(&state, None, &envelope.account_id) {
+    let Some(identity) = state
+        .identities
+        .iter()
+        .find(|item| item.public_key.as_deref() == Some(envelope.account_id.as_str()))
+        .map(|item| item.id.clone())
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -8265,8 +8534,8 @@ fn events_merge(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             "sync envelope is not signed by a local identity's account".into(),
             false,
         );
-    }
-    let added = match merge_synced_events(&mut state, &envelope.events) {
+    };
+    let added = match merge_synced_events(&mut state, &identity, &envelope.events) {
         Ok(added) => added,
         Err(response) => return response,
     };
@@ -8876,6 +9145,80 @@ mod tests {
             introduced_by: None,
             share: None,
         }
+    }
+
+    /// Rule 2: a group acts as one identity, so a member who knows the
+    /// other card is refused by name; a new group follows the identity every
+    /// member knows.
+    #[test]
+    fn groups_refuse_members_that_know_a_different_you() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("room-mixed-identity");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer("ann-id", "anonymous", "Ann"));
+            state.peers.push(test_peer("bob-id", "default", "Bob"));
+            state.peers.push(test_peer("cara-id", "anonymous", "Cara"));
+            state.peers.push(test_peer("cara-id", "default", "Cara"));
+        }
+        let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
+        let rpc = |method: &str, params: serde_json::Value| -> Response {
+            let mut request = Request {
+                version: PROTOCOL_VERSION,
+                id: method.into(),
+                method: method.into(),
+                params,
+            };
+            let _ = route_identity(&mut request, &store.lock().unwrap());
+            dispatch_with_transport(request, &store, Some(&transport))
+        };
+        let error = |response: Response| match response.body {
+            ResponseBody::Failure { error, .. } => error.message,
+            ResponseBody::Success { .. } => panic!("expected a refusal"),
+        };
+
+        let mixed = rpc(
+            "room.create",
+            serde_json::json!({"name": "Mixed", "kind": "group", "members": ["Ann", "Bob"]}),
+        );
+        assert!(error(mixed).contains("Ann knows a different you"));
+        let picked = rpc(
+            "room.create",
+            serde_json::json!({"identity": "anonymous", "name": "Mixed", "kind": "group", "members": ["Ann", "Bob"]}),
+        );
+        assert!(error(picked).contains("Bob knows a different you"));
+
+        let anonymous = rpc(
+            "room.create",
+            serde_json::json!({"id": "r_anon", "kind": "group", "members": ["Ann", "Cara"]}),
+        );
+        assert_eq!(
+            result_of(&anonymous)["room"]["identity"],
+            "anonymous",
+            "the identity both know"
+        );
+        let named = rpc(
+            "room.create",
+            serde_json::json!({"id": "r_named", "kind": "group", "members": ["Bob", "Cara"]}),
+        );
+        assert_eq!(result_of(&named)["room"]["identity"], "default");
+
+        let grown = rpc(
+            "room.update",
+            serde_json::json!({"room": "r_named", "members": ["Bob", "Cara", "Ann"]}),
+        );
+        assert!(error(grown).contains("Ann knows a different you"));
+        let state = store.lock().unwrap();
+        let room = state.rooms.iter().find(|room| room.id == "r_named").unwrap();
+        assert_eq!(
+            room.members,
+            vec!["bob-id".to_string(), "cara-id".to_string()],
+            "unchanged"
+        );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -10816,10 +11159,25 @@ mod tests {
                 ..
             }
         ));
+        // The same sender also knows your anonymous card: a message there
+        // with the same key is its own, not a repeat of the first.
+        {
+            let mut state = store.lock().unwrap();
+            let mut other = state.peers[0].clone();
+            other.identity = "anonymous".into();
+            state.peers.push(other);
+            let mut grant = state.grants[0].clone();
+            grant.identity = "anonymous".into();
+            state.grants.push(grant);
+        }
+        let mut to_anonymous = request(signed("hello", Some("chat-ab")));
+        to_anonymous.params["identity"] = "anonymous".into();
+        let delivered = dispatch(to_anonymous, &store);
+        assert_eq!(result_of(&delivered)["status"], "delivered", "{delivered:?}");
         let reloaded = Store::load(&dir).unwrap();
-        assert_eq!(reloaded.received.len(), 2);
-        assert_eq!(reloaded.events.len(), 2);
-        assert_eq!(reloaded.operations.len(), 2);
+        assert_eq!(reloaded.received.len(), 3);
+        assert_eq!(reloaded.events.len(), 3);
+        assert_eq!(reloaded.operations.len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -11810,6 +12168,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// State sync carries one identity: another identity's events, events
+    /// whose payload names another identity, and new identities stay out
+    /// (each device has its own anonymous identity), and `event.sync` goes
+    /// to your own devices only.
+    #[test]
+    fn synced_events_stay_with_their_identity() {
+        let dir = temp_dir("sync-scope");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let mut other = sync_event("grant-a", "cur_1", "laptop");
+        other.identity = "anonymous".into();
+        let mut inner = sync_event("grant-b", "cur_2", "laptop");
+        inner.data["grant"]["identity"] = "anonymous".into();
+        let mut created = sync_event("identity-c", "cur_3", "laptop");
+        created.r#type = "identity.created".into();
+        created.data = serde_json::json!({"identity": {"id": "extra", "name": "Extra"}});
+        let own = sync_event("grant-d", "cur_4", "laptop");
+        {
+            let mut state = store.lock().unwrap();
+            let merged = merge_synced_events(&mut state, "default", &[other, inner, created, own])
+                .unwrap_or_else(|_| panic!("merge failed"));
+            assert_eq!(merged, 1);
+            assert!(state.grants.iter().all(|grant| grant.identity == "default"));
+            assert_eq!(state.identities.len(), 2, "no identity comes across");
+            state.peers.push(test_peer("carol-id", "default", "Carol"));
+        }
+        let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
+        let refused = dispatch_with_transport(
+            rpc("event.sync", serde_json::json!({"to": "Carol"})),
+            &store,
+            Some(&transport),
+        );
+        assert!(
+            matches!(&refused.body, ResponseBody::Failure { error, .. } if error.message.contains("own devices")),
+            "{refused:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn merged_events_take_local_cursors() {
         let dir = temp_dir("sync-cursors");
@@ -11817,6 +12213,7 @@ mod tests {
         record_state_event(&mut state, "default", "identity.renamed", serde_json::json!({}));
         let merged = merge_synced_events(
             &mut state,
+            "default",
             &[sync_event("grant-1", "cur_18446744073709551615", "laptop")],
         )
         .unwrap_or_else(|_| panic!("merge failed"));
@@ -11937,6 +12334,7 @@ mod tests {
                 let _message = read_u16_field(&payload, &mut offset);
                 let _text = read_u16_field(&payload, &mut offset);
                 let _timestamp = read_u16_field(&payload, &mut offset);
+                assert_eq!(read_u16_field(&payload, &mut offset), b"default");
             }
             assert_eq!(offset, payload.len());
             if count == 0 {
@@ -12836,7 +13234,7 @@ mod tests {
             delivery: None,
             durable: true,
         });
-        assert_eq!(resume_queued(&store, &transport, None, true, 1), 0);
+        assert_eq!(resume_queued(&store, &transport, None, None, true, 1), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -12878,7 +13276,7 @@ mod tests {
             });
         }
         assert_eq!(
-            resume_queued(&store, &transport, None, true, 1),
+            resume_queued(&store, &transport, None, None, true, 1),
             1,
             "only the chat message is resumed"
         );
@@ -13368,7 +13766,7 @@ mod tests {
         };
         let key = |n: usize, at: u64| ReceivedKey {
             at,
-            ..ReceivedKey::new("p", &format!("k{n}"), None, "m", "hi")
+            ..ReceivedKey::new("default", "p", &format!("k{n}"), None, "m", "hi")
         };
         state.operations.push(operation(0, Queued, old));
         for n in 1..=HISTORY_KEEP + 10 {
@@ -14122,8 +14520,9 @@ mod tests {
 
     /// Identity follows the contact: a request aimed at a contact, a room or
     /// a held request acts as that one's identity unless `identity` names
-    /// another; a reference both identities know falls back to `default`.
-    /// Lists answer for every identity, each item naming its own.
+    /// another; a reference both identities know is refused until the
+    /// caller picks one. Lists answer for every identity, each item naming
+    /// its own.
     #[test]
     fn requests_act_as_the_contacts_identity() {
         let dir = temp_dir("routing");
@@ -14157,7 +14556,7 @@ mod tests {
         }
         let routed = |method: &str, params: serde_json::Value| -> Option<String> {
             let mut request = rpc(method, params);
-            prepare_request(&mut request, &store);
+            let _ = prepare_request(&mut request, &store);
             request
                 .params
                 .get("identity")
@@ -14191,14 +14590,30 @@ mod tests {
             routed("message.send", serde_json::json!({"to": "Ann"})),
             Some("default".into())
         );
-        assert_eq!(
-            routed("message.send", serde_json::json!({"to": "Bo"})),
-            None,
-            "known to both: default"
+        let mut to_bo = rpc("message.send", serde_json::json!({"to": "Bo"}));
+        assert_eq!(prepare_request(&mut to_bo, &store), Err(Ambiguous), "known to both");
+        let refused = dispatch(
+            rpc(
+                "message.send",
+                serde_json::json!({"to": "Bo", "text": "hi", "idempotency_key": "k"}),
+            ),
+            &store,
+        );
+        assert!(
+            matches!(&refused.body, ResponseBody::Failure { error, .. } if error.code == ErrorCode::AmbiguousPeer),
+            "{refused:?}"
         );
         assert_eq!(
+            routed("message.send", serde_json::json!({"to": "Bo", "identity": "anonymous"})),
+            anonymous,
+            "picked"
+        );
+        let mut both_know = rpc("room.create", serde_json::json!({"members": ["Bo"]}));
+        assert_eq!(prepare_request(&mut both_know, &store), Err(Ambiguous));
+        assert_eq!(
             routed("room.create", serde_json::json!({"members": ["Ann", "Stella"]})),
-            None
+            None,
+            "no identity both know: room.create refuses the mix"
         );
         assert_eq!(
             routed(

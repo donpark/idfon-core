@@ -85,7 +85,8 @@ fn normalize_endpoint(value: &str) -> Option<String> {
 /// Every endpoint id the daemon wants admitted: local identities' transport
 /// endpoints plus each peer's primary and additional device endpoints
 /// (`Peer::devices` is how a multi-device account reaches all of its devices).
-/// Labels are best-effort bookkeeping for the ops view.
+/// Labels are best-effort bookkeeping for the ops view: kinds only, never a
+/// name, so the relay's list doesn't show which card goes with which person.
 fn desired_endpoints(identities: &[Identity], peers: &[Peer]) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     let mut add = |id: &str, label: &str| {
@@ -95,15 +96,15 @@ fn desired_endpoints(identities: &[Identity], peers: &[Peer]) -> BTreeMap<String
     };
     for identity in identities {
         if let Some(endpoint) = identity.endpoint_id.as_deref() {
-            add(endpoint, &identity.name);
+            add(endpoint, "self");
         }
     }
     for peer in peers {
         if let Some(endpoint) = peer.endpoint_id.as_deref() {
-            add(endpoint, &peer.name);
+            add(endpoint, "contact");
         }
         for device in &peer.devices {
-            add(&device.endpoint_id, device.label.as_deref().unwrap_or(&peer.name));
+            add(&device.endpoint_id, "contact device");
         }
     }
     out
@@ -595,7 +596,11 @@ mod tests {
         );
         assert_eq!(
             desired["cc33333333333333333333333333333333333333333333333333333333333333"],
-            "iPad"
+            "contact device"
+        );
+        assert_eq!(
+            desired["aa11111111111111111111111111111111111111111111111111111111111111"], "self",
+            "no names leave the device"
         );
     }
 

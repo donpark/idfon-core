@@ -8,18 +8,24 @@
 //! (ours, n0's: `affinity::shared_relays`). With
 //! no allowed path, the response waits up to [`HOLD`] and then resets; the
 //! fetcher's retry resumes from the ranges it already has.
+//!
+//! One store backs every identity endpoint, but each endpoint answers only
+//! the blobs put for it ([`served_tag`]): anyone may dial any endpoint, and
+//! one that served the others' blobs would show both are yours.
 
 use std::{sync::Arc, time::Duration};
 
 use idfon_core::affinity::{Paths, Pin, NO_ALLOWED_PATH};
 use iroh::{
-    endpoint::Connection,
+    endpoint::{Connection, VarInt},
     protocol::{AcceptError, ProtocolHandler},
+    EndpointId,
 };
 use iroh_blobs::{
     api::{proto::BlobStatus, Store},
     protocol::Request,
     provider::{self, events::EventSender, StreamPair},
+    Hash,
 };
 
 /// Blobs up to this size skip the policy: holding a thumbnail for a direct
@@ -35,6 +41,15 @@ pub const HOLD: Duration = Duration::from_secs(15);
 /// path well within this).
 pub const GRACE: Duration = Duration::from_secs(10);
 
+/// The stream reset for a blob this endpoint was not given: the same for
+/// every such hash, whether or not the store holds it.
+pub const NOT_OFFERED: VarInt = VarInt::from_u32(0x1d_f0_0b);
+
+/// The store tag that lets `endpoint` serve `hash`; `blob::put` sets it.
+pub fn served_tag(endpoint: EndpointId, hash: Hash) -> String {
+    format!("served-{endpoint}-{hash}")
+}
+
 /// A `BLOBS_ALPN` protocol handler that applies the path policy.
 #[derive(Debug, Clone)]
 pub struct PolicedBlobs {
@@ -43,24 +58,30 @@ pub struct PolicedBlobs {
     /// changed setting applies to the next fetch.
     paths: Option<Paths>,
     hold: Duration,
+    /// The endpoint it answers for: only blobs tagged for it. `None` answers
+    /// the whole store (the path-policy tests only).
+    endpoint: Option<EndpointId>,
 }
 
 impl PolicedBlobs {
-    /// Serves `store` under the process's resolved `bulk` policy.
-    pub fn new(store: &Store) -> Self {
+    /// Serves `endpoint`'s blobs in `store` under the process's resolved
+    /// `bulk` policy.
+    pub fn new(store: &Store, endpoint: EndpointId) -> Self {
         Self {
             store: store.clone(),
             paths: None,
             hold: HOLD,
+            endpoint: Some(endpoint),
         }
     }
 
-    /// Serves `store` under a fixed policy and hold (tests).
+    /// Serves all of `store` under a fixed policy and hold (tests).
     pub fn with_paths(store: &Store, paths: Paths, hold: Duration) -> Self {
         Self {
             store: store.clone(),
             paths: Some(paths),
             hold,
+            endpoint: None,
         }
     }
 
@@ -70,7 +91,7 @@ impl PolicedBlobs {
             .paths
             .clone()
             .unwrap_or_else(|| Paths::for_bulk(idfon_core::relay::resolve().bulk()));
-        serve_connection(conn, self.store.clone(), paths, self.hold).await;
+        serve_connection(conn, self.store.clone(), paths, self.hold, self.endpoint).await;
     }
 }
 
@@ -81,7 +102,7 @@ impl ProtocolHandler for PolicedBlobs {
     }
 }
 
-async fn serve_connection(conn: Connection, store: Store, paths: Paths, hold: Duration) {
+async fn serve_connection(conn: Connection, store: Store, paths: Paths, hold: Duration, endpoint: Option<EndpointId>) {
     // One pin per connection, shared by its streams: each stream task holds
     // it until its handler is done, because dropping the pin drops its clones
     // of the streams, and dropping a clone finishes the stream.
@@ -97,6 +118,16 @@ async fn serve_connection(conn: Connection, store: Store, paths: Paths, hold: Du
             let Ok(request) = pair.read_request().await else {
                 return;
             };
+            // Before anything reads the store: a refused hash must look the
+            // same whether or not it is here.
+            if let Some(endpoint) = endpoint {
+                if !offered(&request, &store, endpoint).await {
+                    tracing::debug!(target: "idfon.blob", %peer, "blob not offered on this endpoint; resetting");
+                    let mut send = send;
+                    send.reset(NOT_OFFERED).ok();
+                    return;
+                }
+            }
             if is_bulk(&request, &store).await && pin.attach(&send, hold).await.is_err() {
                 tracing::info!(target: "idfon.blob", %peer, "no allowed path for a blob response; resetting");
                 let mut send = send;
@@ -117,6 +148,23 @@ async fn serve_connection(conn: Connection, store: Store, paths: Paths, hold: Du
             drop(pin);
         });
     }
+}
+
+/// Whether every blob `request` asks for was put for `endpoint`. Push (and
+/// anything newer) is never offered.
+async fn offered(request: &Request, store: &Store, endpoint: EndpointId) -> bool {
+    let hashes: Vec<Hash> = match request {
+        Request::Get(get) => vec![get.hash],
+        Request::GetMany(get) => get.hashes.clone(),
+        Request::Observe(observe) => vec![observe.hash],
+        _ => return false,
+    };
+    for hash in hashes {
+        if !matches!(store.tags().get(served_tag(endpoint, hash)).await, Ok(Some(_))) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether the response to `request` is bulk data the policy applies to.

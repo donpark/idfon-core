@@ -134,8 +134,12 @@ reach, design the authorization first and add a negative test.
   "active" identity, never fall back to `default`'s key or endpoint for an
   anonymous request (fail instead), never send photo or presence to a contact
   of the anonymous identity (`peer_sees`), and give every new request aimed
-  at a contact a `routed_identity` arm. iOS call media rides the call's
-  identity's endpoint (`media_call_set_identity`). Tests:
+  at a contact a `routed_identity` arm; a target both identities know is
+  refused, never guessed. A group is one identity. Each endpoint serves only
+  its own blobs, the health probe stays off the anonymous one, and state
+  sync, queued resends and duplicate tracking stay per identity. iOS call
+  media rides the call's identity's endpoint (`media_call_set_identity`,
+  fixed at first use). Tests:
   `the_anonymous_card_starts_its_endpoint_and_names_nothing_else`,
   `messages_to_an_anonymous_contact_leave_as_the_anonymous_identity`,
   `requests_act_as_the_contacts_identity`,
@@ -144,7 +148,12 @@ reach, design the authorization first and add a negative test.
   `access_tickets_mint_under_the_identitys_own_key_or_fail`,
   `the_anonymous_card_link_carries_nothing_of_the_named_identity`,
   `a_doorbell_to_an_anonymous_contact_rings_as_the_anonymous_identity`,
-  `live_call_rides_the_in_process_identity_endpoint` (iroh-c-ffi), and
+  `groups_refuse_members_that_know_a_different_you`,
+  `an_endpoint_serves_only_its_own_blobs`,
+  `synced_events_stay_with_their_identity`,
+  `duplicate_message_is_idempotent_and_conflicting_retry_is_rejected`,
+  `live_call_rides_the_in_process_identity_endpoint` and
+  `a_call_identity_is_fixed_by_its_first_use` (iroh-c-ffi), and
   `direct_paths_are_per_identity` (`--features relay-gate`).
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,

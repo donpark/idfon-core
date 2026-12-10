@@ -561,7 +561,8 @@ pub(crate) struct MediaCall {
     /// The identity the call runs as: the one the call's contact (or room)
     /// is bound to (`media_call_set_identity`; `default` until set). With
     /// the daemon in this process, its media rides that identity's endpoint.
-    identity: Mutex<String>,
+    /// The bool is set by the first read: a plane was taken for it.
+    identity: Mutex<(String, bool)>,
 }
 
 /// What a call runs on the media plane, under one lock.
@@ -726,13 +727,18 @@ impl MediaCall {
             forward: crate::forward::Forward::default(),
             video: crate::video::CallVideo::new(),
             warm_plane: Mutex::new(None),
-            identity: Mutex::new(DEFAULT_IDENTITY.to_owned()),
+            identity: Mutex::new((DEFAULT_IDENTITY.to_owned(), false)),
         }
     }
 
-    /// The identity the call runs as (see [`MediaCall::identity`]).
+    /// The identity the call runs as (see [`MediaCall::identity`]). Every
+    /// read takes a media plane for it, so the first one fixes it: a later
+    /// `media_call_set_identity` fails rather than leave a dial or a ticket
+    /// on the other identity's endpoint.
     pub(crate) fn identity(&self) -> String {
-        lock(&self.identity).clone()
+        let mut identity = lock(&self.identity);
+        identity.1 = true;
+        identity.0.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, CallState> {
@@ -835,7 +841,7 @@ const DEFAULT_IDENTITY: &str = "default";
 /// anonymous identity never sees the named identity's endpoint in a ticket
 /// or on a connection. Set it right after `media_call_open`, before the call
 /// publishes, preconnects or subscribes. Returns 0, 1 for an unknown call or
-/// an empty identity, or 2 once the call is on a media plane.
+/// an empty identity, or 2 once anything took a media plane for the call.
 #[ffi_export]
 pub fn media_call_set_identity(call: u64, identity: char_p::Ref<'_>) -> u8 {
     let Some(call) = lookup(call) else {
@@ -846,12 +852,14 @@ pub fn media_call_set_identity(call: u64, identity: char_p::Ref<'_>) -> u8 {
         return 1;
     }
     {
-        let state = call.state();
-        if state.publication.is_some() || !state.subscribers.is_empty() || lock(&call.warm_plane).is_some() {
+        // Under the lock `MediaCall::identity` reads and fixes it under, so
+        // a preconnect task starting now either sees this or refuses it.
+        let mut current = lock(&call.identity);
+        if current.1 {
             return 2;
         }
+        current.0 = identity.to_owned();
     }
-    *lock(&call.identity) = identity.to_owned();
     tracing::info!(target: "idfon.media", call = call.id, identity, "media call identity");
     0
 }
@@ -937,11 +945,12 @@ enum SessionAccept {
     Shared(Vec<idfon_core::transport::SideChannelGuard>),
 }
 
-/// Mounts `node` and the health protocol on `transport`'s endpoint as side
-/// channels, forwarding each connection to its handler.
+/// Mounts `node`, and with `health` the health protocol, on `transport`'s
+/// endpoint as side channels, forwarding each connection to its handler.
 fn mount_on_identity(
     transport: &idfon_core::transport::IrohTransport,
     node: &Node,
+    health: bool,
 ) -> Vec<idfon_core::transport::SideChannelGuard> {
     use iroh::protocol::ProtocolHandler;
     let mut guards = Vec::new();
@@ -957,6 +966,9 @@ fn mount_on_identity(
                 });
             }
         });
+    }
+    if !health {
+        return guards;
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
     guards.push(transport.add_side_channel(crate::health::HEALTH_ALPN, tx));
@@ -1050,7 +1062,10 @@ pub(crate) async fn plane(identity: &str) -> anyhow::Result<Arc<MediaPlane>> {
         Some(transport) => {
             let endpoint = transport.endpoint().clone();
             let node = Node::new(endpoint.clone(), LiveLayout::default().config());
-            let guards = mount_on_identity(&transport, &node);
+            // The health probe answers anyone with this process's readings:
+            // on two endpoints at once, matching readings would tie them
+            // together. Only the named identity's calls get it.
+            let guards = mount_on_identity(&transport, &node, identity == DEFAULT_IDENTITY);
             MediaPlane {
                 endpoint,
                 node,
@@ -3431,6 +3446,23 @@ mod tests {
         fn drop(&mut self) {
             super::media_call_close(self.handle);
         }
+    }
+
+    /// The first plane taken for a call fixes its identity: a set after a
+    /// preconnect task read it fails instead of leaving that dial on the
+    /// other identity's endpoint.
+    #[test]
+    fn a_call_identity_is_fixed_by_its_first_use() {
+        let call = TestCall::open();
+        assert_eq!(super::media_call_set_identity(call.handle, c"anonymous".into()), 0);
+        assert_eq!(
+            super::media_call_set_identity(call.handle, c"anonymous".into()),
+            0,
+            "still unused"
+        );
+        assert_eq!(call.call.identity(), "anonymous", "as a preconnect would read it");
+        assert_eq!(super::media_call_set_identity(call.handle, c"default".into()), 2);
+        assert_eq!(call.call.identity(), "anonymous");
     }
 
     /// A listener on its own endpoint and node, as the far phone would be. The

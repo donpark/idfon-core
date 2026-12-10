@@ -389,7 +389,7 @@ mod tests {
             method: "doorbell.seal".into(),
             params: serde_json::json!({"key": public}),
         };
-        crate::prepare_request(&mut request, &store);
+        crate::prepare_request(&mut request, &store).unwrap();
         assert_eq!(request.params["identity"], "anonymous", "routed by the key's contact");
         let response = seal_request(&request, &store);
         let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else {
