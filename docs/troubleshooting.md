@@ -831,20 +831,21 @@ state.
 FRESH `AVCaptureSession` per attempt. `start()` logs `applicationState` at
 request and at `startRunning`.
 
-**Orientation.** Sensor frames are landscape-native; on iOS capture rotates in
-hardware via `connection.videoOrientation = .portrait`, so pushed frames are
-720x1280 upright. `PushFrameSource::format()` reads the dimensions of the
-last pushed frame (waiting up to 1.5s for capture to start; falls back to
-720x1280 on iOS / 1280x720 on macOS) — the H.264 encoder initializes from
-the declared dimensions and squashes frames otherwise, never re-reading per
-frame. macOS presets are advisory (a 1080p camera ignores `.hd1280x720`),
-so `mac/.../CameraPusher.swift` also pins `device.activeFormat` to 1280x720
-when offered, and starts pushing BEFORE `media_live_video_start` so the real
-dimensions are known at encoder init. The legacy
-`media_video_set_rotation`/nokhwa rotation path is dead (FFI deleted). On
-the Mac side the `<image>` element binds dynamic `videoWidth`/`videoHeight`
-model fields (updated from the image-load result's real dimensions in
-`video_image_event`), so any sender orientation renders with correct aspect.
+**Orientation.** Sensor frames are landscape-native. The iPhone pins its
+capture connection's `videoRotationAngle` to 90, so pushed frames are always
+720x1280, upright for a phone held upright; a Mac pushes its camera as it is,
+1280x720. The source and every rung take the shell's shape
+(`CAMERA_LANDSCAPE` in `iroh-c-ffi/src/media.rs`: landscape on macOS), because
+the encoder is opened at the rung's size and stretches a frame of another
+shape to fit: until 2026-12-10 the rungs were portrait everywhere and the
+Mac's camera went out squashed. A phone held sideways goes on pushing
+720x1280 and says how far to turn it (`media_video_set_rotation`, from an
+`AVCaptureDevice.RotationCoordinator`); core writes the turn into the
+catalog's `video.rotation` (one catalog update, no encoder reopen or
+keyframe), and the viewer's core turns decoded frames by it before the
+render callback (`video.rs`), so every app surface gets upright frames.
+`scripts/video-pair.sh --rotate 90` checks it end to end: after the turn,
+b's frames arrive 1280x720.
 
 **nokhwa removal (2026-09-09).** Apple platforms no longer compile nokhwa at
 all: `iroh-c-ffi/Cargo.toml` gates the capture deps to Linux targets, and
