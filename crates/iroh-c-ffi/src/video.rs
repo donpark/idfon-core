@@ -410,7 +410,7 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
     // The shared media plane's node: the audio leg's subscription already
     // holds a session to this peer, so the video subscription rides it. The
     // loop holds the plane until it ends.
-    let session = match crate::media::plane().await {
+    let session = match crate::media::plane(&call.identity()).await {
         Ok(session) => session,
         Err(error) => {
             call.video.set_error(format!("live init failed: {error:#}"));

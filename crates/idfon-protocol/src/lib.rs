@@ -314,11 +314,26 @@ pub struct Identity {
     pub endpoint_id: Option<String>,
     #[serde(default)]
     pub public_key: Option<String>,
+    /// The main identity (`default`). Informational: requests route by
+    /// contact, never by this flag (idfon-home docs/identity-cards.md
+    /// "Identity follows the card").
     pub active: bool,
     /// `"ask"`: ask before sharing my card (advisory; your card carries it).
     /// Absent = ok.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
+    /// The anonymous identity: its own key, endpoint and name ("Anonymous
+    /// (3f9a2c)"), so a card handed to a stranger links to nothing else.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub anonymous: bool,
+    /// Its card has been handed out (exported or linked) at least once: its
+    /// endpoint starts with the daemon from then on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub handed_out: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Legacy per-contact call handling (before ring scores, 2026-11-17). Read

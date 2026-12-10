@@ -79,10 +79,13 @@ scale:
 - **Agents (interactive):** view state, event polling, live media — already
   direct, no daemon mediation needed.
 
-**One identity, one endpoint (2026-11-24).** Identities collapsed into
-`default`; what were identities are tags on contacts (`docs/identity.md`). The
-per-identity machinery below still exists, but a store holds one identity, so
-startup binds one endpoint. Historical notes follow.
+**Two identities (2026-12-09).** A store holds the named identity
+(`default`) and the anonymous one; other selves are tags on contacts
+(`docs/identity.md`). Startup binds `default`, and `anonymous` only once its
+card has been handed out or a contact is bound to it; otherwise
+`ensure_identity_live` binds and wires it on first use (its card exported, a
+contact added to it). Requests route by contact, not by a session identity.
+Historical notes follow (`identity.use` and `IDFON_LAZY_IDENTITIES` are gone).
 
 **The daemon runs one endpoint per identity, concurrently.**
 `idfon_core::transport::TransportManager` holds a

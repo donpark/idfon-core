@@ -146,7 +146,9 @@ methods! {
         pub appearance: Option<String>,
     }
 
-    // Identity: one you (identities became tags, 2026-11-24).
+    // Identities: the named one (`default`) and the anonymous one. A
+    // request aimed at a contact acts as the identity that contact is bound
+    // to; `identity` overrides.
     "identity.list" => IdentityList {}
     "identity.rename" => IdentityRename {
         #[serde(default, skip_serializing_if = "Option::is_none")]

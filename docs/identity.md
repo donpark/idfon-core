@@ -1,9 +1,93 @@
-# Identity: one you, with tags
+# Identity: two cards, and tags
 
-**Decided 2026-11-24.** The daemon has one identity (`default`): one account
-key, one endpoint, one card. What used to be separate identities (Work /
-Personal / Private, D4/D20) are **tags on contacts**. A tag doesn't make a
-separate you. It decides what the contacts who carry it can see of you.
+**Decided 2026-11-24, amended 2026-12-09.** The daemon has two identities, a
+fixed pair:
+
+- **`default`, the named identity:** your name, your contacts so far.
+- **`anonymous`:** its own account key, endpoint, doorbell key and name,
+  "Anonymous (3f9a2c)" (the first six characters of its key). It is the card
+  you hand a stranger (Nearby, QR code, Share Link), and nothing on it or on
+  the wire links it to the named identity (idfon-home
+  `docs/identity-cards.md`, "Nearby and the anonymous card").
+
+What used to be further identities (Work / Personal / Private, D4/D20) are
+**tags on contacts**. A tag doesn't make a separate you. It decides what the
+contacts who carry it can see of you.
+
+## Identity follows the contact
+
+A contact is bound to one identity (`Peer.identity`), the one whose card they
+hold. Everything aimed at them acts as that identity: messages, calls,
+files, doorbells, grants and tickets go out from its endpoint, signed by its
+key. Requests don't name an identity:
+
+- **Aimed at a contact, room or contact request:** the daemon fills in the
+  identity that one is bound to (`route_identity`): `message.send`,
+  `live.dial`, `live.answer`, `peer.update`/`remove`/`device.*`,
+  `access.*` (`subject`), `peer.doorbell`, `session.start`, `blob.put` and
+  `blob.get` (optional `peer`; else the contact whose endpoint the ticket
+  names), `room.*` (the room's), `room.create` (the identity every member
+  knows), `request.accept`/`decline`, `request.unblock`,
+  `contact.introduce` (`to`, else `ref`), `policy.*` (`subject`), and
+  `doorbell.seal` (the contact whose key it is).
+- **A reference both identities know is refused** (`AmbiguousPeer`, "pass
+  identity"): the same person can be a contact of both, and acting as
+  either could answer one card's thread as the other. Pass `identity`.
+- **Anything else** acts as `default`.
+- **Lists answer for every identity** unless `identity` narrows them:
+  `peer.list`, `event.list`/`event.wait`, `room.list`, `request.list`,
+  `session.list`. Each item names its `identity`.
+- **`identity` still overrides** (the CLI's `--identity`).
+- **`peer.add`** binds the new contact to `identity` when given (the card you
+  handed them); without it, a contact you already have keeps their binding,
+  and a new one binds to `default`. Adding a contact of the anonymous
+  identity starts its endpoint; if it can't start, the add fails (the
+  contact stays stored; retry the add). Adding one of your own cards under
+  the other identity is refused.
+- **A group is one identity** (`room.create`/`room.update`): every member
+  must know it. A member only the other identity knows is refused by name
+  ("Ann knows a different you; leave them out or make a separate group").
+
+**The anonymous endpoint starts on first use.** At startup only `default`
+binds, and `anonymous` too once its card has been handed out
+(`Identity.handed_out`) or a contact is bound to it. Handing its card out
+(`contact.export`, `contact.ticket` or `contact.link` with `identity:
+"anonymous"`) starts the endpoint, wires it like a startup identity
+(receiver, gossip, rooms, sync, blobs, direct-path gate, relay admission) and
+sets `handed_out`, which persists.
+
+**Inbound is judged per identity.** A message, call or connection that
+arrives on one identity's endpoint is checked against that identity's
+contacts and grants only. A contact of the named identity who reaches the
+anonymous endpoint is a stranger there, and the other way round.
+
+**What the anonymous identity's contacts never get:** your photo and
+presence (`visibility.audience` leaves them out whatever the settings), and
+anything signed by the named key (`access.ticket` for `anonymous` mints
+under the anonymous key or fails).
+
+**What one endpoint never gives out of the other's:**
+
+- **Blobs.** One store backs both endpoints, but each serves only the blobs
+  put for it (a `served-<endpoint>-<hash>` tag); any other hash is refused
+  the same way, held or not. `blob.put` mints the ticket on the identity's
+  endpoint, so pass `peer` (or `identity`) on every chunk; `message.send`
+  refuses a file whose ticket names the other identity's endpoint.
+- **The health probe:** only the named identity's call plane answers it.
+- **Queued sends:** a message on one endpoint resends only that identity's
+  queue to the sender.
+- **State sync** carries one identity's events, to your own devices only;
+  events about the other identity, or a new identity, never merge.
+- **Relay admission** labels endpoints by kind (`self`, `contact`,
+  `contact device`), never by name.
+- **Duplicates** are tracked per identity: the same sender writing to both
+  cards with one key is two messages.
+
+**Calls on iOS** ride the in-process daemon's endpoint of the identity the
+call runs as: the app calls `media_call_set_identity(call, identity)` right
+after `media_call_open`, with the contact's or room's `identity` (`default`
+until set). The first plane taken for the call (publish, subscribe or a
+ringing preconnect) fixes it; a later set returns 2.
 
 ## Tags
 
@@ -73,16 +157,22 @@ introduced sees "introduced by Don" on your recipient's contact request.
 
 ## Identity methods
 
-- `identity.list` lists the one identity. `identity.rename { name }` changes
-  your name, which your card shows. `identity.update { share }` sets Ask
-  Before Sharing My Card (`"ask"` | `"ok"`).
-- `identity.create` and `identity.delete` are refused. `identity.use` accepts
-  only `default`.
+- `identity.list` → `{ identities: [{ id, name, endpoint_id, public_key,
+  active, share?, anonymous?, handed_out?, handle }] }`: `default` first (`active:
+  true`), then `anonymous` (`anonymous: true`, `handed_out` once its card went
+  out; both flags are left out when false). `endpoint_id` is `null` until
+  the identity's endpoint has run once.
+- `identity.rename { name }` changes your name, which your named card shows;
+  the anonymous identity's name can't change. `identity.update { share }` sets
+  Ask Before Sharing My Card (`"ask"` | `"ok"`).
+- `identity.create` and `identity.delete` are refused: the pair is fixed.
+  `identity.use` is gone (requests route by contact).
+- `daemon.status` reports `default` as `identity`.
 
 ## Migration
 
-On load, a store from before this change collapses once
-(`single_identity_v1`):
+On load, any identity other than the pair collapses into `default`, and a
+store without the anonymous identity gets one:
 
 - **Contacts:** each non-default identity's contacts move to `default`, tagged
   with that identity's name. A contact under both is merged. A name clash gets

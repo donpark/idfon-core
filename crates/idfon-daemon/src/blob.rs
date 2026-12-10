@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use crate::blob_serve::PolicedBlobs;
+use crate::blob_serve::{served_tag, PolicedBlobs};
 use futures_util::StreamExt;
 use idfon_core::transport::{IrohTransport, SideChannelGuard};
 use iroh::protocol::Router;
@@ -25,8 +25,6 @@ const FETCH_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30)
 /// admits only known endpoint ids, and a random-key blob endpoint never is.
 struct BlobProvider {
     store: FsStore,
-    /// Serves fetches under the `bulk` path policy (`blob_serve`).
-    protocol: PolicedBlobs,
     /// Identity transports serving `BLOBS_ALPN`, by endpoint id. The transport
     /// is kept to notice a rebind (a new transport for the same id).
     served: HashMap<iroh::EndpointId, (Arc<IrohTransport>, SideChannelGuard)>,
@@ -183,7 +181,8 @@ fn serve_on(provider: &mut BlobProvider, transport: &Arc<IrohTransport>) {
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
     let guard = transport.add_side_channel(BLOBS_ALPN, tx);
-    let protocol = provider.protocol.clone();
+    // Under the `bulk` path policy, and only this endpoint's blobs.
+    let protocol = PolicedBlobs::new(provider.store.as_ref(), id);
     runtime().spawn(async move {
         while let Some(connection) = rx.recv().await {
             let protocol = protocol.clone();
@@ -209,12 +208,10 @@ async fn providers_with(root: &Path) -> anyhow::Result<Providers> {
         .await;
     if !providers.contains_key(root) {
         let store = FsStore::load(root).await?;
-        let protocol = PolicedBlobs::new(store.as_ref());
         providers.insert(
             root.to_path_buf(),
             BlobProvider {
                 store,
-                protocol,
                 served: HashMap::new(),
                 fallback: None,
             },
@@ -277,18 +274,19 @@ pub async fn put(
             None => {
                 let endpoint = idfon_core::relay::endpoint_builder()?.bind().await?;
                 let router = Router::builder(endpoint.clone())
-                    .accept(BLOBS_ALPN, provider.protocol.clone())
+                    .accept(BLOBS_ALPN, PolicedBlobs::new(provider.store.as_ref(), endpoint.id()))
                     .spawn();
                 provider.fallback = Some((endpoint.clone(), router));
                 endpoint
             }
         },
     };
+    // Served only on the endpoint the ticket names (`blob_serve`).
     let content = provider
         .store
         .blobs()
         .add_slice(&data)
-        .with_named_tag(format!("resource-{}", blake3::hash(&data)))
+        .with_named_tag(served_tag(endpoint.id(), iroh_blobs::Hash::new(&data)))
         .await?;
     // The ticket carries the address, so it must be minted after the endpoint
     // knows one (same wait as the other bind sites). A ticket built mid-connect
@@ -668,12 +666,17 @@ mod tests {
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = PolicedBlobs::new(provider_store.as_ref());
+            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();
             let data = vec![7u8; 512 * 1024];
-            let content = provider_store.blobs().add_slice(&data).await.unwrap();
+            let content = provider_store
+                .blobs()
+                .add_slice(&data)
+                .with_named_tag(served_tag(provider.id(), iroh_blobs::Hash::new(&data)))
+                .await
+                .unwrap();
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 idfon_core::relay::dialable(&provider),
@@ -718,12 +721,17 @@ mod tests {
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = PolicedBlobs::new(provider_store.as_ref());
+            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();
             let data = vec![9u8; 2 * 1024 * 1024];
-            let content = provider_store.blobs().add_slice(&data).await.unwrap();
+            let content = provider_store
+                .blobs()
+                .add_slice(&data)
+                .with_named_tag(served_tag(provider.id(), iroh_blobs::Hash::new(&data)))
+                .await
+                .unwrap();
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 idfon_core::relay::dialable(&provider),
@@ -768,12 +776,17 @@ mod tests {
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = PolicedBlobs::new(provider_store.as_ref());
+            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();
             let data: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-            let content = provider_store.blobs().add_slice(&data).await.unwrap();
+            let content = provider_store
+                .blobs()
+                .add_slice(&data)
+                .with_named_tag(served_tag(provider.id(), iroh_blobs::Hash::new(&data)))
+                .await
+                .unwrap();
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 idfon_core::relay::dialable(&provider),
@@ -876,6 +889,61 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(std::fs::read(path).unwrap(), data);
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    /// One store backs both identity endpoints, but each serves only the
+    /// blobs put for it: asked for the other's blob, an endpoint refuses as
+    /// it would for a hash it never had, so a fetcher holding a hash from
+    /// one card cannot tie the other card to it.
+    #[test]
+    fn an_endpoint_serves_only_its_own_blobs() {
+        no_relay();
+        runtime().block_on(async {
+            let base = std::env::temp_dir().join(format!("idfon-blob-scope-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let accept = |transport: Arc<IrohTransport>| {
+                tokio::spawn(async move {
+                    let _ = transport
+                        .serve(|_| async { Err(idfon_core::transport::TransportError::Failed("unused".into())) })
+                        .await;
+                })
+            };
+            let named = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let anonymous = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            accept(named.clone());
+            accept(anonymous.clone());
+            let root = base.join("blobs");
+            serve(root.clone(), named.clone()).await.unwrap();
+            let data = vec![5u8; 64 * 1024];
+            let (ticket, _) = put(root.clone(), data.clone(), Some(anonymous.clone())).await.unwrap();
+
+            let fetcher = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
+            let fetch_from = |addr: iroh::EndpointAddr, name: &'static str| {
+                let fetcher = fetcher.clone();
+                let root = base.join(name);
+                let hash = ticket.hash();
+                async move {
+                    let store = FsStore::load(root).await.unwrap();
+                    let conn = fetcher.connect(addr, BLOBS_ALPN).await?;
+                    let fetched = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        store.remote().fetch(conn, hash).complete(),
+                    )
+                    .await?;
+                    let bytes = match fetched {
+                        Ok(_) => Some(store.blobs().get_bytes(hash).await?.to_vec()),
+                        Err(_) => None,
+                    };
+                    store.shutdown().await.ok();
+                    anyhow::Ok(bytes)
+                }
+            };
+            let refused = fetch_from(named.endpoint().addr(), "from-named").await.unwrap();
+            assert_eq!(refused, None, "the named endpoint served the anonymous card's blob");
+            let served = fetch_from(ticket.addr().clone(), "from-anonymous").await.unwrap();
+            assert_eq!(served, Some(data));
             let _ = std::fs::remove_dir_all(&base);
         });
     }
