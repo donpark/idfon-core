@@ -190,6 +190,22 @@ direct? }` returns the bare ticket, with the same address rule.
 | `contact.export` | `{ ref?, identity?, direct? }` | `{ vcard, link }`; `ref` exports that saved peer, omitted exports an identity's own card (`identity` names the line by id or name, default `default`); `link` is the `idfon://add/<base64url>` deep link. `relay-gate` builds put only the relay URL in the card's address: `direct: true` keeps our own IP addresses (Nearby, test tools), and a saved peer's IPs are never included |
 | `contact.import` | `{ text, identity? }` | `{ peers: [Peer] }`; upserts each idfon card (aborts on a card that fails validation; idempotent); a card whose `URL` add link carries an `intro` is added with it |
 
+#### Short links
+
+Share Link hands out `https://idfon.net/c/<slug>` instead of the 1 KB add
+link (idfon-home `docs/public-links.md`; daemon: `crates/idfon-daemon/src/links.rs`).
+The edge serves the add link behind a slug to anyone, so what the daemon
+publishes always has the relay URL only, `relay-gate` or not. Each `POST`
+carries the identity's own statement (no subject, `link.publish`, ten
+minutes); `url` overrides the edge (`IDFON_EDGE_URL`). Local only.
+
+| method | params | result |
+|---|---|---|
+| `contact.link` | `{ identity?, reset?, url? }` | `{ url, slug, expires }` — publishes or refreshes the identity's own card link (`<edge>/<account>/_links/card`; the card as `contact.export` encodes it). The slug stays until `reset: true` replaces it (the old one stops working); the edge drops it 90 days after the last refresh |
+| `contact.link` | `{ identity?, delete: true, url? }` | `{ deleted }` — deletes the own card link (it stops working; the edge forgets it) |
+| `contact.link` | `{ link, url? }` | `{ url, slug, expires }` — a new 30-day short link for an introduction link from `contact.introduce`, made as the identity that signed the token (`identity` is not used); only a token one of your identities signed, for the card it rides with, is accepted |
+| `contact.resolve` | `{ url }` | `{ link, expires }` — fetches the add link behind `https://idfon.net/c/<slug>` (or the configured edge's origin; no other host, no redirects) and checks it parses; then use `contact.inspect` / `peer.add` as for any add link. A gone link (deleted, replaced, or past 30 days) fails with "This link no longer works. Ask for a new one." |
+
 A card (`ContactTicket`) carries `share: "ask"` when its owner set Ask Before
 Sharing My Card; absent = ok. Your own card carries your `identity.update`
 preference; a peer's card carries the last preference you recorded for them.

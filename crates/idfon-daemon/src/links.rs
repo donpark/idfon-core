@@ -1,0 +1,958 @@
+//! Short public links (idfon-home `docs/public-links.md`): Share Link hands
+//! out `https://idfon.net/c/<slug>` instead of a 1 KB add link. The edge keeps
+//! the add link behind the slug and serves it to anyone who opens the short
+//! link, so what we publish is relay-only: the card's IP addresses would be
+//! public there, and they go stale anyway (endpoint id + relay URL don't).
+//!
+//! `contact.link` publishes (or replaces, or deletes) an identity's own card
+//! link, or makes a short link for an introduction from `contact.introduce`.
+//! `contact.resolve` reads a short link back into its add link, from
+//! `https://idfon.net` or the configured edge only.
+//!
+//! Who can ask: both RPCs are local only (the unix socket, or the app's
+//! in-process daemon); no peer reaches them. `contact.resolve` fetches only
+//! `<allowed origin>/c/<slug>` it builds itself, never a host the caller
+//! names, and follows no redirects, so a pasted link can't make the phone
+//! fetch anything else.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use idfon_protocol::{ErrorCode, Request, Response};
+
+use crate::{error_response, request_identity, request_text, success, Store, TransportMode};
+
+/// How long the statement we show the edge stays valid: it is a bearer
+/// ticket, and `url` may name any server.
+const STATEMENT_TTL_SECS: u64 = 10 * 60;
+/// The capability of that statement: the edge takes it for `/_links/…` only
+/// (idfon-edge `links.rs`); nothing else honors it.
+const LINK_PUBLISH: &str = "link.publish";
+const TIMEOUT: Duration = Duration::from_secs(15);
+/// Short links are read from here, or from the configured edge.
+const PUBLIC_ORIGIN: &str = "https://idfon.net";
+const SLUG_LEN: usize = 10;
+const SLUG_ALPHABET: &str = "abcdefghijkmnpqrstuvwxyz23456789";
+/// Far more than any answer the edge gives (an add link is about 1 KB).
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
+const CARD_PATH: &str = "/_links/card";
+const CARD_DELETE_PATH: &str = "/_links/card/delete";
+const INTRO_PATH: &str = "/_links/intro";
+/// The apps show this sentence as is (IdfonShared `ShortLink.gone`).
+const EXPIRED: &str = "This link no longer works. Ask for a new one.";
+
+struct Failure {
+    code: ErrorCode,
+    message: String,
+    retryable: bool,
+}
+
+impl Failure {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::InvalidRequest,
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::Internal,
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn respond(self, request: &Request) -> Response {
+        error_response(
+            request.id.clone(),
+            &request.method,
+            self.code,
+            self.message,
+            self.retryable,
+        )
+    }
+}
+
+/// An endpoint address (iroh `EndpointAddr` JSON) cut to its relay URLs. A
+/// public link always carries this, `relay-gate` or not (unlike
+/// `card_address`, which strips only in `relay-gate` builds).
+/// Without a relay URL the published card couldn't be dialed, so that is
+/// `missing`'s failure, never an address-less card.
+fn relay_only(endpoint_addr: &str, missing: impl FnOnce() -> Failure) -> Result<String, Failure> {
+    let mut addr: iroh::EndpointAddr = serde_json::from_str(endpoint_addr)
+        .map_err(|_| Failure::invalid("the card's address is not an endpoint address"))?;
+    addr.addrs.retain(|addr| addr.is_relay());
+    if addr.addrs.is_empty() {
+        return Err(missing());
+    }
+    Ok(serde_json::to_string(&addr).expect("endpoint address serializes"))
+}
+
+/// Our own endpoint has no relay yet (just started, or offline): retry soon.
+fn no_relay_yet() -> Failure {
+    Failure {
+        code: ErrorCode::PeerOffline,
+        message: "not connected to a relay yet; try again in a moment".into(),
+        retryable: true,
+    }
+}
+
+/// A stored contact address without a relay URL (an old or direct-only card).
+fn subject_has_no_relay() -> Failure {
+    Failure::invalid("this contact's card has no relay address, so a short link couldn't reach them")
+}
+
+/// One `POST` to the edge: as which identity, under which ref, and what.
+struct Publish {
+    identity: String,
+    account: String,
+    path: &'static str,
+    body: serde_json::Value,
+}
+
+/// The own-card request: the identity's card, relay-only, as contact.export
+/// encodes it (`idfon://add/<base64url ticket JSON>`).
+fn card_publish(
+    state: &Store,
+    transport: Option<&Arc<TransportMode>>,
+    identity: &str,
+    reset: bool,
+    delete: bool,
+) -> Result<Publish, Failure> {
+    let identity = state
+        .find_identity(identity)
+        .ok_or_else(|| Failure::invalid("unknown identity"))?;
+    let account = identity
+        .public_key
+        .clone()
+        .ok_or_else(|| Failure::internal("identity has no key"))?;
+    if delete {
+        return Ok(Publish {
+            identity: identity.id.clone(),
+            account,
+            path: CARD_DELETE_PATH,
+            body: serde_json::json!({}),
+        });
+    }
+    let mut card = crate::contact_ticket_value(state, transport, &identity.id, false)
+        .ok_or_else(|| Failure::invalid("identity has no bound endpoint"))?;
+    card.endpoint_addr = relay_only(&card.endpoint_addr, no_relay_yet)?;
+    Ok(Publish {
+        identity: identity.id.clone(),
+        account,
+        path: CARD_PATH,
+        body: serde_json::json!({
+            "link": idfon_protocol::vcf::contact_ticket_link(&card),
+            "reset": reset,
+        }),
+    })
+}
+
+/// The introduction request: the link from `contact.introduce`, published as
+/// the identity that signed it (the edge files it under the introducer), with
+/// the card cut to relay-only. Only a token one of our identities signed, for
+/// the card it rides with, is published.
+fn intro_publish(state: &Store, text: &str) -> Result<Publish, Failure> {
+    let mut link = idfon_protocol::vcf::add_link_from_str(text).map_err(Failure::invalid)?;
+    let Some(intro) = link.intro.as_ref() else {
+        return Err(Failure::invalid(
+            "link has no introduction (contact.introduce makes one); leave link out for your own card",
+        ));
+    };
+    let Some(identity) = state
+        .identities
+        .iter()
+        .find(|identity| identity.public_key.as_deref() == Some(intro.introducer.as_str()))
+    else {
+        return Err(Failure::invalid(
+            "the introduction was not made by any of your identities",
+        ));
+    };
+    if intro.subject != link.contact.account_id {
+        return Err(Failure::invalid(
+            "the introduction is for someone other than the card's owner",
+        ));
+    }
+    if let Err(error) = idfon_core::verify_introduction(intro, crate::introductions::epoch_now()) {
+        return Err(Failure::invalid(format!("the introduction does not verify: {error}")));
+    }
+    let (identity, account) = (identity.id.clone(), intro.introducer.clone());
+    link.contact.endpoint_addr = relay_only(&link.contact.endpoint_addr, subject_has_no_relay)?;
+    Ok(Publish {
+        identity,
+        account,
+        path: INTRO_PATH,
+        body: serde_json::json!({"link": idfon_protocol::vcf::add_link(&link)}),
+    })
+}
+
+fn flag(request: &Request, name: &str) -> bool {
+    request
+        .params
+        .get(name)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// `contact.link { identity?, reset?, delete?, link?, url? }`:
+///
+/// - no `link`: publish or refresh the identity's own card link → `{url,
+///   slug, expires}` (`reset: true` replaces it: a new slug, the old one
+///   stops working); `delete: true` deletes it → `{deleted}`.
+/// - `link` (an introduction link from `contact.introduce`): a new short
+///   link for it, made as the identity that is the token's introducer
+///   (`identity` is not used) → `{url, slug, expires}`.
+///
+/// `url` overrides the edge (`IDFON_EDGE_URL`), as for `peer.doorbell`.
+pub async fn link_request(
+    request: &Request,
+    store: &Arc<Mutex<Store>>,
+    transport: Option<&Arc<TransportMode>>,
+) -> Response {
+    let base = request_text(&request.params, "url").or_else(|| crate::edge_config().0);
+    link_with(request, store, transport, base).await
+}
+
+async fn link_with(
+    request: &Request,
+    store: &Arc<Mutex<Store>>,
+    transport: Option<&Arc<TransportMode>>,
+    base: Option<String>,
+) -> Response {
+    match publish(request, store, transport, base).await {
+        Ok(result) => success(request, result),
+        Err(failure) => failure.respond(request),
+    }
+}
+
+async fn publish(
+    request: &Request,
+    store: &Arc<Mutex<Store>>,
+    transport: Option<&Arc<TransportMode>>,
+    base: Option<String>,
+) -> Result<serde_json::Value, Failure> {
+    let (reset, delete) = (flag(request, "reset"), flag(request, "delete"));
+    if reset && delete {
+        return Err(Failure::invalid("reset and delete don't go together"));
+    }
+    let link = request_text(&request.params, "link");
+    if link.is_some() && (reset || delete) {
+        return Err(Failure::invalid(
+            "reset and delete are for your own card's link; an introduction gets a new link every time",
+        ));
+    }
+    let plan = {
+        let state = store.lock().expect("store mutex poisoned");
+        match &link {
+            Some(text) => intro_publish(&state, text)?,
+            None => card_publish(&state, transport, &request_identity(request), reset, delete)?,
+        }
+    };
+    let url = crate::edge_url(base, &plan.account, plan.path).map_err(Failure::invalid)?;
+    let ticket = statement(store, &plan.identity)?;
+    let response = client()?
+        .post(&url)
+        .header("x-idfon-ticket", &ticket)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(plan.body.to_string())
+        .send()
+        .await
+        .map_err(unreachable)?;
+    let status = response.status();
+    let body = read_json(response).await;
+    if !status.is_success() {
+        return Err(refused(status, &body, "the link"));
+    }
+    if plan.path == CARD_DELETE_PATH {
+        return Ok(serde_json::json!({"deleted": body["deleted"].as_bool().unwrap_or(false)}));
+    }
+    let Some(short) = body["url"].as_str() else {
+        return Err(Failure {
+            code: ErrorCode::PeerOffline,
+            message: "the edge answered without a link".into(),
+            retryable: true,
+        });
+    };
+    let kind = if link.is_some() { "intro" } else { "card" };
+    tracing::info!(target: "idfon.daemon", kind, "short link published");
+    Ok(serde_json::json!({"url": short, "slug": body["slug"], "expires": body["expires"]}))
+}
+
+/// The identity's own statement for the edge (no subject, `link.publish`,
+/// ten minutes), as the push registration presents.
+fn statement(store: &Arc<Mutex<Store>>, identity: &str) -> Result<String, Failure> {
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() + STATEMENT_TTL_SECS)
+        .unwrap_or_default();
+    let issued = crate::capability_ticket_issue(
+        &Request {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: "link-statement".into(),
+            method: "access.ticket".into(),
+            params: serde_json::json!({
+                "identity": identity,
+                "capabilities": [LINK_PUBLISH],
+                "expires_at": expires_at.to_string(),
+            }),
+        },
+        store,
+    );
+    match &issued.body {
+        idfon_protocol::ResponseBody::Success { result, .. } => result["ticket"].as_str().map(str::to_owned),
+        _ => None,
+    }
+    .ok_or_else(|| Failure::internal("could not issue the statement the edge asks for"))
+}
+
+fn client() -> Result<reqwest::Client, Failure> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|error| Failure::internal(format!("http client: {error}")))
+}
+
+fn unreachable(error: reqwest::Error) -> Failure {
+    Failure {
+        code: ErrorCode::PeerOffline,
+        message: format!("the edge didn't answer: {error}"),
+        retryable: true,
+    }
+}
+
+fn refused(status: reqwest::StatusCode, body: &serde_json::Value, what: &str) -> Failure {
+    let reason = body["error"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| status.to_string());
+    let message = format!("the edge refused {what}: {reason}");
+    let (code, retryable) = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        (ErrorCode::RateLimited, true)
+    } else if status.is_server_error() {
+        (ErrorCode::PeerOffline, true)
+    } else {
+        (ErrorCode::InvalidRequest, false)
+    };
+    Failure {
+        code,
+        message,
+        retryable,
+    }
+}
+
+/// The answer's JSON (`null` when it isn't JSON or is oversized).
+async fn read_json(mut response: reqwest::Response) -> serde_json::Value {
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_ANSWER_BYTES {
+            return serde_json::Value::Null;
+        }
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// The origin (`scheme://host[:port]`) of a base URL.
+fn origin_of(base: &str) -> Option<String> {
+    let url = url::Url::parse(base.trim()).ok()?;
+    matches!(url.scheme(), "https" | "http").then(|| url.origin().ascii_serialization())
+}
+
+/// What to fetch for a short link: `<origin>/c/<slug>`, when `text` is one
+/// on an allowed origin with a well-formed slug. Built from the origin and
+/// slug only (no user info, query or fragment passes through).
+fn short_link_target(text: &str, origins: &[String]) -> Result<String, Failure> {
+    let not_short = || Failure::invalid("not a short link (https://idfon.net/c/…)");
+    let url = url::Url::parse(text.trim()).map_err(|_| not_short())?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(not_short());
+    }
+    let origin = url.origin().ascii_serialization();
+    if !origins.contains(&origin) {
+        return Err(Failure::invalid(format!(
+            "short links are read from {PUBLIC_ORIGIN} or the configured edge only"
+        )));
+    }
+    let slug = url.path().strip_prefix("/c/").ok_or_else(not_short)?;
+    let slug = slug.strip_suffix('/').unwrap_or(slug).to_ascii_lowercase();
+    if slug.len() != SLUG_LEN || !slug.chars().all(|ch| SLUG_ALPHABET.contains(ch)) {
+        return Err(Failure::invalid("that short link is not well formed"));
+    }
+    Ok(format!("{origin}/c/{slug}"))
+}
+
+/// `contact.resolve { url }` → `{link, expires}`: the add link behind a short
+/// link (`https://idfon.net/c/<slug>`, or the configured edge's origin). The
+/// link then goes through the usual add flow (`contact.inspect`, `peer.add`).
+pub async fn resolve_request(request: &Request) -> Response {
+    let mut origins = vec![PUBLIC_ORIGIN.to_owned()];
+    origins.extend(crate::edge_config().0.as_deref().and_then(origin_of));
+    resolve_with(request, &origins).await
+}
+
+async fn resolve_with(request: &Request, origins: &[String]) -> Response {
+    match resolve(request, origins).await {
+        Ok(result) => success(request, result),
+        Err(failure) => failure.respond(request),
+    }
+}
+
+async fn resolve(request: &Request, origins: &[String]) -> Result<serde_json::Value, Failure> {
+    let text = request_text(&request.params, "url").ok_or_else(|| Failure::invalid("url is required"))?;
+    let target = short_link_target(&text, origins)?;
+    let response = client()?
+        .get(&target)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(unreachable)?;
+    let status = response.status();
+    let body = read_json(response).await;
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(Failure::invalid(EXPIRED));
+    }
+    if !status.is_success() {
+        return Err(refused(status, &body, "the short link"));
+    }
+    let Some(link) = body["link"]
+        .as_str()
+        .filter(|link| idfon_protocol::vcf::add_link_from_str(link).is_ok())
+    else {
+        return Err(Failure::invalid("the edge answered without an add link"));
+    };
+    Ok(serde_json::json!({"link": link, "expires": body["expires"]}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use idfon_core::transport::FakeTransport;
+    use idfon_protocol::ResponseBody;
+    use iroh::EndpointAddr;
+
+    const RELAY: &str = "https://relay.example.test";
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// An address with our relay and two IPs.
+    fn full_addr(endpoint: iroh::EndpointId) -> String {
+        let addr = EndpointAddr::new(endpoint)
+            .with_relay_url(RELAY.parse().unwrap())
+            .with_ip_addr("203.0.113.7:4433".parse().unwrap())
+            .with_ip_addr("192.168.1.20:4433".parse().unwrap());
+        serde_json::to_string(&addr).unwrap()
+    }
+
+    #[test]
+    fn an_address_without_a_relay_is_refused_not_published() {
+        let endpoint = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let ip_only =
+            serde_json::to_string(&EndpointAddr::new(endpoint).with_ip_addr("203.0.113.7:4433".parse().unwrap()))
+                .unwrap();
+        let own = relay_only(&ip_only, no_relay_yet).expect_err("own card refused");
+        assert!(own.retryable && own.code == ErrorCode::PeerOffline, "{}", own.message);
+        let theirs = relay_only(&ip_only, subject_has_no_relay).expect_err("intro refused");
+        assert!(!theirs.retryable && theirs.code == ErrorCode::InvalidRequest);
+        let bare = serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap();
+        assert!(
+            relay_only(&bare, no_relay_yet).is_err(),
+            "an empty address is refused too"
+        );
+        assert_relay_only(&relay_only(&full_addr(endpoint), no_relay_yet).ok().unwrap());
+    }
+
+    /// The address kept the relay URL and lost every IP.
+    fn assert_relay_only(endpoint_addr: &str) {
+        let addr: EndpointAddr = serde_json::from_str(endpoint_addr).unwrap();
+        let relay: iroh::RelayUrl = RELAY.parse().unwrap();
+        assert_eq!(addr.relay_urls().collect::<Vec<_>>(), [&relay], "relay URL kept");
+        assert_eq!(addr.ip_addrs().count(), 0, "IPs stripped: {endpoint_addr}");
+    }
+
+    /// A daemon store with the default identity bound to an endpoint whose
+    /// ticket carries IPs, and a second identity, `work`, that knows Stella
+    /// (whose stored address carries IPs too).
+    struct Node {
+        dir: std::path::PathBuf,
+        store: Arc<Mutex<Store>>,
+        transport: Arc<TransportMode>,
+    }
+
+    impl Node {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "idfond-links-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut state = Store::load(&dir).unwrap();
+            let fake = FakeTransport::default();
+            let endpoint = iroh::SecretKey::from_bytes(&state.endpoint_key("default").unwrap().to_bytes()).public();
+            state.identities[0].endpoint_id = Some(endpoint.to_string());
+            state.identities[0].name = "Don".into();
+            fake.set_endpoint_ticket("default", full_addr(endpoint).into_bytes());
+            state.identities.push(idfon_protocol::Identity {
+                id: "work".into(),
+                name: "Don at Work".into(),
+                endpoint_id: None,
+                public_key: None,
+                active: false,
+                share: None,
+            });
+            let data_dir = state.data_dir.clone();
+            state.ensure_identity_keys(&data_dir).unwrap();
+            let stella_key = idfon_core::IdentityKey::generate();
+            let stella_endpoint = iroh::SecretKey::generate().public();
+            let stella: idfon_protocol::Peer = serde_json::from_value(serde_json::json!({
+                "id": stella_key.peer_id(), "identity": "work", "name": "Stella",
+                "endpoint_id": stella_endpoint.to_string(),
+                "endpoint_addr": full_addr(stella_endpoint), "aliases": []
+            }))
+            .unwrap();
+            state.peers.push(stella);
+            Self {
+                dir,
+                store: Arc::new(Mutex::new(state)),
+                transport: Arc::new(TransportMode::Fake(fake)),
+            }
+        }
+
+        fn public_key(&self, identity: &str) -> String {
+            self.store
+                .lock()
+                .unwrap()
+                .find_identity(identity)
+                .and_then(|identity| identity.public_key.clone())
+                .unwrap()
+        }
+
+        /// `work` introduces Stella: the link `contact.introduce` returns.
+        fn introduce_stella(&self) -> String {
+            let response = crate::introductions::contact_introduce(
+                &request(
+                    "contact.introduce",
+                    serde_json::json!({"ref": "Stella", "identity": "work"}),
+                ),
+                &self.store,
+            );
+            ok(response)["link"].as_str().unwrap().to_owned()
+        }
+
+        async fn link(&self, base: Option<String>, params: serde_json::Value) -> Response {
+            link_with(
+                &request("contact.link", params),
+                &self.store,
+                Some(&self.transport),
+                base,
+            )
+            .await
+        }
+    }
+
+    impl Drop for Node {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn request(method: &str, params: serde_json::Value) -> Request {
+        Request {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: method.into(),
+            method: method.into(),
+            params,
+        }
+    }
+
+    fn ok(response: Response) -> serde_json::Value {
+        match response.body {
+            ResponseBody::Success { result, .. } => result,
+            ResponseBody::Failure { error, .. } => panic!("failed: {}", error.message),
+        }
+    }
+
+    fn failed(response: Response) -> idfon_protocol::ApiError {
+        match response.body {
+            ResponseBody::Success { result, .. } => panic!("succeeded: {result}"),
+            ResponseBody::Failure { error, .. } => error,
+        }
+    }
+
+    /// What the stand-in edge saw: path, `x-idfon-ticket`, `accept`, body.
+    type Seen = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
+
+    /// A local stand-in for the edge that records each request and answers
+    /// `answer(path)` (status, JSON).
+    async fn edge(answer: fn(&str) -> (u16, serde_json::Value)) -> (String, Seen) {
+        let seen: Seen = Arc::default();
+        let recorder = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    let header = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    recorder.lock().unwrap().push((
+                        uri.path().to_owned(),
+                        header("x-idfon-ticket"),
+                        header("accept"),
+                        serde_json::from_str(&body).unwrap_or_default(),
+                    ));
+                    let (status, json) = answer(uri.path());
+                    (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(json))
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, seen)
+    }
+
+    fn published(path: &str) -> (u16, serde_json::Value) {
+        if path.ends_with("/delete") {
+            (200, serde_json::json!({"deleted": true}))
+        } else {
+            (
+                200,
+                serde_json::json!({"url": "https://idfon.net/c/k3x9q2mpz7", "slug": "k3x9q2mpz7", "expires": 1_800_000_000u64}),
+            )
+        }
+    }
+
+    /// The statement is the identity's own: issued by `account`, no subject,
+    /// `link.publish` only, expiring within ten minutes.
+    fn assert_statement(ticket: &str, account: &str) {
+        let statement = idfon_core::CapabilityTicket::decode(ticket).unwrap();
+        assert_eq!(statement.issuer(), account, "issued by the identity");
+        assert!(statement.subject().is_none(), "no subject");
+        assert_eq!(
+            statement.capabilities(),
+            [idfon_protocol::Capability::new(LINK_PUBLISH)],
+            "link.publish only"
+        );
+        let expires = statement.expires_at().expect("the statement expires");
+        assert!(
+            expires <= now() + STATEMENT_TTL_SECS && expires > now(),
+            "within ten minutes, not {expires}"
+        );
+    }
+
+    /// The own card goes out relay-only (whether or not `relay-gate` is
+    /// built), under the identity's account, with its own `link.publish`
+    /// statement; reset and delete send their bodies.
+    #[tokio::test]
+    async fn own_card_link_is_relay_only_with_the_identitys_statement() {
+        let node = Node::new("card");
+        let (base, seen) = edge(published).await;
+        let account = node.public_key("default");
+
+        let result = ok(node
+            .link(Some(base.clone()), serde_json::json!({"identity": "default"}))
+            .await);
+        assert_eq!(
+            result,
+            serde_json::json!({"url": "https://idfon.net/c/k3x9q2mpz7", "slug": "k3x9q2mpz7", "expires": 1_800_000_000u64})
+        );
+        let (path, ticket, _, body) = seen.lock().unwrap()[0].clone();
+        assert_eq!(path, format!("/{account}/_links/card"));
+        assert_statement(&ticket, &account);
+        assert_eq!(body["reset"], false);
+        let link = body["link"].as_str().unwrap();
+        assert!(link.starts_with("idfon://add/"), "{link}");
+        let link = idfon_protocol::vcf::add_link_from_str(link).unwrap();
+        assert!(link.intro.is_none());
+        assert_eq!(link.contact.account_id, account);
+        assert_eq!(link.contact.label.as_deref(), Some("Don"));
+        assert_relay_only(&link.contact.endpoint_addr);
+
+        ok(node
+            .link(
+                Some(base.clone()),
+                serde_json::json!({"identity": "default", "reset": true}),
+            )
+            .await);
+        let (path, _, _, body) = seen.lock().unwrap()[1].clone();
+        assert_eq!(path, format!("/{account}/_links/card"));
+        assert_eq!(body["reset"], true);
+
+        let result = ok(node
+            .link(
+                Some(base.clone()),
+                serde_json::json!({"identity": "default", "delete": true}),
+            )
+            .await);
+        assert_eq!(result, serde_json::json!({"deleted": true}));
+        let (path, ticket, _, body) = seen.lock().unwrap()[2].clone();
+        assert_eq!(path, format!("/{account}/_links/card/delete"));
+        assert_statement(&ticket, &account);
+        assert_eq!(body, serde_json::json!({}));
+
+        let error = failed(
+            node.link(
+                Some(base),
+                serde_json::json!({"identity": "default", "reset": true, "delete": true}),
+            )
+            .await,
+        );
+        assert!(error.message.contains("don't go together"), "{}", error.message);
+        assert_eq!(seen.lock().unwrap().len(), 3, "nothing sent for a bad request");
+    }
+
+    /// An introduction link is published as the identity that signed it (not
+    /// the session's), with the subject's IPs stripped and the token intact.
+    #[tokio::test]
+    async fn an_introduction_link_goes_out_as_its_introducer_without_ips() {
+        let node = Node::new("intro");
+        let (base, seen) = edge(published).await;
+        let work = node.public_key("work");
+        let introduced = node.introduce_stella();
+
+        let result = ok(node
+            .link(
+                Some(base),
+                serde_json::json!({"identity": "default", "link": introduced}),
+            )
+            .await);
+        assert_eq!(result["url"], "https://idfon.net/c/k3x9q2mpz7");
+        let (path, ticket, _, body) = seen.lock().unwrap()[0].clone();
+        assert_eq!(path, format!("/{work}/_links/intro"));
+        assert_statement(&ticket, &work);
+        assert_eq!(body.as_object().unwrap().len(), 1, "only the link: {body}");
+        let sent = idfon_protocol::vcf::add_link_from_str(body["link"].as_str().unwrap()).unwrap();
+        let original = idfon_protocol::vcf::add_link_from_str(&introduced).unwrap();
+        assert_relay_only(&sent.contact.endpoint_addr);
+        assert_eq!(sent.contact.account_id, original.contact.account_id);
+        assert_eq!(
+            sent.intro.as_ref().map(|intro| intro.to_json()),
+            original.intro.as_ref().map(|intro| intro.to_json()),
+            "the signed token rides unchanged"
+        );
+        assert_eq!(sent.intro.unwrap().introducer, work);
+    }
+
+    /// Only a token one of our identities signed, for the card it rides
+    /// with, is published; a bare card link is not an introduction.
+    #[tokio::test]
+    async fn introductions_we_did_not_sign_are_refused() {
+        let node = Node::new("intro-refused");
+        let other = Node::new("intro-other");
+        let (base, seen) = edge(published).await;
+        let link = |params: serde_json::Value| node.link(Some(base.clone()), params);
+
+        let theirs = other.introduce_stella();
+        let error = failed(link(serde_json::json!({"link": theirs})).await);
+        assert!(
+            error.message.contains("not made by any of your identities"),
+            "{}",
+            error.message
+        );
+
+        let mut tampered = idfon_protocol::vcf::add_link_from_str(&node.introduce_stella()).unwrap();
+        tampered.intro.as_mut().unwrap().note = Some("changed".into());
+        let error = failed(link(serde_json::json!({"link": idfon_protocol::vcf::add_link(&tampered)})).await);
+        assert!(error.message.contains("does not verify"), "{}", error.message);
+
+        let mut swapped = idfon_protocol::vcf::add_link_from_str(&node.introduce_stella()).unwrap();
+        swapped.contact.account_id = idfon_core::IdentityKey::generate().peer_id();
+        let error = failed(link(serde_json::json!({"link": idfon_protocol::vcf::add_link(&swapped)})).await);
+        assert!(
+            error.message.contains("other than the card's owner"),
+            "{}",
+            error.message
+        );
+
+        let bare = idfon_protocol::vcf::contact_ticket_link(&swapped.contact);
+        let error = failed(link(serde_json::json!({"link": bare})).await);
+        assert!(error.message.contains("no introduction"), "{}", error.message);
+
+        let error = failed(link(serde_json::json!({"link": "https://example.com/x"})).await);
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+
+        let error = failed(link(serde_json::json!({"link": node.introduce_stella(), "reset": true})).await);
+        assert!(error.message.contains("own card"), "{}", error.message);
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the edge");
+    }
+
+    /// The edge's refusals and silences come back as errors with its reason.
+    #[tokio::test]
+    async fn edge_failures_are_errors() {
+        let node = Node::new("edge-errors");
+        let (refusing, _) = edge(|_| (403, serde_json::json!({"error": "the statement has expired"}))).await;
+        let error = failed(node.link(Some(refusing), serde_json::json!({})).await);
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains("the statement has expired"), "{}", error.message);
+
+        let (busy, _) = edge(|_| (429, serde_json::json!({"error": "too many links"}))).await;
+        let error = failed(node.link(Some(busy), serde_json::json!({})).await);
+        assert_eq!((error.code, error.retryable), (ErrorCode::RateLimited, true));
+
+        let (broken, _) = edge(|_| (500, serde_json::json!({}))).await;
+        let error = failed(node.link(Some(broken), serde_json::json!({})).await);
+        assert_eq!((error.code, error.retryable), (ErrorCode::PeerOffline, true));
+        assert!(error.message.contains("500"), "{}", error.message);
+
+        let (empty, _) = edge(|_| (200, serde_json::json!({}))).await;
+        let error = failed(node.link(Some(empty), serde_json::json!({})).await);
+        assert!(error.message.contains("without a link"), "{}", error.message);
+
+        let error = failed(
+            node.link(Some("http://127.0.0.1:9".into()), serde_json::json!({}))
+                .await,
+        );
+        assert_eq!(error.code, ErrorCode::PeerOffline);
+        assert!(error.message.contains("didn't answer"), "{}", error.message);
+
+        let error = failed(node.link(None, serde_json::json!({})).await);
+        assert!(error.message.contains("no edge configured"), "{}", error.message);
+    }
+
+    #[test]
+    fn short_links_are_read_from_allowed_origins_only() {
+        let origins = [PUBLIC_ORIGIN.to_owned(), origin_of("http://127.0.0.1:8080/").unwrap()];
+        let target = |text: &str| short_link_target(text, &origins).map_err(|failure| failure.message);
+        assert_eq!(
+            target("https://idfon.net/c/k3x9q2mpz7").unwrap(),
+            "https://idfon.net/c/k3x9q2mpz7"
+        );
+        assert_eq!(
+            target(" https://IDFON.net:443/c/K3X9Q2MPZ7/?s=20#top ").unwrap(),
+            "https://idfon.net/c/k3x9q2mpz7",
+            "case, default port, trailing slash, query and fragment"
+        );
+        assert_eq!(
+            target("http://127.0.0.1:8080/c/k3x9q2mpz7").unwrap(),
+            "http://127.0.0.1:8080/c/k3x9q2mpz7",
+            "the configured edge"
+        );
+        for other in [
+            "http://idfon.net/c/k3x9q2mpz7",
+            "https://evil.example/c/k3x9q2mpz7",
+            "https://idfon.net@evil.example/c/k3x9q2mpz7",
+            "https://idfon.net.evil.example/c/k3x9q2mpz7",
+            "https://ybndrfg8ejkmcpqxot1uwisza345h769ybndrfg8ejkmcpqxot1u.idfon.net/c/k3x9q2mpz7",
+            "http://127.0.0.1:8081/c/k3x9q2mpz7",
+            "http://localhost:8080/c/k3x9q2mpz7",
+        ] {
+            assert!(target(other).unwrap_err().contains("read from"), "{other}");
+        }
+        for malformed in [
+            "https://idfon.net/c/k3x9q2mpz",
+            "https://idfon.net/c/k3x9q2mpz77",
+            "https://idfon.net/c/k3x9q2mpzl",
+            "https://idfon.net/c/k3x9q2mpz0",
+            "https://idfon.net/c/k3x9q2mpz1",
+            "https://idfon.net/c/k3x9q2mpzo",
+            "https://idfon.net/c/k3x9q2mp%7a",
+            "https://idfon.net/c/k3x9/2mpz7",
+        ] {
+            assert!(
+                target(malformed).unwrap_err().contains("not well formed"),
+                "{malformed}"
+            );
+        }
+        for not_short in [
+            "https://idfon.net/go/add/abc",
+            "https://idfon.net/k3x9q2mpz7",
+            "idfon://add/abc",
+            "ftp://idfon.net/c/k3x9q2mpz7",
+            "k3x9q2mpz7",
+        ] {
+            assert!(
+                target(not_short).unwrap_err().contains("not a short link"),
+                "{not_short}"
+            );
+        }
+    }
+
+    /// Resolving fetches `<origin>/c/<slug>` as JSON, returns a valid add
+    /// link, and says plainly when the link is gone.
+    #[tokio::test]
+    async fn resolve_returns_the_add_link_and_validates_it() {
+        fn answer(path: &str) -> (u16, serde_json::Value) {
+            let card = idfon_protocol::ContactTicket {
+                version: 1,
+                account_id: "a".repeat(64),
+                endpoint_id: "b".repeat(64),
+                endpoint_addr: "{}".into(),
+                label: Some("Don".into()),
+                device_class: None,
+                capabilities: vec![],
+                share: None,
+            };
+            match path {
+                "/c/k3x9q2mpz7" => (
+                    200,
+                    serde_json::json!({"link": idfon_protocol::vcf::contact_ticket_link(&card), "expires": 1_800_000_000u64}),
+                ),
+                "/c/bbbbbbbbbb" => (200, serde_json::json!({"link": "https://example.com/", "expires": 1})),
+                "/c/cccccccccc" => (503, serde_json::json!({"error": "shutting down"})),
+                _ => (404, serde_json::json!({"error": "not found"})),
+            }
+        }
+        let (base, seen) = edge(answer).await;
+        let origins = [origin_of(&base).unwrap()];
+        let resolve = |slug: &str| {
+            let request = request(
+                "contact.resolve",
+                serde_json::json!({"url": format!("{base}/c/{slug}")}),
+            );
+            let origins = origins.clone();
+            async move { resolve_with(&request, &origins).await }
+        };
+
+        let result = ok(resolve("k3x9q2mpz7").await);
+        let link = result["link"].as_str().unwrap();
+        assert_eq!(
+            idfon_protocol::vcf::add_link_from_str(link).unwrap().contact.account_id,
+            "a".repeat(64)
+        );
+        assert_eq!(result["expires"], 1_800_000_000u64);
+        let (path, ticket, accept, _) = seen.lock().unwrap()[0].clone();
+        assert_eq!((path.as_str(), accept.as_str()), ("/c/k3x9q2mpz7", "application/json"));
+        assert!(ticket.is_empty(), "no statement on a read");
+
+        let error = failed(resolve("aaaaaaaaaa").await);
+        assert_eq!(error.message, EXPIRED);
+
+        let error = failed(resolve("bbbbbbbbbb").await);
+        assert!(error.message.contains("without an add link"), "{}", error.message);
+
+        let error = failed(resolve("cccccccccc").await);
+        assert_eq!((error.code, error.retryable), (ErrorCode::PeerOffline, true));
+        assert!(error.message.contains("shutting down"), "{}", error.message);
+
+        let error = failed(
+            resolve_with(
+                &request(
+                    "contact.resolve",
+                    serde_json::json!({"url": "https://idfon.net/c/k3x9q2mpz7"}),
+                ),
+                &origins,
+            )
+            .await,
+        );
+        assert!(error.message.contains("read from"), "{}", error.message);
+        assert_eq!(seen.lock().unwrap().len(), 4, "no fetch outside the allowed origins");
+
+        let error = failed(resolve_with(&request("contact.resolve", serde_json::json!({})), &origins).await);
+        assert!(error.message.contains("url is required"), "{}", error.message);
+    }
+}
