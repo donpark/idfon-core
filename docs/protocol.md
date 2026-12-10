@@ -201,10 +201,10 @@ minutes); `url` overrides the edge (`IDFON_EDGE_URL`). Local only.
 
 | method | params | result |
 |---|---|---|
-| `contact.link` | `{ identity?, reset?, url? }` | `{ url, slug, expires }` — publishes or refreshes the identity's own card link (`<edge>/<account>/_links/card`; the card as `contact.export` encodes it). The slug stays until `reset: true` turns it off and makes a new one; the edge drops it 90 days after the last refresh |
-| `contact.link` | `{ identity?, delete: true, url? }` | `{ deleted }` — turns the own card link off |
+| `contact.link` | `{ identity?, reset?, url? }` | `{ url, slug, expires }` — publishes or refreshes the identity's own card link (`<edge>/<account>/_links/card`; the card as `contact.export` encodes it). The slug stays until `reset: true` replaces it (the old one stops working); the edge drops it 90 days after the last refresh |
+| `contact.link` | `{ identity?, delete: true, url? }` | `{ deleted }` — deletes the own card link (it stops working; the edge forgets it) |
 | `contact.link` | `{ link, url? }` | `{ url, slug, expires }` — a new 30-day short link for an introduction link from `contact.introduce`, made as the identity that signed the token (`identity` is not used); only a token one of your identities signed, for the card it rides with, is accepted |
-| `contact.resolve` | `{ url }` | `{ link, expires }` — fetches the add link behind `https://idfon.net/c/<slug>` (or the configured edge's origin; no other host, no redirects) and checks it parses; then use `contact.inspect` / `peer.add` as for any add link. A gone link fails with "This link expired or was turned off." |
+| `contact.resolve` | `{ url }` | `{ link, expires }` — fetches the add link behind `https://idfon.net/c/<slug>` (or the configured edge's origin; no other host, no redirects) and checks it parses; then use `contact.inspect` / `peer.add` as for any add link. A gone link (deleted, replaced, or past 30 days) fails with "This link no longer works. Ask for a new one." |
 
 A card (`ContactTicket`) carries `share: "ask"` when its owner set Ask Before
 Sharing My Card; absent = ok. Your own card carries your `identity.update`

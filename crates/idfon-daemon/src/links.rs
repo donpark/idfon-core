@@ -4,7 +4,7 @@
 //! link, so what we publish is relay-only: the card's IP addresses would be
 //! public there, and they go stale anyway (endpoint id + relay URL don't).
 //!
-//! `contact.link` publishes (or resets, or turns off) an identity's own card
+//! `contact.link` publishes (or replaces, or deletes) an identity's own card
 //! link, or makes a short link for an introduction from `contact.introduce`.
 //! `contact.resolve` reads a short link back into its add link, from
 //! `https://idfon.net` or the configured edge only.
@@ -40,7 +40,8 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 const CARD_PATH: &str = "/_links/card";
 const CARD_DELETE_PATH: &str = "/_links/card/delete";
 const INTRO_PATH: &str = "/_links/intro";
-const EXPIRED: &str = "This link expired or was turned off.";
+/// The apps show this sentence as is (IdfonShared `ShortLink.gone`).
+const EXPIRED: &str = "This link no longer works. Ask for a new one.";
 
 struct Failure {
     code: ErrorCode,
@@ -200,8 +201,8 @@ fn flag(request: &Request, name: &str) -> bool {
 /// `contact.link { identity?, reset?, delete?, link?, url? }`:
 ///
 /// - no `link`: publish or refresh the identity's own card link → `{url,
-///   slug, expires}` (`reset: true` turns the old slug off and makes a new
-///   one); `delete: true` turns it off → `{deleted}`.
+///   slug, expires}` (`reset: true` replaces it: a new slug, the old one
+///   stops working); `delete: true` deletes it → `{deleted}`.
 /// - `link` (an introduction link from `contact.introduce`): a new short
 ///   link for it, made as the identity that is the token's introducer
 ///   (`identity` is not used) → `{url, slug, expires}`.
