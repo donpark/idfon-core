@@ -158,7 +158,7 @@ introduced sees "introduced by Don" on your recipient's contact request.
 ## Identity methods
 
 - `identity.list` → `{ identities: [{ id, name, endpoint_id, public_key,
-  active, share?, anonymous?, handed_out? }] }`: `default` first (`active:
+  active, share?, anonymous?, handed_out?, handle }] }`: `default` first (`active:
   true`), then `anonymous` (`anonymous: true`, `handed_out` once its card went
   out; both flags are left out when false). `endpoint_id` is `null` until
   the identity's endpoint has run once.

@@ -3492,7 +3492,20 @@ fn dispatch_with_transport(
         }
         "identity.list" => {
             let state = store.lock().expect("store mutex poisoned");
-            success(&request, serde_json::json!({"identities": state.identities}))
+            // Each with its account `handle` (`idfon://<handle>/…`), so an
+            // app can tell which of its cards a link carries.
+            let identities: Vec<serde_json::Value> = state
+                .identities
+                .iter()
+                .map(|identity| {
+                    let mut item = serde_json::to_value(identity).unwrap_or_default();
+                    if let Some(key) = identity.public_key.as_deref().filter(|key| !key.is_empty()) {
+                        item["handle"] = idfon_core::account_alias(key).into();
+                    }
+                    item
+                })
+                .collect();
+            success(&request, serde_json::json!({"identities": identities}))
         }
         "identity.list.compact" => success(&request, serde_json::json!(compact_identities(store))),
         "peer.list" => {
@@ -14673,6 +14686,12 @@ mod tests {
         );
         let listed = call("identity.list", serde_json::json!({}));
         assert_eq!(listed["identities"][1]["anonymous"], true);
+        let anonymous_key = listed["identities"][1]["public_key"].as_str().unwrap();
+        assert_eq!(
+            listed["identities"][1]["handle"],
+            idfon_core::account_alias(anonymous_key),
+            "each card's link handle"
+        );
 
         // A grant to her lands on her identity.
         call(
