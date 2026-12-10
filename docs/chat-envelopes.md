@@ -442,6 +442,61 @@ bytes (`OggS`), not from `codec=`; messages sent before 2026-12 are 16 kHz
 16-bit WAV (`codec=pcm`, `RIFF`), which still play. A reference to an artifact
 can follow the envelope (`IDFON-REF/1`).
 
+A **holler** is a voice message with two more lines:
+
+```
+holler=low|normal|urgent
+sent_at=<unix seconds>
+```
+
+The recipient's phone may play it out loud by itself, locked or not, if
+the recipient allows hollers from the sender. `holler=` is the sender's
+urgency, and it is only advisory. The recipient's phone caps it at what the
+recipient allows, and decides whether, where, how loud and how often it
+plays. A phone that doesn't know these lines, or doesn't allow hollers,
+shows a plain voice message. `sent_at` lets the phone drop a holler that
+arrives late. Only 1:1 messages holler; a group message with these lines
+is a plain voice message.
+
+To wake the recipient's phone, the sender rings the doorbell with the
+urgency added (`holler` in the `/_push/doorbell` body). The edge then sends
+a push-to-talk push, if the recipient allows hollers from the sender.
+Otherwise it sends the usual alert push. The urgency the phone acts on is
+the one in the envelope, which it gets peer to peer from the sender. The
+one in the doorbell request only picks the kind of push.
+
+### Holler — `IDFON-HOLLER/1`
+
+```
+IDFON-HOLLER/1
+action=allow
+level=low|normal|urgent|none
+```
+
+```
+IDFON-HOLLER/1
+action=played|heard|unplayed
+ref=<message key>
+```
+
+This envelope goes between the two phones of a holler. Neither form is
+chat history.
+
+- `action=allow`: the highest urgency the sender of this envelope allows
+  from the receiver (`none`: no hollers). The phone sends it to a contact
+  when the recipient changes the setting. The receiver keeps the latest
+  value per contact and offers Holler only when it allows one. Durable
+  (outbox).
+- `action=played|heard|unplayed`: what became of the holler `ref`
+  names. `played`: it started playing out loud. `heard`: the
+  recipient opened the phone while it was playing or repeating. `unplayed`:
+  it stayed a plain voice message (not allowed, too late, too long, too
+  soon after the last one, or a call was in progress). A receiver keeps
+  the latest state per message, and a late `played` never replaces `heard`.
+
+Builds that don't know the header drop it as an unknown envelope. The
+daemon doesn't interpret it, and agents drop it.
+
 ## Group links
 
 A group link lets someone who isn't a contact yet ask to join a group. It is
