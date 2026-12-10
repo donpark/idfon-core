@@ -3753,7 +3753,8 @@ mod tests {
     #[test]
     fn the_video_ladder_keeps_motion_at_every_rung() {
         for (codec, low) in [(VideoCodec::H264, (360, 640)), (VideoCodec::H265, (480, 854))] {
-            let ladder = super::live_video_rungs_for(codec);
+            // Sizes as written (portrait); `the_ladder_is_shaped_like_the_camera` turns them.
+            let ladder = super::live_video_rungs_shaped(codec, false);
             assert_eq!(
                 ladder.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
                 ["low", "medium", "high"]
