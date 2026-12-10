@@ -61,6 +61,44 @@ static AUDIO_FRAMES_DECODED: AtomicU64 = AtomicU64::new(0);
 static AUDIO_UNDERRUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static VIDEO_FRAMES_PUSHED: AtomicU64 = AtomicU64::new(0);
 static VIDEO_FRAMES_CONSUMED: AtomicU64 = AtomicU64::new(0);
+/// The camera's clockwise turn in degrees, a quarter turn
+/// (`media_video_set_rotation`). One camera, so one value for every call.
+static VIDEO_ROTATION: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the shell's camera frames are wider than tall: a Mac pushes its
+/// landscape camera; a phone pushes portrait, its capture turning the
+/// sensor's frames upright for a phone held upright. The source and every
+/// rung take this shape, since a frame of the other shape is stretched to
+/// fit. The OS decides unless the shell says otherwise
+/// (`media_video_set_camera_shape`).
+///
+/// WARNING: Regression Zone. From the iroh-live port (215e4ba) to 2026-12-10
+/// every rung was portrait, and the Mac's 1280x720 camera went out squashed
+/// into 720x1280 with no test noticing. Check: the test
+/// `the_ladder_is_shaped_like_the_camera`, and a Mac caller's face on a phone.
+static CAMERA_LANDSCAPE: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
+
+/// `size` stood the way the camera's frames stand (sizes are written portrait).
+fn camera_shaped(width: u32, height: u32) -> Size {
+    shaped(width, height, CAMERA_LANDSCAPE.load(Ordering::Relaxed))
+}
+
+fn shaped(width: u32, height: u32, landscape: bool) -> Size {
+    if landscape {
+        Size::new(height, width)
+    } else {
+        Size::new(width, height)
+    }
+}
+
+/// The shape of the frames the shell pushes (`media_video_push_frame`), for
+/// a shell whose camera does not stand the OS's way: portrait on a phone,
+/// landscape on a Mac. Calls that publish after this shape their rungs like
+/// it, so its frames are scaled, not stretched.
+#[ffi_export]
+pub fn media_video_set_camera_shape(width: u32, height: u32) {
+    CAMERA_LANDSCAPE.store(width > height, Ordering::Relaxed);
+}
 
 /// The running publisher's settings, kept for the summary and track rebuilds.
 #[derive(Clone)]
@@ -1302,10 +1340,11 @@ impl AudioCapture for ShellAudioCapture {
 
 /// Platform capture adapter: BGRA frames pushed by the shell via `media_video_push_frame`
 /// (`Idfon-Bridging.h`; CoreVideo's native capture order). The declared format
-/// is the top rung's portrait size at 30 fps; frames of another size are scaled.
+/// is the top rung's size at 30 fps, shaped like the camera
+/// ([`CAMERA_LANDSCAPE`]); frames of another size are scaled.
 fn shell_video_source(capture: Arc<Capture>) -> VideoSource {
     let format = VideoFormat {
-        size: Size::new(720, 1_280),
+        size: camera_shaped(720, 1_280),
         rate: moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate"),
     };
     video_frames(format, video_stream(capture))
@@ -1385,8 +1424,13 @@ fn live_video_rungs() -> Vec<VideoRendition> {
 }
 
 fn live_video_rungs_for(codec: VideoCodec) -> Vec<VideoRendition> {
+    live_video_rungs_shaped(codec, CAMERA_LANDSCAPE.load(Ordering::Relaxed))
+}
+
+/// The ladder for `codec`, every rung landscape or portrait.
+fn live_video_rungs_shaped(codec: VideoCodec, landscape: bool) -> Vec<VideoRendition> {
     let rung = |name: &str, width: u32, height: u32, bps: u64| {
-        let mut rendition = VideoRendition::new(name).with_size(Size::new(width, height));
+        let mut rendition = VideoRendition::new(name).with_size(shaped(width, height, landscape));
         rendition.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(bps));
         rendition.config.codec = codec;
         rendition
@@ -1559,6 +1603,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             // Each rung's bitrate follows the viewer's link (crate::video_rate).
             crate::video_rate::start(call.id, rates);
         }
+        set_video_rotation(&broadcast, VIDEO_ROTATION.load(Ordering::Relaxed));
         tracing::info!(target: "idfon.media", "live track setup complete; creating ticket");
         let ticket = layout.ticket(plane.node.id(), &call.broadcast_name)?.to_string();
         let mut state = call.state();
@@ -1719,6 +1764,39 @@ pub fn media_live_set_audio_enabled(call: u64, enabled: u8) -> u8 {
     };
     call.capture.audio_enabled.store(enabled != 0, Ordering::Relaxed);
     0
+}
+
+/// The camera's clockwise turn in degrees: how far its pushed frames must
+/// turn to stand upright (0, 90, 180 or 270; other values round to the
+/// nearest quarter turn). A phone held sideways keeps pushing frames of the
+/// same shape and says so here; every call's viewers turn the picture (the
+/// catalog's `video.rotation`), so turning the phone costs no encoder reopen
+/// or keyframe. One camera: applies to every call, publishing now or later.
+#[ffi_export]
+pub fn media_video_set_rotation(degrees: u32) {
+    let degrees = quarter_turn(degrees);
+    if VIDEO_ROTATION.swap(degrees, Ordering::Relaxed) == degrees {
+        return;
+    }
+    tracing::info!(target: "idfon.media", degrees, "video rotation");
+    let publishing: Vec<Arc<MediaCall>> = calls().values().cloned().collect();
+    for call in publishing {
+        if let Some(publication) = call.state().publication.as_ref() {
+            set_video_rotation(publication.broadcast(), degrees);
+        }
+    }
+}
+
+/// `degrees` rounded to the nearest clockwise quarter turn, in 0..360.
+fn quarter_turn(degrees: u32) -> u32 {
+    (degrees % 360 + 45) / 90 % 4 * 90
+}
+
+fn set_video_rotation(broadcast: &LocalBroadcast, degrees: u32) {
+    let rotation = (degrees != 0).then_some(f64::from(degrees));
+    if let Err(err) = broadcast.set_video_rotation(rotation) {
+        tracing::warn!(target: "idfon.media", degrees, error = %err, "video rotation not published");
+    }
 }
 
 /// The call's camera send switch: off sends no video (the encoder idles).
@@ -3709,6 +3787,42 @@ mod tests {
         assert!(super::live_video_rungs()
             .iter()
             .all(|rung| rung.config.codec == VideoCodec::H264));
+    }
+
+    #[test]
+    fn rotation_rounds_to_a_clockwise_quarter_turn() {
+        for (degrees, turn) in [
+            (0, 0),
+            (44, 0),
+            (45, 90),
+            (90, 90),
+            (180, 180),
+            (270, 270),
+            (300, 270),
+            (315, 0),
+            (360, 0),
+            (450, 90),
+        ] {
+            assert_eq!(super::quarter_turn(degrees), turn, "{degrees}");
+        }
+    }
+
+    /// Every rung stands like the camera: a Mac's landscape frames went out
+    /// stretched into portrait rungs. The OS picks the shape by default.
+    #[test]
+    fn the_ladder_is_shaped_like_the_camera() {
+        for landscape in [false, true] {
+            for codec in [VideoCodec::H264, VideoCodec::H265] {
+                for rung in super::live_video_rungs_shaped(codec, landscape) {
+                    let size = rung.size.expect("every rung has a size");
+                    assert_eq!(size.width > size.height, landscape, "{}", rung.name);
+                }
+            }
+        }
+        assert_eq!(
+            super::CAMERA_LANDSCAPE.load(std::sync::atomic::Ordering::Relaxed),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]

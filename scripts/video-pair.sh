@@ -2,7 +2,7 @@
 # Two-way 1:1 video over the app FFI (examples/video_pair.rs) on this machine,
 # homed on a local `iroh-relay --dev`: no traffic reaches n0's public relays.
 #
-#   scripts/video-pair.sh [--seconds N] [--cap BYTES_PER_SEC] [--burst BYTES] [--content FILE] [--audio liquid] [--out DIR]
+#   scripts/video-pair.sh [--seconds N] [--cap BYTES_PER_SEC] [--burst BYTES] [--content FILE] [--audio liquid] [--rotate DEG] [--out DIR]
 #
 # Without --cap the pair talks over loopback (direct). With --cap, both sides
 # are relay-only and the relay limits what each side uploads; --burst sets the
@@ -15,6 +15,8 @@
 #   ffmpeg -i Johnny_1280x720_60.y4m -vf "transpose=1,fps=30,format=bgra" -f rawvideo johnny.bgra
 # --audio liquid sends a stand-in for LiquidCodec (its packet size, 80 ms
 # framing and playout floor; not its sound) in place of Opus.
+# --rotate DEG: halfway through, a says its camera turned DEG clockwise (a
+# phone held sideways); b's frames then arrive turned (`shapes` per side).
 # Each side talks in spurts (2.5 s of tone, 1.5 s of silence), so the voice
 # encode declares pauses as it does for a person. Prints audio first (voice
 # comes first: how often and how long playout ran dry, i.e. dropouts heard;
@@ -26,7 +28,7 @@
 # protocol v3) and port 3340 free.
 set -euo pipefail
 
-seconds=30 cap=0 burst= out= content=gradient audio=opus
+seconds=30 cap=0 burst= out= content=gradient audio=opus rotate=
 while [ $# -gt 0 ]; do
   case $1 in
     --seconds) seconds=$2; shift 2 ;;
@@ -35,6 +37,7 @@ while [ $# -gt 0 ]; do
     --out) out=$2; shift 2 ;;
     --content) content=$2; shift 2 ;;
     --audio) audio=$2; shift 2 ;;
+    --rotate) rotate=$2; shift 2 ;;
     *) echo "unknown flag $1" >&2; exit 2 ;;
   esac
 done
@@ -63,7 +66,9 @@ if [ "$cap" != 0 ]; then
   path=
 fi
 for name in a b; do
-  "$bin" --name $name --dir "$out" --seconds "$seconds" --content "$content" --audio "$audio" $path > "$out/$name.out" 2> "$out/$name.log" &
+  turn=()
+  if [ "$name" = a ] && [ -n "$rotate" ]; then turn=(--rotate "$rotate"); fi
+  "$bin" --name $name --dir "$out" --seconds "$seconds" --content "$content" --audio "$audio" ${turn[@]+"${turn[@]}"} $path > "$out/$name.out" 2> "$out/$name.log" &
 done
 wait %2 %3
 
@@ -80,7 +85,7 @@ for name in "ab":
           f"gaps>100ms={audio.get('stalls_over_100ms')} longest={audio.get('max_gap_ms')}ms "
           f"pauses={audio.get('pauses')} "
           f"depth p50/p90/max={audio.get('playout_p50_ms')}/{audio.get('playout_p90_ms')}/{audio.get('playout_max_ms')}ms")
-    print(f"   frames={result['frames']} rendition={result['rendition']} fps_5s={fps}")
+    print(f"   frames={result['frames']} rendition={result['rendition']} fps_5s={fps} shapes={result.get('shapes')}")
     print("   goodput_kbps_2s", result["goodput_kbps_2s"])
     print("   path_2s", "".join("R" if r else "d" for r in result["relay_2s"] or []), "(R relay, d direct)")
     for line in open(f"{out}/{name}.log"):

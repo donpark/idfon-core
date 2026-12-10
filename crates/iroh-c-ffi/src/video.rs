@@ -209,9 +209,65 @@ pub(crate) fn last_frame_age_ms() -> Option<u64> {
         .map(|last| last.elapsed().as_millis() as u64)
 }
 
-fn present(render: &CallbackRender, video: &CallVideo, frame: &VideoFrame) {
-    render.present(frame);
+fn present(render: &CallbackRender, video: &CallVideo, frame: &VideoFrame, turns: u32) {
+    render.present(frame, turns);
     record_presented_frame(video, (frame.surface.width(), frame.surface.height()));
+}
+
+/// The clockwise quarter turns the publisher asks players to give its video
+/// (the catalog's `video.rotation`): a phone held sideways goes on sending
+/// frames shaped like the phone and says how far to turn them
+/// (`media_video_set_rotation` on its side).
+fn quarter_turns(catalog: &Option<Arc<Catalog>>) -> u32 {
+    catalog
+        .as_ref()
+        .and_then(|catalog| catalog.video.rotation)
+        .filter(|rotation| rotation.is_finite())
+        .map_or(0, |rotation| ((rotation / 90.0).round() as i64).rem_euclid(4) as u32)
+}
+
+/// `pixels` (`width` x `height` packed RGBA) turned `turns` quarter turns
+/// clockwise, with its new width and height.
+fn turn_rgba(pixels: &[u8], width: u32, height: u32, turns: u32) -> (Vec<u8>, u32, u32) {
+    // Square tiles keep the column-wise side of an odd turn in cache.
+    const TILE: usize = 32;
+    let (w, h) = (width as usize, height as usize);
+    let src = &pixels.as_chunks::<4>().0[..w * h];
+    let mut out = vec![[0u8; 4]; w * h];
+    let turns = turns % 4;
+    match turns {
+        0 => out.copy_from_slice(src),
+        2 => {
+            for (i, px) in src.iter().enumerate() {
+                out[w * h - 1 - i] = *px;
+            }
+        }
+        _ => {
+            for top in (0..h).step_by(TILE) {
+                for left in (0..w).step_by(TILE) {
+                    for y in top..(top + TILE).min(h) {
+                        for x in left..(left + TILE).min(w) {
+                            // The turned picture is h wide: a clockwise turn
+                            // puts (x, y) at (h-1-y, x), a counterclockwise
+                            // one at (y, w-1-x).
+                            let at = if turns == 1 {
+                                x * h + (h - 1 - y)
+                            } else {
+                                (w - 1 - x) * h + y
+                            };
+                            out[at] = src[y * w + x];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (width, height) = if turns % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    (out.into_flattened(), width, height)
 }
 
 fn record_presented_frame(video: &CallVideo, size: (u32, u32)) {
@@ -382,19 +438,28 @@ struct CallbackRender {
 }
 
 impl CallbackRender {
-    fn present(&self, frame: &VideoFrame) {
+    /// Hands the shell `frame` turned `turns` quarter turns clockwise, so
+    /// every surface (call screen, floating tile, Picture in Picture) shows
+    /// it upright without knowing about turns.
+    fn present(&self, frame: &VideoFrame, turns: u32) {
         let Ok(rgba) = frame.surface.to_rgba(&moq_video::convert::Config::default()) else {
             return;
         };
-        let data = rgba.data();
+        let turned;
+        let (data, width, height) = if turns.is_multiple_of(4) {
+            (rgba.data(), rgba.width(), rgba.height())
+        } else {
+            turned = turn_rgba(rgba.data(), rgba.width(), rgba.height(), turns);
+            (turned.0.as_slice(), turned.1, turned.2)
+        };
         let pts_ms = frame.timestamp.as_millis().unwrap_or(0) as u64;
         unsafe {
             (self.cb)(
                 self.ctx as *const c_void,
                 data.as_ptr(),
                 data.len(),
-                rgba.width(),
-                rgba.height(),
+                width,
+                height,
                 pts_ms,
             );
         }
@@ -578,7 +643,8 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
                     due = early.pop_front();
                 }
                 if let Some((frame, _)) = due {
-                    present(&render, &call.video, &frame);
+                    let turns = quarter_turns(&catalog.borrow());
+                    present(&render, &call.video, &frame, turns);
                 }
                 continue;
             }
@@ -623,7 +689,8 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
             crate::av::Decision::Present => {
                 // Anything still held is older than this frame.
                 early.clear();
-                present(&render, &call.video, &frame);
+                let turns = quarter_turns(&catalog.borrow());
+                present(&render, &call.video, &frame, turns);
             }
             crate::av::Decision::Wait(due) => {
                 early.push_back((frame, due));
@@ -794,6 +861,70 @@ mod tests {
         );
         let rung_only: Start = serde_json::from_str(r#"{"rung":"low"}"#).expect("a rung alone");
         assert_eq!(rung_only.bps, None);
+    }
+
+    /// A 3x2 picture whose pixels are numbered row by row.
+    fn numbered() -> Vec<u8> {
+        (0u8..6).flat_map(|n| [n, 0, 0, 255]).collect()
+    }
+
+    fn numbers(pixels: &[u8]) -> Vec<u8> {
+        pixels.chunks(4).map(|px| px[0]).collect()
+    }
+
+    #[test]
+    fn frames_turn_clockwise_by_quarter_turns() {
+        // 0 1 2
+        // 3 4 5
+        let cases: [(u32, (u32, u32), &[u8]); 4] = [
+            (0, (3, 2), &[0, 1, 2, 3, 4, 5]),
+            // 3 0
+            // 4 1
+            // 5 2
+            (1, (2, 3), &[3, 0, 4, 1, 5, 2]),
+            (2, (3, 2), &[5, 4, 3, 2, 1, 0]),
+            // 2 5
+            // 1 4
+            // 0 3
+            (3, (2, 3), &[2, 5, 1, 4, 0, 3]),
+        ];
+        for (turns, size, expected) in cases {
+            let (pixels, width, height) = super::turn_rgba(&numbered(), 3, 2, turns);
+            assert_eq!((width, height), size, "{turns} turns");
+            assert_eq!(numbers(&pixels), expected, "{turns} turns");
+        }
+    }
+
+    /// A turn larger than one tile lands every pixel where a plain loop puts it.
+    #[test]
+    fn a_turn_across_tiles_moves_every_pixel() {
+        let (w, h) = (70u32, 45u32);
+        let pixels: Vec<u8> = (0..w * h).flat_map(|n| n.to_le_bytes()).collect();
+        let (turned, tw, th) = super::turn_rgba(&pixels, w, h, 1);
+        assert_eq!((tw, th), (h, w));
+        for y in 0..h {
+            for x in 0..w {
+                let from = ((y * w + x) * 4) as usize;
+                let to = ((x * h + (h - 1 - y)) * 4) as usize;
+                assert_eq!(turned[to..to + 4], pixels[from..from + 4], "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn the_catalog_rotation_reads_as_quarter_turns() {
+        let with = |rotation: Option<f64>| {
+            let mut catalog = Catalog::default();
+            catalog.video.rotation = rotation;
+            super::quarter_turns(&Some(Arc::new(catalog)))
+        };
+        assert_eq!(super::quarter_turns(&None), 0);
+        assert_eq!(with(None), 0);
+        assert_eq!(with(Some(90.0)), 1);
+        assert_eq!(with(Some(180.0)), 2);
+        assert_eq!(with(Some(270.0)), 3);
+        assert_eq!(with(Some(-90.0)), 3);
+        assert_eq!(with(Some(f64::NAN)), 0);
     }
 
     unsafe extern "C" fn ignore_frame(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}

@@ -41,14 +41,24 @@ const HEIGHT: u32 = 1_280;
 
 /// Arrival wall clock (ms) and pts (ms) of each rendered frame.
 static FRAMES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// How many frames rendered at each width x height.
+static SHAPES: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
 
 fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
-unsafe extern "C" fn render(_: *const std::ffi::c_void, _: *const u8, len: usize, _: u32, _: u32, pts_ms: u64) {
+unsafe extern "C" fn render(
+    _: *const std::ffi::c_void,
+    _: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    pts_ms: u64,
+) {
     if len > 0 {
         FRAMES.lock().unwrap().push((wall_ms(), pts_ms));
+        *SHAPES.lock().unwrap().entry(format!("{width}x{height}")).or_default() += 1;
     }
 }
 
@@ -64,6 +74,9 @@ struct Args {
     clip: Option<PathBuf>,
     /// `--audio liquid`: [`liquid_stand_in`] in place of Opus.
     liquid: bool,
+    /// `--rotate DEG`: halfway through, say the camera turned DEG clockwise
+    /// (`media_video_set_rotation`), as a phone held sideways does.
+    rotate: Option<u32>,
 }
 
 fn args() -> Args {
@@ -76,6 +89,7 @@ fn args() -> Args {
         loopback: false,
         clip: None,
         liquid: false,
+        rotate: None,
     };
     while let Some(flag) = it.next() {
         if flag == "--loopback" {
@@ -88,6 +102,7 @@ fn args() -> Args {
             "--dir" => args.dir = value.into(),
             "--seconds" => args.seconds = value.parse().unwrap(),
             "--camera-at" => args.camera_at = value.parse().unwrap(),
+            "--rotate" => args.rotate = Some(value.parse().unwrap()),
             "--content" => args.clip = (value != "gradient").then(|| value.into()),
             "--audio" => {
                 args.liquid = match value.as_str() {
@@ -258,6 +273,8 @@ fn main() {
     let args = args();
     std::fs::create_dir_all(&args.dir).unwrap();
     media::media_audio_set_playback_cb(std::ptr::null(), drop_audio);
+    // Phone-shaped frames on any host, so a Mac run encodes what a phone does.
+    media::media_video_set_camera_shape(WIDTH, HEIGHT);
 
     let call_id = CString::new("video-pair").unwrap();
     let call = media::media_call_open(call_id.as_c_str().into());
@@ -421,7 +438,13 @@ fn main() {
     let watch_started = wall_ms();
     eprintln!("[video_pair {}] watching {other}, subscribe={subscribed}", args.name);
 
-    std::thread::sleep(Duration::from_secs(args.seconds));
+    if let Some(degrees) = args.rotate {
+        std::thread::sleep(Duration::from_secs(args.seconds / 2));
+        media::media_video_set_rotation(degrees);
+        std::thread::sleep(Duration::from_secs(args.seconds - args.seconds / 2));
+    } else {
+        std::thread::sleep(Duration::from_secs(args.seconds));
+    }
     let live = take(iroh_c_ffi::health::media_health_live_report());
     stop.store(true, Ordering::Relaxed);
     let _ = camera.join();
@@ -442,7 +465,7 @@ fn main() {
     println!(
         "{}",
         serde_json::json!({
-            "name": args.name, "frames": frames.len(), "fps_5s": fps,
+            "name": args.name, "frames": frames.len(), "fps_5s": fps, "shapes": *SHAPES.lock().unwrap(),
             "goodput_kbps_mean": local["goodput_kbps_mean"], "delivery_bps_mean": local["delivery_bps_mean"],
             "video_frame_age_ms": local["video_frame_age_ms"], "rendition": local["video_rendition"],
             "paths": record["path_switches"],

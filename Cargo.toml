@@ -102,12 +102,12 @@ moq-video = { git = "https://github.com/donpark/moq", rev = "411347d33" }
 qmux = { git = "https://github.com/donpark/moq", rev = "411347d33" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
-iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
-moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "2652730e" }
+iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
+moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "971eed2a" }
