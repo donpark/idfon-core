@@ -15,6 +15,9 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::time::Instant;
+
+use crate::health::LiquidWay;
 
 use moq_audio::external::{self, liquid, ExternalCodec, ExternalDecoder, ExternalEncoder};
 use safer_ffi::prelude::*;
@@ -75,6 +78,7 @@ struct Encoder {
 impl ExternalEncoder for Encoder {
     fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>, String> {
         let mut out = vec![0u8; MAX_PACKET];
+        let started = Instant::now();
         // SAFETY: buffers are valid for the lengths passed for the duration of the call.
         let n = unsafe {
             (self.cb.enc_encode)(
@@ -85,6 +89,7 @@ impl ExternalEncoder for Encoder {
                 out.len(),
             )
         };
+        crate::health::note_liquid(LiquidWay::Encode, started.elapsed());
         if n <= 0 || n as usize > out.len() {
             return Err(format!("shell encode returned {n}"));
         }
@@ -120,6 +125,7 @@ impl Decoder {
 impl ExternalDecoder for Decoder {
     fn decode(&mut self, packet: &[u8]) -> Result<Vec<f32>, String> {
         let mut out = vec![0f32; liquid::FRAME_SIZE];
+        let started = Instant::now();
         // SAFETY: as above.
         let n = unsafe {
             (self.cb.dec_decode)(
@@ -130,12 +136,14 @@ impl ExternalDecoder for Decoder {
                 out.len(),
             )
         };
+        crate::health::note_liquid(LiquidWay::Decode, started.elapsed());
         Self::frame(n, out)
     }
 
     fn recover(&mut self, next: Option<&[u8]>, frames_to_next: usize) -> Result<Vec<f32>, String> {
         let mut out = vec![0f32; liquid::FRAME_SIZE];
         let (ptr, len) = next.map_or((std::ptr::null(), 0), |p| (p.as_ptr(), p.len()));
+        let started = Instant::now();
         // SAFETY: as above; a null `next` is part of the contract.
         let n = unsafe {
             (self.cb.dec_recover)(
@@ -147,6 +155,7 @@ impl ExternalDecoder for Decoder {
                 out.len(),
             )
         };
+        crate::health::note_liquid(LiquidWay::Decode, started.elapsed());
         Self::frame(n, out)
     }
 

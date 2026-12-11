@@ -22,8 +22,8 @@ use safer_ffi::prelude::*;
 use tokio::sync::watch;
 
 use idfon_media::health::{
-    decimate, AudioArrival, CallRecord, Context, Leg, NetPoint, PacketCounts, PathSwitch, Progress, Report, Sample,
-    TIMELINE_CAP,
+    decimate, AudioArrival, CallRecord, CodecClock, Context, Leg, LiquidTiming, NetPoint, PacketCounts, PathSwitch,
+    Progress, Report, Sample, TIMELINE_CAP,
 };
 
 /// The health-check ALPN: one request, one `Leg` reply, on the call's own
@@ -185,6 +185,8 @@ struct CallSampler {
     timeline: std::sync::Arc<Mutex<Vec<NetPoint>>>,
     switches: std::sync::Arc<Mutex<Vec<PathSwitch>>>,
     audio: std::sync::Arc<Mutex<AudioArrival>>,
+    /// Liquid's per-frame time: encode, decode.
+    liquid: Mutex<(CodecClock, CodecClock)>,
     video_seen: std::sync::Arc<AtomicBool>,
     underruns_at_start: u64,
     video_frames_at_start: u64,
@@ -346,10 +348,53 @@ fn start_call_sampling() {
         timeline,
         switches,
         audio,
+        liquid: Mutex::new((CodecClock::new(), CodecClock::new())),
         video_seen,
         underruns_at_start: crate::media::underruns(),
         video_frames_at_start,
     });
+}
+
+/// Which way a Liquid frame went through the codec.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LiquidWay {
+    Encode,
+    Decode,
+}
+
+/// When the last slow-Liquid line was logged (ms since the epoch), so a
+/// struggling phone logs one line every few seconds, not one per frame.
+static LIQUID_SLOW_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// One Liquid frame took `took`, folded into the running call's record. A
+/// frame slower than its own 80 ms is also logged (at most every 5 s), so a
+/// call's log lines it up against `audio starved`. No-op when no call is
+/// sampling.
+pub(crate) fn note_liquid(way: LiquidWay, took: Duration) {
+    let us = took.as_micros() as u64;
+    {
+        let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(call) = call.as_ref() else { return };
+        let mut clocks = call.liquid.lock().unwrap_or_else(|poison| poison.into_inner());
+        match way {
+            LiquidWay::Encode => clocks.0.record(us),
+            LiquidWay::Decode => clocks.1.record(us),
+        }
+    }
+    if us > 80_000 {
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|since| since.as_millis() as u64)
+            .unwrap_or(0);
+        let last = LIQUID_SLOW_LOGGED_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= 5_000
+            && LIQUID_SLOW_LOGGED_MS
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::info!(target: "quality", ?way, took_ms = us / 1_000, "liquid frame slower than real time");
+        }
+    }
 }
 
 /// Feed one decoded frame into the running call's audio fold (the decode
@@ -492,7 +537,17 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
             .clone(),
         packets: conn.as_ref().map(packet_counts),
         tags: tags(conn.as_ref(), context, codecs),
+        liquid: liquid_timing(call),
     }
+}
+
+/// The record's Liquid timing, when either direction ran Liquid.
+fn liquid_timing(call: &CallSampler) -> Option<LiquidTiming> {
+    let (encode, decode) = *call.liquid.lock().unwrap_or_else(|poison| poison.into_inner());
+    (encode.frames() > 0 || decode.frames() > 0).then(|| LiquidTiming {
+        encode: encode.timing(),
+        decode: decode.timing(),
+    })
 }
 
 /// The record's badges ([`CallRecord::tags`]): the key exchange of the
