@@ -477,6 +477,7 @@ level=low|normal|urgent|none
 IDFON-HOLLER/1
 action=played|heard|unplayed
 ref=<message key>
+reason=not_allowed|stale|too_long|too_soon|busy|failed
 ```
 
 This envelope goes between the two phones of a holler. Neither form is
@@ -488,11 +489,16 @@ chat history.
   value per contact and offers Holler only when it allows one. Durable
   (outbox).
 - `action=played|heard|unplayed`: what became of the holler `ref`
-  names. `played`: it started playing out loud. `heard`: the
-  recipient opened the phone while it was playing or repeating. `unplayed`:
-  it stayed a plain voice message (not allowed, too late, too long, too
-  soon after the last one, or a call was in progress). A receiver keeps
+  names. `played`: its cue has played out loud. `heard`: the
+  recipient opened the phone after it had sounded, while it was playing or
+  repeating. `unplayed`: it stayed a plain voice message. A receiver keeps
   the latest state per message, and a late `played` never replaces `heard`.
+- `reason` (`unplayed` only, optional): why. `not_allowed` (the
+  recipient doesn't allow hollers from the sender), `stale` (it arrived
+  over two minutes after it was sent), `too_long` (over 30 s),
+  `too_soon` (too soon after the sender's last holler), `busy` (a call or
+  another holler was in progress), `failed` (the phone couldn't play it).
+  Older builds send none; a receiver reads an unknown reason as none.
 
 Builds that don't know the header drop it as an unknown envelope. The
 daemon doesn't interpret it, and agents drop it.
