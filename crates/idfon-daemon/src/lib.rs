@@ -2040,7 +2040,7 @@ fn resume_queued(
             if let Some(operation) = state
                 .operations
                 .iter()
-                .find(|operation| operation.operation_id == operation_id && operation.identity == identity)
+                .find(|operation| is_send_operation(operation, &operation_id, &identity))
             {
                 claimed.push(operation.clone());
             }
@@ -5118,10 +5118,17 @@ fn is_cancelled(store: &Arc<Mutex<Store>>, operation_id: &str, identity: &str) -
         .operations
         .iter()
         .any(|operation| {
-            operation.operation_id == operation_id
-                && operation.identity == identity
+            is_send_operation(operation, operation_id, identity)
                 && operation.status == idfon_protocol::OperationStatus::Cancelled
         })
+}
+
+/// Whether `operation` is the send `operation_id` names for `identity`. The
+/// send path matches on the outbound message as well as the id: a store
+/// written before received messages got their own ids (`op_in_`) can hold a
+/// received message's record under a send's id, ahead of it.
+fn is_send_operation(operation: &idfon_protocol::Operation, operation_id: &str, identity: &str) -> bool {
+    operation.operation_id == operation_id && operation.identity == identity && operation.outbound.is_some()
 }
 
 fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
@@ -5199,7 +5206,7 @@ fn set_operation_status(
     let Some(operation) = state
         .operations
         .iter_mut()
-        .find(|operation| operation.operation_id == operation_id && operation.identity == identity)
+        .find(|operation| is_send_operation(operation, operation_id, identity))
     else {
         return;
     };
@@ -5477,7 +5484,12 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let now = now();
     let operation = idfon_protocol::Operation {
         identity: receiving_identity.clone(),
-        operation_id: format!("op_{}", envelope.message_id),
+        // `op_in_`, never `op_`: the id is the sender's, and every store
+        // numbers its own sends `msg_1`, `msg_2`, …, so a received `msg_7`
+        // took the id of our own send `msg_7`. Lookups take the first match:
+        // a queued send behind such a record was never sent
+        // (`is_send_operation`).
+        operation_id: format!("op_in_{}", envelope.message_id),
         method: request.method.clone(),
         status: idfon_protocol::OperationStatus::Delivered,
         target: Some(envelope.sender.peer_id.clone()),
@@ -13550,6 +13562,118 @@ mod tests {
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(bob_dir).unwrap();
+    }
+
+    /// Every store numbers its sends from `msg_1`, so a received message
+    /// can carry the id of one of our own. Its record took the same
+    /// operation id and, coming first, hid the queued send from every
+    /// resume: the message was never sent.
+    #[test]
+    fn a_received_message_never_shadows_a_queued_send() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+        let dir = temp_dir("outbox-collision");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let fake = FakeTransport::default();
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        // Bob: another fresh store, so his ids start at `msg_1` too.
+        let bob_dir = temp_dir("outbox-collision-bob");
+        let mut bob_store = Store::load(&bob_dir).unwrap();
+        let bob_key = bob_store.identity_key("default").unwrap();
+        let bob = bob_key.peer_id();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&bob, "default", "bob"));
+            for capability in [
+                idfon_protocol::Capability::MessageSend,
+                idfon_protocol::Capability::MessageReceive,
+            ] {
+                state.grants.push(idfon_protocol::CapabilityGrant {
+                    capability,
+                    identity: "default".into(),
+                    subject: bob.clone(),
+                    conversation: None,
+                    active_at: "0".into(),
+                    expires_at: None,
+                    revision: 1,
+                    revoked_at: None,
+                });
+            }
+        }
+        // Bob's first message went to someone else; we get his second.
+        assert_eq!(bob_store.next_message_id(), "msg_1");
+        let theirs = bob_store.next_message_id();
+        let received = dispatch(signed_text(&bob_key, &theirs, "hello", "k-bob", None), &store);
+        let received_operation = result_of(&received)["operation_id"].as_str().unwrap().to_owned();
+
+        // Our first send takes the same message id, and waits: no address.
+        let send = dispatch_with_transport(
+            rpc(
+                "message.send",
+                serde_json::json!({"to": bob, "text": "hello back", "idempotency_key": "k-ours", "durable": true, "retries": 0}),
+            ),
+            &store,
+            Some(&transport),
+        );
+        let sent = result_of(&send).clone();
+        assert_eq!(sent["message_id"], theirs.as_str(), "the ids collide");
+        let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
+        assert_ne!(operation_id, received_operation, "but the operations do not");
+        settle();
+        assert!(fake.messages().is_empty(), "queued: bob has no address yet");
+
+        // Bob becomes reachable: the queued send goes out.
+        {
+            let endpoint = endpoint_of(&bob_key);
+            let mut state = store.lock().unwrap();
+            state.peers[0].endpoint_id = Some(endpoint.to_string());
+            state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
+        }
+        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
+        settle();
+        let delivered = fake.messages();
+        assert_eq!(delivered.len(), 1, "the queued send was sent");
+        assert!(matches!(&delivered[0].content, idfon_protocol::MessageContent::Text { text } if text == "hello back"));
+        let state = store.lock().unwrap();
+        let ours = state
+            .operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .unwrap();
+        assert_eq!(ours.status, idfon_protocol::OperationStatus::Delivered);
+        drop(state);
+
+        // A store from before `op_in_`: the received record holds our send's
+        // id and comes first. The send is still the one resumed.
+        {
+            let mut state = store.lock().unwrap();
+            let mut old = state.operations[0].clone();
+            assert!(old.outbound.is_none(), "the received record");
+            old.operation_id = "op_msg_9".into();
+            let mut queued = ours_like(&state, &operation_id);
+            queued.operation_id = "op_msg_9".into();
+            queued.status = idfon_protocol::OperationStatus::Queued;
+            state.operations = vec![old, queued];
+        }
+        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
+        settle();
+        assert_eq!(fake.messages().len(), 2, "sent despite the older record");
+        let state = store.lock().unwrap();
+        assert_eq!(state.operations[0].status, idfon_protocol::OperationStatus::Delivered);
+        assert_eq!(state.operations[1].status, idfon_protocol::OperationStatus::Delivered);
+        drop(state);
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(bob_dir).ok();
+    }
+
+    fn ours_like(state: &Store, operation_id: &str) -> idfon_protocol::Operation {
+        state
+            .operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .unwrap()
+            .clone()
     }
 
     /// A queued send that is cancelled (deleted before it was sent) is never
