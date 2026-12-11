@@ -318,13 +318,14 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
             line.push(format!("{} avail", rate(bps)));
         }
     }
-    [video.join(" · "), line.join(" · ")]
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .try_into()
-        .unwrap()
+    // The rendition and codec names are the remote catalog's.
+    crate::util::c_text(
+        [video.join(" · "), line.join(" · ")]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// Playout floor for LiquidCodec tracks: one 80 ms packet plus 40 ms of arrival slack.
@@ -1828,7 +1829,7 @@ pub fn media_live_last_error(call: u64) -> char_p::Box {
         Some(call) => lock(&call.last_error).clone().unwrap_or_default(),
         None => STALE_HANDLE.to_string(),
     };
-    error.try_into().unwrap()
+    crate::util::c_text(error)
 }
 
 /// The call's own dial address as `EndpointAddr` JSON — what the far
@@ -1855,7 +1856,7 @@ pub fn media_live_endpoint_addr(call: u64) -> char_p::Box {
         // entry (the reachability floor when direct addresses are stale).
         tracing::info!(target: "idfon.media", addr = %json, "live endpoint addr");
     }
-    json.try_into().unwrap()
+    crate::util::c_text(json)
 }
 /// How long [`addr_with_relay`] waits for a fresh endpoint to pick its home relay.
 const HOME_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -5645,6 +5646,23 @@ mod tests {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
         });
+    }
+
+    /// An error can quote the remote; a NUL in it is dropped, not a panic.
+    #[test]
+    fn the_last_error_survives_a_nul() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let handle = super::media_call_open(c"nul-error".into());
+        let call = super::lookup(handle).expect("the call");
+        call.set_error(Some("subscribe failed: unknown track \"au\0dio\"".into()));
+        assert_eq!(
+            super::media_live_last_error(handle).to_str(),
+            "subscribe failed: unknown track \"audio\""
+        );
+        drop(call);
+        super::media_call_close(handle);
     }
 
     /// A handle that names no call (never opened, closed, 0) is a harmless

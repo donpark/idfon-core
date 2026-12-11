@@ -16,6 +16,20 @@ pub fn tokio_executor<F: std::future::Future>(future: F) -> F::Output {
 #[cfg(test)]
 pub(crate) static MEDIA_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Text for the shell as a C string. A C string ends at its first NUL and
+/// the conversion refuses one inside, so text that can carry a remote's
+/// words (a rendition name from their catalog, an error quoting them) must
+/// never be `unwrap`ped into one: a panic ends the app (release builds
+/// abort). NULs are dropped.
+pub(crate) fn c_text(text: String) -> char_p::Box {
+    let text = if text.contains('\0') {
+        text.replace('\0', "")
+    } else {
+        text
+    };
+    text.try_into().unwrap_or_else(|_| char_p::new(""))
+}
+
 /// Frees a Rust-allocated string.
 #[ffi_export]
 pub fn rust_free_string(string: char_p::Box) {
