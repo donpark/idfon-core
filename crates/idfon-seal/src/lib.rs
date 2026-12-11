@@ -21,7 +21,8 @@
 //! AEAD ciphertext and tag.
 //!
 //! [`doorbell`] is the message doorbell's payload: sealed, and signed by
-//! the sender's account key.
+//! the sender's account key. [`holler`] is a holler's: a doorbell that also
+//! names the phrase to play.
 //!
 //! The same code runs everywhere: the daemon, both apps (iroh-c-ffi
 //! re-exports [`ffi`]) and the iPhone's notification extension (this crate's

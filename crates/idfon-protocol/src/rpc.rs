@@ -112,6 +112,23 @@ pub fn normalize_request(request: &mut Request) {
     }
 }
 
+/// The holler a `doorbell.seal` seals (idfon-core `docs/chat-envelopes.md`
+/// "Holler").
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HollerSeal {
+    /// `normal` or `urgent`.
+    pub urgency: String,
+    /// The holler's id: a UUID, the `ref` of its receipts.
+    pub id: String,
+    /// The phrase to play: a UUID.
+    pub phrase: String,
+    /// The phrase's digest: the first 16 bytes of the SHA-256 of its Ogg
+    /// audio, 32 hex characters.
+    pub digest: String,
+    /// The phrase's text: one line, at most 60 characters.
+    pub text: String,
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -364,18 +381,13 @@ methods! {
     "peer.doorbell" => PeerDoorbell { pub peer: String }
     // A doorbell from this identity, sealed to `key` (a contact's
     // `IDFON-DOORBELL/2` key) and signed with its account key, for the apps
-    // to post from their own outbox. Local only. With `holler` (`low` |
-    // `normal` | `urgent`) it is a holler for the clip named by
-    // `clip_digest` and `clip_key` (base64, 32 bytes each; idfon-seal
-    // `holler`).
+    // to post from their own outbox. Local only. With `holler` it is a
+    // holler naming one of our phrases (idfon-seal `holler`), which the app
+    // posts as an ordinary doorbell.
     "doorbell.seal" => DoorbellSeal {
         pub key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub holler: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub clip_digest: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub clip_key: Option<String>,
+        pub holler: Option<HollerSeal>,
     }
 
     // Rooms
@@ -691,6 +703,31 @@ mod tests {
         normalize_request(&mut request);
         assert_eq!(request.method, "event.list");
         assert_eq!(request.params, serde_json::json!({"peer": "x"}));
+    }
+
+    #[test]
+    fn a_holler_seal_nests_under_holler() {
+        let plain = DoorbellSeal {
+            key: "k".into(),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&plain).unwrap(), serde_json::json!({"key": "k"}));
+        let holler = DoorbellSeal {
+            key: "k".into(),
+            holler: Some(HollerSeal {
+                urgency: "urgent".into(),
+                id: "i".into(),
+                phrase: "p".into(),
+                digest: "d".into(),
+                text: "Call me back".into(),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&holler).unwrap(),
+            serde_json::json!({"key": "k", "holler": {
+                "urgency": "urgent", "id": "i", "phrase": "p", "digest": "d", "text": "Call me back"
+            }})
+        );
     }
 
     #[test]

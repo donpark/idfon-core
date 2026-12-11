@@ -95,16 +95,21 @@ reach, design the authorization first and add a negative test.
   `old_and_future_doorbells_do_not_open`,
   `the_doorbell_opens_through_the_c_abi`,
   `seal_request_signs_as_the_identity`.
-- **A holler's clip is named only inside its signed seal.** The edge holds
-  a holler's voice clip (AES-256-GCM, a fresh key per clip) and could swap
-  it; `idfon_seal::holler` signs the clip's SHA-256 digest and key with the
-  sender, the recipient's key, the time and the urgency, so the phone plays
-  only the clip its sender sealed, and opens it only through
-  `idfon_holler_open` (ten minutes at most). Tests:
+- **A holler names its sender, phrase and text only with the sender's
+  signature.** The edge carries a holler only as the sealed payload of an
+  ordinary doorbell and holds no audio; the phrase plays from the
+  recipient's own copy, which came peer to peer. Every contact holds the
+  same doorbell key, so `idfon_seal::holler` signs the urgency, the holler
+  and phrase ids, the phrase's digest, its text and the name with the
+  sender's account key, bound to the recipient's key and the time, and the
+  phone opens it only through `idfon_holler_open` (for as long as a
+  doorbell). Never seal a holler outside the daemon or add a payload field
+  the signature doesn't cover. Tests:
   `a_contact_cannot_holler_as_someone_else`,
-  `a_swapped_clip_breaks_the_signature`,
+  `a_swapped_phrase_or_text_breaks_the_signature`,
   `a_doorbell_is_not_a_holler_and_back`,
-  `a_holler_goes_stale_in_ten_minutes`,
+  `a_holler_ages_out_with_the_doorbell`,
+  `the_largest_holler_fits_the_edge`,
   `the_holler_opens_through_the_c_abi`, `seal_request_seals_a_holler`.
 - **Every endpoint requires relay protocol v3.** `tls::builder()` sets
   `min_relay_protocol_version(V3)`. With v2 or older, a relay we connect to
