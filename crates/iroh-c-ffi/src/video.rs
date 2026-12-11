@@ -397,7 +397,7 @@ pub fn media_video_set_start(call: u64, start: char_p::Ref<'_>) -> u8 {
 pub fn media_video_settled_start(call: u64) -> char_p::Box {
     let start = lookup(call).and_then(|call| call.video.settled_start(Instant::now()));
     let text = start.and_then(|start| serde_json::to_string(&start).ok());
-    text.unwrap_or_default().try_into().unwrap()
+    crate::util::c_text(text.unwrap_or_default())
 }
 
 /// Why the call's video watch failed; empty when it did not. For a stale
@@ -408,7 +408,7 @@ pub fn media_video_last_error(call: u64) -> char_p::Box {
         Some(call) => lock(&call.video.error).clone(),
         None => STALE_HANDLE.to_string(),
     };
-    error.try_into().unwrap()
+    crate::util::c_text(error)
 }
 
 /// Stop the call's video watch. No-op for an unknown call.
@@ -839,6 +839,31 @@ fn pin(player: &Player, abr: &Abr, step: Step, call: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text built from a remote's words (a rendition name from their
+    /// catalog, an error quoting them) reaches the shell without a panic,
+    /// whatever bytes it holds: these getters once `unwrap`ped the C string.
+    #[test]
+    fn text_getters_survive_a_nul_from_the_remote() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let handle = crate::media::media_call_open(c"nul-text".into());
+        let call = lookup(handle).expect("the call");
+        {
+            let mut info = lock(&call.video.info);
+            info.rendition = Some("hi\0gh".into());
+            info.frame((1280, 720));
+        }
+        let summary = crate::media::media_live_summary(handle);
+        assert!(summary.to_str().starts_with("high 720p"), "{}", summary.to_str());
+
+        call.video.set_error("catalog: bad rendition \"a\0b\"");
+        assert_eq!(media_video_last_error(handle).to_str(), "catalog: bad rendition \"ab\"");
+        drop(call);
+        crate::media::media_call_close(handle);
+        assert_eq!(crate::util::c_text("\0".into()).to_str(), "");
+    }
 
     #[test]
     fn a_settled_start_reads_back_as_the_next_start() {

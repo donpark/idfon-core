@@ -318,13 +318,14 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
             line.push(format!("{} avail", rate(bps)));
         }
     }
-    [video.join(" · "), line.join(" · ")]
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .try_into()
-        .unwrap()
+    // The rendition and codec names are the remote catalog's.
+    crate::util::c_text(
+        [video.join(" · "), line.join(" · ")]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// Playout floor for LiquidCodec tracks: one 80 ms packet plus 40 ms of arrival slack.
@@ -1828,7 +1829,7 @@ pub fn media_live_last_error(call: u64) -> char_p::Box {
         Some(call) => lock(&call.last_error).clone().unwrap_or_default(),
         None => STALE_HANDLE.to_string(),
     };
-    error.try_into().unwrap()
+    crate::util::c_text(error)
 }
 
 /// The call's own dial address as `EndpointAddr` JSON — what the far
@@ -1855,7 +1856,7 @@ pub fn media_live_endpoint_addr(call: u64) -> char_p::Box {
         // entry (the reachability floor when direct addresses are stale).
         tracing::info!(target: "idfon.media", addr = %json, "live endpoint addr");
     }
-    json.try_into().unwrap()
+    crate::util::c_text(json)
 }
 /// How long [`addr_with_relay`] waits for a fresh endpoint to pick its home relay.
 const HOME_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2013,9 +2014,68 @@ pub(crate) struct LegRetry {
     pub(crate) paused: bool,
     /// The leg's link state, marked up when a subscription answers.
     pub(crate) link: Option<Arc<LegLink>>,
+    /// LiquidCodec faults on this leg (its decoder would not open, or a
+    /// packet would not decode) since it last decoded for
+    /// [`LIQUID_PROVEN`]. At [`LIQUID_GIVE_UP`] the leg stops choosing
+    /// LiquidCodec (`can_decode`).
+    pub(crate) liquid_faults: u32,
+    /// Since when LiquidCodec frames have decoded without a fault.
+    pub(crate) liquid_ok_since: Option<std::time::Instant>,
+}
+
+/// LiquidCodec faults before a leg plays another rendition for the rest of
+/// the call. The codec is the shell's (Core ML models): registered does not
+/// mean working, and every retry chose it again, so a decoder that failed
+/// left the call silent until hang-up.
+const LIQUID_GIVE_UP: u32 = 3;
+
+/// How long LiquidCodec must decode without a fault before earlier faults
+/// are forgotten. Longer than one good frame: a decoder that fails every few
+/// seconds must still add up.
+const LIQUID_PROVEN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether `error` is the codec's own (its decoder would not open, or a
+/// packet would not decode), not the network's.
+fn codec_fault(error: &moq_audio::Error) -> bool {
+    use moq_audio::Error::{Codec, Decode, Unsupported, UnsupportedConfig};
+    matches!(error, UnsupportedConfig(_) | Unsupported(_) | Codec(_) | Decode(_))
 }
 
 impl LegRetry {
+    /// Whether this leg may choose `codec` now: decodable here, and not a
+    /// LiquidCodec this leg has given up on.
+    fn can_decode(&self, codec: &str) -> bool {
+        crate::audio_rendition::decodable(codec) && !(codec == "liquid" && self.liquid_gave_up())
+    }
+
+    fn liquid_gave_up(&self) -> bool {
+        self.liquid_faults >= LIQUID_GIVE_UP
+    }
+
+    /// LiquidCodec failed on this leg (`codec_fault`).
+    fn liquid_failed(&mut self, error: &dyn std::fmt::Display) {
+        self.liquid_faults += 1;
+        self.liquid_ok_since = None;
+        tracing::warn!(
+            target: "idfon.media",
+            faults = self.liquid_faults,
+            gave_up = self.liquid_gave_up(),
+            "LiquidCodec failed on this leg: {error}"
+        );
+    }
+
+    /// A LiquidCodec frame decoded at `now`.
+    fn liquid_decoded(&mut self, now: std::time::Instant) {
+        if self.liquid_faults == 0 || self.liquid_gave_up() {
+            return;
+        }
+        let since = *self.liquid_ok_since.get_or_insert(now);
+        if now.duration_since(since) >= LIQUID_PROVEN {
+            self.liquid_faults = 0;
+            self.liquid_ok_since = None;
+        }
+    }
+
     /// A stall ended the attempt: whether the retry redials. A pause past the
     /// backstop with the link up (a path, an open connection) only
     /// resubscribes, in case the subscription died quietly, and never counts
@@ -2582,7 +2642,7 @@ async fn subscribe_decode_once(
         let mut policy = crate::audio_rendition::Policy::new();
         let renditions = audio_renditions(&catalog);
         let Some((chosen, reason)) = policy
-            .choose_with_reason(&renditions, preferred.as_deref(), crate::audio_rendition::decodable)
+            .choose_with_reason(&renditions, preferred.as_deref(), |codec| leg.can_decode(codec))
             .map(|(chosen, reason)| (chosen.clone(), reason))
         else {
             anyhow::bail!("broadcast has no audio track this side can decode");
@@ -2640,7 +2700,15 @@ async fn subscribe_decode_once(
             call.set_sub_state(SUB_RECONNECTING);
             return Err(anyhow::anyhow!(SubscribeEndError::Transient));
         };
-        let mut consumer = consumer?;
+        let mut consumer = match consumer {
+            Ok(consumer) => consumer,
+            Err(error) => {
+                if liquid_track && codec_fault(&error) {
+                    leg.liquid_failed(&error);
+                }
+                return Err(error.into());
+            }
+        };
         let input = AudioInput {
             format: Format::F32,
             sample_rate: 48_000,
@@ -2740,7 +2808,10 @@ async fn subscribe_decode_once(
         type PendingSwitch = std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = anyhow::Result<(crate::audio_rendition::Rendition, moq_audio::decode::Consumer)>,
+                        Output = (
+                            crate::audio_rendition::Rendition,
+                            Result<moq_audio::decode::Consumer, moq_audio::Error>,
+                        ),
                     > + Send,
             >,
         >;
@@ -2808,7 +2879,7 @@ async fn subscribe_decode_once(
                 };
                 let renditions = audio_renditions(&catalog);
                 let want = policy
-                    .choose(&renditions, preferred.as_deref(), crate::audio_rendition::decodable)
+                    .choose(&renditions, preferred.as_deref(), |codec| leg.can_decode(codec))
                     .filter(|want| want.name != current.name)
                     .cloned();
                 let want_config = want
@@ -2821,8 +2892,8 @@ async fn subscribe_decode_once(
                     let decode = decode.clone();
                     pending_switch = Some(Box::pin(async move {
                         let consumer =
-                            moq_audio::decode::Consumer::new(&bc, &want_config, want.name.clone(), decode).await?;
-                        anyhow::Ok((want, consumer))
+                            moq_audio::decode::Consumer::new(&bc, &want_config, want.name.clone(), decode).await;
+                        (want, consumer)
                     }));
                 }
             }
@@ -2840,7 +2911,7 @@ async fn subscribe_decode_once(
                 ready = async { pending_switch.as_mut().expect("guarded").await }, if pending_switch.is_some() => {
                     pending_switch = None;
                     match ready {
-                        Ok((want, mut next)) => {
+                        (want, Ok(mut next)) => {
                             // Cut over at the stream position: drop what the old track already
                             // played, trim an overlapping frame, accept a small gap.
                             match tokio::time::timeout(std::time::Duration::from_millis(1_000), next_frame(&mut next)).await {
@@ -2872,14 +2943,24 @@ async fn subscribe_decode_once(
                                     if first.data.is_empty() { continue; }
                                     Some(first)
                                 }
-                                _ => {
+                                first => {
+                                    // Its decoder failed on the first packet: counted, so
+                                    // the switch is not tried every 500 ms for the whole call.
+                                    if let (Ok(Err(error)), "liquid") = (&first, want.codec.as_str()) {
+                                        if codec_fault(error) {
+                                            leg.liquid_failed(error);
+                                        }
+                                    }
                                     tracing::warn!(target: "idfon.media", to = %want.codec,
                                         "audio rendition switch: new track gave no audio; staying");
                                     continue;
                                 }
                             }
                         }
-                        Err(err) => {
+                        (want, Err(err)) => {
+                            if want.codec == "liquid" && codec_fault(&err) {
+                                leg.liquid_failed(&err);
+                            }
                             tracing::warn!(target: "idfon.media", error = %err, "audio rendition switch failed; staying");
                             continue;
                         }
@@ -2908,7 +2989,14 @@ async fn subscribe_decode_once(
                         Some(frame)
                     }
                     Ok(Ok(None)) => None,
-                    Ok(Err(err)) => return Err(err.into()),
+                    Ok(Err(err)) => {
+                        // The retry chooses again: without LiquidCodec once it
+                        // has failed enough on this leg.
+                        if current.codec == "liquid" && codec_fault(&err) {
+                            leg.liquid_failed(&err);
+                        }
+                        return Err(err.into());
+                    }
                     Err(_) => continue,
                 },
             };
@@ -2926,6 +3014,9 @@ async fn subscribe_decode_once(
                 return Err(anyhow::anyhow!(SubscribeEndError::Transient));
             };
             last_frame = std::time::Instant::now();
+            if current.codec == "liquid" {
+                leg.liquid_decoded(last_frame);
+            }
             if !first_frame_seen {
                 first_frame_seen = true;
                 leg.stalls_in_row = 0;
@@ -4718,6 +4809,12 @@ mod tests {
 
     /// A LiquidCodec stand-in that encodes nothing and decodes a constant: enough to be offered.
     fn register_stand_in_liquid() {
+        stand_in_liquid(true);
+    }
+
+    /// The stand-in; with `decodes` false its decoder opens and then fails every packet, as Core ML
+    /// models that load and cannot predict do.
+    fn stand_in_liquid(decodes: bool) {
         use std::ffi::c_void;
         unsafe extern "C" fn new(_: *const c_void) -> *const c_void {
             Box::into_raw(Box::new(0f32)) as *const c_void
@@ -4746,7 +4843,150 @@ mod tests {
             out[..1920].fill(0.1);
             1920
         }
-        crate::liquid::media_liquid_register(std::ptr::null(), new, encode, free, new, decode, recover, free, 400);
+        unsafe extern "C" fn no_decode(_: *const c_void, _: *const u8, _: usize, _: *mut f32, _: usize) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn no_recover(
+            _: *const c_void,
+            _: *const u8,
+            _: usize,
+            _: u32,
+            _: *mut f32,
+            _: usize,
+        ) -> i32 {
+            -1
+        }
+        if decodes {
+            crate::liquid::media_liquid_register(std::ptr::null(), new, encode, free, new, decode, recover, free, 400);
+        } else {
+            crate::liquid::media_liquid_register(
+                std::ptr::null(),
+                new,
+                encode,
+                free,
+                new,
+                no_decode,
+                no_recover,
+                free,
+                400,
+            );
+        }
+    }
+
+    /// A registered LiquidCodec whose decoder fails was chosen again by every retry, so the call
+    /// stayed silent until hang-up (pre-launch review, 2026-12-10). After `LIQUID_GIVE_UP` faults the
+    /// leg must play the publisher's Opus rendition, even when the invite names LiquidCodec.
+    #[test]
+    fn a_leg_whose_liquid_cannot_decode_falls_back_to_opus() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        stand_in_liquid(false);
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        super::media_live_set_audio_preference(call.handle, c"liquid".into());
+
+        let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
+        let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
+
+        let decoded = || super::AUDIO_FRAMES_DECODED.load(Ordering::Relaxed);
+        let start = decoded();
+        let pusher = push_tone(110, || {});
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let waited = std::time::Instant::now();
+                while decoded() < start + 5 && waited.elapsed() < std::time::Duration::from_secs(7) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                stop.store(true, Ordering::Relaxed);
+            })
+        };
+        let (attempts, faults) = super::tokio_executor({
+            let stop = stop.clone();
+            let listener = listener.clone();
+            let leg_call = call.call.clone();
+            async move {
+                let (mut samples, mut timing, mut decoded_total, mut channels) = (Vec::new(), String::new(), 0, 0u32);
+                let mut leg = super::LegRetry::default();
+                let mut attempt = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    attempt += 1;
+                    let ended = super::subscribe_decode_once(
+                        &leg_call,
+                        listener.clone(),
+                        ticket.clone(),
+                        Some(addr.clone()),
+                        &stop,
+                        Some(&mut samples),
+                        Some(&mut timing),
+                        &mut decoded_total,
+                        std::time::Instant::now(),
+                        attempt,
+                        &mut channels,
+                        &mut leg,
+                    )
+                    .await;
+                    if ended.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                (attempt, leg.liquid_faults)
+            }
+        });
+        let codec = call.call.incoming_codec.lock().unwrap().clone();
+        let played = decoded() - start;
+        pusher.join().unwrap();
+        watchdog.join().unwrap();
+        super::media_live_stop(call.handle);
+        clear_playback_cb();
+        moq_audio::external::register_liquid(None);
+        super::tokio_executor(async move {
+            listener.node.shutdown().await;
+            listener.endpoint.close().await;
+        });
+        eprintln!("DIAG attempts={attempts} liquid_faults={faults} played={played}");
+        assert_eq!(
+            faults,
+            super::LIQUID_GIVE_UP,
+            "LiquidCodec is tried a few times, then no more"
+        );
+        assert_eq!(codec.as_deref(), Some("opus"), "the leg plays the Opus rendition");
+        assert!(played >= 5, "audio plays after the fallback, got {played} frames");
+    }
+
+    /// A LiquidCodec fault is forgotten only once the codec has decoded for `LIQUID_PROVEN` since:
+    /// a decoder that fails every few seconds still adds up, and a leg that gave up stays off it.
+    #[test]
+    fn liquid_faults_add_up_until_the_codec_proves_itself() {
+        let mut leg = super::LegRetry::default();
+        let start = std::time::Instant::now();
+        let nearly = super::LIQUID_PROVEN - std::time::Duration::from_millis(1);
+        leg.liquid_failed(&"test");
+        leg.liquid_decoded(start);
+        leg.liquid_decoded(start + nearly);
+        assert_eq!(leg.liquid_faults, 1, "not proven yet");
+        leg.liquid_failed(&"test");
+        leg.liquid_decoded(start + super::LIQUID_PROVEN);
+        assert_eq!(leg.liquid_faults, 2, "a fault starts the proof again");
+        leg.liquid_decoded(start + super::LIQUID_PROVEN * 2);
+        assert_eq!(leg.liquid_faults, 0, "proven: earlier faults are forgotten");
+
+        for _ in 0..super::LIQUID_GIVE_UP {
+            leg.liquid_failed(&"test");
+        }
+        assert!(leg.liquid_gave_up());
+        leg.liquid_decoded(start + super::LIQUID_PROVEN * 4);
+        leg.liquid_decoded(start + super::LIQUID_PROVEN * 6);
+        assert!(leg.liquid_gave_up(), "a leg that gave up stays off LiquidCodec");
+        assert!(!leg.can_decode("liquid"));
+        assert!(leg.can_decode("opus"));
     }
 
     /// The two-iPhone test of 2026-11-18 played LiquidCodec on a call whose publisher offered
@@ -5645,6 +5885,23 @@ mod tests {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
         });
+    }
+
+    /// An error can quote the remote; a NUL in it is dropped, not a panic.
+    #[test]
+    fn the_last_error_survives_a_nul() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let handle = super::media_call_open(c"nul-error".into());
+        let call = super::lookup(handle).expect("the call");
+        call.set_error(Some("subscribe failed: unknown track \"au\0dio\"".into()));
+        assert_eq!(
+            super::media_live_last_error(handle).to_str(),
+            "subscribe failed: unknown track \"audio\""
+        );
+        drop(call);
+        super::media_call_close(handle);
     }
 
     /// A handle that names no call (never opened, closed, 0) is a harmless

@@ -354,7 +354,7 @@ as `contact.request` (see "Contact requests").
 
 | method | params | result |
 |---|---|---|
-| `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. |
+| `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. A page carries at most about 1 MiB of events (a response is one frame) and always at least one: with `after`, the oldest ones after the cursor; without, the newest ones. `more: true` says matching events were left out: read on with `after` = the last event's cursor. An event no frame can carry arrives with `data` = `{ "oversized": true }`. |
 | `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event, or `{ events: [] }` on timeout (success — not an error) |
 
 ### Operations
@@ -428,8 +428,11 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
   preview; `chat-envelopes.md`) is held whole, and the app splits them off.
 - One request per sender per receiving identity, persisted with the rest of
   the state. Later messages append to it.
-- Bounds: at most 20 messages per sender and 8 KiB of text per message (past
-  either, `capability_denied`); at most 64 pending senders per identity (a new
+- Bounds: at most 20 messages per sender, 8 KiB of text per message and
+  16 KiB for the whole message as JSON (past any, `capability_denied`); a
+  message whose `message_id`, `idempotency_key`, `conversation`, sender ids,
+  `trace` or `telemetry` is over 512 bytes is refused for every sender
+  (`invalid_request`); at most 64 pending senders per identity (a new
   one drops the oldest request).
 - A sender blocked with `request.decline { block: true }` is refused with the
   same `unauthorized` error an unknown sender used to get, and makes no

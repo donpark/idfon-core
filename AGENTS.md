@@ -155,6 +155,39 @@ reach, design the authorization first and add a negative test.
   `live_call_rides_the_in_process_identity_endpoint` and
   `a_call_identity_is_fixed_by_its_first_use` (iroh-c-ffi), and
   `direct_paths_are_per_identity` (`--features relay-gate`).
+- **Inbound streams are bounded before anyone is authorized.** A message or
+  sync batch is authorized only after its frame is read, and anyone who knows
+  an endpoint id can connect, so reading is bounded for everyone
+  (`InboundLimits` in idfon-core's transport, `serve_sync` in idfon-daemon):
+  8 message streams served at once per connection (more wait unaccepted, so
+  an outbox flush still goes through), 64 frames in flight per endpoint,
+  10 s for a stream to deliver its frame or the connection closes, no
+  unidirectional streams; sync serves one batch per connection, 8
+  connections at once. A new stream-reading handler needs the same three
+  bounds (time, per connection, overall). Tests:
+  `a_connection_is_served_a_few_message_streams_at_a_time`,
+  `message_frames_in_flight_are_bounded_across_connections`,
+  `a_stalled_message_stream_closes_the_connection`,
+  `a_silent_sync_connection_is_closed`.
+- **What a received message stores is bounded.** A frame allows a megabyte
+  and only a stranger's text was capped: ids rode into held requests,
+  operations, the duplicate table, every event and the log as sent.
+  `message.receive` refuses, before it logs or stores anything, a message
+  whose `message_id`, `idempotency_key`, `conversation`, sender ids, `trace`
+  or `telemetry` is over 512 bytes (`oversized_field`), for contacts too; a
+  stranger's whole message is held only up to 16 KiB as JSON. A new envelope
+  field that is stored or logged joins `oversized_field`. Tests:
+  `oversized_message_ids_are_refused_for_everyone`,
+  `a_strangers_whole_message_is_capped`, `contact_request_bounds_hold`.
+- **The gateway's accept loop never ends and is bounded.** `idfon-gateway`
+  serves the public edge (security review M11): an accept error (`EMFILE`)
+  is logged and retried, never the end of the loop; a TLS handshake has 10 s;
+  at most 4096 connections are served at once, the rest wait in the kernel
+  backlog. A server awaits `GatewayHandle::stopped()` and exits if it ever
+  resolves. Tests: `an_accept_error_does_not_end_the_accept_loop`,
+  `a_stalled_tls_handshake_is_dropped`,
+  `connections_past_the_cap_wait_for_a_slot`,
+  `stopped_reports_the_end_of_the_accept_loop`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

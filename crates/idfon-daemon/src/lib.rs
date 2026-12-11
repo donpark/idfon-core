@@ -314,6 +314,34 @@ fn identity_key_in(data_dir: &Path, identity_id: &str) -> io::Result<idfon_core:
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid identity key"))
 }
 
+/// Writes a new key file whole or not at all: a temporary file (owner-only
+/// from its first byte), synced, then renamed over `path`. A crash part-way
+/// through a plain write left an empty or cut-off key file, which the next
+/// launch refused as invalid, for good.
+fn write_key_file(path: &Path, value: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    let temporary = path.with_extension("key.tmp");
+    // Left by a crash before the rename: never a key anyone used.
+    match std::fs::remove_file(&temporary) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temporary)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)?;
+    // The rename itself, where the directory can be synced.
+    if let Some(directory) = path.parent().and_then(|parent| std::fs::File::open(parent).ok()) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 /// The transport (endpoint) key for an identity (see `Store::endpoint_key`):
 /// a dedicated `endpoint-<id>.key` when the account/endpoint split created
 /// one, the identity key otherwise.
@@ -522,7 +550,24 @@ impl Store {
     }
 
     fn load(data_dir: &Path) -> io::Result<Self> {
-        if let Ok(connection) = Self::db(data_dir) {
+        // A database that is there but cannot be opened is an error, never
+        // "no state yet": going on to the JSON export (older when its write
+        // failed) or to a fresh store would later be saved over the real one.
+        let database = data_dir.join("state.db");
+        let existed = database.exists();
+        let connection = match Self::db(data_dir) {
+            Ok(connection) => Some(connection),
+            Err(error) if existed => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("the state database {} cannot be opened: {error}", database.display()),
+                ))
+            }
+            // None yet, and none could be made: a profile from before the
+            // database may still load from its JSON.
+            Err(_) => None,
+        };
+        if let Some(connection) = connection {
             let snapshot = connection
                 .query_row("SELECT json FROM state WHERE id = 1", [], |row| row.get::<_, String>(0))
                 .optional()
@@ -610,7 +655,7 @@ impl Store {
                 peer.call_mode = None;
             }
         }
-        self.save(data_dir)
+        self.save_loaded(data_dir, false)
     }
 
     /// 2026-11-17: per-contact handling became a ring score. Fold any legacy
@@ -627,7 +672,22 @@ impl Store {
                 peer.ring_score.get_or_insert(mode.ring_score());
             }
         }
-        self.save(data_dir)
+        self.save_loaded(data_dir, false)
+    }
+
+    /// A save while loading. Unless loading made something that exists
+    /// nowhere else yet (`required`: a new key's public half), a failure is
+    /// logged and loading goes on: what was read is intact, and what loading
+    /// derived is derived again next time. Failing here kept a phone with a
+    /// full disk from starting at every launch.
+    fn save_loaded(&self, data_dir: &Path, required: bool) -> io::Result<()> {
+        match self.save(data_dir) {
+            Err(error) if !required => {
+                tracing::warn!(target: "idfon.daemon", error = %error, "saving state while loading failed; going on with what was read");
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// The fixed pair (2026-12-09): the named identity `default` and the
@@ -679,7 +739,7 @@ impl Store {
         let name = anonymous_name(anonymous.public_key.as_deref().unwrap_or_default());
         if anonymous.name != name {
             anonymous.name = name;
-            self.save(data_dir)?;
+            self.save_loaded(data_dir, false)?;
         }
         Ok(())
     }
@@ -783,17 +843,32 @@ impl Store {
 
     fn ensure_identity_keys(&mut self, data_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
+        let mut generated = false;
         for identity in &mut self.identities {
             let path = data_dir.join(format!("identity-{}.key", identity.id));
             let key = match std::fs::read_to_string(&path) {
                 Ok(value) => idfon_core::IdentityKey::decode(value.trim())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid identity key"))?,
+                // The state says this identity had a key, and the file is
+                // gone. A new key would be a new identity under the old
+                // name: every contact still holds the old one, and nothing
+                // would say so. Stop instead. A first launch, Delete All
+                // Data and a newly added identity record no key yet.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && identity.public_key.is_some() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "the key of identity \"{}\" is missing ({}): not replacing it with a new identity. \
+                             Restore the file, or delete all data to start over",
+                            identity.id,
+                            path.display()
+                        ),
+                    ));
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let key = idfon_core::IdentityKey::generate();
-                    let value = key.encode();
-                    std::fs::write(&path, value)?;
-                    #[cfg(unix)]
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                    write_key_file(&path, &key.encode())?;
+                    generated = true;
                     key
                 }
                 Err(error) => return Err(error),
@@ -804,7 +879,7 @@ impl Store {
         for peer in &mut self.peers {
             ensure_account_alias(peer);
         }
-        self.save(data_dir)
+        self.save_loaded(data_dir, generated)
     }
 
     fn identity_key(&self, identity_id: &str) -> io::Result<idfon_core::IdentityKey> {
@@ -1181,8 +1256,9 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         {
             state.direct_gates = Some(DirectGates(Arc::clone(manager)));
         }
-        let data_dir = state.data_dir.clone();
-        state.save(&data_dir)?;
+        // Endpoint ids are derived from the keys at every start: a failed
+        // save (a full disk) loses nothing and must not stop the daemon.
+        state.save_or_warn();
     }
     // Per-identity inbound work (message receiver, MCP relay, gossip, rooms)
     // is wired for every identity: all are live at once (D20). The relay
@@ -1214,14 +1290,8 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // peer device endpoint admitted at the relay's auth service. No-op unless
     // IDFON_RELAY_ENROLL_URL is set.
     relay_auth::spawn(Arc::clone(&store));
-    prepare_socket(&socket)?;
-    if let Some(parent) = socket.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let listener = UnixListener::bind(&socket)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    let _cleanup = SocketCleanup(socket.clone());
+    let listener = listen(&socket, SOCKET_REQUIRED)?;
+    let _cleanup = listener.is_some().then(|| SocketCleanup(socket.clone()));
 
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let connections = Arc::new(AtomicUsize::new(0));
@@ -1245,10 +1315,57 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             }
         });
     }
+    let serving = async {
+        match listener {
+            Some(listener) => {
+                accept_loop(
+                    listener,
+                    store,
+                    transport,
+                    Arc::clone(&shutdown),
+                    Arc::clone(&connections),
+                )
+                .await
+            }
+            // No socket (`listen`): in-process callers are all there is.
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        result = accept_loop(listener, store, transport, Arc::clone(&shutdown), Arc::clone(&connections)) => result,
+        result = serving => result,
         _ = shutdown.notified() => Ok(()),
         result = tokio::signal::ctrl_c() => result.map_err(io::Error::other),
+    }
+}
+
+/// Whether the daemon is of no use without its socket. Not on an iPhone:
+/// the app hosts the daemon and calls it in-process (`request_json`), and
+/// nothing else can reach the socket in its sandbox, so a socket that cannot
+/// be set up must not take the app's daemon down. Everywhere else (and in
+/// the simulator, where the CLI drives the app's daemon through it) the
+/// socket is how clients reach the daemon.
+const SOCKET_REQUIRED: bool = !cfg!(all(target_os = "ios", not(target_abi = "sim")));
+
+/// Binds the RPC socket (owner-only). `Ok(None)` when it cannot be set up
+/// and is not `required`.
+fn listen(socket: &Path, required: bool) -> io::Result<Option<UnixListener>> {
+    let bound = (|| {
+        prepare_socket(socket)?;
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let listener = UnixListener::bind(socket)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    })();
+    match bound {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if !required => {
+            tracing::warn!(target: "idfon.daemon", socket = %socket.display(), error = %error, "no RPC socket; serving in-process callers only");
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1783,43 +1900,75 @@ async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Stor
         .expect("sync guards poisoned")
         .push(guard);
     tokio::spawn(async move {
+        let slots = Arc::new(tokio::sync::Semaphore::new(SYNC_CONNECTIONS));
         while let Some(connection) = rx.recv().await {
+            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                connection.close(1u32.into(), b"sync busy");
+                continue;
+            };
             let store = Arc::clone(&store);
             let identity = identity.clone();
             tokio::spawn(async move {
-                let result = async {
-                    let remote = connection.remote_id().to_string();
-                    let (mut send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
-                    let bytes = recv.read_to_end(1024 * 1024).await.map_err(io::Error::other)?;
-                    let envelope: idfon_protocol::StateSyncEnvelope =
-                        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                    idfon_core::verify_state_sync(&envelope).map_err(io::Error::other)?;
-                    let accepted = sync_sender_allowed(
-                        &store.lock().expect("store mutex poisoned"),
-                        &identity,
-                        &envelope.account_id,
-                        &remote,
-                    );
-                    if !accepted {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "sync endpoint is not an enrolled account device",
-                        ));
-                    }
-                    let added = merge_state_events(&store, &identity, &envelope)?;
-                    let response =
-                        serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
-                    send.write_all(&response).await.map_err(io::Error::other)?;
-                    send.finish().map_err(io::Error::other)?;
-                    Ok::<(), io::Error>(())
-                }
-                .await;
-                if let Err(error) = result {
-                    connection.close(1u32.into(), error.to_string().as_bytes());
-                }
+                let _slot = slot;
+                serve_sync(connection, &store, &identity, SYNC_READ_TIMEOUT).await;
             });
         }
     });
+}
+
+/// Sync connections served at once per identity; more are closed. Sync is
+/// between the user's own few devices, but anyone who knows the endpoint id
+/// can connect: the batch is authorized only after it is read.
+const SYNC_CONNECTIONS: usize = 8;
+
+/// How long a sync connection has to open its stream and deliver its batch.
+const SYNC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One `idfon/sync/1` connection: one batch, read within `read_timeout`
+/// (a connection that sent nothing used to hold its task for ever), admitted
+/// by `sync_sender_allowed`, answered with how many events were new.
+async fn serve_sync(
+    connection: Connection,
+    store: &Arc<Mutex<Store>>,
+    identity: &str,
+    read_timeout: std::time::Duration,
+) {
+    // One batch on one stream: the peer gets no credit for more.
+    connection.set_max_concurrent_uni_streams(0u8.into());
+    connection.set_max_concurrent_bi_streams(1u8.into());
+    let result = async {
+        let remote = connection.remote_id().to_string();
+        let (mut send, bytes) = tokio::time::timeout(read_timeout, async {
+            let (send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
+            let bytes = recv.read_to_end(1024 * 1024).await.map_err(io::Error::other)?;
+            Ok::<_, io::Error>((send, bytes))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no sync batch in time"))??;
+        let envelope: idfon_protocol::StateSyncEnvelope = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        idfon_core::verify_state_sync(&envelope).map_err(io::Error::other)?;
+        let accepted = sync_sender_allowed(
+            &store.lock().expect("store mutex poisoned"),
+            identity,
+            &envelope.account_id,
+            &remote,
+        );
+        if !accepted {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sync endpoint is not an enrolled account device",
+            ));
+        }
+        let added = merge_state_events(store, identity, &envelope)?;
+        let response = serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
+        send.write_all(&response).await.map_err(io::Error::other)?;
+        send.finish().map_err(io::Error::other)?;
+        Ok::<(), io::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        connection.close(1u32.into(), error.to_string().as_bytes());
+    }
 }
 
 /// Whether `account_id` is the account key of `identity` (any local identity
@@ -2008,7 +2157,7 @@ fn resume_queued(
             if let Some(operation) = state
                 .operations
                 .iter()
-                .find(|operation| operation.operation_id == operation_id && operation.identity == identity)
+                .find(|operation| is_send_operation(operation, &operation_id, &identity))
             {
                 claimed.push(operation.clone());
             }
@@ -5086,10 +5235,17 @@ fn is_cancelled(store: &Arc<Mutex<Store>>, operation_id: &str, identity: &str) -
         .operations
         .iter()
         .any(|operation| {
-            operation.operation_id == operation_id
-                && operation.identity == identity
+            is_send_operation(operation, operation_id, identity)
                 && operation.status == idfon_protocol::OperationStatus::Cancelled
         })
+}
+
+/// Whether `operation` is the send `operation_id` names for `identity`. The
+/// send path matches on the outbound message as well as the id: a store
+/// written before received messages got their own ids (`op_in_`) can hold a
+/// received message's record under a send's id, ahead of it.
+fn is_send_operation(operation: &idfon_protocol::Operation, operation_id: &str, identity: &str) -> bool {
+    operation.operation_id == operation_id && operation.identity == identity && operation.outbound.is_some()
 }
 
 fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
@@ -5167,7 +5323,7 @@ fn set_operation_status(
     let Some(operation) = state
         .operations
         .iter_mut()
-        .find(|operation| operation.operation_id == operation_id && operation.identity == identity)
+        .find(|operation| is_send_operation(operation, operation_id, identity))
     else {
         return;
     };
@@ -5204,6 +5360,29 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             )
         }
     };
+    // Before anything logs or stores a field: the sender may be anyone.
+    if let Some(field) = oversized_field(&envelope) {
+        tracing::warn!(target: "idfon.daemon", field, "message receive rejected: field too long");
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            format!("message {field} is longer than {MAX_MESSAGE_FIELD_BYTES} bytes"),
+            false,
+        );
+    }
+    // The app reads a message as an event, and an event must fit a response.
+    let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+    if text_exceeds_an_event(text) {
+        tracing::warn!(target: "idfon.daemon", "message receive rejected: text too long");
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "message text is too long".into(),
+            false,
+        );
+    }
     if let Err(error) = idfon_core::verify_message(&envelope) {
         tracing::error!(
             target: "idfon.daemon",
@@ -5434,7 +5613,12 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let now = now();
     let operation = idfon_protocol::Operation {
         identity: receiving_identity.clone(),
-        operation_id: format!("op_{}", envelope.message_id),
+        // `op_in_`, never `op_`: the id is the sender's, and every store
+        // numbers its own sends `msg_1`, `msg_2`, …, so a received `msg_7`
+        // took the id of our own send `msg_7`. Lookups take the first match:
+        // a queued send behind such a record was never sent
+        // (`is_send_operation`).
+        operation_id: format!("op_in_{}", envelope.message_id),
         method: request.method.clone(),
         status: idfon_protocol::OperationStatus::Delivered,
         target: Some(envelope.sender.peer_id.clone()),
@@ -5498,6 +5682,31 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     )
 }
 
+/// Bytes allowed in each of a received message's ids: `message_id`,
+/// `idempotency_key`, `conversation`, the sender's ids, and the unsigned
+/// `trace` and `telemetry`. They go as they are into operations, the
+/// duplicate table, every event and the log, and a frame allows a megabyte.
+/// Ours are far shorter (`msg_N`, a UUID key plus a member id for a room
+/// send); the longest in use is a key built from a blob ticket.
+const MAX_MESSAGE_FIELD_BYTES: usize = 512;
+
+/// The first field of `envelope` past [`MAX_MESSAGE_FIELD_BYTES`], for
+/// contacts and strangers alike.
+fn oversized_field(envelope: &idfon_protocol::MessageEnvelope) -> Option<&'static str> {
+    [
+        ("message_id", Some(envelope.message_id.as_str())),
+        ("idempotency_key", Some(envelope.idempotency_key.as_str())),
+        ("conversation", envelope.conversation.as_deref()),
+        ("sender.peer_id", Some(envelope.sender.peer_id.as_str())),
+        ("sender.endpoint_id", Some(envelope.sender.endpoint_id.as_str())),
+        ("trace", envelope.trace.as_deref()),
+        ("telemetry", envelope.telemetry.as_deref()),
+    ]
+    .into_iter()
+    .find(|(_, value)| value.is_some_and(|value| value.len() > MAX_MESSAGE_FIELD_BYTES))
+    .map(|(field, _)| field)
+}
+
 /// Param the transport receiver adds to `message.receive`: the sender's dial
 /// address as the connection saw it (JSON text). Kept with a contact request.
 const REMOTE_ADDR_PARAM: &str = "remote_endpoint_addr";
@@ -5507,6 +5716,12 @@ const REMOTE_ADDR_PARAM: &str = "remote_endpoint_addr";
 const MAX_REQUEST_SENDERS: usize = 64;
 const MAX_REQUEST_MESSAGES: usize = 20;
 const MAX_REQUEST_TEXT_BYTES: usize = 8 * 1024;
+/// A stranger's whole message, as JSON: the text plus everything around it
+/// (ids, the introduction with its free-text name and note, a ticket, the
+/// unsigned context). Nothing a stranger sends is held past this.
+const MAX_REQUEST_ENVELOPE_BYTES: usize = 16 * 1024;
+/// The dial address kept with a request (JSON text); a longer one is not kept.
+const MAX_REQUEST_ADDR_BYTES: usize = 4 * 1024;
 
 /// An `IDFON-*/N` envelope (a file, call, receipt, card…): the first line
 /// names it. Never held as a contact request.
@@ -5601,7 +5816,9 @@ fn hold_contact_request(
             false,
         )
     };
-    if text.len() > MAX_REQUEST_TEXT_BYTES {
+    if text.len() > MAX_REQUEST_TEXT_BYTES
+        || serde_json::to_vec(envelope).map_or(true, |json| json.len() > MAX_REQUEST_ENVELOPE_BYTES)
+    {
         return refuse("message is too long for a contact request");
     }
     // Who introduced them, when the message carries a token valid for this
@@ -5683,8 +5900,9 @@ fn hold_contact_request(
     // Only an address for the signed endpoint claim: room gossip hands raw
     // JSON to `message.receive`, so a relayer could add this param.
     if let Some(address) = request_text(&request.params, REMOTE_ADDR_PARAM).filter(|address| {
-        serde_json::from_str::<EndpointAddr>(address)
-            .is_ok_and(|parsed| parsed.id.to_string() == envelope.sender.endpoint_id)
+        address.len() <= MAX_REQUEST_ADDR_BYTES
+            && serde_json::from_str::<EndpointAddr>(address)
+                .is_ok_and(|parsed| parsed.id.to_string() == envelope.sender.endpoint_id)
     }) {
         held.endpoint_addr = Some(address);
     }
@@ -8316,13 +8534,7 @@ fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn wait_event(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let mut response = events(request, store);
-    if let ResponseBody::Success { ref mut result, .. } = response.body {
-        if let Some(events) = result.get_mut("events").and_then(serde_json::Value::as_array_mut) {
-            events.truncate(1);
-        }
-    }
-    response
+    events_page(request, store, Some(1))
 }
 
 fn compact_identities(store: &Arc<Mutex<Store>>) -> Vec<u8> {
@@ -8802,7 +9014,36 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
     Ok(())
 }
 
+/// The most event JSON one `event.list`/`event.wait` answer carries. A
+/// response is one frame ([`idfon_protocol::MAX_FRAME_BYTES`]); an answer
+/// past it is an error, the same error at the same cursor every time, which
+/// stalled the iPhone's message loop for good. The rest is for the response
+/// around the events.
+const EVENT_PAGE_BYTES: usize = idfon_protocol::MAX_FRAME_BYTES - 16 * 1024;
+
+/// The most JSON a received message's text may take, so its event (the text
+/// plus its ids, [`MAX_MESSAGE_FIELD_BYTES`] each) always fits a page.
+const MAX_RECEIVED_TEXT_JSON_BYTES: usize = idfon_protocol::MAX_FRAME_BYTES - 32 * 1024;
+
+/// Whether `text` is too long for its event to reach the app.
+fn text_exceeds_an_event(text: &str) -> bool {
+    // JSON escaping grows a string at most six times (`\u00XX`).
+    text.len() > MAX_RECEIVED_TEXT_JSON_BYTES / 6
+        && serde_json::to_string(text).map_or(true, |json| json.len() > MAX_RECEIVED_TEXT_JSON_BYTES)
+}
+
 fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    events_page(request, store, None)
+}
+
+/// `event.list` (and `event.wait` with `limit` 1): the matching events in
+/// cursor order, at most [`EVENT_PAGE_BYTES`] of them and always at least
+/// one. With `after` (or a `limit`) the page is the oldest ones after the
+/// cursor; without, the newest ones (a caller with no cursor wants where
+/// things stand: the latest cursor, recent history). `more: true` says
+/// matching events were left out: read on with `after` = the last cursor
+/// (`after: ""` reads from the oldest retained).
+fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize>) -> Response {
     let after = request.params.get("after").and_then(serde_json::Value::as_str);
     let kind = request.params.get("type").and_then(serde_json::Value::as_str);
     // `types`: any of several (an app waits on messages and contact changes
@@ -8826,27 +9067,67 @@ fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
     }
     let identity = request_text(&request.params, "identity");
-    let mut events: Vec<_> = state
-        .events
-        .iter()
-        .rev()
-        .take(EVENT_RETENTION)
-        .filter(|event| identity.as_deref().is_none_or(|value| event.identity == value))
-        .filter(|event| {
-            after.is_none_or(|cursor| event.cursor.as_str() > cursor)
-                && kind.is_none_or(|value| event.r#type == value)
-                && kinds.as_ref().is_none_or(|list| list.contains(&event.r#type.as_str()))
-                && peer.is_none_or(|value| event.data.get("peer_id").and_then(serde_json::Value::as_str) == Some(value))
-        })
-        .cloned()
-        .collect();
-    // Cursor order (oldest first): `wait` truncates to one event and the
-    // shells advance their cursor per delivered event, so a newest-first page
+    let retained = &state.events[state.events.len().saturating_sub(EVENT_RETENTION)..];
+    let matches = |event: &&idfon_protocol::Event| {
+        identity.as_deref().is_none_or(|value| event.identity == value)
+            && after.is_none_or(|cursor| event.cursor.as_str() > cursor)
+            && kind.is_none_or(|value| event.r#type == value)
+            && kinds.as_ref().is_none_or(|list| list.contains(&event.r#type.as_str()))
+            && peer.is_none_or(|value| event.data.get("peer_id").and_then(serde_json::Value::as_str) == Some(value))
+    };
+    // Cursor order (oldest first): `wait` returns one event and the shells
+    // advance their cursor per delivered event, so a newest-first page
     // strands every older event in the same burst (a hangup stop or an invite
     // lost behind a newer message). `events --follow` also advances by
     // `events.last()`, which is only correct in this order.
-    events.reverse();
-    success(request, serde_json::json!({"events": events}))
+    let forward = after.is_some() || limit.is_some();
+    let mut candidates: Box<dyn Iterator<Item = &idfon_protocol::Event>> = if forward {
+        Box::new(retained.iter().filter(matches))
+    } else {
+        Box::new(retained.iter().rev().filter(matches))
+    };
+    let mut events = Vec::new();
+    let mut bytes = 0;
+    let mut more = false;
+    for event in candidates.by_ref() {
+        if limit.is_some_and(|limit| events.len() >= limit) {
+            more = true;
+            break;
+        }
+        let (event, size) = deliverable(event);
+        if !events.is_empty() && bytes + size > EVENT_PAGE_BYTES {
+            more = true;
+            break;
+        }
+        bytes += size;
+        events.push(event);
+    }
+    drop(candidates);
+    if !forward {
+        events.reverse();
+    }
+    let mut result = serde_json::json!({"events": events});
+    if more {
+        result["more"] = true.into();
+    }
+    success(request, result)
+}
+
+/// `event` as a page can carry it, and its JSON size. One too large for any
+/// response goes without its data (`{"oversized": true}`): a reader that
+/// can never be handed the event would wait at its cursor for ever.
+fn deliverable(event: &idfon_protocol::Event) -> (idfon_protocol::Event, usize) {
+    let size = serde_json::to_vec(event).map_or(usize::MAX, |json| json.len());
+    if size <= EVENT_PAGE_BYTES {
+        return (event.clone(), size);
+    }
+    tracing::warn!(target: "idfon.daemon", event_id = %event.event_id, r#type = %event.r#type, size, "event too large to deliver; sent without its data");
+    let stub = idfon_protocol::Event {
+        data: serde_json::json!({"oversized": true}),
+        ..event.clone()
+    };
+    let size = serde_json::to_vec(&stub).map_or(0, |json| json.len());
+    (stub, size)
 }
 
 fn now() -> String {
@@ -9168,6 +9449,286 @@ mod tests {
             .unwrap();
         let response: Response = serde_json::from_slice(&frame).unwrap();
         assert!(response.ok);
+    }
+
+    /// A full disk fails every save. Loading only re-saves what it read or
+    /// derived, so it goes on; it stops only when a new key cannot be
+    /// recorded.
+    #[test]
+    fn a_failed_save_does_not_stop_loading() {
+        let dir = temp_dir("load-save-fails");
+        let mut state = Store::load(&dir).unwrap();
+        state.peers.push(test_peer("alice", "default", "Alice"));
+        state.save(&dir).unwrap();
+        // Stands in for the full disk: the save's export cannot be written.
+        std::fs::create_dir(dir.join("state.json.tmp")).unwrap();
+        assert!(state.save(&dir).is_err(), "saves fail now");
+        let reloaded = Store::load(&dir).expect("the daemon still starts");
+        assert_eq!(reloaded.peers.len(), 1, "with what it had");
+
+        // A first launch makes keys: their public halves must be saved.
+        let fresh = temp_dir("load-save-fails-fresh");
+        std::fs::create_dir_all(fresh.join("state.json.tmp")).unwrap();
+        assert!(Store::load(&fresh).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(fresh);
+    }
+
+    /// A database that is there and cannot be opened is an error: not the
+    /// older JSON export, and not a fresh store, either of which the next
+    /// save would write over the real state.
+    #[test]
+    fn a_database_that_cannot_be_opened_is_an_error_not_a_fresh_store() {
+        let dir = temp_dir("load-bad-database");
+        let mut state = Store::load(&dir).unwrap();
+        state.peers.push(test_peer("alice", "default", "Alice"));
+        state.save(&dir).unwrap();
+        drop(state);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("state.db{suffix}")));
+        }
+        let garbage = b"not a database ".repeat(128);
+        std::fs::write(dir.join("state.db"), &garbage).unwrap();
+        for export in [true, false] {
+            if !export {
+                std::fs::remove_file(dir.join("state.json")).unwrap();
+            }
+            let error = Store::load(&dir).expect_err("no store to save over the real one");
+            assert!(error.to_string().contains("cannot be opened"), "{error}");
+            assert_eq!(std::fs::read(dir.join("state.db")).unwrap(), garbage, "left as it was");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The state says an identity had a key and its file is gone: starting
+    /// with a new key would replace the identity without a word.
+    #[test]
+    fn a_missing_key_is_an_error_not_a_new_identity() {
+        for identity in ["default", "anonymous"] {
+            let dir = temp_dir("load-missing-key");
+            let state = Store::load(&dir).unwrap();
+            let key_file = dir.join(format!("identity-{identity}.key"));
+            let key = std::fs::read_to_string(&key_file).unwrap();
+            assert!(state.find_identity(identity).unwrap().public_key.is_some());
+            drop(state);
+
+            std::fs::remove_file(&key_file).unwrap();
+            let error = Store::load(&dir).expect_err("no new identity");
+            assert!(error.to_string().contains("is missing"), "{error}");
+            assert!(!key_file.exists(), "no new key was written");
+
+            // The key back in place: the same identity again.
+            std::fs::write(&key_file, &key).unwrap();
+            assert!(Store::load(&dir).is_ok());
+
+            // Delete All Data removes everything: a first launch again.
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(Store::load(&dir).is_ok());
+            assert_ne!(std::fs::read_to_string(&key_file).unwrap(), key);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A new key is written to a temporary file and renamed into place,
+    /// owner-only from its first byte; what a crash left behind is replaced.
+    #[test]
+    fn a_new_key_file_is_written_whole_and_owner_only() {
+        let dir = temp_dir("key-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("identity-default.key.tmp");
+        std::fs::write(&stale, "half a k").unwrap();
+        Store::load(&dir).unwrap();
+        for identity in ["default", "anonymous"] {
+            let key_file = dir.join(format!("identity-{identity}.key"));
+            let value = std::fs::read_to_string(&key_file).unwrap();
+            assert!(idfon_core::IdentityKey::decode(value.trim()).is_some());
+            let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(!key_file.with_extension("key.tmp").exists(), "nothing left behind");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The socket is how other processes reach the daemon; where there are
+    /// none (the iPhone app hosts it and calls in-process), failing to set
+    /// it up is not a reason to stop.
+    #[tokio::test]
+    async fn the_socket_is_optional_where_nothing_uses_it() {
+        let dir = PathBuf::from(format!("/tmp/idfond-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, "").unwrap();
+        let impossible = blocker.join("idfond.sock");
+        assert!(listen(&impossible, true).is_err(), "required: an error");
+        assert!(listen(&impossible, false).unwrap().is_none(), "optional: none");
+        let socket = dir.join("idfond.sock");
+        assert!(listen(&socket, false).unwrap().is_some(), "and it binds when it can");
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The response frame of one request, as the in-process entry
+    /// (`request_json`) and the socket both send it.
+    fn response_frame(store: &Arc<Mutex<Store>>, method: &str, params: serde_json::Value) -> Vec<u8> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(handle_request(
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: "frame".into(),
+                    method: method.into(),
+                    params,
+                },
+                store,
+                None,
+            ))
+            .unwrap()
+    }
+
+    fn events_in(frame: &[u8]) -> (Vec<String>, bool) {
+        let response: Response = serde_json::from_slice(frame).unwrap();
+        let ResponseBody::Success { result, .. } = response.body else {
+            panic!("the event request failed");
+        };
+        let cursors = result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["cursor"].as_str().unwrap().to_owned())
+            .collect();
+        (cursors, result["more"] == true)
+    }
+
+    fn push_text_event(store: &Arc<Mutex<Store>>, bytes: usize) -> String {
+        let mut state = store.lock().unwrap();
+        let number = next_event_number(&state.events);
+        push_event(
+            &mut state,
+            "default",
+            format!("evt_{number}"),
+            "message.received",
+            serde_json::json!({"message_id": format!("m{number}"), "peer_id": "p", "text": "x".repeat(bytes)}),
+        );
+        state.events.last().unwrap().cursor.clone()
+    }
+
+    /// An answer past one frame is an error, the same one at the same
+    /// cursor every time: events are paged by size, and a reader pages on.
+    #[test]
+    fn event_pages_fit_a_frame_and_page_on() {
+        let dir = temp_dir("event-pages");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let cursors: Vec<String> = (0..7).map(|_| push_text_event(&store, 300 * 1024)).collect();
+        let filter = |after: Option<&str>| {
+            let mut params = serde_json::json!({"type": "message.received"});
+            if let Some(after) = after {
+                params["after"] = after.into();
+            }
+            params
+        };
+
+        // From a cursor: the oldest that fit, then on from the last one.
+        let mut read = Vec::new();
+        let mut after = String::new();
+        loop {
+            let frame = response_frame(&store, "event.list", filter(Some(&after)));
+            assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES, "a page fits a frame");
+            let (page, more) = events_in(&frame);
+            assert!(!page.is_empty() && page.len() < cursors.len(), "a page, not everything");
+            after = page.last().unwrap().clone();
+            read.extend(page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(read, cursors, "every event, once, in order");
+
+        // No cursor: the newest that fit, so the last one is the latest.
+        let frame = response_frame(&store, "event.list", filter(None));
+        assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES);
+        let (page, more) = events_in(&frame);
+        assert!(more, "older events were left out");
+        assert_eq!(page, cursors[cursors.len() - page.len()..]);
+
+        // `event.wait` reads one, however much is waiting behind it.
+        let mut wait = filter(Some(""));
+        wait["timeout_ms"] = 0.into();
+        let frame = response_frame(&store, "event.wait", wait);
+        assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES);
+        assert_eq!(events_in(&frame).0, cursors[..1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An event no frame can carry is handed over without its data, so the
+    /// reader's cursor moves past it.
+    #[test]
+    fn an_event_too_large_for_a_frame_does_not_stall_its_reader() {
+        let dir = temp_dir("event-oversized");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let huge = push_text_event(&store, 2 * idfon_protocol::MAX_FRAME_BYTES);
+        let next = push_text_event(&store, 16);
+        let frame = response_frame(
+            &store,
+            "event.wait",
+            serde_json::json!({"type": "message.received", "after": "", "timeout_ms": 0}),
+        );
+        assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES);
+        let response: Response = serde_json::from_slice(&frame).unwrap();
+        let event = result_of(&response)["events"][0].clone();
+        assert_eq!(event["cursor"], huge.as_str());
+        assert_eq!(event["data"], serde_json::json!({"oversized": true}));
+        let frame = response_frame(
+            &store,
+            "event.wait",
+            serde_json::json!({"type": "message.received", "after": huge, "timeout_ms": 0}),
+        );
+        assert_eq!(events_in(&frame).0, [next]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A received text always fits the event the app reads it from: one
+    /// that would not is refused, so its sender hears about it.
+    #[test]
+    fn a_text_too_long_for_its_event_is_refused() {
+        let dir = temp_dir("event-text-cap");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let contact = idfon_core::IdentityKey::generate();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&contact.peer_id(), "default", "Alice"));
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageReceive,
+                identity: "default".into(),
+                subject: contact.peer_id(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        // Quotes double when written as JSON: the size on the wire counts.
+        let json_bytes = MAX_RECEIVED_TEXT_JSON_BYTES - 2;
+        let too_long = "\"".repeat(json_bytes / 2 + 1);
+        assert!(!dispatch(signed_text(&contact, "msg-long", &too_long, "k-long", None), &store).ok);
+        assert!(store.lock().unwrap().events.is_empty());
+
+        let longest = "\"".repeat(json_bytes / 2);
+        let ids = "i".repeat(MAX_MESSAGE_FIELD_BYTES);
+        assert!(dispatch(signed_text(&contact, &ids, &longest, &ids, Some(&ids)), &store).ok);
+        let frame = response_frame(
+            &store,
+            "event.wait",
+            serde_json::json!({"type": "message.received", "timeout_ms": 0}),
+        );
+        assert!(
+            frame.len() <= idfon_protocol::MAX_FRAME_BYTES,
+            "the longest message is readable"
+        );
+        let response: Response = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(result_of(&response)["events"][0]["data"]["text"], longest.as_str());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `operation.wait` with `timeout_ms` polls until the operation is
@@ -10889,6 +11450,94 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A message's ids go into operations, events and the log as they are:
+    /// one past the bound is refused before any of that, whoever sent it.
+    #[test]
+    fn oversized_message_ids_are_refused_for_everyone() {
+        let dir = temp_dir("field-caps");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let contact = idfon_core::IdentityKey::generate();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&contact.peer_id(), "default", "Alice"));
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageReceive,
+                identity: "default".into(),
+                subject: contact.peer_id(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        let stranger = idfon_core::IdentityKey::generate();
+        let long = "x".repeat(MAX_MESSAGE_FIELD_BYTES + 1);
+        let events_before = store.lock().unwrap().events.len();
+        for sender in [&contact, &stranger] {
+            for request in [
+                signed_text(sender, &long, "hi", "k-id", None),
+                signed_text(sender, "msg-key", "hi", &long, None),
+                signed_text(sender, "msg-conversation", "hi", "k-conversation", Some(&long)),
+            ] {
+                let response = dispatch(request, &store);
+                assert!(matches!(
+                    response.body,
+                    ResponseBody::Failure {
+                        error: ApiError {
+                            code: ErrorCode::InvalidRequest,
+                            retryable: false,
+                            ..
+                        },
+                        ..
+                    }
+                ));
+            }
+            // Unsigned fields are logged for anyone: bounded too.
+            let mut traced = signed_text(sender, "msg-trace", "hi", "k-trace", None);
+            traced.params["trace"] = long.clone().into();
+            assert!(!dispatch(traced, &store).ok);
+        }
+        {
+            let state = store.lock().unwrap();
+            assert_eq!(state.events.len(), events_before, "nothing was recorded");
+            assert!(state.contact_requests.is_empty(), "nothing was held");
+            assert!(state.operations.is_empty());
+        }
+        // At the bound a message is delivered and held as before.
+        let at_limit = "x".repeat(MAX_MESSAGE_FIELD_BYTES);
+        assert!(dispatch(signed_text(&contact, "msg-ok", "hi", &at_limit, None), &store).ok);
+        assert!(dispatch(signed_text(&stranger, "msg-ok", "hi", &at_limit, None), &store).ok);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stranger's text is capped, and so is everything sent around it: the
+    /// unsigned fields rode along uncapped.
+    #[test]
+    fn a_strangers_whole_message_is_capped() {
+        let dir = temp_dir("request-envelope-cap");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let stranger = idfon_core::IdentityKey::generate();
+        let mut padded = signed_text(&stranger, "msg-padded", "hi", "k-padded", None);
+        padded.params["context"] = "x".repeat(MAX_REQUEST_ENVELOPE_BYTES).into();
+        assert!(!dispatch(padded, &store).ok);
+        assert!(store.lock().unwrap().contact_requests.is_empty());
+
+        // An address too long to be a dial address is not kept.
+        for (padding, kept) in [(16, true), (MAX_REQUEST_ADDR_BYTES, false)] {
+            let sender = idfon_core::IdentityKey::generate();
+            let mut request = signed_text(&sender, "msg-addr", "hi", "k-addr", None);
+            let mut addr = serde_json::to_value(EndpointAddr::new(endpoint_of(&sender))).unwrap();
+            addr["padding"] = "x".repeat(padding).into();
+            request.params[REMOTE_ADDR_PARAM] = addr.to_string().into();
+            assert!(dispatch(request, &store).ok);
+            let state = store.lock().unwrap();
+            let held = state.contact_requests.last().unwrap();
+            assert_eq!(held.endpoint_addr.is_some(), kept, "padding {padding}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn verified_ticket_bootstraps_grants_without_stored_grants() {
         let dir = temp_dir("ticket-bootstrap");
@@ -12272,6 +12921,47 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A sync connection that never sends its batch is closed, not kept:
+    /// anyone can connect on `idfon/sync/1`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_sync_connection_is_closed() {
+        no_relay();
+        let dir = temp_dir("sync-silent");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+        let (tx, mut rx) = mpsc::channel::<Connection>(4);
+        let _guard = receiver.add_side_channel(SYNC_ALPN, tx);
+        let serving = Arc::clone(&receiver);
+        let accept = tokio::spawn(async move {
+            let _ = serving
+                .serve(|_| async { Err(idfon_core::transport::TransportError::Failed("unused".into())) })
+                .await;
+        });
+        let sync = tokio::spawn(async move {
+            while let Some(connection) = rx.recv().await {
+                serve_sync(connection, &store, "default", Duration::from_millis(300)).await;
+            }
+        });
+
+        let stranger = IrohTransport::builder().bind().await.unwrap();
+        let connection = stranger
+            .endpoint()
+            .connect(receiver.endpoint().addr(), SYNC_ALPN)
+            .await
+            .unwrap();
+        let (mut send, _recv) = connection.open_bi().await.unwrap();
+        send.write_all(b"{").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("a sync connection that stalls is closed");
+
+        accept.abort();
+        sync.abort();
+        stranger.endpoint().close().await;
+        receiver.endpoint().close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn sync_admits_only_own_enrolled_devices() {
         let dir = temp_dir("sync-admission");
@@ -13344,6 +14034,118 @@ mod tests {
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(bob_dir).unwrap();
+    }
+
+    /// Every store numbers its sends from `msg_1`, so a received message
+    /// can carry the id of one of our own. Its record took the same
+    /// operation id and, coming first, hid the queued send from every
+    /// resume: the message was never sent.
+    #[test]
+    fn a_received_message_never_shadows_a_queued_send() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+        let dir = temp_dir("outbox-collision");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let fake = FakeTransport::default();
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        // Bob: another fresh store, so his ids start at `msg_1` too.
+        let bob_dir = temp_dir("outbox-collision-bob");
+        let mut bob_store = Store::load(&bob_dir).unwrap();
+        let bob_key = bob_store.identity_key("default").unwrap();
+        let bob = bob_key.peer_id();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&bob, "default", "bob"));
+            for capability in [
+                idfon_protocol::Capability::MessageSend,
+                idfon_protocol::Capability::MessageReceive,
+            ] {
+                state.grants.push(idfon_protocol::CapabilityGrant {
+                    capability,
+                    identity: "default".into(),
+                    subject: bob.clone(),
+                    conversation: None,
+                    active_at: "0".into(),
+                    expires_at: None,
+                    revision: 1,
+                    revoked_at: None,
+                });
+            }
+        }
+        // Bob's first message went to someone else; we get his second.
+        assert_eq!(bob_store.next_message_id(), "msg_1");
+        let theirs = bob_store.next_message_id();
+        let received = dispatch(signed_text(&bob_key, &theirs, "hello", "k-bob", None), &store);
+        let received_operation = result_of(&received)["operation_id"].as_str().unwrap().to_owned();
+
+        // Our first send takes the same message id, and waits: no address.
+        let send = dispatch_with_transport(
+            rpc(
+                "message.send",
+                serde_json::json!({"to": bob, "text": "hello back", "idempotency_key": "k-ours", "durable": true, "retries": 0}),
+            ),
+            &store,
+            Some(&transport),
+        );
+        let sent = result_of(&send).clone();
+        assert_eq!(sent["message_id"], theirs.as_str(), "the ids collide");
+        let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
+        assert_ne!(operation_id, received_operation, "but the operations do not");
+        settle();
+        assert!(fake.messages().is_empty(), "queued: bob has no address yet");
+
+        // Bob becomes reachable: the queued send goes out.
+        {
+            let endpoint = endpoint_of(&bob_key);
+            let mut state = store.lock().unwrap();
+            state.peers[0].endpoint_id = Some(endpoint.to_string());
+            state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
+        }
+        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
+        settle();
+        let delivered = fake.messages();
+        assert_eq!(delivered.len(), 1, "the queued send was sent");
+        assert!(matches!(&delivered[0].content, idfon_protocol::MessageContent::Text { text } if text == "hello back"));
+        let state = store.lock().unwrap();
+        let ours = state
+            .operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .unwrap();
+        assert_eq!(ours.status, idfon_protocol::OperationStatus::Delivered);
+        drop(state);
+
+        // A store from before `op_in_`: the received record holds our send's
+        // id and comes first. The send is still the one resumed.
+        {
+            let mut state = store.lock().unwrap();
+            let mut old = state.operations[0].clone();
+            assert!(old.outbound.is_none(), "the received record");
+            old.operation_id = "op_msg_9".into();
+            let mut queued = ours_like(&state, &operation_id);
+            queued.operation_id = "op_msg_9".into();
+            queued.status = idfon_protocol::OperationStatus::Queued;
+            state.operations = vec![old, queued];
+        }
+        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
+        settle();
+        assert_eq!(fake.messages().len(), 2, "sent despite the older record");
+        let state = store.lock().unwrap();
+        assert_eq!(state.operations[0].status, idfon_protocol::OperationStatus::Delivered);
+        assert_eq!(state.operations[1].status, idfon_protocol::OperationStatus::Delivered);
+        drop(state);
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(bob_dir).ok();
+    }
+
+    fn ours_like(state: &Store, operation_id: &str) -> idfon_protocol::Operation {
+        state
+            .operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .unwrap()
+            .clone()
     }
 
     /// A queued send that is cancelled (deleted before it was sent) is never

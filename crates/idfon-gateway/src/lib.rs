@@ -41,7 +41,8 @@ use idfon_h3::H3Client;
 use iroh::EndpointAddr;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -409,6 +410,17 @@ impl GatewayHandle {
         self.addr
     }
 
+    /// Resolves when the accept loop has ended, with the reason. The loop
+    /// retries accept errors and never returns, so this means it panicked or
+    /// was aborted: nothing is listening any more, and a server should exit
+    /// (and be restarted) rather than live on deaf.
+    pub async fn stopped(&mut self) -> std::io::Error {
+        match (&mut self.task).await {
+            Ok(()) => std::io::Error::other("the gateway accept loop ended"),
+            Err(error) => std::io::Error::other(format!("the gateway accept loop ended: {error}")),
+        }
+    }
+
     /// Stops accepting new connections. In-flight requests are not aborted.
     pub fn shutdown(self) {
         self.task.abort();
@@ -420,6 +432,47 @@ impl Drop for GatewayHandle {
         // The doc promises dropping aborts the accept loop; detaching the
         // JoinHandle would leave the listener task running.
         self.task.abort();
+    }
+}
+
+/// How long a client may take over the TLS handshake before the connection is
+/// dropped; without it a peer that connects and sends nothing holds a task
+/// and a socket for ever.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections served at once. Past it the accept loop waits for one to end
+/// (new connections queue in the kernel backlog), so a flood cannot grow the
+/// process without bound.
+const MAX_CONNECTIONS: usize = 4096;
+/// The pause after a failed `accept` (out of file descriptors, a connection
+/// reset in the backlog) before trying again.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// The accept loop's limits (security review M11); tests shorten them.
+#[derive(Clone, Copy)]
+struct AcceptLimits {
+    handshake_timeout: Duration,
+    max_connections: usize,
+    retry_delay: Duration,
+}
+
+impl Default for AcceptLimits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
+            max_connections: MAX_CONNECTIONS,
+            retry_delay: ACCEPT_RETRY_DELAY,
+        }
+    }
+}
+
+/// Where connections come from: the TCP listener, or a failing one in tests.
+trait Accept: Send + 'static {
+    fn accept(&mut self) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
+}
+
+impl Accept for TcpListener {
+    async fn accept(&mut self) -> std::io::Result<TcpStream> {
+        TcpListener::accept(self).await.map(|(stream, _peer)| stream)
     }
 }
 
@@ -437,6 +490,22 @@ where
     }
     let listener = TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
+    serve_on(listener, addr, config, backend, authorizer, AcceptLimits::default())
+}
+
+fn serve_on<L, B, A>(
+    listener: L,
+    addr: SocketAddr,
+    config: Config,
+    backend: B,
+    authorizer: A,
+    limits: AcceptLimits,
+) -> std::io::Result<GatewayHandle>
+where
+    L: Accept,
+    B: Backend,
+    A: Authorizer,
+{
     let tls = config
         .tls
         .as_ref()
@@ -460,25 +529,58 @@ where
         error_page: config.error_page,
         tls: config.tls.is_some(),
     });
-    let task = tokio::spawn(async move {
-        while let Ok((stream, _peer)) = listener.accept().await {
-            let shared = shared.clone();
-            let tls = tls.clone();
-            tokio::spawn(async move {
-                match tls {
-                    Some(acceptor) => {
-                        if let Ok(stream) = acceptor.accept(stream).await {
-                            let _ = serve_connection(TokioIo::new(stream), shared).await;
-                        }
-                    }
-                    None => {
+    let task = tokio::spawn(accept_loop(listener, tls, shared, limits));
+    Ok(GatewayHandle { addr, task })
+}
+
+/// Accepts connections for as long as the task lives. It never returns: the
+/// process outlives this loop, so ending it on an accept error (as it once
+/// did, on the first `EMFILE`) leaves a server that looks up and answers
+/// nothing.
+async fn accept_loop<L, B, A>(
+    mut listener: L,
+    tls: Option<TlsAcceptor>,
+    shared: Arc<Shared<B, A>>,
+    limits: AcceptLimits,
+) where
+    L: Accept,
+    B: Backend,
+    A: Authorizer,
+{
+    let connections = Arc::new(Semaphore::new(limits.max_connections));
+    loop {
+        // Taken before `accept`, so past the cap new connections wait in the
+        // kernel backlog instead of each costing a task here.
+        let Ok(permit) = connections.clone().acquire_owned().await else {
+            // Unreachable: the semaphore is never closed.
+            return;
+        };
+        let stream = match listener.accept().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("[idfon.gateway] accept failed, retrying: {error}");
+                tokio::time::sleep(limits.retry_delay).await;
+                continue;
+            }
+        };
+        let shared = shared.clone();
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            match tls {
+                Some(acceptor) => {
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await
+                    {
                         let _ = serve_connection(TokioIo::new(stream), shared).await;
                     }
                 }
-            });
-        }
-    });
-    Ok(GatewayHandle { addr, task })
+                None => {
+                    let _ = serve_connection(TokioIo::new(stream), shared).await;
+                }
+            }
+        });
+    }
 }
 
 struct Shared<B, A> {
@@ -1973,5 +2075,127 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A listener whose first accepts fail, as they do when the process is
+    /// out of file descriptors.
+    struct Flaky {
+        inner: TcpListener,
+        failures: usize,
+    }
+
+    impl Accept for Flaky {
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err(std::io::Error::other("too many open files"));
+            }
+            Accept::accept(&mut self.inner).await
+        }
+    }
+
+    async fn gateway_with(tls: Option<TlsConfig>, failures: usize, limits: AcceptLimits) -> GatewayHandle {
+        let inner = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = inner.local_addr().expect("addr");
+        let config = Config {
+            tls,
+            health_path: Some("/healthz".to_owned()),
+            ..Config::default()
+        };
+        serve_on(
+            Flaky { inner, failures },
+            addr,
+            config,
+            Static(HashMap::new()),
+            PublicOnly,
+            limits,
+        )
+        .expect("gateway starts")
+    }
+
+    fn quick_limits() -> AcceptLimits {
+        AcceptLimits {
+            handshake_timeout: Duration::from_millis(200),
+            max_connections: 8,
+            retry_delay: Duration::from_millis(5),
+        }
+    }
+
+    /// Security review M11: the loop ended on the first accept error while
+    /// the process lived on, deaf.
+    #[tokio::test]
+    async fn an_accept_error_does_not_end_the_accept_loop() {
+        let handle = gateway_with(None, 3, quick_limits()).await;
+        let health = tokio::time::timeout(
+            Duration::from_secs(5),
+            get(handle.local_addr(), "/healthz", "127.0.0.1", None, None),
+        )
+        .await
+        .expect("the gateway still answers after failed accepts");
+        assert_eq!(health.0, 200);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_tls_handshake_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("idfon-gw-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, TEST_CERT).unwrap();
+        std::fs::write(&key, TEST_KEY).unwrap();
+        let handle = gateway_with(Some(TlsConfig { cert, key }), 0, quick_limits()).await;
+
+        // Connects and never sends a ClientHello.
+        let mut silent = TcpStream::connect(handle.local_addr()).await.expect("connect");
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut byte))
+            .await
+            .expect("the gateway drops a client that never starts the handshake");
+        assert!(matches!(closed, Ok(0) | Err(_)), "closed, not answered");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_cap_wait_for_a_slot() {
+        let limits = AcceptLimits {
+            max_connections: 1,
+            ..quick_limits()
+        };
+        let handle = gateway_with(None, 0, limits).await;
+        let addr = handle.local_addr();
+
+        // One idle connection holds the only slot. The health request below
+        // proves it was accepted: the kernel completes a connect on its own.
+        let idle = TcpStream::connect(addr).await.expect("connect");
+        let waiting = tokio::spawn(async move { get(addr, "/healthz", "127.0.0.1", None, None).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "a second connection is not served past the cap");
+
+        drop(idle);
+        let health = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("served once the slot frees")
+            .expect("request task");
+        assert_eq!(health.0, 200);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stopped_reports_the_end_of_the_accept_loop() {
+        let mut handle = gateway_with(None, 0, quick_limits()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), handle.stopped())
+                .await
+                .is_err(),
+            "a running gateway is not stopped"
+        );
+        handle.task.abort();
+        let error = tokio::time::timeout(Duration::from_secs(5), handle.stopped())
+            .await
+            .expect("stopped resolves once the loop is gone");
+        assert!(error.to_string().contains("accept loop ended"));
     }
 }

@@ -9,6 +9,10 @@
 //! 3. under a **constrained** network (sustained loss or a low delivery rate), the cheapest decodable
 //!    rendition, until the network has been good for a while.
 //!
+//! "Can decode" is the caller's answer: a leg whose LiquidCodec has failed a few times stops counting
+//! it (`LegRetry::can_decode` in `media.rs`), so the leg plays Opus instead of retrying a decoder
+//! that does not work.
+//!
 //! Pure policy, no I/O: the decode loop feeds it the catalog and network samples and acts on the answer.
 
 use std::time::{Duration, Instant};

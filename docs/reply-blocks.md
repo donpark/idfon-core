@@ -21,6 +21,10 @@ an earlier one instead of stacking up.
 The set is deliberately small. `Unparsed` is the growth path: a new envelope is
 readable before the model knows it.
 
+A receiving app reads at most 64 envelopes from one message: it keeps the
+first 64 and drops the rest (never shown as text), so a peer can't make a
+message expensive to read.
+
 ## Rules
 
 **Tools produce blocks; prompts carry intent.** Blocks are emitted by tools and

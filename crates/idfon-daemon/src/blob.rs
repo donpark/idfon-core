@@ -36,6 +36,77 @@ struct BlobProvider {
 /// One provider per store root (the daemon has one; tests each bring their own).
 static PROVIDERS: OnceLock<tokio::sync::Mutex<HashMap<PathBuf, BlobProvider>>> = OnceLock::new();
 
+/// A fetch root's store while fetch attempts use it.
+struct FetchStore {
+    store: FsStore,
+    /// The attempts using it now.
+    users: usize,
+}
+
+/// One store per fetch root, shared by the fetches under way. Each attempt
+/// used to open its own: a second `FsStore` on a root whose blobs.db is open
+/// fails at once ("Database already open"), so a download that overlapped a
+/// longer one used up its retries and failed. Closed with the last attempt
+/// (`close_fetch_store`): nothing stays open between downloads.
+static FETCH_STORES: OnceLock<tokio::sync::Mutex<HashMap<PathBuf, FetchStore>>> = OnceLock::new();
+
+fn fetch_stores() -> &'static tokio::sync::Mutex<HashMap<PathBuf, FetchStore>> {
+    FETCH_STORES.get_or_init(Default::default)
+}
+
+/// `root`'s store for one fetch attempt: opened for the first, shared with
+/// those that overlap it. Every success is paired with `close_fetch_store`.
+async fn open_fetch_store(root: &Path) -> anyhow::Result<FsStore> {
+    let mut stores = fetch_stores().lock().await;
+    if let Some(open) = stores.get_mut(root) {
+        open.users += 1;
+        return Ok(open.store.clone());
+    }
+    let store = FsStore::load(root).await?;
+    stores.insert(
+        root.to_path_buf(),
+        FetchStore {
+            store: store.clone(),
+            users: 1,
+        },
+    );
+    Ok(store)
+}
+
+/// Ends one attempt's use of `root`'s store; the last one closes it.
+async fn close_fetch_store(root: &Path) {
+    let mut stores = fetch_stores().lock().await;
+    let Some(open) = stores.get_mut(root) else {
+        return;
+    };
+    open.users -= 1;
+    if open.users > 0 {
+        return;
+    }
+    let Some(FetchStore { store, .. }) = stores.remove(root) else {
+        return;
+    };
+    // `Drop` shuts the store down in the background: pending DB commits are
+    // lost and blobs.db stays locked for a moment (the per-request retry loop
+    // used to eat that as a 1s sleep). Close it deliberately; the cache file is
+    // already durable, so a failure (or a stuck shutdown) must not fail the
+    // fetch or hang the request.
+    //
+    // Wait for idle first. A stopped transfer counted up to 64 items (about
+    // 512 KiB) that the store's import task had not written yet. That task
+    // writes them after the stop and records the partial entry in the
+    // database. If `shutdown` closes the database first, nothing is recorded
+    // and the next fetch starts from zero.
+    //
+    // The lock is held across the close, so the next fetch opens the store
+    // only once blobs.db is free again.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        store.wait_idle().await.ok();
+        store.shutdown().await
+    })
+    .await;
+}
+
 /// Shared runtime for the blocking `run_*` entry points. The blob provider's
 /// endpoint/router tasks live on this runtime; a runtime dropped after
 /// `block_on` returns would tear them down and leave the blob unservable.
@@ -455,7 +526,7 @@ async fn wait_for_direct_path(conn: &iroh::endpoint::Connection, limit: std::tim
 async fn fetch_with(
     ticket: &BlobTicket,
     endpoint: &Endpoint,
-    root: &PathBuf,
+    root: &Path,
     output: &Path,
     max_bytes: Option<u64>,
     guard: &FetchingGuard,
@@ -464,7 +535,7 @@ async fn fetch_with(
     if guard.is_cancelled() {
         return Err(FetchCancelled.into());
     }
-    let store = FsStore::load(root).await?;
+    let store = open_fetch_store(root).await?;
     let result = async {
         // What an earlier, stopped fetch left: the transfer asks only for
         // the rest, and progress counts from here.
@@ -532,22 +603,8 @@ async fn fetch_with(
         Ok::<PathBuf, anyhow::Error>(output.to_path_buf())
     }
     .await;
-    // `Drop` shuts the store down in the background: pending DB commits are
-    // lost and blobs.db stays locked for a moment (the per-request retry loop
-    // used to eat that as a 1s sleep). Close it deliberately; the cache file is
-    // already durable, so a failure (or a stuck shutdown) must not fail the
-    // fetch or hang the request.
-    //
-    // Wait for idle first. A stopped transfer counted up to 64 items (about
-    // 512 KiB) that the store's import task had not written yet. That task
-    // writes them after the stop and records the partial entry in the
-    // database. If `shutdown` closes the database first, nothing is recorded
-    // and the next fetch starts from zero.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        store.wait_idle().await.ok();
-        store.shutdown().await
-    })
-    .await;
+    drop(store);
+    close_fetch_store(root).await;
     result
 }
 
@@ -706,6 +763,104 @@ mod tests {
             .expect("cache miss: the second fetch needed the network")
             .unwrap();
             assert_eq!(second, fetch_root.join(format!("{}.blob", ticket.hash())));
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    /// Downloads that overlap share the fetch root's store. Each attempt used
+    /// to open its own, and a second open fails while the first is alive: a
+    /// download that started during a longer one failed once its retries ran
+    /// out (pre-launch review, 2026-12-10). The store still closes with the
+    /// last of them.
+    #[test]
+    fn overlapping_fetches_share_the_fetch_store() {
+        runtime().block_on(async {
+            let base = std::env::temp_dir().join(format!("idfon-blob-overlap-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            no_relay();
+            let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
+            let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
+            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
+            let router = iroh::protocol::Router::builder(provider.clone())
+                .accept(BLOBS_ALPN, protocol)
+                .spawn();
+            let mut tickets = Vec::new();
+            let blobs = [vec![3u8; 300 * 1024], vec![5u8; 700 * 1024]];
+            for data in &blobs {
+                let content = provider_store
+                    .blobs()
+                    .add_slice(data)
+                    .with_named_tag(served_tag(provider.id(), iroh_blobs::Hash::new(data)))
+                    .await
+                    .unwrap();
+                tickets.push((content.hash, content.format));
+            }
+            // A provider that takes the connection and never answers: the
+            // fetch from it stays in flight, as a long download does.
+            let silent = idfon_core::relay::endpoint_builder()
+                .unwrap()
+                .alpns(vec![BLOBS_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+            let holding = tokio::spawn({
+                let silent = silent.clone();
+                async move {
+                    let mut connected = Some(connected_tx);
+                    let mut held = Vec::new();
+                    while let Some(incoming) = silent.accept().await {
+                        if let Ok(connection) = incoming.await {
+                            held.push(connection);
+                            if let Some(connected) = connected.take() {
+                                let _ = connected.send(());
+                            }
+                        }
+                    }
+                }
+            });
+            for endpoint in [&provider, &silent] {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), idfon_core::relay::dialable(endpoint))
+                    .await;
+            }
+            let fetch_root = base.join("fetched");
+            let stuck_ticket = BlobTicket::new(silent.addr(), iroh_blobs::Hash::new(b"never sent"), BlobFormat::Raw);
+            let stuck = tokio::spawn(fetch(stuck_ticket.to_string(), fetch_root.clone(), None, None));
+            tokio::time::timeout(std::time::Duration::from_secs(10), connected_rx)
+                .await
+                .expect("the stuck fetch connected")
+                .unwrap();
+
+            // A download that starts while the stuck one holds the store.
+            let ticket = BlobTicket::new(provider.addr(), tickets[0].0, tickets[0].1);
+            let path = fetch(ticket.to_string(), fetch_root.clone(), None, None)
+                .await
+                .expect("a download that overlaps another");
+            assert_eq!(std::fs::read(&path).unwrap(), blobs[0]);
+            // Two of the same blob at once, as two requests for one attachment are.
+            let ticket = BlobTicket::new(provider.addr(), tickets[1].0, tickets[1].1).to_string();
+            let (one, other) = tokio::join!(
+                fetch(ticket.clone(), fetch_root.clone(), None, None),
+                fetch(ticket, fetch_root.clone(), None, None),
+            );
+            assert_eq!(std::fs::read(one.expect("first of two")).unwrap(), blobs[1]);
+            assert_eq!(std::fs::read(other.expect("second of two")).unwrap(), blobs[1]);
+
+            // Still shared with the stuck fetch; closed once that ends.
+            assert!(fetch_stores().lock().await.contains_key(&fetch_root));
+            assert!(cancel_fetch(&stuck_ticket.to_string()).unwrap());
+            let error = stuck.await.unwrap().unwrap_err();
+            assert!(error.is::<FetchCancelled>(), "{error}");
+            assert!(!fetch_stores().lock().await.contains_key(&fetch_root));
+            let reopened = FsStore::load(&fetch_root)
+                .await
+                .expect("the last fetch closed the store");
+            reopened.shutdown().await.ok();
+
+            holding.abort();
+            silent.close().await;
+            router.shutdown().await.ok();
+            provider.close().await;
             let _ = std::fs::remove_dir_all(&base);
         });
     }

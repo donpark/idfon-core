@@ -409,8 +409,13 @@ impl AudioPlayback for PacedPlayback {
         let max = PLAYOUT_MAX.as_millis() as usize * per_ms;
         if queue.len() > max {
             let keep = (self.shared.target_us.load(std::sync::atomic::Ordering::Relaxed) as usize * per_ms) / 1000;
-            let excess = queue.len() - keep;
-            queue.drain(..excess);
+            // Whole frames only. The target is in microseconds, so `keep` is
+            // any number of bytes: a cut inside a sample (4 bytes, times the
+            // channels) shifted every byte after it, and the rest of the
+            // call played as static.
+            let frame = 4 * (self.input.channels as usize).max(1);
+            let excess = queue.len().saturating_sub(keep);
+            queue.drain(..excess - excess % frame);
         }
         drop(queue);
         self.shared.wake.notify_one();
@@ -640,6 +645,59 @@ mod tests {
             "buffered = {:?}",
             sink.buffered()
         );
+    }
+
+    /// The overflow trim drops whole frames, whatever the target: a cut
+    /// inside a sample turned everything after it into static.
+    #[test]
+    fn paced_playback_trims_overflow_on_frame_boundaries() {
+        for channels in [1u32, 2] {
+            let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_out = emitted.clone();
+            let mut sink = PacedPlayback::new(
+                AudioInput {
+                    format: Format::F32,
+                    sample_rate: 48_000,
+                    channels,
+                },
+                Box::new(move |data| sink_out.lock().unwrap().extend_from_slice(data)),
+            );
+            // A target no frame size divides (the adaptive one is any
+            // number of microseconds).
+            sink.set_target_floor(Duration::from_micros(87_431));
+            // 500 ms at once, past the ceiling: frame `i` holds `i` on every
+            // channel, plus half the channel number.
+            let pcm: Vec<u8> = (0..24_000u32)
+                .flat_map(|frame| (0..channels).map(move |channel| frame as f32 + channel as f32 * 0.5))
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            sink.write(&pcm, 0).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            let out = emitted.lock().unwrap();
+            let samples: Vec<f32> = out
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
+                .collect();
+            assert!(!samples.is_empty() && out.len() < pcm.len(), "trimmed, then played");
+            assert_eq!(out.len() % (4 * channels as usize), 0, "{channels} ch: whole frames");
+            let first = samples[0];
+            assert_eq!(first.fract(), 0.0, "{channels} ch: starts on a frame, not inside one");
+            for (index, sample) in samples.iter().enumerate() {
+                let (frame, channel) = (index / channels as usize, index % channels as usize);
+                assert_eq!(
+                    *sample,
+                    first + frame as f32 + channel as f32 * 0.5,
+                    "{channels} ch: sample {index}"
+                );
+            }
+            assert_eq!(
+                *samples.last().unwrap() as u32,
+                23_999,
+                "the newest audio is what was kept"
+            );
+        }
     }
 
     #[test]
