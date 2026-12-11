@@ -489,10 +489,12 @@ chat history.
   value per contact and offers Holler only when it allows one. Durable
   (outbox).
 - `action=played|heard|unplayed`: what became of the holler `ref`
-  names. `played`: its cue has played out loud. `heard`: the
-  recipient opened the phone after it had sounded, while it was playing or
-  repeating. `unplayed`: it stayed a plain voice message. A receiver keeps
-  the latest state per message, and a late `played` never replaces `heard`.
+  names. `played`: its cue has played out loud and the voice has arrived
+  to follow it (the cue plays while the voice downloads). `heard`: the
+  recipient opened the phone after the cue had sounded, while it was playing
+  or repeating. `unplayed`: it stayed a plain voice message, or the voice
+  never arrived after the cue (`failed`). A receiver keeps the latest state
+  per message, and a late `played` never replaces `heard`.
 - `reason` (`unplayed` only, optional): why. `not_allowed` (the
   recipient doesn't allow hollers from the sender), `stale` (it arrived
   over two minutes after it was sent), `too_long` (over 30 s),
