@@ -319,6 +319,8 @@ it was written as.
 - A receiver named in it (`id` is its account id) is alerted even when the
   group's alerts are hidden.
 - Agents get the text without it (`eve-idfon`).
+- A receiver keeps the first 50 mentions, drops any name longer than 128
+  UTF-16 units, and looks for none in a text longer than 16,384 UTF-16 units.
 
 ### Link preview — `IDFON-LINK/1`
 
