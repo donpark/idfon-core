@@ -1559,6 +1559,22 @@ Measure first — everything below needs the same instrumentation to prove out.
       the runner exited 0 with empty results. It now fails a run whose side
       hangs and names the side (core #99).
 
+23. **Liquid's frame time in the call record** (2026-12-10). A video call
+    between two phones on one home Wi-Fi starved both ways at once (10 and
+    16 starvations, up to 1.8 s, arrival jitter 115–186 ms against 14–24 in
+    the day's other calls) while the path read 9 ms and under 1% loss. The
+    record times a frame's arrival after decode, so it couldn't tell a slow
+    Liquid decode (a model run through the shell's callbacks, on a phone
+    3 minutes into 720p HEVC) from bursty delivery.
+    - The record now has a `liquid` block: per direction (`encode`,
+      `decode` with recovery), frames, mean and max ms, and frames over 20
+      ms and over 80 ms (slower than real time). Absent when the call ran
+      no Liquid.
+    - A frame over 80 ms also logs `liquid frame slower than real time`
+      (at most every 5 s), next to `audio starved`.
+    - The iPhone app logs its thermal state at call start, end and each
+      change, for the same reading.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.

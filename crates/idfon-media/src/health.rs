@@ -501,6 +501,82 @@ impl Default for AudioArrival {
     }
 }
 
+/// How long Liquid took per 80 ms frame on this phone, one direction (encode:
+/// the microphone's frames; decode: the peer's, lost-frame recovery included).
+/// Liquid runs a model through the shell's callbacks, so a busy or hot phone
+/// can slow it; a frame over 80 ms means the codec fell behind real time. A
+/// 2026-12-10 call starved both ways on a clean 9 ms LAN, and the record
+/// couldn't tell slow decoding from bursty delivery: arrival is timed after
+/// decode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodecTiming {
+    pub frames: u64,
+    pub mean_ms: f64,
+    pub max_ms: f64,
+    /// Frames that took over a quarter of their 80 ms.
+    pub over_20ms: u64,
+    /// Frames that took longer than the 80 ms they hold.
+    pub over_80ms: u64,
+}
+
+/// Liquid's timing over a call (absent when neither direction ran Liquid).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiquidTiming {
+    pub encode: CodecTiming,
+    pub decode: CodecTiming,
+}
+
+/// Running fold behind [`CodecTiming`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodecClock {
+    frames: u64,
+    total_us: u64,
+    max_us: u64,
+    over_20ms: u64,
+    over_80ms: u64,
+}
+
+impl CodecClock {
+    /// Starts an empty fold.
+    pub const fn new() -> Self {
+        Self {
+            frames: 0,
+            total_us: 0,
+            max_us: 0,
+            over_20ms: 0,
+            over_80ms: 0,
+        }
+    }
+
+    /// One frame took `us`.
+    pub fn record(&mut self, us: u64) {
+        self.frames += 1;
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+        if us > 20_000 {
+            self.over_20ms += 1;
+        }
+        if us > 80_000 {
+            self.over_80ms += 1;
+        }
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn timing(&self) -> CodecTiming {
+        let ms = |us: u64| (us as f64 / 1_000.0 * 10.0).round() / 10.0;
+        CodecTiming {
+            frames: self.frames,
+            mean_ms: self.total_us.checked_div(self.frames).map_or(0.0, ms),
+            max_ms: ms(self.max_us),
+            over_20ms: self.over_20ms,
+            over_80ms: self.over_80ms,
+        }
+    }
+}
+
 /// The per-call quality record (media-adaptation §C1): what the call measured
 /// about itself, folded at hangup and shipped to telemetry and `Diag`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -527,6 +603,9 @@ pub struct CallRecord {
     /// `H.264`), the received audio codec (`Liquid`, `Opus`), `Stereo`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Liquid's per-frame timing on this phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquid: Option<LiquidTiming>,
 }
 
 /// What one side sent and lost on a call's connection, read at hangup: over
@@ -884,6 +963,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codec_clock_counts_slow_frames() {
+        let mut clock = CodecClock::new();
+        assert_eq!(clock.timing(), CodecTiming::default());
+        for us in [5_000, 15_000, 25_000, 95_000] {
+            clock.record(us);
+        }
+        let timing = clock.timing();
+        assert_eq!(timing.frames, 4);
+        assert_eq!(timing.mean_ms, 35.0);
+        assert_eq!(timing.max_ms, 95.0);
+        assert_eq!(timing.over_20ms, 2);
+        assert_eq!(timing.over_80ms, 1);
+    }
+
     /// The shell decodes the record by field name (`ios/Idfon/HealthCard.swift`,
     /// fixture in `ios/Checks/HealthCardCheck`). A renamed field makes the card
     /// silently say "no call to report", so the names are pinned here.
@@ -913,6 +1007,7 @@ mod tests {
             }],
             packets: Some(PacketCounts::default()),
             tags: vec!["PQC".into()],
+            liquid: Some(LiquidTiming::default()),
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
@@ -921,6 +1016,7 @@ mod tests {
                 "audio",
                 "context",
                 "duration_ms",
+                "liquid",
                 "packets",
                 "path_switches",
                 "report",
@@ -928,6 +1024,10 @@ mod tests {
                 "tags",
                 "timeline"
             ]
+        );
+        assert_eq!(
+            keys(&json["liquid"]["decode"]),
+            ["frames", "max_ms", "mean_ms", "over_20ms", "over_80ms"]
         );
         assert_eq!(
             keys(&json["packets"]),
