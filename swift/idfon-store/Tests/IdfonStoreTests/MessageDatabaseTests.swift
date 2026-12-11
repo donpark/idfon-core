@@ -32,6 +32,15 @@ final class MessageDatabaseTests: XCTestCase {
         XCTAssertEqual(db.count, 3)
     }
 
+    /// A file the store can't read is left alone: never dropped or replaced.
+    func testAnUnreadableFileIsLeftAlone() throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let junk = Data(repeating: 0x5A, count: 8192)
+        try junk.write(to: url)
+        XCTAssertNil(MessageDatabase(url: url))
+        XCTAssertEqual(try Data(contentsOf: url), junk)
+    }
+
     func testOneChatsRowsAreItsOwnOldestFirst() throws {
         let db = try XCTUnwrap(MessageDatabase(url: url))
         db.apply(rows: [row("1", chat: "bob", at: 30), row("2", chat: "room", at: 10), row("3", chat: "bob", at: 20)], deletes: [])

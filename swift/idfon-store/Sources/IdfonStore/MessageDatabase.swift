@@ -43,8 +43,11 @@ public final class MessageDatabase {
         }
     }
 
-    /// Bumped when the schema changes; an older database is dropped and
-    /// rebuilt (no users yet, so no migrations).
+    /// Bumped when the schema changes; a database of another version is
+    /// dropped and rebuilt (no users yet, so no migrations).
+    /// WARNING: Regression Zone. Once idfon has users, a bump wipes every
+    /// user's message history: write a migration instead (check: open a
+    /// database written by the previous version and see its rows).
     private static let schemaVersion = 3
 
     private var db: OpaquePointer?
@@ -75,7 +78,14 @@ public final class MessageDatabase {
             return nil
         }
         guard exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") else { close(); return nil }
-        if version != Self.schemaVersion {
+        // A version we can't read is not an old schema: refuse to open
+        // (the app retries later) rather than drop the history.
+        guard let found = version else {
+            Self.log.error("idfon messages db: can't read the schema version at \(url.path, privacy: .public): \(Self.message(self.db), privacy: .public)")
+            close()
+            return nil
+        }
+        if found != Self.schemaVersion {
             exec("""
                 DROP TRIGGER IF EXISTS messages_ai; DROP TRIGGER IF EXISTS messages_ad; DROP TRIGGER IF EXISTS messages_au;
                 DROP TABLE IF EXISTS messages_fts; DROP TABLE IF EXISTS messages;
@@ -365,10 +375,11 @@ public final class MessageDatabase {
         return statement
     }
 
-    private var version: Int {
-        guard let statement = prepare("PRAGMA user_version") else { return 0 }
+    /// The schema version (0 for a new file); nil if it can't be read.
+    private var version: Int? {
+        guard let statement = prepare("PRAGMA user_version") else { return nil }
         defer { sqlite3_finalize(statement) }
-        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : nil
     }
 
     /// Binds `values` to ?1, ?2, … in order: Strings as text, Int64s as
