@@ -29,6 +29,21 @@ final class LiquidCodecTests: XCTestCase {
         XCTAssertEqual(preTanh.withUnsafeBufferPointer { FSQ.codes(latents: $0.baseAddress!) }, codes)
     }
 
+    /// A pack file of the wrong size is an error the caller reports, not a trap at every launch.
+    func testAWrongSizeSynthHeadThrows() throws {
+        let rows = 2 * LiquidCodec.bins
+        let bytes = (rows * LiquidCodec.hidden + rows) * MemoryLayout<Float>.size
+        for wrong in [0, 1, bytes - 4, bytes - 1, bytes + 4] {
+            XCTAssertThrowsError(try LiquidModels.synthHead(Data(count: wrong)), "\(wrong) bytes") { error in
+                guard case LiquidError.badPack = error else { return XCTFail("\(error)") }
+                XCTAssertNotNil(error.localizedDescription.range(of: "synth_head.f32.bin"))
+            }
+        }
+        let head = try LiquidModels.synthHead(Data(count: bytes))
+        XCTAssertEqual(head.weight.count, rows * LiquidCodec.hidden)
+        XCTAssertEqual(head.bias.count, rows)
+    }
+
     /// The C callback set, driven the way crates/iroh-c-ffi/src/liquid.rs drives it. Needs the models:
     /// LIQUID_MODELS=<dir with the .mlmodelc files> swift test
     func testCallbacksRoundTripAndRecover() throws {

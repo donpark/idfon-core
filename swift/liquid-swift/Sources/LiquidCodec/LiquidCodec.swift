@@ -108,11 +108,20 @@ public struct LiquidModels: @unchecked Sendable {
             contentsOf: directory.appendingPathComponent("LiquidDecoder-C\(LiquidCodec.decoderContext).mlmodelc"),
             configuration: config)
         let data = try Data(contentsOf: directory.appendingPathComponent("synth_head.f32.bin"))
+        (linWeight, linBias) = try Self.synthHead(data)
+    }
+
+    /// The synthesis head's weight and bias from `synth_head.f32.bin`. A file of the wrong size throws: a cut-off
+    /// or mismatched pack must read as "no codec" (the caller reports it and calls use Opus), not stop the app
+    /// every time it loads the pack, which is at every launch.
+    static func synthHead(_ data: Data) throws -> (weight: [Float], bias: [Float]) {
         let rows = 2 * LiquidCodec.bins
+        let count = rows * LiquidCodec.hidden + rows
+        guard data.count == count * MemoryLayout<Float>.size else {
+            throw LiquidError.badPack("synth_head.f32.bin has the wrong size (\(data.count) bytes)")
+        }
         let floats = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-        precondition(floats.count == rows * LiquidCodec.hidden + rows, "synth_head.f32.bin has the wrong size")
-        linWeight = Array(floats[0..<(rows * LiquidCodec.hidden)])
-        linBias = Array(floats[(rows * LiquidCodec.hidden)...])
+        return (Array(floats[0..<(rows * LiquidCodec.hidden)]), Array(floats[(rows * LiquidCodec.hidden)...]))
     }
 }
 
@@ -167,7 +176,10 @@ public final class StreamingEncoder {
 
     /// Reads an output multiarray as fp32 in logical (row-major) order, whatever its storage type and strides.
     static func floats(_ array: MLMultiArray, count: Int) throws -> [Float] {
-        precondition(array.count == count)
+        // A model from a pack that does not match this build: an error for the call, not a trap.
+        guard array.count == count else {
+            throw LiquidError.badPack("a model output has \(array.count) values, expected \(count)")
+        }
         let shape = array.shape.map(\.intValue)
         let strides = array.strides.map(\.intValue)
         var out = [Float](repeating: 0, count: count)
@@ -456,4 +468,16 @@ public final class LiquidPacketDecoder {
 public enum LiquidError: Error {
     case noFrame
     case badPacket(Int)
+    /// The installed pack is not one this build can use.
+    case badPack(String)
+}
+
+extension LiquidError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .noFrame: "LiquidCodec: no frame"
+        case .badPacket(let bytes): "LiquidCodec: bad packet (\(bytes) bytes)"
+        case .badPack(let why): "LiquidCodec: unusable pack: \(why)"
+        }
+    }
 }
