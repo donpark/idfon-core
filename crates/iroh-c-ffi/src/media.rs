@@ -4814,6 +4814,39 @@ mod tests {
 
     /// The stand-in; with `decodes` false its decoder opens and then fails every packet, as Core ML
     /// models that load and cannot predict do.
+    /// A stand-in LiquidCodec whose encoder fails every frame (a pack whose
+    /// model does not match), its decoder fine.
+    fn stand_in_liquid_that_cannot_encode() {
+        use std::ffi::c_void;
+        unsafe extern "C" fn new(_: *const c_void) -> *const c_void {
+            Box::into_raw(Box::new(0f32)) as *const c_void
+        }
+        unsafe extern "C" fn free(h: *const c_void) {
+            drop(unsafe { Box::from_raw(h as *mut f32) });
+        }
+        unsafe extern "C" fn no_encode(_: *const c_void, _: *const f32, _: usize, _: *mut u8, _: usize) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn decode(_: *const c_void, _: *const u8, _: usize, out: *mut f32, cap: usize) -> i32 {
+            let out = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+            out[..1920].fill(0.1);
+            1920
+        }
+        unsafe extern "C" fn recover(
+            _: *const c_void,
+            _: *const u8,
+            _: usize,
+            _: u32,
+            out: *mut f32,
+            cap: usize,
+        ) -> i32 {
+            let out = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+            out[..1920].fill(0.1);
+            1920
+        }
+        crate::liquid::media_liquid_register(std::ptr::null(), new, no_encode, free, new, decode, recover, free, 400);
+    }
+
     fn stand_in_liquid(decodes: bool) {
         use std::ffi::c_void;
         unsafe extern "C" fn new(_: *const c_void) -> *const c_void {
@@ -4878,13 +4911,32 @@ mod tests {
     /// leg must play the publisher's Opus rendition, even when the invite names LiquidCodec.
     #[test]
     fn a_leg_whose_liquid_cannot_decode_falls_back_to_opus() {
+        let faults = liquid_falls_back_to_opus(|| stand_in_liquid(false), 7);
+        assert_eq!(
+            faults,
+            super::LIQUID_GIVE_UP,
+            "LiquidCodec is tried a few times, then no more"
+        );
+    }
+
+    /// A talker whose LiquidCodec encoder fails every frame (a pack whose model does not match
+    /// now throws instead of trapping) is heard in Opus: the review of 2026-12-11 asked whether
+    /// the listener would wait on a Liquid track that never delivers.
+    #[test]
+    fn a_talker_whose_liquid_cannot_encode_is_heard_in_opus() {
+        liquid_falls_back_to_opus(stand_in_liquid_that_cannot_encode, 20);
+    }
+
+    /// Publishes with `stand_in` registered and LiquidCodec preferred, and listens until audio
+    /// plays (at most `within_secs`): the leg must give up on LiquidCodec and play Opus.
+    fn liquid_falls_back_to_opus(stand_in: fn(), within_secs: u64) -> u32 {
         use std::sync::atomic::Ordering;
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
-        stand_in_liquid(false);
+        stand_in();
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"liquid".into());
 
@@ -4901,7 +4953,7 @@ mod tests {
             let stop = stop.clone();
             std::thread::spawn(move || {
                 let waited = std::time::Instant::now();
-                while decoded() < start + 5 && waited.elapsed() < std::time::Duration::from_secs(7) {
+                while decoded() < start + 5 && waited.elapsed() < std::time::Duration::from_secs(within_secs) {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 stop.store(true, Ordering::Relaxed);
@@ -4951,14 +5003,10 @@ mod tests {
             listener.node.shutdown().await;
             listener.endpoint.close().await;
         });
-        eprintln!("DIAG attempts={attempts} liquid_faults={faults} played={played}");
-        assert_eq!(
-            faults,
-            super::LIQUID_GIVE_UP,
-            "LiquidCodec is tried a few times, then no more"
-        );
+        eprintln!("DIAG attempts={attempts} liquid_faults={faults} played={played} codec={codec:?}");
         assert_eq!(codec.as_deref(), Some("opus"), "the leg plays the Opus rendition");
         assert!(played >= 5, "audio plays after the fallback, got {played} frames");
+        faults
     }
 
     /// A LiquidCodec fault is forgotten only once the codec has decoded for `LIQUID_PROVEN` since:
