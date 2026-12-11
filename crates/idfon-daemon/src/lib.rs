@@ -5282,6 +5282,21 @@ fn is_send_operation(operation: &idfon_protocol::Operation, operation_id: &str, 
     operation.operation_id == operation_id && operation.identity == identity && operation.outbound.is_some()
 }
 
+/// The operation `id` names (of `identity`, when given), a send first. A
+/// received message took the id of a queued send (`op_<message id>`; they
+/// are `op_in_` now), and a store written before still holds both: the
+/// received one answered, so a queued message showed as delivered and its
+/// cancel missed it (the resume then sent a message the user deleted).
+fn operation_index(operations: &[idfon_protocol::Operation], id: &str, identity: Option<&str>) -> Option<usize> {
+    let named = |operation: &idfon_protocol::Operation| {
+        operation.operation_id == id && identity.is_none_or(|identity| operation.identity == identity)
+    };
+    operations
+        .iter()
+        .position(|operation| named(operation) && operation.outbound.is_some())
+        .or_else(|| operations.iter().position(named))
+}
+
 fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let Some(id) = request.params.get("operation_id").and_then(serde_json::Value::as_str) else {
         return error_response(
@@ -5293,10 +5308,10 @@ fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         );
     };
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(operation) = state.operations.iter_mut().find(|operation| {
-        operation.operation_id == id
-            && request_text(&request.params, "identity").is_none_or(|identity| operation.identity == identity)
-    }) else {
+    let identity = request_text(&request.params, "identity");
+    let Some(operation) =
+        operation_index(&state.operations, id, identity.as_deref()).map(|index| &mut state.operations[index])
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -5361,6 +5376,17 @@ fn set_operation_status(
     else {
         return;
     };
+    // A cancel is final. An attempt in flight when it came used to queue
+    // the message again, and a later resume sent what the user deleted;
+    // only a delivery that happened anyway is recorded over it.
+    if operation.status == idfon_protocol::OperationStatus::Cancelled
+        && !matches!(
+            status,
+            idfon_protocol::OperationStatus::Cancelled | idfon_protocol::OperationStatus::Delivered
+        )
+    {
+        return;
+    }
     tracing::info!(target: "idfon.daemon", identity = %identity, operation_id = %operation_id, message_id = ?operation.message_id, status = ?status, "operation state changed");
     operation.status = status.clone();
     operation.updated_at = now();
@@ -6310,10 +6336,8 @@ fn operation_wait(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         );
     };
     let state = store.lock().expect("store mutex poisoned");
-    match state.operations.iter().find(|operation| {
-        operation.operation_id == id
-            && request_text(&request.params, "identity").is_none_or(|identity| operation.identity == identity)
-    }) {
+    let identity = request_text(&request.params, "identity");
+    match operation_index(&state.operations, id, identity.as_deref()).map(|index| &state.operations[index]) {
         Some(operation) => success(request, serde_json::json!({"operation": operation})),
         None => error_response(
             request.id.clone(),
@@ -8555,7 +8579,10 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let id = request.params.get("operation_id").and_then(serde_json::Value::as_str);
     let state = store.lock().expect("store mutex poisoned");
-    match id.and_then(|id| state.operations.iter().find(|operation| operation.operation_id == id)) {
+    match id
+        .and_then(|id| operation_index(&state.operations, id, None))
+        .map(|index| &state.operations[index])
+    {
         Some(operation) => success(request, serde_json::json!({"operation": operation})),
         None => error_response(
             request.id.clone(),
@@ -14109,6 +14136,100 @@ mod tests {
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(bob_dir).unwrap();
+    }
+
+    /// A store written before received records took `op_in_` ids can hold
+    /// one with a queued send's id, ahead of it: `operation.get` showed the
+    /// send delivered and `operation.cancel` missed it. Both find the send.
+    #[test]
+    fn operation_lookups_find_the_send_before_an_old_received_record() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("operation-lookup");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
+        let bob_dir = temp_dir("operation-lookup-bob");
+        let bob = Store::load(&bob_dir)
+            .unwrap()
+            .identity_key("default")
+            .unwrap()
+            .peer_id();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&bob, "default", "bob"));
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageSend,
+                identity: "default".into(),
+                subject: bob.clone(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        let send = dispatch_with_transport(
+            rpc(
+                "message.send",
+                serde_json::json!({"to": bob, "text": "queued", "idempotency_key": "k", "durable": true, "retries": 0}),
+            ),
+            &store,
+            Some(&transport),
+        );
+        let operation_id = result_of(&send)["operation_id"].as_str().unwrap().to_owned();
+        // Its first attempt finds no address and leaves it queued.
+        runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+        {
+            let mut state = store.lock().unwrap();
+            let mut received = state
+                .operations
+                .iter()
+                .find(|operation| operation.operation_id == operation_id)
+                .unwrap()
+                .clone();
+            received.outbound = None;
+            received.status = idfon_protocol::OperationStatus::Delivered;
+            state.operations.insert(0, received);
+        }
+
+        let got = dispatch(
+            rpc("operation.get", serde_json::json!({"operation_id": operation_id})),
+            &store,
+        );
+        assert_ne!(result_of(&got)["operation"]["status"], "delivered");
+        let cancel = dispatch(
+            rpc("operation.cancel", serde_json::json!({"operation_id": operation_id})),
+            &store,
+        );
+        assert_eq!(result_of(&cancel)["status"], "cancelled");
+        let state = store.lock().unwrap();
+        let send = state
+            .operations
+            .iter()
+            .find(|operation| operation.outbound.is_some())
+            .unwrap();
+        assert_eq!(send.status, idfon_protocol::OperationStatus::Cancelled);
+        drop(state);
+
+        // WARNING: Regression Zone. An attempt in flight when the cancel
+        // came ends by queueing the message again; the cancel stands (a
+        // later resume sent what the user deleted). Check: this test.
+        let mut state = store.lock().unwrap();
+        set_operation_status(
+            &mut state,
+            &operation_id,
+            "default",
+            idfon_protocol::OperationStatus::Queued,
+        );
+        let send = state
+            .operations
+            .iter()
+            .find(|operation| operation.outbound.is_some())
+            .unwrap();
+        assert_eq!(send.status, idfon_protocol::OperationStatus::Cancelled);
+        drop(state);
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(bob_dir).ok();
     }
 
     /// Every store numbers its sends from `msg_1`, so a received message
