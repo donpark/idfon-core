@@ -91,9 +91,54 @@ pub fn seal(name: &str, account: &idfon_core::IdentityKey, recipient: &str) -> R
     Ok(STANDARD.encode(sealed))
 }
 
-/// `doorbell.seal { key, identity? }`: a doorbell from this identity, sealed
-/// to `key` (base64 X-Wing public key, from the contact's
-/// `IDFON-DOORBELL/2`) and signed with its account key. Answers `{sealed}`.
+/// A holler from `account` named `name` for `clip`, sealed to `recipient`
+/// (base64 X-Wing public key), base64 (`idfon_seal::holler`).
+pub fn seal_holler(
+    name: &str,
+    account: &idfon_core::IdentityKey,
+    recipient: &str,
+    clip: &idfon_seal::holler::Clip,
+) -> Result<String, String> {
+    use ed25519_dalek::Signer as _;
+    let key = STANDARD.decode(recipient).map_err(|_| "doorbell key is not base64")?;
+    let sender = account.signing_key().verifying_key().to_bytes();
+    let sent_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let sealed = idfon_seal::holler::seal(&key, &sender, name, sent_at, clip, |message| {
+        account.signing_key().sign(message).to_bytes()
+    })
+    .map_err(|error| format!("doorbell key: {error}"))?;
+    Ok(STANDARD.encode(sealed))
+}
+
+/// The holler a `doorbell.seal` asks for: `holler` (`low` | `normal` |
+/// `urgent`) with `clip_digest` and `clip_key` (base64, 32 bytes each).
+/// `Ok(None)` for a plain doorbell.
+fn holler_clip(params: &serde_json::Value) -> Result<Option<idfon_seal::holler::Clip>, String> {
+    let Some(urgency) = request_text(params, "holler") else {
+        return Ok(None);
+    };
+    let urgency = idfon_seal::holler::Urgency::parse(&urgency).ok_or("holler must be low, normal or urgent")?;
+    let bytes32 = |name: &str| -> Result<[u8; 32], String> {
+        request_text(params, name)
+            .and_then(|text| STANDARD.decode(text).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+            .ok_or_else(|| format!("a holler needs {name} (base64, 32 bytes)"))
+    };
+    Ok(Some(idfon_seal::holler::Clip {
+        urgency,
+        digest: bytes32("clip_digest")?,
+        key: bytes32("clip_key")?,
+    }))
+}
+
+/// `doorbell.seal { key, identity?, holler?, clip_digest?, clip_key? }`: a
+/// doorbell from this identity, sealed to `key` (base64 X-Wing public key,
+/// from the contact's `IDFON-DOORBELL/2`) and signed with its account key.
+/// With `holler` it is a holler for the clip named (`seal_holler`). Answers
+/// `{sealed}`.
 /// The apps post it from their own outbox (they keep the contact's key and
 /// ring grants); the account key never leaves the daemon.
 ///
@@ -118,7 +163,15 @@ pub fn seal_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             Err(error) => return fail(ErrorCode::Internal, format!("identity key: {error}")),
         }
     };
-    match seal(&name, &account, &key) {
+    let clip = match holler_clip(&request.params) {
+        Ok(clip) => clip,
+        Err(message) => return fail(ErrorCode::InvalidRequest, message),
+    };
+    let sealed = match &clip {
+        Some(clip) => seal_holler(&name, &account, &key, clip),
+        None => seal(&name, &account, &key),
+    };
+    match sealed {
         Ok(sealed) => success(request, serde_json::json!({"sealed": sealed})),
         Err(message) => fail(ErrorCode::Internal, message),
     }
@@ -362,6 +415,70 @@ mod tests {
         assert!(
             matches!(bad.body, idfon_protocol::ResponseBody::Failure { .. }),
             "{bad:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `doorbell.seal` with `holler` seals a holler for the clip given, signed
+    /// as the identity; half a holler (no clip key) is refused.
+    #[test]
+    fn seal_request_seals_a_holler() {
+        let (private, public) = keypair();
+        let (dir, store, _) = store_with_phone(None);
+        let request = |params: serde_json::Value| Request {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: "seal".into(),
+            method: "doorbell.seal".into(),
+            params,
+        };
+        let (digest, key) = (STANDARD.encode([5u8; 32]), STANDARD.encode([6u8; 32]));
+        let response = seal_request(
+            &request(serde_json::json!({
+                "key": public, "identity": "default", "holler": "urgent", "clip_digest": digest, "clip_key": key
+            })),
+            &store,
+        );
+        let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else {
+            panic!("{response:?}")
+        };
+        let sealed = STANDARD.decode(result["sealed"].as_str().unwrap()).unwrap();
+        let secret = private.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let holler = idfon_seal::holler::open(&secret, &sealed, now).unwrap();
+        assert_eq!(
+            holler.clip,
+            idfon_seal::holler::Clip {
+                urgency: idfon_seal::holler::Urgency::Urgent,
+                digest: [5; 32],
+                key: [6; 32]
+            }
+        );
+        assert!(
+            idfon_seal::doorbell::open(&secret, &sealed, now).is_err(),
+            "not a doorbell"
+        );
+        let half = seal_request(
+            &request(
+                serde_json::json!({"key": public, "identity": "default", "holler": "normal", "clip_digest": digest}),
+            ),
+            &store,
+        );
+        assert!(
+            matches!(half.body, idfon_protocol::ResponseBody::Failure { .. }),
+            "{half:?}"
+        );
+        let loud = seal_request(
+            &request(serde_json::json!({
+                "key": public, "identity": "default", "holler": "loud", "clip_digest": digest, "clip_key": key
+            })),
+            &store,
+        );
+        assert!(
+            matches!(loud.body, idfon_protocol::ResponseBody::Failure { .. }),
+            "{loud:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

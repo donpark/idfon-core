@@ -9,10 +9,11 @@
 //! `idfon_seal_seal` and `idfon_seal_open` return the number of bytes
 //! written, or -1 (a bad key or message, or `out_cap` too small).
 //!
-//! `idfon_doorbell_open` opens a message doorbell ([`crate::doorbell`]); only
-//! the daemon seals them (it holds the account key the sender signs with).
+//! `idfon_doorbell_open` opens a message doorbell ([`crate::doorbell`]) and
+//! `idfon_holler_open` a holler ([`crate::holler`]); only the daemon seals
+//! them (it holds the account key the sender signs with).
 
-use crate::{doorbell, CIPHERTEXT_LEN, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SHARED_SECRET_LEN};
+use crate::{doorbell, holler, CIPHERTEXT_LEN, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SHARED_SECRET_LEN};
 
 /// A fresh key pair into `secret_out` (2432 bytes) and `public_out` (1216).
 ///
@@ -187,6 +188,61 @@ pub unsafe extern "C" fn idfon_doorbell_open(
     output(opened.name.as_bytes(), name_out, name_cap)
 }
 
+/// Opens a sealed holler with our doorbell `secret` (2432 bytes) at `now`
+/// (Unix seconds): the sender's peer id, 64 lowercase hex characters, into
+/// `sender_out` (64 bytes, no terminator); its urgency (0 low, 1 normal, 2
+/// urgent) into `urgency_out`; when it was sealed (Unix seconds) into
+/// `sent_at_out`; the clip's SHA-256 digest into `digest_out` (32) and its
+/// AES-256-GCM key into `key_out` (32); and the name it gave (UTF-8) into
+/// `name_out`, which needs 256 bytes for the longest. Returns the name's
+/// length, or -1: it doesn't open, the sender it names didn't sign it for
+/// our key, or it is more than ten minutes old.
+///
+/// # Safety
+/// The pointers must be valid for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn idfon_holler_open(
+    secret: *const u8,
+    sealed: *const u8,
+    sealed_len: usize,
+    now: u64,
+    sender_out: *mut u8,
+    urgency_out: *mut u8,
+    sent_at_out: *mut u64,
+    digest_out: *mut u8,
+    key_out: *mut u8,
+    name_out: *mut u8,
+    name_cap: usize,
+) -> isize {
+    let (Some(secret), Some(sealed)) = (input(secret, SECRET_KEY_LEN), input(sealed, sealed_len)) else {
+        return -1;
+    };
+    if sender_out.is_null()
+        || urgency_out.is_null()
+        || sent_at_out.is_null()
+        || digest_out.is_null()
+        || key_out.is_null()
+    {
+        return -1;
+    }
+    let Ok(opened) = holler::open(secret, sealed, now) else {
+        return -1;
+    };
+    if opened.name.len() > name_cap || (name_out.is_null() && !opened.name.is_empty()) {
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(opened.sender_id().as_ptr(), sender_out, 64);
+    *urgency_out = match opened.clip.urgency {
+        holler::Urgency::Low => 0,
+        holler::Urgency::Normal => 1,
+        holler::Urgency::Urgent => 2,
+    };
+    *sent_at_out = opened.sent_at;
+    std::ptr::copy_nonoverlapping(opened.clip.digest.as_ptr(), digest_out, 32);
+    std::ptr::copy_nonoverlapping(opened.clip.key.as_ptr(), key_out, 32);
+    output(opened.name.as_bytes(), name_out, name_cap)
+}
+
 /// `len` bytes at `ptr`; null is only an empty input.
 unsafe fn input<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     match (ptr.is_null(), len) {
@@ -324,5 +380,50 @@ mod tests {
             -1,
             "too old"
         );
+    }
+
+    /// The holler open the notification extension calls.
+    #[test]
+    fn the_holler_opens_through_the_c_abi() {
+        use aws_lc_rs::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+        let (secret, public) = crate::generate().unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let mom = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let id = crate::copy32(mom.public_key().as_ref());
+        let clip = holler::Clip {
+            urgency: holler::Urgency::Normal,
+            digest: [3; 32],
+            key: [4; 32],
+        };
+        let sealed = holler::seal(&public, &id, "Mom", 1_800_000_000, &clip, |message| {
+            crate::copy64(mom.sign(message).as_ref())
+        })
+        .unwrap();
+        let (mut sender, mut urgency, mut sent_at) = ([0u8; 64], 9u8, 0u64);
+        let (mut digest, mut key, mut name) = ([0u8; 32], [0u8; 32], [0u8; doorbell::MAX_NAME_BYTES]);
+        let mut open = |now: u64| unsafe {
+            idfon_holler_open(
+                secret.as_ptr(),
+                sealed.as_ptr(),
+                sealed.len(),
+                now,
+                sender.as_mut_ptr(),
+                &mut urgency,
+                &mut sent_at,
+                digest.as_mut_ptr(),
+                key.as_mut_ptr(),
+                name.as_mut_ptr(),
+                name.len(),
+            )
+        };
+        assert_eq!(open(1_800_000_000 + holler::MAX_AGE_SECS + 1), -1, "too old");
+        let read = open(1_800_000_030);
+        assert_eq!(&name[..read as usize], b"Mom");
+        let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(std::str::from_utf8(&sender).unwrap(), hex);
+        assert_eq!((urgency, sent_at, digest, key), (1, 1_800_000_000, [3; 32], [4; 32]));
     }
 }

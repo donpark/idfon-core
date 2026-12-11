@@ -36,6 +36,7 @@ use aws_lc_rs::{
 
 pub mod doorbell;
 pub mod ffi;
+pub mod holler;
 
 const ML_KEM_PUBLIC_LEN: usize = 1184;
 const ML_KEM_SECRET_LEN: usize = 2400;

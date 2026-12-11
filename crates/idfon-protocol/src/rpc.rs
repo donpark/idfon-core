@@ -364,8 +364,19 @@ methods! {
     "peer.doorbell" => PeerDoorbell { pub peer: String }
     // A doorbell from this identity, sealed to `key` (a contact's
     // `IDFON-DOORBELL/2` key) and signed with its account key, for the apps
-    // to post from their own outbox. Local only.
-    "doorbell.seal" => DoorbellSeal { pub key: String }
+    // to post from their own outbox. Local only. With `holler` (`low` |
+    // `normal` | `urgent`) it is a holler for the clip named by
+    // `clip_digest` and `clip_key` (base64, 32 bytes each; idfon-seal
+    // `holler`).
+    "doorbell.seal" => DoorbellSeal {
+        pub key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub holler: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub clip_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub clip_key: Option<String>,
+    }
 
     // Rooms
     "room.create" => RoomCreate {

@@ -460,12 +460,40 @@ shows a plain voice message. `sent_at` lets the phone drop a holler that
 arrives late. Only 1:1 messages holler; a group message with these lines
 is a plain voice message.
 
-To wake the recipient's phone, the sender rings the doorbell with the
-urgency added (`holler` in the `/_push/doorbell` body). The edge then sends
-a push-to-talk push, if the recipient allows hollers from the sender.
-Otherwise it sends the usual alert push. The urgency the phone acts on is
-the one in the envelope, which it gets peer to peer from the sender. The
-one in the doorbell request only picks the kind of push.
+The voice plays as the notification's own sound, so it sounds with idfon
+closed. As it sends the message, the sender rings a **holler doorbell**:
+
+1. It encrypts the clip with a fresh 32-byte key (AES-256-GCM; the sealed
+   box is `nonce (12) || ciphertext || tag (16)`), names it by the SHA-256
+   of those bytes, and asks its daemon to seal a holler (`doorbell.seal`
+   with `holler`, `clip_digest`, `clip_key`; idfon-seal `holler`,
+   `idfon-holler/1`). The holler carries the urgency, the digest and the
+   key, signed with the sender's account key and sealed to the recipient's
+   doorbell key.
+2. It posts the sealed holler and the encrypted clip to the recipient's
+   edge (`/_push/doorbell` with `holler` and `clip`). The edge keeps the
+   clip in memory for two minutes under its digest and sends an alert push
+   that carries the holler and the digest, if the recipient allows hollers
+   from the sender. Otherwise it sends the usual doorbell.
+3. The recipient's notification extension opens the holler, fetches the
+   clip (`GET /_push/clip/<digest>`), checks its digest, decrypts it, and
+   plays the Holler cue and the voice as the notification's sound.
+
+The edge holds only ciphertext and can't swap the clip: the digest is
+signed. The clip's plaintext is a header, an empty line, then the audio:
+
+```
+IDFON-HOLLER-CLIP/1
+ref=<message key>
+duration_ms=<n>
+
+<AAC audio in an MPEG-4 (.m4a) file>
+```
+
+`ref` is the voice message's key, so the recipient's phone can send the
+receipt below before the message itself arrives. The urgency the phone acts
+on is the one in the holler, capped at what the recipient allows; the
+envelope's lines say the same for a phone that reads the message first.
 
 ### Holler — `IDFON-HOLLER/1`
 
@@ -491,15 +519,15 @@ chat history.
   value per contact and offers Holler only when it allows one. Durable
   (outbox).
 - `action=played|heard|unplayed`: what became of the holler `ref`
-  names. `played`: its cue has played out loud and the voice has arrived
-  to follow it (the cue plays while the voice downloads). `heard`: the
-  recipient opened the phone after the cue had sounded, while it was playing
-  or repeating. `unplayed`: it stayed a plain voice message, or the voice
-  never arrived after the cue (`failed`). A receiver keeps the latest state
+  names. `played`: the phone handed the cue and the voice to iOS as the
+  notification's sound. `heard`: the recipient opened idfon (or tapped the
+  notification) after that. `unplayed`: it stayed a plain voice message,
+  or the clip couldn't be fetched or played (`failed`). A receiver keeps the latest state
   per message, and a late `played` never replaces `heard`.
 - `reason` (`unplayed` only, optional): why. `not_allowed` (the
   recipient doesn't allow hollers from the sender), `stale` (it arrived
-  over two minutes after it was sent), `too_long` (over 30 s),
+  over two minutes after it was sent), `too_long` (over 28 s: a
+  notification sound must be under 30 s with the cue),
   `too_soon` (too soon after the sender's last holler), `busy` (a call or
   another holler was in progress), `failed` (the phone couldn't play it).
   Older builds send none; a receiver reads an unknown reason as none.
