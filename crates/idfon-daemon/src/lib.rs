@@ -314,6 +314,34 @@ fn identity_key_in(data_dir: &Path, identity_id: &str) -> io::Result<idfon_core:
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid identity key"))
 }
 
+/// Writes a new key file whole or not at all: a temporary file (owner-only
+/// from its first byte), synced, then renamed over `path`. A crash part-way
+/// through a plain write left an empty or cut-off key file, which the next
+/// launch refused as invalid, for good.
+fn write_key_file(path: &Path, value: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    let temporary = path.with_extension("key.tmp");
+    // Left by a crash before the rename: never a key anyone used.
+    match std::fs::remove_file(&temporary) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temporary)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)?;
+    // The rename itself, where the directory can be synced.
+    if let Some(directory) = path.parent().and_then(|parent| std::fs::File::open(parent).ok()) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 /// The transport (endpoint) key for an identity (see `Store::endpoint_key`):
 /// a dedicated `endpoint-<id>.key` when the account/endpoint split created
 /// one, the identity key otherwise.
@@ -522,7 +550,24 @@ impl Store {
     }
 
     fn load(data_dir: &Path) -> io::Result<Self> {
-        if let Ok(connection) = Self::db(data_dir) {
+        // A database that is there but cannot be opened is an error, never
+        // "no state yet": going on to the JSON export (older when its write
+        // failed) or to a fresh store would later be saved over the real one.
+        let database = data_dir.join("state.db");
+        let existed = database.exists();
+        let connection = match Self::db(data_dir) {
+            Ok(connection) => Some(connection),
+            Err(error) if existed => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("the state database {} cannot be opened: {error}", database.display()),
+                ))
+            }
+            // None yet, and none could be made: a profile from before the
+            // database may still load from its JSON.
+            Err(_) => None,
+        };
+        if let Some(connection) = connection {
             let snapshot = connection
                 .query_row("SELECT json FROM state WHERE id = 1", [], |row| row.get::<_, String>(0))
                 .optional()
@@ -610,7 +655,7 @@ impl Store {
                 peer.call_mode = None;
             }
         }
-        self.save(data_dir)
+        self.save_loaded(data_dir, false)
     }
 
     /// 2026-11-17: per-contact handling became a ring score. Fold any legacy
@@ -627,7 +672,22 @@ impl Store {
                 peer.ring_score.get_or_insert(mode.ring_score());
             }
         }
-        self.save(data_dir)
+        self.save_loaded(data_dir, false)
+    }
+
+    /// A save while loading. Unless loading made something that exists
+    /// nowhere else yet (`required`: a new key's public half), a failure is
+    /// logged and loading goes on: what was read is intact, and what loading
+    /// derived is derived again next time. Failing here kept a phone with a
+    /// full disk from starting at every launch.
+    fn save_loaded(&self, data_dir: &Path, required: bool) -> io::Result<()> {
+        match self.save(data_dir) {
+            Err(error) if !required => {
+                tracing::warn!(target: "idfon.daemon", error = %error, "saving state while loading failed; going on with what was read");
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// The fixed pair (2026-12-09): the named identity `default` and the
@@ -679,7 +739,7 @@ impl Store {
         let name = anonymous_name(anonymous.public_key.as_deref().unwrap_or_default());
         if anonymous.name != name {
             anonymous.name = name;
-            self.save(data_dir)?;
+            self.save_loaded(data_dir, false)?;
         }
         Ok(())
     }
@@ -783,17 +843,32 @@ impl Store {
 
     fn ensure_identity_keys(&mut self, data_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
+        let mut generated = false;
         for identity in &mut self.identities {
             let path = data_dir.join(format!("identity-{}.key", identity.id));
             let key = match std::fs::read_to_string(&path) {
                 Ok(value) => idfon_core::IdentityKey::decode(value.trim())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid identity key"))?,
+                // The state says this identity had a key, and the file is
+                // gone. A new key would be a new identity under the old
+                // name: every contact still holds the old one, and nothing
+                // would say so. Stop instead. A first launch, Delete All
+                // Data and a newly added identity record no key yet.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && identity.public_key.is_some() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "the key of identity \"{}\" is missing ({}): not replacing it with a new identity. \
+                             Restore the file, or delete all data to start over",
+                            identity.id,
+                            path.display()
+                        ),
+                    ));
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let key = idfon_core::IdentityKey::generate();
-                    let value = key.encode();
-                    std::fs::write(&path, value)?;
-                    #[cfg(unix)]
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                    write_key_file(&path, &key.encode())?;
+                    generated = true;
                     key
                 }
                 Err(error) => return Err(error),
@@ -804,7 +879,7 @@ impl Store {
         for peer in &mut self.peers {
             ensure_account_alias(peer);
         }
-        self.save(data_dir)
+        self.save_loaded(data_dir, generated)
     }
 
     fn identity_key(&self, identity_id: &str) -> io::Result<idfon_core::IdentityKey> {
@@ -1181,8 +1256,9 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         {
             state.direct_gates = Some(DirectGates(Arc::clone(manager)));
         }
-        let data_dir = state.data_dir.clone();
-        state.save(&data_dir)?;
+        // Endpoint ids are derived from the keys at every start: a failed
+        // save (a full disk) loses nothing and must not stop the daemon.
+        state.save_or_warn();
     }
     // Per-identity inbound work (message receiver, MCP relay, gossip, rooms)
     // is wired for every identity: all are live at once (D20). The relay
@@ -1214,14 +1290,8 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // peer device endpoint admitted at the relay's auth service. No-op unless
     // IDFON_RELAY_ENROLL_URL is set.
     relay_auth::spawn(Arc::clone(&store));
-    prepare_socket(&socket)?;
-    if let Some(parent) = socket.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let listener = UnixListener::bind(&socket)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    let _cleanup = SocketCleanup(socket.clone());
+    let listener = listen(&socket, SOCKET_REQUIRED)?;
+    let _cleanup = listener.is_some().then(|| SocketCleanup(socket.clone()));
 
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let connections = Arc::new(AtomicUsize::new(0));
@@ -1245,10 +1315,57 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             }
         });
     }
+    let serving = async {
+        match listener {
+            Some(listener) => {
+                accept_loop(
+                    listener,
+                    store,
+                    transport,
+                    Arc::clone(&shutdown),
+                    Arc::clone(&connections),
+                )
+                .await
+            }
+            // No socket (`listen`): in-process callers are all there is.
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        result = accept_loop(listener, store, transport, Arc::clone(&shutdown), Arc::clone(&connections)) => result,
+        result = serving => result,
         _ = shutdown.notified() => Ok(()),
         result = tokio::signal::ctrl_c() => result.map_err(io::Error::other),
+    }
+}
+
+/// Whether the daemon is of no use without its socket. Not on an iPhone:
+/// the app hosts the daemon and calls it in-process (`request_json`), and
+/// nothing else can reach the socket in its sandbox, so a socket that cannot
+/// be set up must not take the app's daemon down. Everywhere else (and in
+/// the simulator, where the CLI drives the app's daemon through it) the
+/// socket is how clients reach the daemon.
+const SOCKET_REQUIRED: bool = !cfg!(all(target_os = "ios", not(target_abi = "sim")));
+
+/// Binds the RPC socket (owner-only). `Ok(None)` when it cannot be set up
+/// and is not `required`.
+fn listen(socket: &Path, required: bool) -> io::Result<Option<UnixListener>> {
+    let bound = (|| {
+        prepare_socket(socket)?;
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let listener = UnixListener::bind(socket)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    })();
+    match bound {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if !required => {
+            tracing::warn!(target: "idfon.daemon", socket = %socket.display(), error = %error, "no RPC socket; serving in-process callers only");
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -9332,6 +9449,123 @@ mod tests {
             .unwrap();
         let response: Response = serde_json::from_slice(&frame).unwrap();
         assert!(response.ok);
+    }
+
+    /// A full disk fails every save. Loading only re-saves what it read or
+    /// derived, so it goes on; it stops only when a new key cannot be
+    /// recorded.
+    #[test]
+    fn a_failed_save_does_not_stop_loading() {
+        let dir = temp_dir("load-save-fails");
+        let mut state = Store::load(&dir).unwrap();
+        state.peers.push(test_peer("alice", "default", "Alice"));
+        state.save(&dir).unwrap();
+        // Stands in for the full disk: the save's export cannot be written.
+        std::fs::create_dir(dir.join("state.json.tmp")).unwrap();
+        assert!(state.save(&dir).is_err(), "saves fail now");
+        let reloaded = Store::load(&dir).expect("the daemon still starts");
+        assert_eq!(reloaded.peers.len(), 1, "with what it had");
+
+        // A first launch makes keys: their public halves must be saved.
+        let fresh = temp_dir("load-save-fails-fresh");
+        std::fs::create_dir_all(fresh.join("state.json.tmp")).unwrap();
+        assert!(Store::load(&fresh).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(fresh);
+    }
+
+    /// A database that is there and cannot be opened is an error: not the
+    /// older JSON export, and not a fresh store, either of which the next
+    /// save would write over the real state.
+    #[test]
+    fn a_database_that_cannot_be_opened_is_an_error_not_a_fresh_store() {
+        let dir = temp_dir("load-bad-database");
+        let mut state = Store::load(&dir).unwrap();
+        state.peers.push(test_peer("alice", "default", "Alice"));
+        state.save(&dir).unwrap();
+        drop(state);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("state.db{suffix}")));
+        }
+        let garbage = b"not a database ".repeat(128);
+        std::fs::write(dir.join("state.db"), &garbage).unwrap();
+        for export in [true, false] {
+            if !export {
+                std::fs::remove_file(dir.join("state.json")).unwrap();
+            }
+            let error = Store::load(&dir).expect_err("no store to save over the real one");
+            assert!(error.to_string().contains("cannot be opened"), "{error}");
+            assert_eq!(std::fs::read(dir.join("state.db")).unwrap(), garbage, "left as it was");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The state says an identity had a key and its file is gone: starting
+    /// with a new key would replace the identity without a word.
+    #[test]
+    fn a_missing_key_is_an_error_not_a_new_identity() {
+        for identity in ["default", "anonymous"] {
+            let dir = temp_dir("load-missing-key");
+            let state = Store::load(&dir).unwrap();
+            let key_file = dir.join(format!("identity-{identity}.key"));
+            let key = std::fs::read_to_string(&key_file).unwrap();
+            assert!(state.find_identity(identity).unwrap().public_key.is_some());
+            drop(state);
+
+            std::fs::remove_file(&key_file).unwrap();
+            let error = Store::load(&dir).expect_err("no new identity");
+            assert!(error.to_string().contains("is missing"), "{error}");
+            assert!(!key_file.exists(), "no new key was written");
+
+            // The key back in place: the same identity again.
+            std::fs::write(&key_file, &key).unwrap();
+            assert!(Store::load(&dir).is_ok());
+
+            // Delete All Data removes everything: a first launch again.
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(Store::load(&dir).is_ok());
+            assert_ne!(std::fs::read_to_string(&key_file).unwrap(), key);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A new key is written to a temporary file and renamed into place,
+    /// owner-only from its first byte; what a crash left behind is replaced.
+    #[test]
+    fn a_new_key_file_is_written_whole_and_owner_only() {
+        let dir = temp_dir("key-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("identity-default.key.tmp");
+        std::fs::write(&stale, "half a k").unwrap();
+        Store::load(&dir).unwrap();
+        for identity in ["default", "anonymous"] {
+            let key_file = dir.join(format!("identity-{identity}.key"));
+            let value = std::fs::read_to_string(&key_file).unwrap();
+            assert!(idfon_core::IdentityKey::decode(value.trim()).is_some());
+            let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(!key_file.with_extension("key.tmp").exists(), "nothing left behind");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The socket is how other processes reach the daemon; where there are
+    /// none (the iPhone app hosts it and calls in-process), failing to set
+    /// it up is not a reason to stop.
+    #[tokio::test]
+    async fn the_socket_is_optional_where_nothing_uses_it() {
+        let dir = PathBuf::from(format!("/tmp/idfond-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, "").unwrap();
+        let impossible = blocker.join("idfond.sock");
+        assert!(listen(&impossible, true).is_err(), "required: an error");
+        assert!(listen(&impossible, false).unwrap().is_none(), "optional: none");
+        let socket = dir.join("idfond.sock");
+        assert!(listen(&socket, false).unwrap().is_some(), "and it binds when it can");
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The response frame of one request, as the in-process entry

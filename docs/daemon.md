@@ -68,6 +68,27 @@ Two properties the code enforces:
 - **No UI, no mediation of interactive traffic.** It is signaling + storage +
   liveness, thin by design.
 
+## Starting up: what stops it and what does not
+
+On an iPhone the daemon is the app: if it does not start, nothing works. So
+startup stops only when going on would lose or replace something
+(`Store::load`, `run` in `crates/idfon-daemon/src/lib.rs`):
+
+- **A save that fails does not stop it.** Loading re-saves what it read and
+  what it derives (migrations, endpoint ids); on a full disk those saves are
+  logged and skipped. Only a newly made key must be saved.
+- **A database that cannot be opened stops it.** `state.db` that exists but
+  does not open is an error, never "no state yet": a fresh store, or the
+  older JSON export, would be saved over the real state later.
+- **A missing key stops it.** When the state records a public key for an
+  identity and `identity-<id>.key` is gone, the daemon says so and exits
+  instead of making a new key, which would be a new identity under the old
+  name. A first launch and Delete All Data record no key, so they make one.
+- **Key files are written whole**: a temporary file (0600), synced, renamed.
+- **The socket is optional on an iPhone** (`SOCKET_REQUIRED`): the app calls
+  in-process, so a socket that cannot be bound is logged and skipped.
+  Everywhere else, and in the simulator, it is required.
+
 ## Multi-agent model ("why per-identity" — verified 2026-09-08)
 
 Any number of local agents may use idfon at once. The split that makes this
