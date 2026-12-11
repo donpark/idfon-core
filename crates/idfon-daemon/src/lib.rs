@@ -5254,6 +5254,18 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     }
+    // The app reads a message as an event, and an event must fit a response.
+    let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+    if text_exceeds_an_event(text) {
+        tracing::warn!(target: "idfon.daemon", "message receive rejected: text too long");
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "message text is too long".into(),
+            false,
+        );
+    }
     if let Err(error) = idfon_core::verify_message(&envelope) {
         tracing::error!(
             target: "idfon.daemon",
@@ -8405,13 +8417,7 @@ fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 }
 
 fn wait_event(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let mut response = events(request, store);
-    if let ResponseBody::Success { ref mut result, .. } = response.body {
-        if let Some(events) = result.get_mut("events").and_then(serde_json::Value::as_array_mut) {
-            events.truncate(1);
-        }
-    }
-    response
+    events_page(request, store, Some(1))
 }
 
 fn compact_identities(store: &Arc<Mutex<Store>>) -> Vec<u8> {
@@ -8891,7 +8897,36 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
     Ok(())
 }
 
+/// The most event JSON one `event.list`/`event.wait` answer carries. A
+/// response is one frame ([`idfon_protocol::MAX_FRAME_BYTES`]); an answer
+/// past it is an error, the same error at the same cursor every time, which
+/// stalled the iPhone's message loop for good. The rest is for the response
+/// around the events.
+const EVENT_PAGE_BYTES: usize = idfon_protocol::MAX_FRAME_BYTES - 16 * 1024;
+
+/// The most JSON a received message's text may take, so its event (the text
+/// plus its ids, [`MAX_MESSAGE_FIELD_BYTES`] each) always fits a page.
+const MAX_RECEIVED_TEXT_JSON_BYTES: usize = idfon_protocol::MAX_FRAME_BYTES - 32 * 1024;
+
+/// Whether `text` is too long for its event to reach the app.
+fn text_exceeds_an_event(text: &str) -> bool {
+    // JSON escaping grows a string at most six times (`\u00XX`).
+    text.len() > MAX_RECEIVED_TEXT_JSON_BYTES / 6
+        && serde_json::to_string(text).map_or(true, |json| json.len() > MAX_RECEIVED_TEXT_JSON_BYTES)
+}
+
 fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    events_page(request, store, None)
+}
+
+/// `event.list` (and `event.wait` with `limit` 1): the matching events in
+/// cursor order, at most [`EVENT_PAGE_BYTES`] of them and always at least
+/// one. With `after` (or a `limit`) the page is the oldest ones after the
+/// cursor; without, the newest ones (a caller with no cursor wants where
+/// things stand: the latest cursor, recent history). `more: true` says
+/// matching events were left out: read on with `after` = the last cursor
+/// (`after: ""` reads from the oldest retained).
+fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize>) -> Response {
     let after = request.params.get("after").and_then(serde_json::Value::as_str);
     let kind = request.params.get("type").and_then(serde_json::Value::as_str);
     // `types`: any of several (an app waits on messages and contact changes
@@ -8915,27 +8950,67 @@ fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
     }
     let identity = request_text(&request.params, "identity");
-    let mut events: Vec<_> = state
-        .events
-        .iter()
-        .rev()
-        .take(EVENT_RETENTION)
-        .filter(|event| identity.as_deref().is_none_or(|value| event.identity == value))
-        .filter(|event| {
-            after.is_none_or(|cursor| event.cursor.as_str() > cursor)
-                && kind.is_none_or(|value| event.r#type == value)
-                && kinds.as_ref().is_none_or(|list| list.contains(&event.r#type.as_str()))
-                && peer.is_none_or(|value| event.data.get("peer_id").and_then(serde_json::Value::as_str) == Some(value))
-        })
-        .cloned()
-        .collect();
-    // Cursor order (oldest first): `wait` truncates to one event and the
-    // shells advance their cursor per delivered event, so a newest-first page
+    let retained = &state.events[state.events.len().saturating_sub(EVENT_RETENTION)..];
+    let matches = |event: &&idfon_protocol::Event| {
+        identity.as_deref().is_none_or(|value| event.identity == value)
+            && after.is_none_or(|cursor| event.cursor.as_str() > cursor)
+            && kind.is_none_or(|value| event.r#type == value)
+            && kinds.as_ref().is_none_or(|list| list.contains(&event.r#type.as_str()))
+            && peer.is_none_or(|value| event.data.get("peer_id").and_then(serde_json::Value::as_str) == Some(value))
+    };
+    // Cursor order (oldest first): `wait` returns one event and the shells
+    // advance their cursor per delivered event, so a newest-first page
     // strands every older event in the same burst (a hangup stop or an invite
     // lost behind a newer message). `events --follow` also advances by
     // `events.last()`, which is only correct in this order.
-    events.reverse();
-    success(request, serde_json::json!({"events": events}))
+    let forward = after.is_some() || limit.is_some();
+    let mut candidates: Box<dyn Iterator<Item = &idfon_protocol::Event>> = if forward {
+        Box::new(retained.iter().filter(matches))
+    } else {
+        Box::new(retained.iter().rev().filter(matches))
+    };
+    let mut events = Vec::new();
+    let mut bytes = 0;
+    let mut more = false;
+    for event in candidates.by_ref() {
+        if limit.is_some_and(|limit| events.len() >= limit) {
+            more = true;
+            break;
+        }
+        let (event, size) = deliverable(event);
+        if !events.is_empty() && bytes + size > EVENT_PAGE_BYTES {
+            more = true;
+            break;
+        }
+        bytes += size;
+        events.push(event);
+    }
+    drop(candidates);
+    if !forward {
+        events.reverse();
+    }
+    let mut result = serde_json::json!({"events": events});
+    if more {
+        result["more"] = true.into();
+    }
+    success(request, result)
+}
+
+/// `event` as a page can carry it, and its JSON size. One too large for any
+/// response goes without its data (`{"oversized": true}`): a reader that
+/// can never be handed the event would wait at its cursor for ever.
+fn deliverable(event: &idfon_protocol::Event) -> (idfon_protocol::Event, usize) {
+    let size = serde_json::to_vec(event).map_or(usize::MAX, |json| json.len());
+    if size <= EVENT_PAGE_BYTES {
+        return (event.clone(), size);
+    }
+    tracing::warn!(target: "idfon.daemon", event_id = %event.event_id, r#type = %event.r#type, size, "event too large to deliver; sent without its data");
+    let stub = idfon_protocol::Event {
+        data: serde_json::json!({"oversized": true}),
+        ..event.clone()
+    };
+    let size = serde_json::to_vec(&stub).map_or(0, |json| json.len());
+    (stub, size)
 }
 
 fn now() -> String {
@@ -9257,6 +9332,169 @@ mod tests {
             .unwrap();
         let response: Response = serde_json::from_slice(&frame).unwrap();
         assert!(response.ok);
+    }
+
+    /// The response frame of one request, as the in-process entry
+    /// (`request_json`) and the socket both send it.
+    fn response_frame(store: &Arc<Mutex<Store>>, method: &str, params: serde_json::Value) -> Vec<u8> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(handle_request(
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: "frame".into(),
+                    method: method.into(),
+                    params,
+                },
+                store,
+                None,
+            ))
+            .unwrap()
+    }
+
+    fn events_in(frame: &[u8]) -> (Vec<String>, bool) {
+        let response: Response = serde_json::from_slice(frame).unwrap();
+        let ResponseBody::Success { result, .. } = response.body else {
+            panic!("the event request failed");
+        };
+        let cursors = result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["cursor"].as_str().unwrap().to_owned())
+            .collect();
+        (cursors, result["more"] == true)
+    }
+
+    fn push_text_event(store: &Arc<Mutex<Store>>, bytes: usize) -> String {
+        let mut state = store.lock().unwrap();
+        let number = next_event_number(&state.events);
+        push_event(
+            &mut state,
+            "default",
+            format!("evt_{number}"),
+            "message.received",
+            serde_json::json!({"message_id": format!("m{number}"), "peer_id": "p", "text": "x".repeat(bytes)}),
+        );
+        state.events.last().unwrap().cursor.clone()
+    }
+
+    /// An answer past one frame is an error, the same one at the same
+    /// cursor every time: events are paged by size, and a reader pages on.
+    #[test]
+    fn event_pages_fit_a_frame_and_page_on() {
+        let dir = temp_dir("event-pages");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let cursors: Vec<String> = (0..7).map(|_| push_text_event(&store, 300 * 1024)).collect();
+        let filter = |after: Option<&str>| {
+            let mut params = serde_json::json!({"type": "message.received"});
+            if let Some(after) = after {
+                params["after"] = after.into();
+            }
+            params
+        };
+
+        // From a cursor: the oldest that fit, then on from the last one.
+        let mut read = Vec::new();
+        let mut after = String::new();
+        loop {
+            let frame = response_frame(&store, "event.list", filter(Some(&after)));
+            assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES, "a page fits a frame");
+            let (page, more) = events_in(&frame);
+            assert!(!page.is_empty() && page.len() < cursors.len(), "a page, not everything");
+            after = page.last().unwrap().clone();
+            read.extend(page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(read, cursors, "every event, once, in order");
+
+        // No cursor: the newest that fit, so the last one is the latest.
+        let frame = response_frame(&store, "event.list", filter(None));
+        assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES);
+        let (page, more) = events_in(&frame);
+        assert!(more, "older events were left out");
+        assert_eq!(page, cursors[cursors.len() - page.len()..]);
+
+        // `event.wait` reads one, however much is waiting behind it.
+        let mut wait = filter(Some(""));
+        wait["timeout_ms"] = 0.into();
+        let frame = response_frame(&store, "event.wait", wait);
+        assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES);
+        assert_eq!(events_in(&frame).0, cursors[..1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An event no frame can carry is handed over without its data, so the
+    /// reader's cursor moves past it.
+    #[test]
+    fn an_event_too_large_for_a_frame_does_not_stall_its_reader() {
+        let dir = temp_dir("event-oversized");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let huge = push_text_event(&store, 2 * idfon_protocol::MAX_FRAME_BYTES);
+        let next = push_text_event(&store, 16);
+        let frame = response_frame(
+            &store,
+            "event.wait",
+            serde_json::json!({"type": "message.received", "after": "", "timeout_ms": 0}),
+        );
+        assert!(frame.len() <= idfon_protocol::MAX_FRAME_BYTES);
+        let response: Response = serde_json::from_slice(&frame).unwrap();
+        let event = result_of(&response)["events"][0].clone();
+        assert_eq!(event["cursor"], huge.as_str());
+        assert_eq!(event["data"], serde_json::json!({"oversized": true}));
+        let frame = response_frame(
+            &store,
+            "event.wait",
+            serde_json::json!({"type": "message.received", "after": huge, "timeout_ms": 0}),
+        );
+        assert_eq!(events_in(&frame).0, [next]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A received text always fits the event the app reads it from: one
+    /// that would not is refused, so its sender hears about it.
+    #[test]
+    fn a_text_too_long_for_its_event_is_refused() {
+        let dir = temp_dir("event-text-cap");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let contact = idfon_core::IdentityKey::generate();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&contact.peer_id(), "default", "Alice"));
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageReceive,
+                identity: "default".into(),
+                subject: contact.peer_id(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        // Quotes double when written as JSON: the size on the wire counts.
+        let json_bytes = MAX_RECEIVED_TEXT_JSON_BYTES - 2;
+        let too_long = "\"".repeat(json_bytes / 2 + 1);
+        assert!(!dispatch(signed_text(&contact, "msg-long", &too_long, "k-long", None), &store).ok);
+        assert!(store.lock().unwrap().events.is_empty());
+
+        let longest = "\"".repeat(json_bytes / 2);
+        let ids = "i".repeat(MAX_MESSAGE_FIELD_BYTES);
+        assert!(dispatch(signed_text(&contact, &ids, &longest, &ids, Some(&ids)), &store).ok);
+        let frame = response_frame(
+            &store,
+            "event.wait",
+            serde_json::json!({"type": "message.received", "timeout_ms": 0}),
+        );
+        assert!(
+            frame.len() <= idfon_protocol::MAX_FRAME_BYTES,
+            "the longest message is readable"
+        );
+        let response: Response = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(result_of(&response)["events"][0]["data"]["text"], longest.as_str());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `operation.wait` with `timeout_ms` polls until the operation is

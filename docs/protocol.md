@@ -354,7 +354,7 @@ as `contact.request` (see "Contact requests").
 
 | method | params | result |
 |---|---|---|
-| `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. |
+| `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor → `cursor_too_old` error; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. A page carries at most about 1 MiB of events (a response is one frame) and always at least one: with `after`, the oldest ones after the cursor; without, the newest ones. `more: true` says matching events were left out: read on with `after` = the last event's cursor. An event no frame can carry arrives with `data` = `{ "oversized": true }`. |
 | `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event, or `{ events: [] }` on timeout (success — not an error) |
 
 ### Operations
