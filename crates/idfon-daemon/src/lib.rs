@@ -450,6 +450,19 @@ struct Store {
     #[cfg(feature = "relay-gate")]
     #[serde(skip)]
     direct_gates: Option<DirectGates>,
+    /// The transports whose known remotes every save refreshes.
+    #[serde(skip)]
+    known_remotes: Option<KnownRemoteLists>,
+}
+
+/// The transport manager whose endpoints read known remotes' messages in a
+/// lane of their own (`idfon_core::transport::KnownRemotes`).
+struct KnownRemoteLists(Arc<idfon_core::transport::TransportManager>);
+
+impl std::fmt::Debug for KnownRemoteLists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KnownRemoteLists")
+    }
 }
 
 /// The transport manager whose identity endpoints carry direct-path gates.
@@ -630,6 +643,7 @@ impl Store {
                     room_calls: Default::default(),
                     #[cfg(feature = "relay-gate")]
                     direct_gates: None,
+                    known_remotes: None,
                 };
                 let mut store = store;
                 store.ensure_identity_pair(data_dir)?;
@@ -915,6 +929,7 @@ impl Store {
         // other devices, or carried by a remote's accept.
         #[cfg(feature = "relay-gate")]
         self.refresh_direct_gates();
+        self.refresh_known_remotes();
         let snapshot = serde_json::to_string(self).map_err(io::Error::other)?;
         let connection = Self::db(data_dir)?;
         connection
@@ -946,17 +961,35 @@ impl Store {
             let Some(gate) = manager.direct_gate(&identity.id) else {
                 return;
             };
-            let allowed = self
-                .peers
-                .iter()
-                .filter(|peer| peer.identity == identity.id)
-                .flat_map(|peer| {
-                    let devices = peer.devices.iter().map(|device| device.endpoint_id.as_str());
-                    peer.endpoint_id.as_deref().into_iter().chain(devices)
-                })
-                .filter_map(|id| id.parse::<iroh::EndpointId>().ok());
-            gate.set_allowed(allowed);
+            gate.set_allowed(self.peer_endpoints(&identity.id));
         }
+    }
+
+    /// The same peers' messages take the known lane: a stranger's streams
+    /// can't hold them up.
+    fn refresh_known_remotes(&self) {
+        let Some(KnownRemoteLists(manager)) = &self.known_remotes else {
+            return;
+        };
+        for identity in &self.identities {
+            manager
+                .known_remotes(&identity.id)
+                .set(self.peer_endpoints(&identity.id));
+        }
+    }
+
+    /// `identity`'s peers' endpoints: contacts (room members are peers too)
+    /// and our own enrolled devices.
+    fn peer_endpoints(&self, identity: &str) -> Vec<iroh::EndpointId> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.identity == identity)
+            .flat_map(|peer| {
+                let devices = peer.devices.iter().map(|device| device.endpoint_id.as_str());
+                peer.endpoint_id.as_deref().into_iter().chain(devices)
+            })
+            .filter_map(|id| id.parse::<iroh::EndpointId>().ok())
+            .collect()
     }
 
     fn save_or_warn(&self) {
@@ -1251,11 +1284,12 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
                 identity.endpoint_id = Some(endpoint_id);
             }
         }
-        // The save below fills the gates' allow lists.
+        // The save below fills the gates' allow lists and the known lanes.
         #[cfg(feature = "relay-gate")]
         {
             state.direct_gates = Some(DirectGates(Arc::clone(manager)));
         }
+        state.known_remotes = Some(KnownRemoteLists(Arc::clone(manager)));
         // Endpoint ids are derived from the keys at every start: a failed
         // save (a full disk) loses nothing and must not stop the daemon.
         state.save_or_warn();
@@ -13604,6 +13638,47 @@ mod tests {
         store.save(&dir).unwrap();
         assert!(!gate.is_allowed(&phone) && !gate.is_allowed(&mac));
         assert!(gate.is_allowed(&own_ipad));
+    }
+
+    /// A save puts the identity's contacts (every device) and own devices,
+    /// and nobody else, in its known lane: their messages can't be held up
+    /// behind strangers' streams.
+    #[tokio::test]
+    async fn saving_fills_the_known_lane_with_contacts_only() {
+        no_relay();
+        let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public();
+        let (phone, mac, own_ipad, stranger) = (endpoint(1), endpoint(2), endpoint(3), endpoint(4));
+        let dir = temp_dir("known-lane");
+        let mut store = Store::load(&dir).unwrap();
+        let mut bob = test_peer("bob-account", "default", "bob");
+        bob.endpoint_id = Some(phone.to_string());
+        bob.devices.push(idfon_protocol::PeerDevice {
+            endpoint_id: mac.to_string(),
+            endpoint_addr: None,
+            label: None,
+            device_class: None,
+            capabilities: Vec::new(),
+        });
+        let mut own = test_peer("my-account", "default", "my iPad");
+        own.endpoint_id = Some(own_ipad.to_string());
+        store.peers.extend([bob, own]);
+
+        let manager = Arc::new(idfon_core::transport::TransportManager::bind(None, None).await.unwrap());
+        let known = manager.known_remotes("default");
+        store.known_remotes = Some(KnownRemoteLists(Arc::clone(&manager)));
+        store.save(&dir).unwrap();
+        for contact in [phone, mac, own_ipad] {
+            assert!(known.contains(&contact));
+        }
+        assert!(!known.contains(&stranger));
+        // The bound endpoint reads the same list.
+        assert!(manager.current("default").unwrap().known_remotes().contains(&phone));
+
+        store.peers.retain(|peer| peer.id != "bob-account");
+        store.save(&dir).unwrap();
+        assert!(!known.contains(&phone) && !known.contains(&mac));
+        assert!(known.contains(&own_ipad));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

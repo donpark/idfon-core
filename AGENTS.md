@@ -160,13 +160,19 @@ reach, design the authorization first and add a negative test.
   an endpoint id can connect, so reading is bounded for everyone
   (`InboundLimits` in idfon-core's transport, `serve_sync` in idfon-daemon):
   8 message streams served at once per connection (more wait unaccepted, so
-  an outbox flush still goes through), 64 frames in flight per endpoint,
-  10 s for a stream to deliver its frame or the connection closes, no
-  unidirectional streams; sync serves one batch per connection, 8
-  connections at once. A new stream-reading handler needs the same three
-  bounds (time, per connection, overall). Tests:
-  `a_connection_is_served_a_few_message_streams_at_a_time`,
+  an outbox flush still goes through), 64 frames in flight per endpoint
+  from its known remotes (contacts and own devices, `KnownRemotes`, which
+  every save refreshes) and 16 from everyone else, in separate lanes (one
+  shared pool let a stranger's one-byte streams hold every slot while
+  contacts' messages timed out behind them), 10 s for a stream to deliver
+  its frame or the connection closes, no unidirectional streams; sync
+  serves one batch per connection, 8 connections at once. A new
+  stream-reading handler needs the same three bounds (time, per
+  connection, overall) and must not let strangers take contacts' share.
+  Tests: `a_connection_is_served_a_few_message_streams_at_a_time`,
   `message_frames_in_flight_are_bounded_across_connections`,
+  `strangers_cannot_hold_up_a_known_remotes_messages`,
+  `saving_fills_the_known_lane_with_contacts_only`,
   `a_stalled_message_stream_closes_the_connection`,
   `a_silent_sync_connection_is_closed`.
 - **What a received message stores is bounded.** A frame allows a megabyte

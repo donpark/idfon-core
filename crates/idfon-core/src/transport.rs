@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -63,8 +63,14 @@ const KEPT_TIMEOUT: Duration = Duration::from_secs(5);
 const INBOUND_STREAMS: usize = 8;
 
 /// Message frames being read or handled at once, over all of an endpoint's
-/// connections: each can hold [`MAX_FRAME_BYTES`].
+/// connections from its known remotes ([`KnownRemotes`]): each can hold
+/// [`MAX_FRAME_BYTES`].
 const INBOUND_FRAMES: usize = 64;
+
+/// The same for every other remote, in a lane of its own: one stranger with
+/// free keys held all the frame slots with streams that sent a byte, and
+/// every contact's message then waited out its timeout behind them.
+const INBOUND_STRANGER_FRAMES: usize = 16;
 
 /// How long a stream has to deliver its whole frame, counted from its accept
 /// and including any wait for a free frame slot. A healthy sender writes the
@@ -80,8 +86,13 @@ const INBOUND_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 struct InboundLimits {
     /// [`INBOUND_STREAMS`].
     streams: usize,
-    /// [`INBOUND_FRAMES`], shared by the endpoint's connections.
+    /// [`INBOUND_FRAMES`], shared by the endpoint's connections from
+    /// `known` remotes.
     frames: Arc<Semaphore>,
+    /// [`INBOUND_STRANGER_FRAMES`], shared by every other remote.
+    stranger_frames: Arc<Semaphore>,
+    /// Which lane a remote's frames take.
+    known: Arc<KnownRemotes>,
     /// [`INBOUND_FRAME_TIMEOUT`].
     frame_timeout: Duration,
 }
@@ -91,8 +102,39 @@ impl Default for InboundLimits {
         Self {
             streams: INBOUND_STREAMS,
             frames: Arc::new(Semaphore::new(INBOUND_FRAMES)),
+            stranger_frames: Arc::new(Semaphore::new(INBOUND_STRANGER_FRAMES)),
+            known: Arc::default(),
             frame_timeout: INBOUND_FRAME_TIMEOUT,
         }
+    }
+}
+
+impl InboundLimits {
+    /// The frame slots `remote`'s messages wait for.
+    fn frames_for(&self, remote: &EndpointId) -> &Arc<Semaphore> {
+        if self.known.contains(remote) {
+            &self.frames
+        } else {
+            &self.stranger_frames
+        }
+    }
+}
+
+/// The remotes an endpoint knows: its identity's contacts and own devices,
+/// kept current by the daemon. Their inbound messages are read in a lane of
+/// their own ([`INBOUND_FRAMES`]), so strangers, who reach the message path
+/// before any message is authorized, cannot hold a contact's up.
+#[derive(Debug, Default)]
+pub struct KnownRemotes(RwLock<HashSet<EndpointId>>);
+
+impl KnownRemotes {
+    /// Replaces the list.
+    pub fn set(&self, remotes: impl IntoIterator<Item = EndpointId>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = remotes.into_iter().collect();
+    }
+
+    pub fn contains(&self, remote: &EndpointId) -> bool {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).contains(remote)
     }
 }
 
@@ -497,6 +539,12 @@ impl IrohTransport {
         &self.endpoint
     }
 
+    /// The remotes whose inbound messages take the known lane; empty (every
+    /// remote a stranger) until the owner fills it.
+    pub fn known_remotes(&self) -> Arc<KnownRemotes> {
+        Arc::clone(&self.inbound.known)
+    }
+
     /// Registers a side-channel ALPN: inbound connections speaking `alpn`
     /// are forwarded to `sender`. The ALPN is added to the endpoint's
     /// accepted set immediately; dropping the returned guard unregisters
@@ -692,7 +740,7 @@ where
     // message is as large as its frame.
     let (frame, _frame_slot) = tokio::time::timeout(limits.frame_timeout, async {
         let slot = limits
-            .frames
+            .frames_for(&remote_id)
             .clone()
             .acquire_owned()
             .await
@@ -835,6 +883,8 @@ pub struct TransportManager {
     /// manager binds ungated endpoints.
     #[cfg(feature = "relay-gate")]
     gates: Option<RwLock<HashMap<String, Arc<crate::direct_gate::DirectGate>>>>,
+    /// Each identity's known remotes, kept across rebinds.
+    known: RwLock<HashMap<String, Arc<KnownRemotes>>>,
 }
 
 impl TransportManager {
@@ -844,6 +894,7 @@ impl TransportManager {
     pub async fn bind(key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
         Self {
             current: RwLock::default(),
+            known: RwLock::default(),
             #[cfg(feature = "relay-gate")]
             gates: None,
         }
@@ -858,6 +909,7 @@ impl TransportManager {
     pub async fn bind_gated(key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
         Self {
             current: RwLock::default(),
+            known: RwLock::default(),
             gates: Some(RwLock::default()),
         }
         .bind_default(key, port)
@@ -865,9 +917,31 @@ impl TransportManager {
     }
 
     async fn bind_default(self, key: Option<[u8; 32]>, port: Option<u16>) -> Result<Self, TransportError> {
-        let transport = IrohTransport::bind_configured(key, port, &self.configure("default")).await?;
+        let transport = self.bind_identity("default", key, port).await?;
         self.install("default", Arc::new(transport));
         Ok(self)
+    }
+
+    /// Binds `identity`'s endpoint with its gate and its known remotes.
+    async fn bind_identity(
+        &self,
+        identity: &str,
+        key: Option<[u8; 32]>,
+        port: Option<u16>,
+    ) -> Result<IrohTransport, TransportError> {
+        let mut transport = IrohTransport::bind_configured(key, port, &self.configure(identity)).await?;
+        transport.inbound.known = self.known_remotes(identity);
+        Ok(transport)
+    }
+
+    /// The remotes whose inbound messages to `identity` take the known lane
+    /// ([`KnownRemotes`]); the owner keeps it current.
+    pub fn known_remotes(&self, identity: &str) -> Arc<KnownRemotes> {
+        if let Some(known) = self.known.read().unwrap_or_else(PoisonError::into_inner).get(identity) {
+            return Arc::clone(known);
+        }
+        let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(known.entry(identity.into()).or_default())
     }
 
     /// The identity's direct-path gate (`None` when ungated).
@@ -926,7 +1000,7 @@ impl TransportManager {
     pub async fn add_identity(&self, identity: &str, key: [u8; 32]) -> Result<String, TransportError> {
         // Extra identities stay ephemeral: the pinned port belongs to the
         // default identity only.
-        let transport = Arc::new(IrohTransport::bind_configured(Some(key), None, &self.configure(identity)).await?);
+        let transport = Arc::new(self.bind_identity(identity, Some(key), None).await?);
         let endpoint_id = transport.endpoint().id().to_string();
         self.install(identity, transport);
         Ok(endpoint_id)
@@ -969,7 +1043,7 @@ impl TransportManager {
     }
 
     pub async fn rebind(&self, identity: &str, key: Option<[u8; 32]>) -> Result<String, TransportError> {
-        let replacement = Arc::new(IrohTransport::bind_configured(key, None, &self.configure(identity)).await?);
+        let replacement = Arc::new(self.bind_identity(identity, key, None).await?);
         let id = replacement.endpoint().id().to_string();
         if let Some(old) = self.install(identity, replacement) {
             old.endpoint().close().await;
@@ -1459,14 +1533,15 @@ mod tests {
         });
     }
 
-    /// Frames in flight are bounded over all of an endpoint's connections.
+    /// Frames in flight are bounded over all of an endpoint's connections
+    /// (here strangers': no remote is known).
     #[test]
     fn message_frames_in_flight_are_bounded_across_connections() {
         no_relay();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let mut receiver = IrohTransport::builder().bind().await.unwrap();
-            receiver.inbound.frames = Arc::new(Semaphore::new(2));
+            receiver.inbound.stranger_frames = Arc::new(Semaphore::new(2));
             let receiver = Arc::new(receiver);
             let (task, most) = accept_slowly(&receiver, Duration::from_millis(150));
             let addr = receiver.endpoint().addr();
@@ -1486,6 +1561,55 @@ mod tests {
             assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 2);
             task.abort();
             receiver.endpoint().close().await;
+        });
+    }
+
+    /// WARNING: Regression Zone. Strangers and known remotes shared one pool
+    /// of frame slots, taken before a byte is read: one stranger's streams
+    /// that sent a byte held them all, and every contact's message waited
+    /// out its timeout behind them. Known remotes now read in their own
+    /// lane. Check: this test.
+    #[test]
+    fn strangers_cannot_hold_up_a_known_remotes_messages() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.inbound.stranger_frames = Arc::new(Semaphore::new(1));
+            let contact = IrohTransport::builder().bind().await.unwrap();
+            receiver.known_remotes().set([contact.endpoint().id()]);
+            let receiver = Arc::new(receiver);
+            let task = accept_all(&receiver);
+            let addr = receiver.endpoint().addr();
+
+            // A stranger holds the stranger lane with a stream that sends a
+            // byte and nothing more.
+            let stranger = IrohTransport::builder().bind().await.unwrap();
+            let connection = stranger.endpoint().connect(addr.clone(), MESSAGE_ALPN).await.unwrap();
+            let (mut held, _recv) = connection.open_bi().await.unwrap();
+            held.write_all(&[0]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(receiver.inbound.stranger_frames.available_permits(), 0);
+
+            // Another stranger waits behind it; the contact does not.
+            let other = IrohTransport::builder().bind().await.unwrap();
+            let message = text_message("stranger");
+            let waiting = tokio::time::timeout(Duration::from_millis(500), other.send(&addr, &message));
+            assert!(waiting.await.is_err(), "the stranger lane is full");
+            tokio::time::timeout(Duration::from_secs(3), contact.send(&addr, &text_message("contact")))
+                .await
+                .expect("a known remote is served at once")
+                .expect("delivered");
+
+            task.abort();
+            for endpoint in [
+                stranger.endpoint(),
+                other.endpoint(),
+                contact.endpoint(),
+                receiver.endpoint(),
+            ] {
+                endpoint.close().await;
+            }
         });
     }
 
