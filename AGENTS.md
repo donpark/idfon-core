@@ -169,6 +169,16 @@ reach, design the authorization first and add a negative test.
   `message_frames_in_flight_are_bounded_across_connections`,
   `a_stalled_message_stream_closes_the_connection`,
   `a_silent_sync_connection_is_closed`.
+- **What a received message stores is bounded.** A frame allows a megabyte
+  and only a stranger's text was capped: ids rode into held requests,
+  operations, the duplicate table, every event and the log as sent.
+  `message.receive` refuses, before it logs or stores anything, a message
+  whose `message_id`, `idempotency_key`, `conversation`, sender ids, `trace`
+  or `telemetry` is over 512 bytes (`oversized_field`), for contacts too; a
+  stranger's whole message is held only up to 16 KiB as JSON. A new envelope
+  field that is stored or logged joins `oversized_field`. Tests:
+  `oversized_message_ids_are_refused_for_everyone`,
+  `a_strangers_whole_message_is_capped`, `contact_request_bounds_hold`.
 - **The gateway's accept loop never ends and is bounded.** `idfon-gateway`
   serves the public edge (security review M11): an accept error (`EMFILE`)
   is logged and retried, never the end of the loop; a TLS handshake has 10 s;

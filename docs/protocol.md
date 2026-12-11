@@ -428,8 +428,11 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
   preview; `chat-envelopes.md`) is held whole, and the app splits them off.
 - One request per sender per receiving identity, persisted with the rest of
   the state. Later messages append to it.
-- Bounds: at most 20 messages per sender and 8 KiB of text per message (past
-  either, `capability_denied`); at most 64 pending senders per identity (a new
+- Bounds: at most 20 messages per sender, 8 KiB of text per message and
+  16 KiB for the whole message as JSON (past any, `capability_denied`); a
+  message whose `message_id`, `idempotency_key`, `conversation`, sender ids,
+  `trace` or `telemetry` is over 512 bytes is refused for every sender
+  (`invalid_request`); at most 64 pending senders per identity (a new
   one drops the oldest request).
 - A sender blocked with `request.decline { block: true }` is refused with the
   same `unauthorized` error an unknown sender used to get, and makes no

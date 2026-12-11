@@ -5236,6 +5236,17 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             )
         }
     };
+    // Before anything logs or stores a field: the sender may be anyone.
+    if let Some(field) = oversized_field(&envelope) {
+        tracing::warn!(target: "idfon.daemon", field, "message receive rejected: field too long");
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            format!("message {field} is longer than {MAX_MESSAGE_FIELD_BYTES} bytes"),
+            false,
+        );
+    }
     if let Err(error) = idfon_core::verify_message(&envelope) {
         tracing::error!(
             target: "idfon.daemon",
@@ -5530,6 +5541,31 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     )
 }
 
+/// Bytes allowed in each of a received message's ids: `message_id`,
+/// `idempotency_key`, `conversation`, the sender's ids, and the unsigned
+/// `trace` and `telemetry`. They go as they are into operations, the
+/// duplicate table, every event and the log, and a frame allows a megabyte.
+/// Ours are far shorter (`msg_N`, a UUID key plus a member id for a room
+/// send); the longest in use is a key built from a blob ticket.
+const MAX_MESSAGE_FIELD_BYTES: usize = 512;
+
+/// The first field of `envelope` past [`MAX_MESSAGE_FIELD_BYTES`], for
+/// contacts and strangers alike.
+fn oversized_field(envelope: &idfon_protocol::MessageEnvelope) -> Option<&'static str> {
+    [
+        ("message_id", Some(envelope.message_id.as_str())),
+        ("idempotency_key", Some(envelope.idempotency_key.as_str())),
+        ("conversation", envelope.conversation.as_deref()),
+        ("sender.peer_id", Some(envelope.sender.peer_id.as_str())),
+        ("sender.endpoint_id", Some(envelope.sender.endpoint_id.as_str())),
+        ("trace", envelope.trace.as_deref()),
+        ("telemetry", envelope.telemetry.as_deref()),
+    ]
+    .into_iter()
+    .find(|(_, value)| value.is_some_and(|value| value.len() > MAX_MESSAGE_FIELD_BYTES))
+    .map(|(field, _)| field)
+}
+
 /// Param the transport receiver adds to `message.receive`: the sender's dial
 /// address as the connection saw it (JSON text). Kept with a contact request.
 const REMOTE_ADDR_PARAM: &str = "remote_endpoint_addr";
@@ -5539,6 +5575,12 @@ const REMOTE_ADDR_PARAM: &str = "remote_endpoint_addr";
 const MAX_REQUEST_SENDERS: usize = 64;
 const MAX_REQUEST_MESSAGES: usize = 20;
 const MAX_REQUEST_TEXT_BYTES: usize = 8 * 1024;
+/// A stranger's whole message, as JSON: the text plus everything around it
+/// (ids, the introduction with its free-text name and note, a ticket, the
+/// unsigned context). Nothing a stranger sends is held past this.
+const MAX_REQUEST_ENVELOPE_BYTES: usize = 16 * 1024;
+/// The dial address kept with a request (JSON text); a longer one is not kept.
+const MAX_REQUEST_ADDR_BYTES: usize = 4 * 1024;
 
 /// An `IDFON-*/N` envelope (a file, call, receipt, card…): the first line
 /// names it. Never held as a contact request.
@@ -5633,7 +5675,9 @@ fn hold_contact_request(
             false,
         )
     };
-    if text.len() > MAX_REQUEST_TEXT_BYTES {
+    if text.len() > MAX_REQUEST_TEXT_BYTES
+        || serde_json::to_vec(envelope).map_or(true, |json| json.len() > MAX_REQUEST_ENVELOPE_BYTES)
+    {
         return refuse("message is too long for a contact request");
     }
     // Who introduced them, when the message carries a token valid for this
@@ -5715,8 +5759,9 @@ fn hold_contact_request(
     // Only an address for the signed endpoint claim: room gossip hands raw
     // JSON to `message.receive`, so a relayer could add this param.
     if let Some(address) = request_text(&request.params, REMOTE_ADDR_PARAM).filter(|address| {
-        serde_json::from_str::<EndpointAddr>(address)
-            .is_ok_and(|parsed| parsed.id.to_string() == envelope.sender.endpoint_id)
+        address.len() <= MAX_REQUEST_ADDR_BYTES
+            && serde_json::from_str::<EndpointAddr>(address)
+                .is_ok_and(|parsed| parsed.id.to_string() == envelope.sender.endpoint_id)
     }) {
         held.endpoint_addr = Some(address);
     }
@@ -10918,6 +10963,94 @@ mod tests {
             requests[0]["messages"][0]["message_id"],
             format!("m-{}", MAX_REQUEST_SENDERS - 1)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A message's ids go into operations, events and the log as they are:
+    /// one past the bound is refused before any of that, whoever sent it.
+    #[test]
+    fn oversized_message_ids_are_refused_for_everyone() {
+        let dir = temp_dir("field-caps");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let contact = idfon_core::IdentityKey::generate();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&contact.peer_id(), "default", "Alice"));
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageReceive,
+                identity: "default".into(),
+                subject: contact.peer_id(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        let stranger = idfon_core::IdentityKey::generate();
+        let long = "x".repeat(MAX_MESSAGE_FIELD_BYTES + 1);
+        let events_before = store.lock().unwrap().events.len();
+        for sender in [&contact, &stranger] {
+            for request in [
+                signed_text(sender, &long, "hi", "k-id", None),
+                signed_text(sender, "msg-key", "hi", &long, None),
+                signed_text(sender, "msg-conversation", "hi", "k-conversation", Some(&long)),
+            ] {
+                let response = dispatch(request, &store);
+                assert!(matches!(
+                    response.body,
+                    ResponseBody::Failure {
+                        error: ApiError {
+                            code: ErrorCode::InvalidRequest,
+                            retryable: false,
+                            ..
+                        },
+                        ..
+                    }
+                ));
+            }
+            // Unsigned fields are logged for anyone: bounded too.
+            let mut traced = signed_text(sender, "msg-trace", "hi", "k-trace", None);
+            traced.params["trace"] = long.clone().into();
+            assert!(!dispatch(traced, &store).ok);
+        }
+        {
+            let state = store.lock().unwrap();
+            assert_eq!(state.events.len(), events_before, "nothing was recorded");
+            assert!(state.contact_requests.is_empty(), "nothing was held");
+            assert!(state.operations.is_empty());
+        }
+        // At the bound a message is delivered and held as before.
+        let at_limit = "x".repeat(MAX_MESSAGE_FIELD_BYTES);
+        assert!(dispatch(signed_text(&contact, "msg-ok", "hi", &at_limit, None), &store).ok);
+        assert!(dispatch(signed_text(&stranger, "msg-ok", "hi", &at_limit, None), &store).ok);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stranger's text is capped, and so is everything sent around it: the
+    /// unsigned fields rode along uncapped.
+    #[test]
+    fn a_strangers_whole_message_is_capped() {
+        let dir = temp_dir("request-envelope-cap");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let stranger = idfon_core::IdentityKey::generate();
+        let mut padded = signed_text(&stranger, "msg-padded", "hi", "k-padded", None);
+        padded.params["context"] = "x".repeat(MAX_REQUEST_ENVELOPE_BYTES).into();
+        assert!(!dispatch(padded, &store).ok);
+        assert!(store.lock().unwrap().contact_requests.is_empty());
+
+        // An address too long to be a dial address is not kept.
+        for (padding, kept) in [(16, true), (MAX_REQUEST_ADDR_BYTES, false)] {
+            let sender = idfon_core::IdentityKey::generate();
+            let mut request = signed_text(&sender, "msg-addr", "hi", "k-addr", None);
+            let mut addr = serde_json::to_value(EndpointAddr::new(endpoint_of(&sender))).unwrap();
+            addr["padding"] = "x".repeat(padding).into();
+            request.params[REMOTE_ADDR_PARAM] = addr.to_string().into();
+            assert!(dispatch(request, &store).ok);
+            let state = store.lock().unwrap();
+            let held = state.contact_requests.last().unwrap();
+            assert_eq!(held.endpoint_addr.is_some(), kept, "padding {padding}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
