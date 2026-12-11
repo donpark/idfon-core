@@ -1783,43 +1783,75 @@ async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Stor
         .expect("sync guards poisoned")
         .push(guard);
     tokio::spawn(async move {
+        let slots = Arc::new(tokio::sync::Semaphore::new(SYNC_CONNECTIONS));
         while let Some(connection) = rx.recv().await {
+            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                connection.close(1u32.into(), b"sync busy");
+                continue;
+            };
             let store = Arc::clone(&store);
             let identity = identity.clone();
             tokio::spawn(async move {
-                let result = async {
-                    let remote = connection.remote_id().to_string();
-                    let (mut send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
-                    let bytes = recv.read_to_end(1024 * 1024).await.map_err(io::Error::other)?;
-                    let envelope: idfon_protocol::StateSyncEnvelope =
-                        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                    idfon_core::verify_state_sync(&envelope).map_err(io::Error::other)?;
-                    let accepted = sync_sender_allowed(
-                        &store.lock().expect("store mutex poisoned"),
-                        &identity,
-                        &envelope.account_id,
-                        &remote,
-                    );
-                    if !accepted {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "sync endpoint is not an enrolled account device",
-                        ));
-                    }
-                    let added = merge_state_events(&store, &identity, &envelope)?;
-                    let response =
-                        serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
-                    send.write_all(&response).await.map_err(io::Error::other)?;
-                    send.finish().map_err(io::Error::other)?;
-                    Ok::<(), io::Error>(())
-                }
-                .await;
-                if let Err(error) = result {
-                    connection.close(1u32.into(), error.to_string().as_bytes());
-                }
+                let _slot = slot;
+                serve_sync(connection, &store, &identity, SYNC_READ_TIMEOUT).await;
             });
         }
     });
+}
+
+/// Sync connections served at once per identity; more are closed. Sync is
+/// between the user's own few devices, but anyone who knows the endpoint id
+/// can connect: the batch is authorized only after it is read.
+const SYNC_CONNECTIONS: usize = 8;
+
+/// How long a sync connection has to open its stream and deliver its batch.
+const SYNC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One `idfon/sync/1` connection: one batch, read within `read_timeout`
+/// (a connection that sent nothing used to hold its task for ever), admitted
+/// by `sync_sender_allowed`, answered with how many events were new.
+async fn serve_sync(
+    connection: Connection,
+    store: &Arc<Mutex<Store>>,
+    identity: &str,
+    read_timeout: std::time::Duration,
+) {
+    // One batch on one stream: the peer gets no credit for more.
+    connection.set_max_concurrent_uni_streams(0u8.into());
+    connection.set_max_concurrent_bi_streams(1u8.into());
+    let result = async {
+        let remote = connection.remote_id().to_string();
+        let (mut send, bytes) = tokio::time::timeout(read_timeout, async {
+            let (send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
+            let bytes = recv.read_to_end(1024 * 1024).await.map_err(io::Error::other)?;
+            Ok::<_, io::Error>((send, bytes))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no sync batch in time"))??;
+        let envelope: idfon_protocol::StateSyncEnvelope = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        idfon_core::verify_state_sync(&envelope).map_err(io::Error::other)?;
+        let accepted = sync_sender_allowed(
+            &store.lock().expect("store mutex poisoned"),
+            identity,
+            &envelope.account_id,
+            &remote,
+        );
+        if !accepted {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sync endpoint is not an enrolled account device",
+            ));
+        }
+        let added = merge_state_events(store, identity, &envelope)?;
+        let response = serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
+        send.write_all(&response).await.map_err(io::Error::other)?;
+        send.finish().map_err(io::Error::other)?;
+        Ok::<(), io::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        connection.close(1u32.into(), error.to_string().as_bytes());
+    }
 }
 
 /// Whether `account_id` is the account key of `identity` (any local identity
@@ -12270,6 +12302,47 @@ mod tests {
         assert!(state.grants.iter().all(|grant| grant.subject != contact.peer_id()));
         assert!(state.events.iter().all(|event| event.event_id != "grant-1"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A sync connection that never sends its batch is closed, not kept:
+    /// anyone can connect on `idfon/sync/1`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_sync_connection_is_closed() {
+        no_relay();
+        let dir = temp_dir("sync-silent");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+        let (tx, mut rx) = mpsc::channel::<Connection>(4);
+        let _guard = receiver.add_side_channel(SYNC_ALPN, tx);
+        let serving = Arc::clone(&receiver);
+        let accept = tokio::spawn(async move {
+            let _ = serving
+                .serve(|_| async { Err(idfon_core::transport::TransportError::Failed("unused".into())) })
+                .await;
+        });
+        let sync = tokio::spawn(async move {
+            while let Some(connection) = rx.recv().await {
+                serve_sync(connection, &store, "default", Duration::from_millis(300)).await;
+            }
+        });
+
+        let stranger = IrohTransport::builder().bind().await.unwrap();
+        let connection = stranger
+            .endpoint()
+            .connect(receiver.endpoint().addr(), SYNC_ALPN)
+            .await
+            .unwrap();
+        let (mut send, _recv) = connection.open_bi().await.unwrap();
+        send.write_all(b"{").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("a sync connection that stalls is closed");
+
+        accept.abort();
+        sync.abort();
+        stranger.endpoint().close().await;
+        receiver.endpoint().close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
+    sync::{mpsc, Semaphore},
 };
 
 use idfon_protocol::{
@@ -55,6 +55,46 @@ const ROOM_CALL_IDLE: Duration = Duration::from_millis(room_call::REFRESH_MS + 3
 /// restarted, the path went away) falls back to fresh dials, as a hung dial
 /// does; a healthy exchange is well under a second.
 const KEPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Message streams served at once on one connection; the rest wait
+/// unaccepted. A sender flushing its outbox opens one stream per queued
+/// message at once, so past this they queue (they are served in order as
+/// earlier ones are answered) rather than fail.
+const INBOUND_STREAMS: usize = 8;
+
+/// Message frames being read or handled at once, over all of an endpoint's
+/// connections: each can hold [`MAX_FRAME_BYTES`].
+const INBOUND_FRAMES: usize = 64;
+
+/// How long a stream has to deliver its whole frame, counted from its accept
+/// and including any wait for a free frame slot. A healthy sender writes the
+/// frame at once.
+const INBOUND_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounds on inbound message streams. Anyone who knows the endpoint id
+/// reaches this path: a message is authorized only after its frame is read,
+/// so reading must be bounded without knowing who sends. Without these, a
+/// stranger opened streams that each held a task and up to a frame of memory
+/// for as long as they liked.
+#[derive(Clone)]
+struct InboundLimits {
+    /// [`INBOUND_STREAMS`].
+    streams: usize,
+    /// [`INBOUND_FRAMES`], shared by the endpoint's connections.
+    frames: Arc<Semaphore>,
+    /// [`INBOUND_FRAME_TIMEOUT`].
+    frame_timeout: Duration,
+}
+
+impl Default for InboundLimits {
+    fn default() -> Self {
+        Self {
+            streams: INBOUND_STREAMS,
+            frames: Arc::new(Semaphore::new(INBOUND_FRAMES)),
+            frame_timeout: INBOUND_FRAME_TIMEOUT,
+        }
+    }
+}
 
 async fn connect_attempts<T, F, Fut>(attempts: u32, per_try: Duration, mut try_once: F) -> Result<T, TransportError>
 where
@@ -257,6 +297,8 @@ pub struct IrohTransport {
     idle: Duration,
     /// [`ROOM_CALL_IDLE`], shorter in tests.
     room_idle: Duration,
+    /// Bounds on inbound message streams, smaller in tests.
+    inbound: InboundLimits,
 }
 
 /// A message connection kept open, and when it closes unless another
@@ -353,6 +395,7 @@ impl IrohTransport {
             kept: Arc::new(Mutex::new(HashMap::new())),
             idle: MESSAGE_IDLE,
             room_idle: ROOM_CALL_IDLE,
+            inbound: InboundLimits::default(),
         })
     }
 
@@ -560,6 +603,7 @@ impl IrohTransport {
             let handler = handler.clone();
             let alpn = self.alpn.clone();
             let side_channels = self.side_channels.clone();
+            let inbound = self.inbound.clone();
             // The handshake is awaited inside the task: a half-open or
             // abandoned handshake (stray UDP, a competing multi-path dial)
             // must not head-of-line block every later connection for its full
@@ -599,11 +643,28 @@ impl IrohTransport {
                 // a sender keeps its connection for its next message (see
                 // `IrohTransport::kept`). Each message is authorized on its own
                 // by `handler`, keyed on the connection's authenticated remote.
-                while let Ok((send, recv)) = connection.accept_bi().await {
+                //
+                // Bounded ([`InboundLimits`]): the remote may be anyone. A
+                // slot is taken before the accept, so streams past the limit
+                // wait in QUIC instead of each holding a task and a frame.
+                // The message path opens no unidirectional streams, and the
+                // peer gets no credit for more streams than are served.
+                connection.set_max_concurrent_uni_streams(0u8.into());
+                connection.set_max_concurrent_bi_streams((inbound.streams as u32).into());
+                let slots = Arc::new(Semaphore::new(inbound.streams));
+                loop {
+                    let Ok(slot) = slots.clone().acquire_owned().await else {
+                        return;
+                    };
+                    let Ok((send, recv)) = connection.accept_bi().await else {
+                        return;
+                    };
                     let handler = handler.clone();
                     let connection = connection.clone();
+                    let inbound = inbound.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = serve_stream(send, recv, remote_id, handler).await {
+                        let _slot = slot;
+                        if let Err(error) = serve_stream(send, recv, remote_id, handler, &inbound).await {
                             tracing::warn!(target: "idfon.core", error = %error, "message protocol failed");
                             connection.close(1u8.into(), b"message rejected");
                         }
@@ -621,15 +682,29 @@ async fn serve_stream<F, Fut>(
     mut recv: RecvStream,
     remote_id: EndpointId,
     handler: F,
+    limits: &InboundLimits,
 ) -> Result<(), TransportError>
 where
     F: Fn(MessageEnvelope, EndpointId) -> Fut,
     Fut: Future<Output = Result<MessageAck, TransportError>>,
 {
-    let frame = recv
-        .read_to_end(MAX_FRAME_BYTES + 4)
-        .await
-        .map_err(|error| TransportError::Failed(error.to_string()))?;
+    // The frame slot is held until the message is answered: the decoded
+    // message is as large as its frame.
+    let (frame, _frame_slot) = tokio::time::timeout(limits.frame_timeout, async {
+        let slot = limits
+            .frames
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| TransportError::Failed(error.to_string()))?;
+        let frame = recv
+            .read_to_end(MAX_FRAME_BYTES + 4)
+            .await
+            .map_err(|error| TransportError::Failed(error.to_string()))?;
+        Ok::<_, TransportError>((frame, slot))
+    })
+    .await
+    .map_err(|_| TransportError::Failed("no whole message in time".into()))??;
     let message: MessageEnvelope =
         decode_frame(&frame).map_err(|error| TransportError::Failed(format!("invalid message: {error}")))?;
     let ack = handler(message, remote_id).await?;
@@ -1317,6 +1392,129 @@ mod tests {
             task.abort();
             sender.endpoint().close().await;
             second.endpoint().close().await;
+        });
+    }
+
+    /// Serve `receiver` with a handler that takes `hold` per message, and
+    /// report the most messages it ever handled at once.
+    fn accept_slowly(
+        receiver: &Arc<IrohTransport>,
+        hold: Duration,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), TransportError>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let receiver = Arc::clone(receiver);
+        let active = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let reported = Arc::clone(&most);
+        let task = tokio::spawn(async move {
+            receiver
+                .serve(move |message| {
+                    let (active, most) = (Arc::clone(&active), Arc::clone(&most));
+                    async move {
+                        most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        tokio::time::sleep(hold).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(MessageAck {
+                            message_id: message.message_id,
+                            status: AckStatus::Accepted,
+                        })
+                    }
+                })
+                .await
+        });
+        (task, reported)
+    }
+
+    /// One connection is served a few streams at a time; a burst past that
+    /// (an outbox flush) waits its turn and is still delivered.
+    #[test]
+    fn a_connection_is_served_a_few_message_streams_at_a_time() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.inbound.streams = 2;
+            let receiver = Arc::new(receiver);
+            let sender = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let (task, most) = accept_slowly(&receiver, Duration::from_millis(100));
+            let addr = receiver.endpoint().addr();
+            // The first message opens the connection the burst then shares.
+            sender.send(&addr, &text_message("first")).await.unwrap();
+            let burst: Vec<_> = (0..7)
+                .map(|index| {
+                    let (sender, addr) = (Arc::clone(&sender), addr.clone());
+                    tokio::spawn(async move { sender.send(&addr, &text_message(&format!("burst-{index}"))).await })
+                })
+                .collect();
+            for send in burst {
+                send.await.unwrap().expect("every message of the burst is delivered");
+            }
+            assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 2);
+            task.abort();
+            sender.endpoint().close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// Frames in flight are bounded over all of an endpoint's connections.
+    #[test]
+    fn message_frames_in_flight_are_bounded_across_connections() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.inbound.frames = Arc::new(Semaphore::new(2));
+            let receiver = Arc::new(receiver);
+            let (task, most) = accept_slowly(&receiver, Duration::from_millis(150));
+            let addr = receiver.endpoint().addr();
+            let mut senders = Vec::new();
+            for index in 0..5 {
+                let sender = IrohTransport::builder().bind().await.unwrap();
+                let addr = addr.clone();
+                senders.push(tokio::spawn(async move {
+                    let result = sender.send(&addr, &text_message(&format!("from-{index}"))).await;
+                    sender.endpoint().close().await;
+                    result
+                }));
+            }
+            for send in senders {
+                send.await.unwrap().expect("every sender is served in turn");
+            }
+            assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 2);
+            task.abort();
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// A stream that never delivers its frame does not hold a task and a
+    /// slot for ever: the connection is closed.
+    #[test]
+    fn a_stalled_message_stream_closes_the_connection() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.inbound.frame_timeout = Duration::from_millis(300);
+            let receiver = Arc::new(receiver);
+            let task = accept_all(&receiver);
+            let client = IrohTransport::builder().bind().await.unwrap();
+            let connection = client
+                .endpoint()
+                .connect(receiver.endpoint().addr(), MESSAGE_ALPN)
+                .await
+                .unwrap();
+            let (mut send, _recv) = connection.open_bi().await.unwrap();
+            // Half a length prefix, and nothing more.
+            send.write_all(&[0, 0]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), connection.closed())
+                .await
+                .expect("the receiver closes a connection whose stream stalls");
+            task.abort();
+            client.endpoint().close().await;
+            receiver.endpoint().close().await;
         });
     }
 
