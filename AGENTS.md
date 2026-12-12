@@ -248,6 +248,15 @@ same way.
   call lost 3 s of audio, 2026-12-11). Check:
   `a_closed_selected_path_is_not_a_dead_link`, and in a device call's log no
   `subscribe stalled … no_path=true` with `open_paths=Some(n)`, n > 0.
+- Selected path of a connection (our iroh fork, `ConnectionState::data_path`;
+  the fork notes in `Cargo.toml`): a connection that lacks the remote's
+  selected path still selects its best open path and sends on it. Upstream a
+  server whose client kept another path has none, so iroh-live's link
+  samples, the video rate and the call record go blind, and noq sends on
+  every path, the relay's included (a phone's record repeated one sample for
+  the first 18 s of a call, 2026-12-11). Check: iroh's
+  `accepted_connection_selects_the_dialers_path`, and on both phones of a
+  device call, a per-call record `timeline` that is not one repeated sample.
 - Outgoing video rate (`idfon-adapt/src/video_rate.rs`, driven by
   `iroh-c-ffi/src/video_rate.rs`): the queue and loss thresholds that set a
   1:1 call's video bitrate. Check: the same simulator and

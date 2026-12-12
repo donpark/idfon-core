@@ -64,6 +64,13 @@ strip = "symbols"
 #   iroh keeps its QAD connection's first report, so a net report (every 20-26 s)
 #   reuses the connection instead of handshaking with the relay again
 #   (n0-computer/iroh#4589; ~9.7 KB/min per idle endpoint before, idfon-home #128).
+#   A connection that lacks the remote's selected path (a server whose client kept
+#   the path it chose: the two ends' selections differ) sends on its best open path
+#   and reports it as selected. Upstream it has no selected path, so every reader of
+#   `is_selected` (iroh-live's link samples, our video rate and call record) goes
+#   blind, and every path is Backup, which noq sends on all at once, the relay's
+#   included. WARNING: Regression Zone. A 2026-12-11 call froze a phone's stats this
+#   way; check with iroh's `accepted_connection_selects_the_dialers_path`.
 # - netwatch (donpark/net-tools, branch idfon-0.20 on netwatch 0.20.3): a handover's new
 #   interface state is read 100 ms into the burst of network messages instead of 250 ms
 #   after it stops (docs/media-adaptation.md item 20). WARNING: Regression Zone. Stock
@@ -71,10 +78,10 @@ strip = "symbols"
 # Keep idfon-sdk's and idfon-edge's [patch] on the same revs: they build these
 # crates by path.
 [patch.crates-io]
-iroh = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
-iroh-base = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
-iroh-dns = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
-iroh-relay = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
+iroh = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
 noq = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
 noq-proto = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
 noq-udp = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
