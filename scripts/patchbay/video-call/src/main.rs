@@ -91,6 +91,11 @@ struct Args {
     ping: bool,
     /// Both cameras stay off: an audio-only call.
     no_camera: bool,
+    /// Both sides on one router, as two phones on one home network.
+    same_lan: bool,
+    /// Routable IPv6 addresses added to each side's LAN interface, as a phone's
+    /// temporary addresses (needs `--dual-stack`).
+    v6_addrs: u8,
 }
 
 fn args() -> Result<Args> {
@@ -116,6 +121,8 @@ fn args() -> Result<Args> {
         fade_seed: None,
         ping: false,
         no_camera: false,
+        same_lan: false,
+        v6_addrs: 0,
     };
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -125,6 +132,7 @@ fn args() -> Result<Args> {
             "--dual-stack" => args.dual_stack = true,
             "--ping" => args.ping = true,
             "--no-camera" => args.no_camera = true,
+            "--same-lan" => args.same_lan = true,
             _ => {
                 let value = it.next().with_context(|| format!("{flag} needs a value"))?;
                 match flag.as_str() {
@@ -140,6 +148,7 @@ fn args() -> Result<Args> {
                     "--content" => args.content = Some(value.into()),
                     "--audio" => args.audio = Some(value),
                     "--extra-addrs" => args.extra_addrs = value.parse()?,
+                    "--v6-addrs" => args.v6_addrs = value.parse()?,
                     "--fade-seed" => args.fade_seed = Some(value.parse()?),
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
@@ -174,6 +183,10 @@ fn condition(name: &str) -> Result<LinkCondition> {
     Ok(match name {
         "cap500-rtt40" => LinkCondition::new().rate_kbit(500).rtt_ms(40).label("cap500-rtt40"),
         "cap1200-rtt60" => LinkCondition::new().rate_kbit(1200).rtt_ms(60).label("cap1200-rtt60"),
+        // A home LAN whose round trip, like the 13-20 ms of a 2026-12-11 call between
+        // two phones on one Wi-Fi, is over the 10 ms past which iroh holepunches again
+        // every 60 s.
+        "lan-rtt16" => LinkCondition::new().rate_mbit(100).rtt_ms(16).label("lan-rtt16"),
         "weak-4g" => LinkCondition::new()
             .rate_mbit(8)
             .rtt_ms(90)
@@ -313,15 +326,47 @@ async fn run(args: Args) -> Result<()> {
     } else {
         (router("net-a", home).await?, None)
     };
-    let net_b = router("net-b", home).await?;
+    let net_b = if args.same_lan {
+        anyhow::ensure!(lte.is_none(), "--same-lan and --switch-at do not mix");
+        None
+    } else {
+        Some(router("net-b", home).await?)
+    };
     let relay = lab.add_device("relay").iface("eth0", dc.id()).build().await?;
     let a = lab.add_device("a").iface("eth0", net_a.id()).build().await?;
-    let b = lab.add_device("b").iface("eth0", net_b.id()).build().await?;
+    let b_net = net_b.as_ref().map_or(net_a.id(), |net| net.id());
+    let b = lab.add_device("b").iface("eth0", b_net).build().await?;
     for dev in [&a, &b] {
         dev.iface("eth0")
             .context("eth0")?
             .set_condition(cond, LinkDirection::Egress)
             .await?;
+    }
+    if args.v6_addrs > 0 {
+        anyhow::ensure!(args.dual_stack, "--v6-addrs needs --dual-stack");
+        for (side, dev) in [(1, &a), (2, &b)] {
+            // More hosts in the interface's own /64, so they route like the first.
+            let script = format!(
+                "set -e; net=$(ip -6 -o addr show dev eth0 scope global | awk '{{print $4; exit}}'); \
+                 for k in $(seq 1 {n}); do \
+                   ip -6 addr add $(python3 -I -c \"import ipaddress,sys; i=ipaddress.ip_interface(sys.argv[1]); \
+                     print(f'{{i.network.network_address + 0x{side}00 + int(sys.argv[2])}}/{{i.network.prefixlen}}')\" $net $k) \
+                     dev eth0 nodad; \
+                 done; ip -6 addr show dev eth0",
+                n = args.v6_addrs
+            );
+            let status = spawn(
+                dev,
+                Path::new("/bin/bash"),
+                &["-c", &script],
+                &[],
+                &out,
+                &format!("v6-addrs-{side}"),
+            )?
+            .wait()
+            .await?;
+            anyhow::ensure!(status.success(), "adding IPv6 addresses failed: {status}");
+        }
     }
     if args.extra_addrs > 0 {
         for (side, dev) in [(1, &a), (2, &b)] {
@@ -356,6 +401,8 @@ async fn run(args: Args) -> Result<()> {
             "tls": args.tls,
             "relay_cap": args.relay_cap,
             "extra_addrs": args.extra_addrs,
+            "same_lan": args.same_lan,
+            "v6_addrs": args.v6_addrs,
             "dual_stack": args.dual_stack,
             "fade_seed": args.fade_seed,
             "ping": args.ping,
@@ -520,6 +567,20 @@ async fn run(args: Args) -> Result<()> {
         let _ = queue.kill().await;
     }
     let _ = relay_proc.kill().await;
+    // What crossed the relay, both ways: a direct call's media should not.
+    spawn(
+        &relay,
+        Path::new("/bin/bash"),
+        &[
+            "-c",
+            "cat /sys/class/net/eth0/statistics/rx_bytes /sys/class/net/eth0/statistics/tx_bytes",
+        ],
+        &[],
+        &out,
+        "relay-bytes",
+    )?
+    .wait()
+    .await?;
     // A hung side writes no result: fail the run so a campaign notices.
     anyhow::ensure!(
         failed.is_empty(),

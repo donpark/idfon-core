@@ -9,7 +9,7 @@
 #   scripts/patchbay/video-call.sh report OUT...          # summarize runs (video-call-report.py)
 #   scripts/patchbay/video-call.sh down                   # stop the VM
 #
-# Runner flags (video-call/src/main.rs): --cond cap500-rtt40 | cap1200-rtt60 |
+# Runner flags (video-call/src/main.rs): --cond cap500-rtt40 | cap1200-rtt60 | lan-rtt16 |
 # weak-4g | slow-3g | congested-cellular | wifi; any of these
 # with -fades (e.g. wifi-fades: fades in place of netem loss; --fade-seed N
 # gives two builds the same fades); --ping (each side pings the other every
@@ -28,7 +28,10 @@
 # only that way); --extra-addrs N (N unroutable addresses per side, as a phone
 # offers 12-13 to hole-punch; use 10 to measure call start on thin cells);
 # --dual-stack (IPv4 and IPv6 on every router, so each side has two reachable
-# addresses, as phones on one home network do).
+# addresses, as phones on one home network do); --same-lan (both sides on one
+# router); --v6-addrs N (N more routable IPv6 addresses per side, as a phone's
+# temporary addresses; needs --dual-stack). relay-bytes.out holds what crossed
+# the relay (rx, tx): a direct call's media should not.
 #
 # Why a colima VM: patchbay needs Linux network namespaces, and the kernel of
 # Apple's `container` backend (the one `patchbay vm` picks on macOS) has no
