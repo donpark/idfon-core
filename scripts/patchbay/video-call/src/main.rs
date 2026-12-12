@@ -7,7 +7,8 @@
 //!     --cond <name> [--relay-only] [--switch-at SECS] [--seconds N]
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
-//!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--ping] [--no-camera]
+//!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--wander-seed N] [--ping]
+//!     [--no-camera]
 //! ```
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
@@ -32,6 +33,16 @@
 //! `--dual-stack` gives every router, and so `a` and `b`, IPv6 as well as
 //! IPv4, so each side has two addresses the other reaches, as two phones on
 //! one home network do, and iroh can open a direct path on each.
+//!
+//! `<cond>-wander` holds each side's uplink delay at `<cond>`'s plus an extra
+//! that stands whatever is sent: 16-26 ms held 0.3-1.5 s at a time, and one
+//! step in ten a dip to none for 100-200 ms ([`WANDER_LOOP`];
+//! `wander-<side>.out`: `wander <wall ms> <extra ms>`). It models what a
+//! phone's cellular uplink read in two real calls (2026-12-11, 2026-12-12):
+//! 10-30 ms on 95% of its ticks, at any rate (the cell gives 40-85% of
+//! readings at 10 ms or more, 2026-12-12). netem's `rate` keeps packets in order when the delay falls (a packet
+//! never leaves before the one ahead of it); at 1 Gbit it adds no delay of
+//! its own. `--wander-seed N` gives two builds the same wander.
 //!
 //! `--switch-at` models a Wi-Fi to LTE handover on `a`: `a` starts on a home
 //! NAT router with the `wifi` condition, and at that second its interface is
@@ -87,6 +98,8 @@ struct Args {
     dual_stack: bool,
     /// Seeds a `-fades` condition's fades, so two builds can meet the same ones.
     fade_seed: Option<u16>,
+    /// Seeds a `-wander` condition's wander, so two builds can meet the same one.
+    wander_seed: Option<u16>,
     /// Each side pings the other every 20 ms through the lab (`ping-<side>.out`).
     ping: bool,
     /// Both cameras stay off: an audio-only call.
@@ -119,6 +132,7 @@ fn args() -> Result<Args> {
         extra_addrs: 0,
         dual_stack: false,
         fade_seed: None,
+        wander_seed: None,
         ping: false,
         no_camera: false,
         same_lan: false,
@@ -150,6 +164,7 @@ fn args() -> Result<Args> {
                     "--extra-addrs" => args.extra_addrs = value.parse()?,
                     "--v6-addrs" => args.v6_addrs = value.parse()?,
                     "--fade-seed" => args.fade_seed = Some(value.parse()?),
+                    "--wander-seed" => args.wander_seed = Some(value.parse()?),
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
                             Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
@@ -223,7 +238,9 @@ fn condition(name: &str) -> Result<LinkCondition> {
         // audio back 3-38 s and stopped the video for the rest of most calls
         // (2026-12-04, with either loss rule); with shorter bursts, a
         // side that sends fewer packets waits longer for each burst to end.
-        other => match other.strip_suffix("-fades") {
+        // `<name>-wander`: the rate, delay and buffer of `<name>`, no netem
+        // loss or jitter, and an uplink delay that wanders ([`WANDER_LOOP`]).
+        other => match other.strip_suffix("-fades").or_else(|| other.strip_suffix("-wander")) {
             Some(base) => condition(base)?
                 .jitter_ms(0)
                 .loss_pct(0.0)
@@ -405,6 +422,7 @@ async fn run(args: Args) -> Result<()> {
             "v6_addrs": args.v6_addrs,
             "dual_stack": args.dual_stack,
             "fade_seed": args.fade_seed,
+            "wander_seed": args.wander_seed,
             "ping": args.ping,
             "no_camera": args.no_camera,
             "shaping": "egress of both a and b, one-way latency each",
@@ -496,6 +514,30 @@ async fn run(args: Args) -> Result<()> {
                 &[],
                 &out,
                 &format!("fades-{name}"),
+            )?);
+        }
+        if args.cond.ends_with("-wander") {
+            let mut extra = String::new();
+            if cond.jitter_ms > 0 {
+                extra += &format!(" {}ms", cond.jitter_ms);
+            }
+            if cond.loss_pct > 0.0 {
+                extra += &format!(" loss {}%", cond.loss_pct);
+            }
+            let mut wander = WANDER_LOOP
+                .replace("{base}", &cond.latency_ms.to_string())
+                .replace("{extra}", &extra);
+            if let Some(seed) = args.wander_seed {
+                let side = u32::from(name == "b");
+                wander = format!("RANDOM={}; {wander}", u32::from(seed) * 2 + side);
+            }
+            queues.push(spawn(
+                dev,
+                Path::new("/bin/bash"),
+                &["-c", &wander],
+                &[],
+                &out,
+                &format!("wander-{name}"),
             )?);
         }
     }
@@ -603,6 +645,20 @@ const QUEUE_LOOP: &str =
 const FADE_LOOP: &str = "while :; do sleep $((4 + RANDOM % 9)).$((RANDOM % 10)); ms=$((150 + RANDOM % 301)); \
     t=$(date +%s%3N); tc qdisc change dev eth0 root handle 1: netem delay {delay} loss 100%; \
     sleep 0.$(printf %03d $ms); tc qdisc change dev eth0 root handle 1: netem delay {delay}; echo \"fade $t $ms\"; done";
+
+/// A `-wander` condition's uplink delay: `{base}` ms plus 16-26 ms held
+/// 0.3-1.5 s at a time, and one step in ten a dip to `{base}` ms for
+/// 100-200 ms (the dips set the viewer's baseline). A phone's cellular uplink
+/// read 10-30 ms on 95% of its ticks (2026-12-12) and never the rate's 30 ms
+/// overuse threshold; the wander alone doesn't either. Prints `wander <wall
+/// ms> <extra ms>` at each change. `rate 1000mbit` keeps packets in order as
+/// the delay falls; `tc qdisc change` on the netem root keeps its tbf child.
+/// `{extra}` carries the condition's jitter and loss (`--jitter-ms`,
+/// `--loss-pct`), which a change would otherwise reset.
+const WANDER_LOOP: &str = "while :; do if [ $((RANDOM % 10)) -eq 0 ]; then w=0; ms=$((100 + RANDOM % 101)); \
+    else w=$((16 + RANDOM % 11)); ms=$((300 + RANDOM % 1201)); fi; \
+    tc qdisc change dev eth0 root handle 1: netem delay $(({base} + w))ms{extra} rate 1000mbit; \
+    echo \"wander $(date +%s%3N) $w\"; sleep $((ms / 1000)).$(printf %03d $((ms % 1000))); done";
 
 /// The relay's certificate and key, and the CA the endpoints trust (`--tls`).
 struct LabCerts {

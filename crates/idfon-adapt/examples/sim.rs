@@ -18,13 +18,16 @@
 //! mirrors `scripts/patchbay/video-call.sh`'s cells (compare with the lab).
 //! Add `enc:vt` to any command but `patchbay` to encode as VideoToolbox does
 //! real camera pictures (`EncoderModel::videotoolbox`) in place of the
-//! harness's synthetic camera.
+//! harness's synthetic camera. Add `floor:on` to lift the climb threshold
+//! by the queue's floor (`video_rate::FLOOR_SHARE`; off in calls, see the
+//! controller's docs; `SIM_FLOOR_SHARE=0.1` tries another share), `report:off`
+//! to steer the rate by the round trip alone (calls before core #88).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use idfon_adapt::sim::{self, Cc, DecodeWait, Delivery, EncoderModel, LinkModel, Report, RungPolicy, Scenario};
-use idfon_adapt::video_rate::{QueueSignal, Tuning};
+use idfon_adapt::video_rate::{QueueSignal, Tuning, FLOOR_SHARE};
 
 fn harness_links() -> Vec<(&'static str, LinkModel)> {
     let direct = LinkModel {
@@ -45,14 +48,36 @@ fn harness_links() -> Vec<(&'static str, LinkModel)> {
 
 /// `enc:vt`: encode as VideoToolbox does real camera pictures.
 static VT: AtomicBool = AtomicBool::new(false);
+/// `floor:on`: the queue floor under the climb threshold.
+static FLOOR_ON: AtomicBool = AtomicBool::new(false);
+/// `report:off`: no viewer's report; the round trip steers the rate.
+static REPORT_OFF: AtomicBool = AtomicBool::new(false);
 
-/// A scenario as `harness` builds it, with `enc:vt` applied.
+/// A scenario as `harness` builds it, with `enc:vt`, `floor:on` and
+/// `report:off` applied.
 fn base_scenario(link: LinkModel) -> Scenario {
     let mut scenario = Scenario::harness(link);
     if VT.load(Ordering::Relaxed) {
         scenario.encoder = EncoderModel::videotoolbox();
     }
+    scenario.policy.rate_tuning = base_tuning();
+    scenario.viewer_report = !REPORT_OFF.load(Ordering::Relaxed);
     scenario
+}
+
+/// Today's tuning with `floor:on` (and `SIM_FLOOR_SHARE`) applied: what
+/// every variant starts from.
+fn base_tuning() -> Tuning {
+    let floor_share = FLOOR_ON.load(Ordering::Relaxed).then(|| {
+        std::env::var("SIM_FLOOR_SHARE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(FLOOR_SHARE)
+    });
+    Tuning {
+        floor_share,
+        ..Tuning::default()
+    }
 }
 
 fn real_links() -> Vec<(&'static str, LinkModel)> {
@@ -85,6 +110,13 @@ fn real_links() -> Vec<(&'static str, LinkModel)> {
             },
         ),
         ("bloated-800k", LinkModel::plain(800_000, ms(50), ms(1_500))),
+        (
+            "cell-wander",
+            LinkModel {
+                wander: ms(26),
+                ..LinkModel::plain(5_000_000, ms(50), ms(300))
+            },
+        ),
         (
             "policer-600k",
             LinkModel {
@@ -134,6 +166,21 @@ fn patchbay_links() -> Vec<(&'static str, LinkModel)> {
         ("weak-4g", lossy(8_000_000, 90, 0.02, 8.0)),
         ("slow-3g", lossy(3_000_000, 200, 0.03, 10.0)),
         ("cellular", lossy(1_500_000, 300, 0.05, 12.0)),
+        // The lab's `-wander` cells: the uplink's delay stands at 16-26 ms, with dips to none.
+        (
+            "lte-wander",
+            LinkModel {
+                wander: ms(26),
+                ..tbf(40_000_000, 50, Some(100))
+            },
+        ),
+        (
+            "cap1200-wander",
+            LinkModel {
+                wander: ms(26),
+                ..tbf(1_200_000, 60, None)
+            },
+        ),
     ]
 }
 
@@ -152,8 +199,15 @@ fn row(name: &str, policy: &str, reports: &[Report], seconds: f64) {
     let switches: f64 = reports.iter().map(|r| r.switches.len() as f64).sum::<f64>() / n;
     let video: f64 = reports.iter().map(|r| r.video_bps as f64).sum::<f64>() / n / 1000.0;
     let concealed: f64 = reports.iter().map(|r| r.concealed as f64).sum::<f64>() / n;
+    // Of the rate's ticks, the share held by a middling queue.
+    let held: f64 = reports
+        .iter()
+        .map(|r| f64::from(r.rate_stats.held_queue) / f64::from(r.rate_stats.ticks.max(1)))
+        .sum::<f64>()
+        / n
+        * 100.0;
     println!(
-        "{name:>14} {policy:>4} | starved {starved:6.0} ms {count:4.1}x longest {:4} ms | rungs l/m/h {} | switches {switches:4.1} | video {video:5.0} kbps | concealed {concealed:4.0}",
+        "{name:>14} {policy:>4} | starved {starved:6.0} ms {count:4.1}x longest {:4} ms | rungs l/m/h {} | switches {switches:4.1} | video {video:5.0} kbps | concealed {concealed:4.0} | held {held:3.0}%",
         longest.as_millis(),
         share.join(" ")
     );
@@ -181,7 +235,11 @@ fn sweep(links: Vec<(&'static str, LinkModel)>, seeds: u64, prepare: impl Fn(&mu
 
 fn trace(link: &str, policy: &str, seed: u64, window: Option<f64>) {
     let link_name = link;
-    let links: Vec<_> = harness_links().into_iter().chain(real_links()).collect();
+    let links: Vec<_> = harness_links()
+        .into_iter()
+        .chain(real_links())
+        .chain(patchbay_links())
+        .collect();
     let Some((_, link)) = links.into_iter().find(|(name, _)| *name == link) else {
         eprintln!("unknown link {link}");
         std::process::exit(2);
@@ -201,7 +259,7 @@ fn trace(link: &str, policy: &str, seed: u64, window: Option<f64>) {
             overuse: ms(20),
             drop_gap: ms(400),
             jitter_scaled: Some(2.0),
-            ..Tuning::default()
+            ..base_tuning()
         };
     }
     scenario.seed = seed;
@@ -321,7 +379,7 @@ type Variant = (&'static str, RungPolicy, Tuning, Option<(u64, u64)>, Cc);
 /// estimate as BBR reads it through the relay: per link, then a total.
 fn tune(seeds: u64, wait: DecodeWait) {
     let ms = Duration::from_millis;
-    let base = Tuning::default();
+    let base = base_tuning();
     let deep = Tuning {
         backoff: 0.7,
         severe_backoff: 0.5,
@@ -676,6 +734,8 @@ fn decode_wait(spec: &str) -> DecodeWait {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     VT.store(args.iter().any(|a| a == "enc:vt"), Ordering::Relaxed);
+    FLOOR_ON.store(args.iter().any(|a| a == "floor:on"), Ordering::Relaxed);
+    REPORT_OFF.store(args.iter().any(|a| a == "report:off"), Ordering::Relaxed);
     let seeds = |at: usize| args.get(at).and_then(|s| s.parse().ok()).unwrap_or(8);
     match args.first().map(String::as_str) {
         Some("harness") => sweep(harness_links(), seeds(1), |_| {}),

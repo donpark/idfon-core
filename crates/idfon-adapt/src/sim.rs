@@ -10,7 +10,9 @@
 //! - **Link** ([`LinkModel`]): a token-bucket shaper (`burst_bytes` deep; one
 //!   packet deep is a plain link) in front of a drop-tail FIFO of `buffer`
 //!   at the link rate, then half the round trip of propagation, random loss
-//!   and jitter (order kept). The return path never queues.
+//!   and jitter (order kept), and a wander: an extra delay that stands
+//!   whatever is sent, with short dips to none ([`LinkModel::wander`]). The
+//!   return path never queues.
 //! - **Transport** ([`Cc`]): audio before video, as the stream priorities say,
 //!   but only among packets not yet sent. With [`Cc::Unlimited`] everything
 //!   leaves at once, which is what an estimate that reads the path as
@@ -32,6 +34,10 @@
 //!   screen so the next can arrive") and shows nothing new until the lower
 //!   rung's first frame. Each message takes one way-trip; a rung sends until
 //!   its unsubscribe lands.
+//! - **Viewer's report** (with [`Scenario::viewer_report`]): B measures every
+//!   frame it shows with [`ForwardDelay`] and reports the standing queue
+//!   every 200 ms; the report reaches A a one-way trip later and steers the
+//!   rate in place of the round trip for 1 s, as iroh-c-ffi's `forward` does.
 //! - **Audio** ([`AudioModel`]): 20 ms frames in talk spurts, silence withheld
 //!   with a declared pause. Playout is `idfon_media::seam::PacedPlayback`:
 //!   it prebuffers to a target that follows the worst arrival jitter over
@@ -51,12 +57,17 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::forward_delay::ForwardDelay;
 use crate::slide_down::SlideDown;
-use crate::video_rate::{Link, RateControl, Tuning, FLOOR_BPS, SENT_SPAN, TICK as RATE_TICK};
+use crate::video_rate::{Link, RateControl, RateStats, Tuning, FLOOR_BPS, SENT_SPAN, TICK as RATE_TICK};
 use crate::video_rung::{Rung as LadderRung, SlideUp, Step};
 use crate::LinkSample;
 
 const MS: Duration = Duration::from_millis(1);
+/// How often B reports what it measured (iroh-c-ffi `forward::PERIOD`).
+const FORWARD_PERIOD: Duration = Duration::from_millis(200);
+/// How long A reads a report (iroh-c-ffi `forward::FRESH`).
+const FORWARD_FRESH: Duration = Duration::from_millis(1_000);
 /// Payload bytes per packet.
 const MTU: u32 = 1_200;
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
@@ -102,6 +113,14 @@ pub struct LinkModel {
     pub loss_burst: f64,
     /// Extra one-way delay, uniform up to this.
     pub jitter: Duration,
+    /// An extra one-way delay up to this, whatever is sent: 60-100% of it,
+    /// held 0.3-1.5 s at a time, and one step in ten a dip to none for
+    /// 100-200 ms (the dips set the viewer's baseline). A model of the
+    /// 10-30 ms a phone's cellular uplink read on 95% of its ticks in two
+    /// real calls (2026-12-11, 2026-12-12), not of the radio. Kept under
+    /// the rate's overuse threshold (30 ms), as the phone's readings were: the
+    /// wander alone never drops the rate.
+    pub wander: Duration,
     pub relayed: bool,
     /// Bytes each packet costs beyond its payload: IP, UDP and QUIC on a
     /// direct path, plus relay framing and TLS through a relay.
@@ -119,6 +138,7 @@ impl LinkModel {
             loss: 0.0,
             loss_burst: 1.0,
             jitter: Duration::ZERO,
+            wander: Duration::ZERO,
             relayed: false,
             overhead: 40,
         }
@@ -138,6 +158,7 @@ impl LinkModel {
             loss: 0.0,
             loss_burst: 1.0,
             jitter: Duration::ZERO,
+            wander: Duration::ZERO,
             relayed: true,
             overhead: 80,
         }
@@ -400,6 +421,9 @@ pub struct Scenario {
     pub seed: u64,
     /// Keep a [`TraceRow`] every 50 ms.
     pub trace: bool,
+    /// B reports the queue it measures on A's video, and A's rate reads it
+    /// in place of the round trip (calls since 2026-12-04, core #88).
+    pub viewer_report: bool,
 }
 
 impl Scenario {
@@ -423,6 +447,7 @@ impl Scenario {
             duration: Duration::from_secs(45),
             seed: 1,
             trace: false,
+            viewer_report: true,
         }
     }
 
@@ -496,6 +521,8 @@ pub struct Report {
     /// [`SHARP_BPS`] or more: 720p that looks like 720p.
     pub sharp: Duration,
     pub trace: Vec<TraceRow>,
+    /// What the rate control did, tick by tick.
+    pub rate_stats: RateStats,
 }
 
 impl Report {
@@ -576,6 +603,9 @@ struct Bottleneck {
     flying: VecDeque<(Duration, Packet, bool)>,
     /// In a loss burst ([`LinkModel::loss_burst`]).
     losing: bool,
+    /// The wander's delay now, and when it next changes.
+    wander: Duration,
+    wander_until: Duration,
 }
 
 impl Bottleneck {
@@ -588,7 +618,26 @@ impl Bottleneck {
             last_arrival: Duration::ZERO,
             flying: VecDeque::new(),
             losing: false,
+            wander: Duration::ZERO,
+            wander_until: Duration::ZERO,
         }
+    }
+
+    /// The wander's delay at `now` ([`LinkModel::wander`]).
+    fn wander(&mut self, now: Duration, rng: &mut Rng) -> Duration {
+        if self.model.wander.is_zero() {
+            return Duration::ZERO;
+        }
+        if now >= self.wander_until {
+            let (share, held_ms) = if rng.unit() < 0.1 {
+                (0.0, 100.0 + rng.unit() * 100.0)
+            } else {
+                (0.6 + 0.4 * rng.unit(), 300.0 + rng.unit() * 1200.0)
+            };
+            self.wander = self.model.wander.mul_f64(share);
+            self.wander_until = now + Duration::from_millis(held_ms as u64);
+        }
+        self.wander
     }
 
     /// Whether the next packet is lost: independently at [`LinkModel::loss`],
@@ -638,7 +687,8 @@ impl Bottleneck {
             self.tokens -= f64::from(packet.bytes);
             self.queued_bytes -= u64::from(packet.bytes);
             let jitter = self.model.jitter.mul_f64(rng.unit());
-            let arrival = (now + self.model.rtt / 2 + jitter).max(self.last_arrival);
+            let wander = self.wander(now, rng);
+            let arrival = (now + self.model.rtt / 2 + jitter + wander).max(self.last_arrival);
             self.last_arrival = arrival;
             let lost = self.lose(rng);
             self.flying.push_back((arrival, packet, lost));
@@ -955,6 +1005,11 @@ struct Sim<'a> {
     /// When B last showed a frame.
     last_shown: Option<Duration>,
     trace_video_bits: u64,
+    /// B's measure of A's video ([`Scenario::viewer_report`]), its reports on
+    /// their way to A (when they land, the queue), and the last one A has.
+    forward: ForwardDelay,
+    forward_flying: VecDeque<(Duration, Duration)>,
+    forward_latest: Option<(Duration, Duration)>,
 }
 
 impl<'a> Sim<'a> {
@@ -1037,6 +1092,9 @@ impl<'a> Sim<'a> {
             acked_log: VecDeque::new(),
             last_shown: None,
             trace_video_bits: 0,
+            forward: ForwardDelay::new(),
+            forward_flying: VecDeque::new(),
+            forward_latest: None,
         };
         sim.control(Control::Subscribe(target));
         sim
@@ -1093,6 +1151,7 @@ impl<'a> Sim<'a> {
         self.report.concealed = self.playout.concealed;
         let seconds = self.s.duration.as_secs_f64();
         self.report.video_bps = (self.video_bits_received as f64 / seconds) as u64;
+        self.report.rate_stats = self.rate.as_ref().map(RateControl::stats).unwrap_or_default();
         self.report
     }
 
@@ -1335,6 +1394,9 @@ impl<'a> Sim<'a> {
         }
         self.last_shown = Some(self.now);
         let now = self.instant();
+        if self.s.viewer_report {
+            self.forward.record(now, pts.as_micros() as u64);
+        }
         self.abr.set_playing(Some(&self.s.rungs[rung].name), now);
         if let Some(step) = self.abr.frame(now, pts.as_micros() as u64) {
             self.step(step.to, step.reason);
@@ -1378,6 +1440,18 @@ impl<'a> Sim<'a> {
     /// the trace.
     fn tick(&mut self) {
         let ms = self.now.as_millis();
+        if self.s.viewer_report {
+            if ms.is_multiple_of(FORWARD_PERIOD.as_millis()) {
+                if let Some(report) = self.forward.report() {
+                    let lands = self.now + self.one_way();
+                    self.forward_flying.push_back((lands, report.queue));
+                }
+            }
+            while self.forward_flying.front().is_some_and(|(lands, _)| *lands <= self.now) {
+                let (_, queue) = self.forward_flying.pop_front().expect("front");
+                self.forward_latest = Some((self.now, queue));
+            }
+        }
         if ms.is_multiple_of(SAMPLE_EVERY.as_millis()) {
             let (sent, lost) = self
                 .sent_log
@@ -1422,8 +1496,14 @@ impl<'a> Sim<'a> {
         if ms.is_multiple_of(RATE_TICK.as_millis()) {
             if let Some(rate) = self.rate.as_mut() {
                 let video = self.meter.sample(self.now, &self.encoders);
+                let now = self.now;
+                let forward = self
+                    .forward_latest
+                    .filter(|(at, _)| now.saturating_sub(*at) <= FORWARD_FRESH)
+                    .map(|(_, queue)| queue);
                 let link = Link {
                     video,
+                    forward,
                     sent_packets: self.sent_packets,
                     lost_packets: self.lost_packets,
                     ..Link::from(&self.sample)

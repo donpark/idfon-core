@@ -261,7 +261,11 @@ same way.
   `iroh-c-ffi/src/video_rate.rs`): the queue and loss thresholds that set a
   1:1 call's video bitrate. Check: the same simulator and
   `scripts/video-pair.sh` runs, before and after; compare audio starvations
-  first.
+  first. Then `scripts/patchbay/video-call.sh check` paired against the base
+  build (`build-arm`; `docs/media-adaptation.md` item 24): it checks the
+  heuristics' contracts over real iroh connections in the lab, which unit
+  tests and the simulator can't (a phone's video stayed under 400 kbps on
+  cellular, 2026-12-12).
 - Lockfiles (`Cargo.lock` here and in idfon-sdk): crates with unmangled
   assembly symbols must resolve to one version. Two kodecs-h264 versions
   linked on Apple silicon but failed x86_64 Linux links with duplicate AVX2

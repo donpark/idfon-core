@@ -23,7 +23,7 @@ use tokio::sync::watch;
 
 use idfon_media::health::{
     decimate, AudioArrival, CallRecord, CodecClock, Context, Leg, LiquidTiming, NetPoint, PacketCounts, PathSwitch,
-    Progress, Report, Sample, TIMELINE_CAP,
+    Progress, Report, Sample, VideoRateRecord, TIMELINE_CAP,
 };
 
 /// The health-check ALPN: one request, one `Leg` reply, on the call's own
@@ -201,6 +201,8 @@ struct CallSampler {
     audio: std::sync::Arc<Mutex<AudioArrival>>,
     /// Liquid's per-frame time: encode, decode.
     liquid: Mutex<(CodecClock, CodecClock)>,
+    /// What the outgoing video rate did, added up from its driver's ticks.
+    video_rate: Mutex<Option<idfon_adapt::video_rate::RateStats>>,
     video_seen: std::sync::Arc<AtomicBool>,
     underruns_at_start: u64,
     video_frames_at_start: u64,
@@ -363,10 +365,29 @@ fn start_call_sampling() {
         switches,
         audio,
         liquid: Mutex::new((CodecClock::new(), CodecClock::new())),
+        video_rate: Mutex::new(None),
         video_seen,
         underruns_at_start: crate::media::underruns(),
         video_frames_at_start,
     });
+}
+
+/// Add what call `call`'s outgoing video rate did since it last said, for its
+/// record (crate::video_rate, every tick). No-op unless `call` is the call
+/// health follows ([`attach`]) and it is sampling.
+pub(crate) fn note_video_rate(call: u64, stats: idfon_adapt::video_rate::RateStats) {
+    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) != call {
+        return;
+    }
+    let sampler = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(sampler) = sampler.as_ref() {
+        sampler
+            .video_rate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get_or_insert_default()
+            .add(&stats);
+    }
 }
 
 /// Which way a Liquid frame went through the codec.
@@ -552,7 +573,27 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
         packets: conn.as_ref().map(packet_counts),
         tags: tags(conn.as_ref(), context, codecs),
         liquid: liquid_timing(call),
+        video_rate: video_rate(call),
     }
+}
+
+/// The record's video rate block, when a driver followed a viewer.
+fn video_rate(call: &CallSampler) -> Option<VideoRateRecord> {
+    let stats = (*call.video_rate.lock().unwrap_or_else(|poison| poison.into_inner()))?;
+    Some(VideoRateRecord {
+        ticks: stats.ticks,
+        climbed: stats.climbed,
+        climbed_over_floor: stats.climbed_over_floor,
+        held_queue: stats.held_queue,
+        held_drop: stats.held_drop,
+        no_video: stats.no_video,
+        capped: stats.capped,
+        dropped_queue: stats.dropped_queue,
+        dropped_loss: stats.dropped_loss,
+        queue_bands: stats.queue_bands,
+        floor_max_ms: stats.floor_max_ms,
+        viewer_readings: stats.viewer_readings,
+    })
 }
 
 /// The record's Liquid timing, when either direction ran Liquid.
