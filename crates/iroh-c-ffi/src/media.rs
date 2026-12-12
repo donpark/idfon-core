@@ -3138,7 +3138,7 @@ async fn subscribe_decode_once(
                 elapsed_ms = attempt_started.elapsed().as_millis() as u64,
                 "subscribe attempt ended early; closing its session so the retry redials"
             );
-            peer_session.close(moq_net::Error::Cancel);
+            peer_session.close(moq_net::SessionError::Cancel.into());
             peer_session
                 .connection()
                 .close(0u32.into(), b"subscribe stalled; redialing");

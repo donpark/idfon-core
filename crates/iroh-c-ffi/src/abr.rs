@@ -30,7 +30,7 @@ use iroh::EndpointId;
 use iroh::Watcher as _;
 use moq_mux::rate::{Control, Policy, Target};
 use moq_net::bandwidth::Rate;
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 /// The voice band `Producer::set_bitrate` is clamped to, in bits per second
 /// per channel. The floor is where speech stops being worth sending; the

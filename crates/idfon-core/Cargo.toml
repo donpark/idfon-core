@@ -21,9 +21,9 @@ ed25519-dalek = { version = "3", features = ["rand_core"] }
 rcan = { git = "https://github.com/n0-computer/rcan", rev = "302152f3d3bb2d22a2975951c24fb52c81f4f414" }
 blake3 = "1"
 hex = "0.4"
-iroh = "1.6"
+iroh = "1.7"
 # BBR3 for identity endpoints (call media rides them; iroh-live's MoqPreset uses it).
-noq-proto = { version = "1.6", default-features = false }
+noq-proto = { version = "1.7", default-features = false }
 idfon-protocol = { path = "../idfon-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -55,7 +55,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 # `test-utils`: a local relay server and its insecure TLS trust for the
 # stream-affinity tests (tests/affinity.rs).
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-iroh = { version = "1.6", features = ["test-utils"] }
-iroh-relay = { version = "1.6", features = ["server", "test-utils"] }
+iroh = { version = "1.7", features = ["test-utils"] }
+iroh-relay = { version = "1.7", features = ["server", "test-utils"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

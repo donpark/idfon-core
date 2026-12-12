@@ -135,11 +135,11 @@ idfon-home `docs/ip-exposure.md`.
 Every iroh connection (peers, relay HTTPS, relay address discovery) offers
 hybrid X25519MLKEM768 first (`idfon_core::tls`). `tls.key_exchange` /
 `IDFON_TLS_KEY_EXCHANGE` decides what happens with a peer or relay that has
-no ML-KEM (stock iroh, which uses `ring`):
+no ML-KEM (iroh before 1.7, or built with plain `ring`):
 
 - `prefer-hybrid` (default): fall back to X25519.
-- `require-hybrid`: refuse it. The dial fails at once (our noq fork sends the
-  CONNECTION_CLOSE that n0-computer/noq#892 drops).
+- `require-hybrid`: refuse it. The dial fails at once (noq 1.7 sends the
+  CONNECTION_CLOSE, n0-computer/noq#892).
 
 An unknown value is read as `require-hybrid`. Between two endpoints that both
 offer hybrid nothing changes: TLS 1.3 signs the handshake, so an attacker

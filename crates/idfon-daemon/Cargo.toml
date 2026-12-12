@@ -21,7 +21,7 @@ blake3 = "1"
 futures-util = "0.3"
 hex = "0.4"
 iroh-gossip = "0.103"
-iroh = "1.6"
+iroh = "1.7"
 iroh-blobs = "0.105"
 libc = "0.2"
 ed25519-dalek = "3"
@@ -35,7 +35,11 @@ idfon-protocol = { path = "../idfon-protocol" }
 idfon-seal = { path = "../idfon-seal" }
 idfon-telemetry = { path = "../idfon-telemetry" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `preserve_order`: JSON objects keep their keys in the order they were
+# written (the daemon's RPC answers, the CLI's output, signed tokens passed
+# through `Value`). It came in by accident through moq's qlog until moq 0.22
+# dropped that crate; without it `Value` sorts its keys.
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 tracing = "0.1"
 tokio = { version = "1", features = ["fs", "macros", "net", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -45,4 +49,4 @@ url = "2"
 [dev-dependencies]
 idfon-mcp = { path = "../idfon-mcp" }
 # A local relay server for the blob path-policy tests (tests/blob_policy.rs).
-iroh = { version = "1.6", features = ["test-utils"] }
+iroh = { version = "1.7", features = ["test-utils"] }

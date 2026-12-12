@@ -230,7 +230,7 @@ fn init_otlp(service: &str, endpoint: &str) {
     // install idfon-core's hybrid post-quantum provider first
     // (`idfon_core::tls::install_process_default`); this fallback is the same
     // key exchange: aws-lc with `prefer-post-quantum` puts X25519MLKEM768
-    // first. Never ring: it has no ML-KEM.
+    // first. Never plain ring: it has no ML-KEM.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let exporter = match opentelemetry_otlp::SpanExporter::builder()

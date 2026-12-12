@@ -1,10 +1,12 @@
 //! TLS for every iroh endpoint, and every other TLS client in an idfon
 //! process: hybrid post-quantum key exchange.
 //!
-//! iroh's presets pick rustls' `ring` provider whenever iroh's default
-//! `tls-ring` feature is on, and `ring` has no ML-KEM: calls, messages and
-//! files would get X25519 only, which a future quantum computer can decrypt
-//! from a recording. Every endpoint therefore starts from [`builder`].
+//! Since iroh 1.7 its default provider prefers X25519MLKEM768 too, but iroh
+//! has no switch to require it. Every endpoint starts from [`builder`], which
+//! sets our provider explicitly: aws-lc-rs with the same groups whichever
+//! backend iroh's features pick, and [`KeyExchange::RequireHybrid`]. X25519
+//! alone would let a future quantum computer decrypt calls, messages and
+//! files from a recording.
 //!
 //! TLS clients outside iroh (reqwest, tokio-websockets: the speech and LLM
 //! providers a voice agent streams call audio to, the edge) use rustls'
@@ -15,7 +17,7 @@
 //! [`KeyExchange`] (`tls.key_exchange`, `IDFON_TLS_KEY_EXCHANGE`) says whether
 //! iroh connections (peers, relay HTTPS, relay address discovery) only prefer
 //! hybrid (the default) or require it. Requiring it refuses peers and relays
-//! without ML-KEM, such as stock iroh (`ring`). TLS 1.3 signs the handshake,
+//! without ML-KEM, such as iroh before 1.7. TLS 1.3 signs the handshake,
 //! so between two endpoints that offer hybrid an attacker can't force X25519
 //! either way: requiring it guards against misconfigured and old peers, and is
 //! policy. It doesn't cover the process default: we don't run the speech and
