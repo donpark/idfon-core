@@ -8,7 +8,7 @@
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
 //!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--wander-seed N] [--ping]
-//!     [--no-camera]
+//!     [--no-camera] [--cell CARRIER/SCENARIO [--cell-start MS] [--cell-dir DIR]]
 //! ```
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
@@ -43,6 +43,19 @@
 //! readings at 10 ms or more, 2026-12-12). netem's `rate` keeps packets in order when the delay falls (a packet
 //! never leaves before the one ahead of it); at 1 Gbit it adds no delay of
 //! its own. `--wander-seed N` gives two builds the same wander.
+//!
+//! `--cell tmobile/driving` puts `a` on a recorded cellular link: its call
+//! runs inside CellReplay's `mm-cellular` shell (NSDI '25, GPL-3.0, built
+//! in the VM by `video-call.sh cell-setup`, never part of this repo), which
+//! replays that phone's uplink and downlink as recorded under a light load
+//! and a saturating one: the delay a call's packets see, the grant bursts,
+//! and the capacity beyond them. Traces (5G, `/opt/cellreplay`): `tmobile/`
+//! `driving`, `stationary-good`, `weak-signal`; `verizon/` `walking`,
+//! `stationary-good`, `crowded`. `--cell-start MS` starts the replay that far
+//! into the trace (two builds on one start meet the same link). `--cond`
+//! still shapes both sides' lab uplinks (use `wifi --jitter-ms 0 --loss-pct 0`,
+//! so the trace is the only impairment), and both run at a 1392
+//! byte MTU, the shell's: it refuses larger packets.
 //!
 //! `--switch-at` models a Wi-Fi to LTE handover on `a`: `a` starts on a home
 //! NAT router with the `wifi` condition, and at that second its interface is
@@ -109,6 +122,11 @@ struct Args {
     /// Routable IPv6 addresses added to each side's LAN interface, as a phone's
     /// temporary addresses (needs `--dual-stack`).
     v6_addrs: u8,
+    /// A recorded cellular link for `a` (`<carrier>/<scenario>` under `cell_dir`).
+    cell: Option<String>,
+    /// How far into the cellular trace the replay starts, in ms.
+    cell_start: u64,
+    cell_dir: PathBuf,
 }
 
 fn args() -> Result<Args> {
@@ -128,6 +146,9 @@ fn args() -> Result<Args> {
         tls: false,
         content: None,
         audio: None,
+        cell: None,
+        cell_start: 0,
+        cell_dir: PathBuf::from("/opt/cellreplay"),
         relay_cap: None,
         extra_addrs: 0,
         dual_stack: false,
@@ -165,6 +186,9 @@ fn args() -> Result<Args> {
                     "--v6-addrs" => args.v6_addrs = value.parse()?,
                     "--fade-seed" => args.fade_seed = Some(value.parse()?),
                     "--wander-seed" => args.wander_seed = Some(value.parse()?),
+                    "--cell" => args.cell = Some(value),
+                    "--cell-start" => args.cell_start = value.parse()?,
+                    "--cell-dir" => args.cell_dir = value.into(),
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
                             Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
@@ -187,6 +211,11 @@ fn args() -> Result<Args> {
         } else {
             bail!("--cond is required")
         };
+    }
+    // The shell's own addresses are 100.64.0.1/2, inside the carrier NAT's
+    // 100.64.0.0/10, and a replug would leave its MTU unset.
+    if args.cell.is_some() && (args.nat || args.switch_at.is_some()) {
+        bail!("--cell takes neither --nat nor --switch-at");
     }
     Ok(args)
 }
@@ -281,8 +310,14 @@ fn describe(cond: &LinkCondition) -> serde_json::Value {
 }
 
 fn main() -> Result<()> {
-    patchbay::init_userns()?;
     let args = args()?;
+    // mm-cellular runs as the invoking user and gains root through its setuid
+    // bit, which needs both ids mapped. patchbay's user namespace maps only
+    // the runner's own id (root, under sudo), so a cell call stays in the
+    // initial namespace; the runner already runs as root there.
+    if args.cell.is_none() {
+        patchbay::init_userns()?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -319,7 +354,13 @@ async fn run(args: Args) -> Result<()> {
         })
         .transpose()?;
 
-    let lab = Lab::new().await?;
+    // A cell call runs outside patchbay's user namespace (see main), where
+    // patchbay's mounts could reach the VM itself; the lab VM is throwaway.
+    let lab = if args.cell.is_some() {
+        Lab::builder().allow_real_root().build().await?
+    } else {
+        Lab::new().await?
+    };
     let ip = if args.dual_stack {
         IpSupport::DualStack
     } else {
@@ -423,6 +464,8 @@ async fn run(args: Args) -> Result<()> {
             "dual_stack": args.dual_stack,
             "fade_seed": args.fade_seed,
             "wander_seed": args.wander_seed,
+            "cell": args.cell,
+            "cell_start_ms": args.cell.as_ref().map(|_| args.cell_start),
             "ping": args.ping,
             "no_camera": args.no_camera,
             "shaping": "egress of both a and b, one-way latency each",
@@ -542,6 +585,41 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
+    // `--cell`: the shell refuses packets over 1400 bytes and runs its own
+    // interface at 1392, so both sides send no larger; it forwards from the
+    // namespace it starts in, and runs as the user who ran sudo.
+    let cell = match &args.cell {
+        Some(name) => {
+            let dir = args.cell_dir.join(name);
+            anyhow::ensure!(
+                dir.join("up-heavy-pdo").exists(),
+                "no cellular trace at {}",
+                dir.display()
+            );
+            let user = std::env::var("SUDO_USER").context("--cell runs mm-cellular as the user who ran sudo")?;
+            for (side, dev) in [("a", &a), ("b", &b)] {
+                let script = if side == "a" {
+                    "set -e; ip link set dev eth0 mtu 1392; sysctl -qw net.ipv4.ip_forward=1"
+                } else {
+                    "set -e; ip link set dev eth0 mtu 1392"
+                };
+                let status = spawn(
+                    dev,
+                    Path::new("/bin/bash"),
+                    &["-c", script],
+                    &[],
+                    &out,
+                    &format!("cell-{side}"),
+                )?
+                .wait()
+                .await?;
+                anyhow::ensure!(status.success(), "cellular setup on {side} failed: {status}");
+            }
+            Some((dir, user))
+        }
+        None => None,
+    };
+
     let seconds = args.seconds.to_string();
     let camera_never = (args.seconds + 60).to_string();
     let mut sides = Vec::new();
@@ -570,7 +648,10 @@ async fn run(args: Args) -> Result<()> {
             // The camera turns on after the call ends.
             pair_args.extend(["--camera-at", &camera_never]);
         }
-        sides.push(spawn(dev, &args.pair, &pair_args, &env, &out, name)?);
+        match (&cell, name) {
+            (Some((dir, user)), "a") => sides.push(spawn_cell(dev, dir, user, &args, &pair_args, &env, &out)?),
+            _ => sides.push(spawn(dev, &args.pair, &pair_args, &env, &out, name)?),
+        }
     }
     event(&out, "pair started", serde_json::json!({}));
 
@@ -599,7 +680,7 @@ async fn run(args: Args) -> Result<()> {
             }
             Err(_) => {
                 eprintln!("side {name} timed out; killing");
-                let _ = side.kill().await;
+                end_side(side).await;
                 failed.push(name);
             }
         }
@@ -747,6 +828,75 @@ fn spawn(
         cmd.env(key, value);
     }
     dev.spawn_command(cmd).with_context(|| format!("spawn {name}"))
+}
+
+/// Ends a side that ran past its time. A cell side is sudo around
+/// mm-cellular, and sudo can't pass SIGKILL on: the shell and the call in it
+/// would be orphaned. So every side gets SIGTERM first (sudo relays it, and
+/// the shell ends what it runs and removes its NAT rules), then SIGKILL if it
+/// is still there 5 s later.
+async fn end_side(side: &mut tokio::process::Child) {
+    if let Some(pid) = side.id() {
+        let term = tokio::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .await;
+        if term.is_ok_and(|s| s.success()) && tokio::time::timeout(Duration::from_secs(5), side.wait()).await.is_ok() {
+            return;
+        }
+    }
+    let _ = side.kill().await;
+}
+
+/// Side `a` inside CellReplay's shell: `mm-cellular` as `user` (it refuses
+/// root), replaying `dir`'s traces from `--cell-start`, around a script that
+/// sets the call's environment (the shell passes its own on) and execs
+/// video_pair into `a.out` and `a.log`. The script keeps video_pair's flags
+/// out of the shell's option parsing; the shell's own lines go to
+/// `cell-shell.out` and `cell-shell.log`.
+fn spawn_cell(
+    dev: &Device,
+    dir: &Path,
+    user: &str,
+    args: &Args,
+    pair_args: &[&str],
+    env: &[(&str, String)],
+    out: &Path,
+) -> Result<tokio::process::Child> {
+    use std::os::unix::fs::PermissionsExt;
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let mut line = String::from("exec env");
+    for (key, value) in env {
+        line += &format!(" {key}={}", quote(value));
+    }
+    line += &format!(" {}", quote(args.pair.to_str().context("pair path")?));
+    for arg in pair_args {
+        line += &format!(" {}", quote(arg));
+    }
+    for (fd, file) in [("", "a.out"), ("2", "a.log")] {
+        line += &format!(" {fd}>{}", quote(out.join(file).to_str().context("out path")?));
+    }
+    let script = out.join("side-a.sh");
+    std::fs::write(&script, format!("#!/bin/sh\n{line}\n"))?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    let trace = |file: &str| dir.join(file).display().to_string();
+    let shell_args = vec![
+        "-u".to_string(),
+        user.to_string(),
+        "/usr/local/bin/mm-cellular".to_string(),
+        // The shell's own arguments, counting itself; the command follows.
+        "9".to_string(),
+        trace("up-delay-light-pdo"),
+        trace("down-delay-light-pdo"),
+        trace("up-heavy-pdo"),
+        trace("down-heavy-pdo"),
+        format!("--psize-latency-offset-up={}", trace("latency-offset-up")),
+        format!("--psize-latency-offset-down={}", trace("latency-offset-down")),
+        format!("--start-timestamp={}", args.cell_start),
+        script.display().to_string(),
+    ];
+    let shell_args: Vec<&str> = shell_args.iter().map(String::as_str).collect();
+    spawn(dev, Path::new("/usr/bin/sudo"), &shell_args, &[], out, "cell-shell")
 }
 
 async fn wait_tcp(dev: &Device, ip: Ipv4Addr, port: u16) -> Result<()> {

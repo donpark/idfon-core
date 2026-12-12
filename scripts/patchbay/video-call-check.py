@@ -3,7 +3,7 @@
 in the patchbay lab (scripts/patchbay/video-call.sh check).
 
     video-call-check.py run OUT --arm NAME=/opt/pb/video_pair[_x] [--arm ...]
-                        [--seeds N] [--cells a,b,...]
+                        [--seeds N] [--cells a,b,...|cell]
     video-call-check.py eval OUT [--json OUT.json]
 
 `run` makes one call per cell, seed and arm (OUT/<cell>.<arm>.s<seed>), the
@@ -12,7 +12,10 @@ two arms or more the first is the baseline (OUT/arms.json keeps the order):
 its own expectations are shown for information and never fail the suite,
 since a baseline is often the build being fixed, or one from before the
 record it is judged on. A `-wander` or `-fades` cell gives every arm the
-same wander or fades on a seed.
+same wander or fades on a seed. `--cells cell` runs the recorded 5G phone
+links instead (`cell-tmobile-driving` and the rest; side a rides the trace,
+from 60 s in on the first seed and 150 s further on each next, up to 6
+seeds); their paired video is shown per side.
 
 Each expectation is a contract the heuristics rely on, checked on what the
 lab actually did (the uplink's tbf backlog is the real queue), not on what
@@ -84,6 +87,19 @@ CELLS = {
     "cap1200-wander": (["--cond", "cap1200-rtt60-wander", "--wander-seed", "{seed}"], "wander-capped"),
     "wifi-fades": (["--cond", "wifi-fades", "--fade-seed", "{seed}"], "fades"),
 }
+# Recorded 5G phone links (CellReplay; `video-call.sh cell-setup`): side a
+# rides the trace, each seed {start} further into it, and the lab adds no
+# loss or jitter of its own (unseeded, it would differ between arms). Not in
+# the default run. The shortest trace (tmobile/weak-signal) is 891 s long.
+CELL_TRACES = ["tmobile/driving", "tmobile/stationary-good", "tmobile/weak-signal",
+               "verizon/walking", "verizon/stationary-good", "verizon/crowded"]
+for _trace in CELL_TRACES:
+    CELLS["cell-" + _trace.replace("/", "-")] = (
+        ["--cond", "wifi", "--jitter-ms", "0", "--loss-pct", "0", "--cell", _trace, "--cell-start", "{start}"],
+        "cell")
+DEFAULT_CELLS = [c for c, (_, kind) in CELLS.items() if kind != "cell"]
+CELL_START_MS = (60_000, 150_000)  # the first seed's start, and each next seed's step
+CELL_SEEDS = 6  # seed 7 would start at 960 s, past the shortest trace
 CLIMB = {"wifi": ("climb", 1500, 25), "lte-wander": ("climb-wander", 1200, 40)}
 # Shown in the table, never failing the suite: what calls are known not to do yet.
 KNOWN_GAPS = {"climb-wander"}
@@ -229,12 +245,13 @@ def evaluate(out, json_out=None):
             table.setdefault((cell, arm), {}).setdefault("run", []).append(False)
             details.setdefault((cell, arm), []).append((None, f"{run.name}: unreadable ({err})"))
             continue
-        acc = paired.setdefault((cell, arm), {"starved": 0, "video": []})
+        acc = paired.setdefault((cell, arm), {"starved": 0, "video": [], "a": [], "b": []})
         for side in "ab":
             acc["starved"] += summary["sides"][side]["starved_ms"] or 0
             p50 = summary["sides"][side]["video_rate"]["p50"]
             if p50:
                 acc["video"].append(p50 / 1000)
+                acc[side].append(p50 / 1000)
             for name, (ok, detail) in check_side(run, cell, kind, meta, summary, side, arm == base).items():
                 if ok is None:
                     continue
@@ -281,11 +298,19 @@ def evaluate(out, json_out=None):
                 limit = b["starved"] + max(150, 0.25 * b["starved"])
                 ok = a["starved"] <= limit
                 failed |= not ok
-                vb = statistics.median(b["video"]) if b["video"] else 0
-                va = statistics.median(a["video"]) if a["video"] else 0
+                med = lambda xs: statistics.median(xs) if xs else 0
+                vb, va = med(b["video"]), med(a["video"])
+                if CELLS.get(cell, ([], ""))[1] == "cell":
+                    # Side a rides the trace and b doesn't: one median over both
+                    # would sit between them and hide a change on a.
+                    video = " | ".join(f"video {s} {med(b[s]):6.0f} -> {med(a[s]):6.0f} kbps" for s in "ab")
+                else:
+                    video = f"video {vb:6.0f} -> {va:6.0f} kbps"
                 print(f"  {cell:15} audio {b['starved']:6.0f} -> {a['starved']:6.0f} ms "
-                      f"({'PASS' if ok else 'FAIL'}, limit {limit:.0f}) | video {vb:6.0f} -> {va:6.0f} kbps")
-                result["paired"][f"{cell}.{arm}"] = {"starved": [b["starved"], a["starved"]], "video": [vb, va], "ok": ok}
+                      f"({'PASS' if ok else 'FAIL'}, limit {limit:.0f}) | {video}")
+                result["paired"][f"{cell}.{arm}"] = {
+                    "starved": [b["starved"], a["starved"]], "video": [vb, va], "ok": ok,
+                    "video_a": [med(b["a"]), med(a["a"])], "video_b": [med(b["b"]), med(a["b"])]}
     if json_out:
         Path(json_out).write_text(json.dumps(result, indent=1))
     return 1 if failed else 0
@@ -302,7 +327,8 @@ def run_suite(out, arms, seeds, cells):
             order = arms if seed % 2 else list(reversed(arms))
             for name, binary in order:
                 run = out / f"{cell}.{name}.s{seed}"
-                args = [a.replace("{seed}", str(seed)) for a in flags]
+                start = CELL_START_MS[0] + (seed - 1) * CELL_START_MS[1]
+                args = [a.replace("{seed}", str(seed)).replace("{start}", str(start)) for a in flags]
                 cmd = [str(script), "run", str(run), "--pair", binary, *args]
                 print(" ".join(cmd), flush=True)
                 proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -321,10 +347,15 @@ def main(argv):
         if not arms:
             arms = [("main", "/opt/pb/video_pair")]
         seeds = int(rest[rest.index("--seeds") + 1]) if "--seeds" in rest else 1
-        cells = rest[rest.index("--cells") + 1].split(",") if "--cells" in rest else list(CELLS)
+        cells = rest[rest.index("--cells") + 1].split(",") if "--cells" in rest else DEFAULT_CELLS
+        if cells == ["cell"]:
+            cells = [c for c, (_, kind) in CELLS.items() if kind == "cell"]
         unknown = [c for c in cells if c not in CELLS]
         if unknown:
             print(f"unknown cells {unknown}; known: {', '.join(CELLS)}")
+            return 2
+        if seeds > CELL_SEEDS and any(CELLS[c][1] == "cell" for c in cells):
+            print(f"cell cells take at most {CELL_SEEDS} seeds (the traces run out)")
             return 2
         run_suite(out, arms, seeds, cells)
     return evaluate(out, json_out)

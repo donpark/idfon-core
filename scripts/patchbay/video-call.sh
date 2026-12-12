@@ -11,6 +11,8 @@
 #                                                         # as /opt/pb/video_pair_NAME
 #   scripts/patchbay/video-call.sh check OUT [--arm NAME=/opt/pb/video_pair_NAME ...]
 #                                  [--seeds N] [--cells a,b]  # heuristics checks (video-call-check.py)
+#   scripts/patchbay/video-call.sh cell-setup             # CellReplay + its 5G traces in the VM
+#                                                         # (for --cell and `check --cells cell`)
 #   scripts/patchbay/video-call.sh down                   # stop the VM
 #
 # Runner flags (video-call/src/main.rs): --cond cap500-rtt40 | cap1200-rtt60 | lan-rtt16 |
@@ -21,7 +23,10 @@
 # phone's cellular uplink read; --wander-seed N gives two builds the same
 # wander); --ping (each side pings the other every
 # 20 ms through the lab, into ping-<side>.out); --no-camera (both cameras
-# off: an audio-only call);
+# off: an audio-only call); --cell CARRIER/SCENARIO [--cell-start MS] (side a
+# on a recorded 5G phone link, e.g. tmobile/driving, from MS into the trace;
+# needs cell-setup; use --cond wifi --jitter-ms 0 --loss-pct 0, so the trace
+# is the only impairment);
 # --relay-only; --switch-at SECS
 # (Wi-Fi to LTE handover on side a); --seconds N (default 50); --buffer-ms MS
 # (tbf queue depth; default one round trip); --jitter-ms MS (override; netem's
@@ -139,6 +144,33 @@ case "$cmd" in
     shift || true
     mkdir -p "$out"
     python3 -I "$root/scripts/patchbay/video-call-check.py" run "$(cd "$out" && pwd)" "$@"
+    ;;
+  cell-setup)
+    # CellReplay (NSDI '25; GPL-3.0, so built in the VM and never vendored
+    # here) at a pinned commit, and its recorded T-Mobile and Verizon 5G
+    # traces in /opt/cellreplay. Two fixes on top: iptables now exits 111
+    # when real uid != effective uid, as in the setuid mm-cellular, so its
+    # run() child takes real uid 0 first; and a start offset between two
+    # trace lines made the first base delay's unsigned subtraction wrap (the
+    # shell then held every packet for ~2^31 ms), so that gap is signed and
+    # floored at 0. Newer GCC also needs <cstdint> spelled out.
+    vm "set -e
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q protobuf-compiler libprotobuf-dev \
+        autotools-dev dh-autoreconf iptables pkg-config dnsmasq-base debhelper libxcb-present-dev \
+        libcairo2-dev libpango1.0-dev libtar-dev unzip >/dev/null
+      mkdir -p ~/cellreplay-src && cd ~/cellreplay-src
+      [ -d cellreplay ] || git clone -q https://github.com/williamsentosa95/cellreplay.git
+      cd cellreplay && git fetch -q origin && git checkout -q -f 2ca662c
+      sed -i 's/return ezexec( command );/if ( geteuid() == 0 ) { SystemCall( \"setuid\", setuid( 0 ) ); } return ezexec( command );/' src/util/system_runner.cc
+      grep -q 'setuid( 0 )' src/util/system_runner.cc
+      sed -i 's/float ratio = (relative_timestamp_ms - delay_pdo_trace\[current_delay_pdo_idx_\].time)/float ratio = std::max<int64_t>(0, relative_timestamp_ms - int64_t(delay_pdo_trace[current_delay_pdo_idx_].time))/' src/frontend/cellular_queue.cc
+      grep -q 'std::max<int64_t>(0, relative_timestamp_ms' src/frontend/cellular_queue.cc
+      ./autogen.sh >/dev/null 2>&1
+      ./configure CXXFLAGS='-O2 -include cstdint' >/dev/null
+      make -j\$(nproc) >/dev/null
+      sudo make install >/dev/null
+      sudo mkdir -p /opt/cellreplay && sudo unzip -q -o traces/cellular-traces.zip -d /opt/cellreplay/
+      ls /opt/cellreplay/*"
     ;;
   down)
     colima stop "$profile"
