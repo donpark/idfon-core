@@ -247,6 +247,11 @@ same way.
   1:1 call's video bitrate. Check: the same simulator and
   `scripts/video-pair.sh` runs, before and after; compare audio starvations
   first.
+- Lockfiles (`Cargo.lock` here and in idfon-sdk): crates with unmangled
+  assembly symbols must resolve to one version. Two kodecs-h264 versions
+  linked on Apple silicon but failed x86_64 Linux links with duplicate AVX2
+  symbols (the demo agent, 2026-12-11). Check: `scripts/check-lock.sh`
+  (lint runs it), and after a dependency bump an x86_64 Linux build.
 
 ## Checks
 
