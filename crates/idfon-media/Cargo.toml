@@ -15,7 +15,7 @@ crate-type = ["rlib"]
 [dependencies]
 anyhow = "1"
 bytes = "1"
-iroh = "1.6"
+iroh = "1.7"
 # No "capture" feature: idfon is headless audio (file source + cpal), and
 # capture drags rusty-capture -> pipewire -> libspa on Linux, which fails to
 # compile against Ubuntu 22.04/24.04 headers (needs PipeWire 1.x). Re-add only
@@ -25,22 +25,22 @@ iroh = "1.6"
 # idfon-cli or a caller-linked source, never as a feature here.
 # Current moq-video owns codec/backend selection. Idfon supplies frames and
 # chooses renditions; the upstream encoder selects the available backend.
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false, features = ["crypto-aws-lc-rs", "media", "capture", "playback", "file"] }
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39", default-features = false, features = ["capture", "playback"] }
-moq-video = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
+# `openh264`: the software H.264 fallback behind the hardware codecs
+# (VideoToolbox, VAAPI); iroh-live compiled it into every media build until
+# n0-computer/iroh-live#185 made it a default feature.
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "9d113e73566fb007b76c8c70ddd6effc8d56a6a0", default-features = false, features = ["crypto-aws-lc-rs", "media", "capture", "playback", "file", "openh264"] }
+moq-audio = { version = "0.22", default-features = false, features = ["capture", "playback"] }
+moq-video = "0.22"
 n0-future = "0.3.2"
 # Resolves a live ticket's bare endpoint id on the LAN when relays are off
-# (`build_endpoint(false)`); the same version iroh-live-node uses.
+# (`build_endpoint(false)`). iroh-live's own mDNS (`mdns`, iroh-mdns-sd) stays off.
 iroh-mdns-address-lookup = "0.6.1"
 # The call-media path policy (`relay.media`, stream affinity): `StreamPaths`.
-moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb" }
-# (A rustix pin once lived here for hick, pulled in by iroh-mdns-peer-lookup.
-# iroh-live-node now uses iroh-mdns-sd, so that chain is gone.)
-#
+moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "9d113e73566fb007b76c8c70ddd6effc8d56a6a0" }
 # fMP4/MKV/TS/FLV/H.264 import (video file demuxing) and the in-memory
 # broadcast pair used to replay imported tracks. Versions must stay in lock
 # with what iroh-live resolves to (see Cargo.lock).
-moq-mux = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
+moq-mux = "0.22"
 idfon-core = { path = "../idfon-core" }
 idfon-protocol = { path = "../idfon-protocol" }
 thiserror = "2"
@@ -57,13 +57,13 @@ opusic-sys = { version = "0.7", features = ["dred"] }
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # A local relay for the loopback test (tests/loopback.rs).
-iroh-relay = { version = "1.6", features = ["server"] }
+iroh-relay = { version = "1.7", features = ["server"] }
 
 # Hardware H.264 in the Rust pipeline: VideoToolbox (Apple) / VAAPI (Linux).
 # Target-gated because the `vaapi` feature pulls `cros-codecs`
 # unconditionally, which does not build on non-Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false }
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "9d113e73566fb007b76c8c70ddd6effc8d56a6a0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false }
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "9d113e73566fb007b76c8c70ddd6effc8d56a6a0", default-features = false }

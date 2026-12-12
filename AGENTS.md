@@ -54,13 +54,14 @@ reach, design the authorization first and add a negative test.
   pin move).
 - **Every endpoint negotiates hybrid post-quantum key exchange.** Build iroh
   endpoints with `idfon_core::relay::endpoint_builder()` (or `tls::builder()`),
-  never `Endpoint::builder(presets::…)` or iroh-live's `EndpointConfig`/`MoqPreset`: iroh's presets pick `ring`, which is
-  X25519 only, so recorded calls and messages become decryptable once quantum
-  computers can break X25519. Never offer a standalone ML-KEM group either; the
+  never `Endpoint::builder(presets::…)` or iroh-live's `EndpointConfig`/`MoqPreset`. iroh's presets prefer hybrid
+  only since 1.7 and can't require it, and they skip our relay rules
+  (`relay_map_only`, relay protocol v3). X25519 alone leaves recorded calls and
+  messages decryptable once quantum computers can break X25519. Never offer a standalone ML-KEM group either; the
   X25519 half keeps the session safe if ML-KEM breaks. `tls.key_exchange =
   require-hybrid` drops the X25519 fallback; an unknown value must read as
-  require, never as prefer. A refused dial must fail at once, not hang: keep
-  the noq fork's fix for n0-computer/noq#892 until upstream has one. Tests:
+  require, never as prefer. A refused dial must fail at once, not hang
+  (n0-computer/noq#892, fixed in noq 1.7). Tests:
   `idfon_endpoints_agree_on_hybrid_post_quantum`,
   `prefers_hybrid_and_never_offers_standalone_ml_kem`,
   `key_exchange_defaults_to_prefer_and_fails_closed`,

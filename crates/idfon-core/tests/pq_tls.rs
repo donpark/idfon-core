@@ -1,10 +1,11 @@
 //! Key exchange negotiated by real iroh connections over loopback: idfon
-//! endpoints agree on hybrid X25519MLKEM768 and fall back to X25519 with a
-//! peer that has no ML-KEM (iroh's ring default; older idfon builds), unless
-//! `tls.key_exchange` requires hybrid.
+//! endpoints agree on hybrid X25519MLKEM768, with each other and with stock
+//! iroh 1.7, and fall back to X25519 with a peer that has no ML-KEM (iroh
+//! before 1.7), unless `tls.key_exchange` requires hybrid.
 
 use std::{
     net::Ipv4Addr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,7 +14,10 @@ use iroh::{
     endpoint::{presets, Builder, ConnectError, Connection},
     Endpoint, EndpointAddr, RelayMode,
 };
-use rustls::NamedGroup;
+use rustls::{
+    crypto::{aws_lc_rs, CryptoProvider},
+    NamedGroup,
+};
 
 const ALPN: &[u8] = b"idfon-test/pq-tls/0";
 
@@ -35,8 +39,18 @@ fn requiring_hybrid() -> Builder {
     builder_with(KeyExchange::RequireHybrid)
 }
 
-fn ring_only() -> Builder {
+/// Stock iroh with its default provider (X25519MLKEM768 first since 1.7).
+fn stock() -> Builder {
     Endpoint::builder(presets::Minimal)
+}
+
+/// A peer without ML-KEM, as iroh was before 1.7 (`ring`, X25519).
+fn classical() -> Builder {
+    let provider = CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519],
+        ..aws_lc_rs::default_provider()
+    };
+    Endpoint::builder(presets::Minimal).crypto_provider(Arc::new(provider))
 }
 
 fn group(conn: &Connection) -> Option<NamedGroup> {
@@ -85,10 +99,17 @@ async fn idfon_endpoints_agree_on_hybrid_post_quantum() {
 }
 
 #[tokio::test]
+async fn stock_iroh_agrees_on_hybrid_post_quantum() {
+    let hybrid = Some(NamedGroup::X25519MLKEM768);
+    assert_eq!(negotiated(idfon(), stock()).await, (hybrid, hybrid));
+    assert_eq!(negotiated(stock(), requiring_hybrid()).await, (hybrid, hybrid));
+}
+
+#[tokio::test]
 async fn peers_without_ml_kem_fall_back_to_x25519() {
     let x25519 = Some(NamedGroup::X25519);
-    assert_eq!(negotiated(idfon(), ring_only()).await, (x25519, x25519));
-    assert_eq!(negotiated(ring_only(), idfon()).await, (x25519, x25519));
+    assert_eq!(negotiated(idfon(), classical()).await, (x25519, x25519));
+    assert_eq!(negotiated(classical(), idfon()).await, (x25519, x25519));
 }
 
 #[tokio::test]
@@ -101,12 +122,12 @@ async fn requiring_hybrid_agrees_with_idfon_endpoints() {
 /// Requiring hybrid refuses a peer without ML-KEM in either direction, at
 /// once. The hybrid-only ClientHello spans two QUIC Initials, and a server
 /// that rejected one never sent CONNECTION_CLOSE, so the dial hung until its
-/// idle timeout (n0-computer/noq#892; fixed in our noq fork).
+/// idle timeout (n0-computer/noq#892; fixed in noq 1.7).
 #[tokio::test]
 async fn requiring_hybrid_refuses_peers_without_ml_kem_promptly() {
     for (name, client, server) in [
-        ("requiring client, ring server", requiring_hybrid(), ring_only()),
-        ("ring client, requiring server", ring_only(), requiring_hybrid()),
+        ("requiring client, classical server", requiring_hybrid(), classical()),
+        ("classical client, requiring server", classical(), requiring_hybrid()),
     ] {
         let (dialed, took) = dial(client, server).await;
         let dialed = dialed.unwrap_or_else(|| panic!("{name}: the dial hung"));

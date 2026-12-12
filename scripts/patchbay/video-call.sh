@@ -65,7 +65,7 @@ case "$cmd" in
         --no-default-features --features openh264
       (cd scripts/patchbay/video-call && CARGO_TARGET_DIR=\$HOME/tgt-pb cargo build --release)
       [ -x \$HOME/pb/bin/iroh-relay ] || CARGO_TARGET_DIR=\$HOME/tgt-relay \
-        cargo install --locked iroh-relay@1.6.0 --features server --root \$HOME/pb
+        cargo install --locked iroh-relay@1.7.0 --features server --root \$HOME/pb
       # Outside the guest user's home: the runner's user namespace maps only
       # root, so it cannot enter that home.
       sudo install -m 755 -D -t /opt/pb \$HOME/tgt/release/examples/video_pair \

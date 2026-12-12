@@ -9,5 +9,9 @@ description = "Daemon IPC client: length-prefixed JSON frames over a Unix socket
 idfon-config = { path = "../idfon-config" }
 idfon-protocol = { path = "../idfon-protocol" }
 serde = "1"
-serde_json = "1"
+# `preserve_order`: JSON objects keep their keys in the order they were
+# written (the daemon's RPC answers, the CLI's output, signed tokens passed
+# through `Value`). It came in by accident through moq's qlog until moq 0.22
+# dropped that crate; without it `Value` sorts its keys.
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
