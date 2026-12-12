@@ -242,6 +242,12 @@ same way.
   patchbay `weak-4g`, `slow-3g` and `congested-cellular` with
   `--jitter-ms 0`, several runs before and after (the simulator misses the
   second effect).
+- Dead-link test of a listen leg (`iroh-c-ffi/src/media.rs` `link_dead`):
+  only a closed connection, or one with no open path, is dead. Reading the
+  path selection there ended live attempts during declared pauses (a real
+  call lost 3 s of audio, 2026-12-11). Check:
+  `a_closed_selected_path_is_not_a_dead_link`, and in a device call's log no
+  `subscribe stalled … no_path=true` with `open_paths=Some(n)`, n > 0.
 - Outgoing video rate (`idfon-adapt/src/video_rate.rs`, driven by
   `iroh-c-ffi/src/video_rate.rs`): the queue and loss thresholds that set a
   1:1 call's video bitrate. Check: the same simulator and

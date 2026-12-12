@@ -1975,9 +1975,9 @@ pub fn media_live_path_changed() {
 /// ~3 s holes, ~2 s of each the blackhole itself), so wait 4 s for it. A
 /// relay path has no such resume behavior — 2 s.
 ///
-/// A selected path that closes does not end the attempt: iroh migrates the
-/// connection to another path by itself. It only decides, at a stall, whether
-/// to redial (see `subscribe_decode_once`).
+/// A selected path that closes does not end the attempt, and decides nothing:
+/// iroh migrates the connection to another path by itself. At a stall, only a
+/// dead connection redials at once ([`link_dead`]).
 /// The stall window without the post-path-change shortening: 4 s direct, 2 s relay.
 fn normal_stall_window(relay: bool) -> std::time::Duration {
     if relay {
@@ -2512,8 +2512,9 @@ async fn subscribe_decode_once(
     // Set when this attempt should close its connection so the retry redials.
     // Both call directions share the connection, so closing it also cuts the
     // peer's leg; the round-2 device test (2026-11-18) showed each phone's
-    // close ending the other's attempt, back and forth. Only a stall with no
-    // selected path left, or a second stall in a row, closes it now.
+    // close ending the other's attempt, back and forth. Only a stall on a dead
+    // connection ([`link_dead`]: closed, or no open path left) or a second
+    // stall in a row closes it now.
     let mut redial = false;
     // Interleaved samples this attempt decoded (log context only).
     let mut media_samples = 0usize;
@@ -2559,41 +2560,42 @@ async fn subscribe_decode_once(
         if let Some(link) = &leg.link {
             link.up();
         }
-        // `path_down`: the selected path closed and no other path has been
-        // selected since. It does not end the attempt (iroh opens, closes and
-        // migrates paths routinely); at a stall it means the connection is
-        // likely dead, so redial at once instead of resubscribing over it.
-        let path_down = std::sync::Arc::new(AtomicBool::new(false));
+        // The connection the attempt subscribed over: whether it is dead
+        // ([`link_dead`]) decides, at a stall or during a declared pause,
+        // between redialing and resubscribing over it.
         let peer_conn = subscription
             .session()
             .map(|peer_session| peer_session.connection().clone());
+        // Path events, logged for triage only (a call's audio gaps line up
+        // against them); they decide nothing, see [`link_dead`].
+        let attempt_alive = Arc::new(());
         if let Some(conn) = peer_conn.clone() {
-            let flag = path_down.clone();
+            let alive = Arc::downgrade(&attempt_alive);
             let watch_stop = stop.clone();
-            let mut selected = conn
-                .paths()
-                .iter()
-                .find(|path| path.is_selected())
-                .map(|path| path.id());
             tokio::spawn(async move {
                 use n0_future::StreamExt;
+                // Subscribed before the snapshot, so no change falls between.
                 let mut events = conn.path_events();
+                let mut selected = conn
+                    .paths()
+                    .iter()
+                    .find(|path| path.is_selected())
+                    .map(|path| path.id());
                 while let Some(event) = events.next().await {
                     // Stop with the call, or once this attempt is gone: a
                     // resubscribe on the same connection runs its own watcher.
-                    if watch_stop.load(Ordering::Relaxed) || std::sync::Arc::strong_count(&flag) == 1 {
+                    if watch_stop.load(Ordering::Relaxed) || alive.strong_count() == 0 {
                         break;
                     }
                     match event {
                         iroh::endpoint::PathEvent::Selected { id, .. } => {
                             tracing::info!(target: "idfon.media", path = ?id, "path selected");
                             selected = Some(id);
-                            flag.store(false, Ordering::Relaxed);
                         }
                         iroh::endpoint::PathEvent::Closed { id, .. } if selected == Some(id) => {
-                            tracing::info!(target: "idfon.media", path = ?id, "selected path closed");
+                            let open = conn.paths().len();
+                            tracing::info!(target: "idfon.media", path = ?id, open, "selected path closed");
                             selected = None;
-                            flag.store(true, Ordering::Relaxed);
                         }
                         iroh::endpoint::PathEvent::Lagged { .. } => {
                             tracing::info!(target: "idfon.media", "path events lagged");
@@ -2834,10 +2836,8 @@ async fn subscribe_decode_once(
             // than that to deliver anything, so it used to end every retry before audio could arrive.
             let window = if paused {
                 // A long silence is ordinary. Only a dead link ends the attempt
-                // (no selected path, or the connection closed), or this backstop.
-                let link_dead = path_down.load(Ordering::Relaxed)
-                    || peer_conn.as_ref().is_some_and(|conn| conn.close_reason().is_some());
-                if link_dead {
+                // (the connection closed, or has no path), or this backstop.
+                if peer_conn.as_ref().is_some_and(link_dead) {
                     std::time::Duration::ZERO
                 } else {
                     PAUSE_BACKSTOP
@@ -2848,7 +2848,8 @@ async fn subscribe_decode_once(
                 stall_window(call, relay).max(normal_stall_window(relay))
             };
             if last_frame.elapsed() >= window {
-                let no_path = path_down.load(Ordering::Relaxed);
+                let open_paths = peer_conn.as_ref().map(|conn| conn.paths().len());
+                let no_path = open_paths == Some(0);
                 let conn_closed = peer_conn.as_ref().is_some_and(|conn| conn.close_reason().is_some());
                 redial = leg.stalled(paused, no_path, conn_closed);
                 tracing::warn!(
@@ -2858,6 +2859,7 @@ async fn subscribe_decode_once(
                     stall_secs = last_frame.elapsed().as_secs_f64(),
                     stalls_in_row = leg.stalls_in_row,
                     paused,
+                    open_paths,
                     no_path,
                     conn_closed,
                     redial,
@@ -3157,6 +3159,32 @@ async fn subscribe_decode_once(
 /// How long a declared pause may last before the attempt is rebuilt anyway:
 /// a backstop for a link that died without closing.
 const PAUSE_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a call connection is dead: closed, or left with no open path.
+///
+/// WARNING: Regression Zone. Until 2026-12-11 the link also counted as dead
+/// when the selected path closed and no other was selected since. That says
+/// nothing: iroh selects a path and abandons it within a millisecond while the
+/// connection keeps other open paths and keeps delivering, and when a
+/// connection has no path for the address iroh selects, it clears the
+/// selection without an event (one phone's connection had none for 18 s of a
+/// working call). With the talker in a declared pause (window zero on a dead
+/// link), a live attempt ended the moment the next pause marker arrived, and
+/// the redial's own first attempt was ended 55 ms in the same way: a
+/// two-iPhone call lost 3 s of audio (2026-12-11). Never read the selection
+/// here. A connection rarely reaches no path at all (noq refuses to close the
+/// last one locally; when the peer abandons it, noq closes the connection
+/// about 3 s later), so this is close to "closed"; a dead peer during a pause
+/// is found by the connection's idle timeout or [`PAUSE_BACKSTOP`]. Check:
+/// `a_closed_selected_path_is_not_a_dead_link`; on a device call, no
+/// `subscribe stalled … no_path=true` line with `open_paths=Some(n)`, n > 0.
+fn link_dead(conn: &iroh::endpoint::Connection) -> bool {
+    dead_link(conn.close_reason().is_some(), conn.paths().len())
+}
+
+fn dead_link(closed: bool, open_paths: usize) -> bool {
+    closed || open_paths == 0
+}
 
 /// What the live read loop gets next.
 enum Next {
@@ -3698,6 +3726,48 @@ mod tests {
         assert!(!leg.stalled(false, false, false), "the first real stall resubscribes");
         assert!(!leg.stalled(true, false, false), "a pause between doesn't count");
         assert!(leg.stalled(false, false, false), "the second real stall redials");
+    }
+
+    /// The 2026-12-11 call: iroh selected a path and closed it within a
+    /// millisecond while the connection kept another open path and kept
+    /// delivering, and the watchdog called that a dead link. A connection is
+    /// dead only when it closed or has no path left; its selection is never
+    /// read.
+    #[test]
+    fn a_closed_selected_path_is_not_a_dead_link() {
+        assert!(
+            !super::dead_link(false, 1),
+            "an open path is a live link, selected or not"
+        );
+        assert!(!super::dead_link(false, 2));
+        assert!(super::dead_link(false, 0), "no path left");
+        assert!(super::dead_link(true, 2), "closed");
+        // And on a real connection: live until it closes.
+        let near = unadmitted_listener();
+        super::tokio_executor(async move {
+            let endpoint = super::bind_call_endpoint().await.expect("far endpoint");
+            let node = super::Node::new(endpoint.clone(), super::LiveLayout::default().config());
+            let _router = node.mount(iroh::protocol::Router::builder(endpoint.clone())).spawn();
+            // Loopback on the bound ports: a fresh test binary may lack macOS
+            // local-network permission for the LAN addresses (`publisher_addr`).
+            let loopback = endpoint.bound_sockets().into_iter().map(|socket| {
+                let ip: std::net::IpAddr = if socket.is_ipv4() {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                };
+                iroh::TransportAddr::Ip(std::net::SocketAddr::new(ip, socket.port()))
+            });
+            let addr = iroh::EndpointAddr::from_parts(endpoint.id(), loopback.collect::<Vec<_>>());
+            let session = tokio::time::timeout(std::time::Duration::from_secs(10), near.node.connect(addr))
+                .await
+                .expect("connect in time")
+                .expect("connect");
+            let conn = session.connection().clone();
+            assert!(!super::link_dead(&conn), "a fresh connection is live");
+            conn.close(0u32.into(), b"done");
+            assert!(super::link_dead(&conn), "a closed connection is dead");
+        });
     }
 
     /// A member is lost once its leg stays down `LEG_LOST_AFTER`, reported
