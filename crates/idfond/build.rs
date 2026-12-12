@@ -48,10 +48,16 @@ fn main() {
     } else {
         "libiroh_c_ffi.so"
     };
+    // The profile dir is the parent of OUT_DIR's `build` ancestor: cargo's
+    // older layout puts OUT_DIR at <profile>/build/idfond-<hash>/out, the
+    // newer one at <profile>/build/idfond/<hash>/out. Tests run from their own
+    // dir under `build` in the newer layout and find the dylib through the
+    // profile dir cargo puts on the library search path.
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let profile_dir = std::path::Path::new(&out_dir)
         .ancestors()
-        .nth(3)
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
         .expect("OUT_DIR layout");
     let dylib = lib_dir.join(dylib_name);
     let profile_canon = std::fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
