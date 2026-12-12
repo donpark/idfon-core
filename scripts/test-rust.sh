@@ -3,6 +3,7 @@ set -eu
 
 # Lint first: formatted (rustfmt.toml), and clippy clean (warnings are errors).
 sh ./scripts/fmt.sh --check
+sh ./scripts/check-lock.sh
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p idfon-adapt --features sim --all-targets -- -D warnings
 
