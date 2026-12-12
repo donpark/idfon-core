@@ -1640,6 +1640,34 @@ Measure first — everything below needs the same instrumentation to prove out.
       (`video-call-check.py` lists them.) The landed build (floor off)
       against main, 2 seeds: every contract held, audio no more than 13%
       worse on any cell (cap1200; cap500 22% better), the same known gap on both arms; no false failure in 28 calls.
+    - **Recorded 5G links.** `scripts/patchbay/video-call.sh cell-setup`
+      builds CellReplay (NSDI '25; GPL-3.0, so in the VM only, never in
+      this repo) and its T-Mobile and Verizon 5G phone traces, recorded
+      under a light load and a saturating one. `--cell tmobile/driving
+      [--cell-start MS]` runs side a's call inside its `mm-cellular` shell,
+      which replays that phone's uplink and downlink: the delay a call's
+      packets meet, the grant bursts, and the capacity beyond them.
+      `check --cells cell --seeds N` (N ≤ 6) runs all six traces, every arm
+      on the same stretch of trace per seed, with no lab loss or jitter on
+      top, and shows side a's and b's video apart. Two fixes are applied to
+      CellReplay at build time: iptables refuses a setuid caller, and a
+      start between two trace lines wrapped an unsigned subtraction, so the
+      shell held every packet for about 2^31 ms. Floor off against on, 3
+      seeds × 6 traces (2026-12-12): every side of both arms climbed to the
+      top rung's 2 Mbps within the call, and no difference in video was the
+      floor's (three side-a calls ended lower: 334 off and 495 on, one
+      `verizon/walking` stretch; 1445 on both, one `verizon/crowded`; 755,
+      the off call below). The checker's paired video p50 is flat here
+      (every call climbs the same 24 steps); peaks and holds tell. The
+      viewer's report read 10 ms or more on a median of 2–3% of ticks
+      (at most 22% off, 27% on), against the phone's 95%. The floor cut
+      held ticks from 4.0% to 0.8% of the call, and queue drops were 13
+      against 11 (most on one `verizon/walking` stretch, in both arms).
+      Audio starved 720 ms off and 446 ms on over 18 calls (one off call
+      took 299 ms of it). So these 5G phones' links don't stand a delay
+      the way the car call's did, and they neither need the floor nor pay
+      for it. The floor stays off; the deciding evidence is still a real
+      cellular call's `video_rate` record.
     - **Open.** The checks caught the viewer's report missing on 77% of
       one side's ticks in one `cap500` call (the sender steered by the
       round trip, and both directions starved more); the report path is

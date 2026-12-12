@@ -265,7 +265,8 @@ same way.
   build (`build-arm`; `docs/media-adaptation.md` item 24): it checks the
   heuristics' contracts over real iroh connections in the lab, which unit
   tests and the simulator can't (a phone's video stayed under 400 kbps on
-  cellular, 2026-12-12).
+  cellular, 2026-12-12). `check --cells cell` runs the same over recorded
+  5G phone links (`video-call.sh cell-setup` once).
 - Lockfiles (`Cargo.lock` here and in idfon-sdk): crates with unmangled
   assembly symbols must resolve to one version. Two kodecs-h264 versions
   linked on Apple silicon but failed x86_64 Linux links with duplicate AVX2
