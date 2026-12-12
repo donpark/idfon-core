@@ -3,7 +3,7 @@ name = "idfon-seal"
 version.workspace = true
 edition = "2021"
 license.workspace = true
-description = "Hybrid post-quantum sealing (X-Wing: ML-KEM-768 + X25519) for what idfon encrypts outside iroh's TLS: the message doorbell and Transfer to New iPhone."
+description = "Hybrid post-quantum sealing (X-Wing: ML-KEM-768 + X25519) for what idfon encrypts outside iroh's TLS: the message doorbell, the holler and Transfer to New iPhone."
 
 [lib]
 crate-type = [

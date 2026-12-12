@@ -91,9 +91,103 @@ pub fn seal(name: &str, account: &idfon_core::IdentityKey, recipient: &str) -> R
     Ok(STANDARD.encode(sealed))
 }
 
-/// `doorbell.seal { key, identity? }`: a doorbell from this identity, sealed
-/// to `key` (base64 X-Wing public key, from the contact's
-/// `IDFON-DOORBELL/2`) and signed with its account key. Answers `{sealed}`.
+/// A holler from `account` named `name`, sealed to `recipient` (base64
+/// X-Wing public key), base64 (`idfon_seal::holler`).
+pub fn seal_holler(
+    name: &str,
+    account: &idfon_core::IdentityKey,
+    recipient: &str,
+    holler: &HollerRequest,
+) -> Result<String, String> {
+    use ed25519_dalek::Signer as _;
+    let key = STANDARD.decode(recipient).map_err(|_| "doorbell key is not base64")?;
+    let holler = idfon_seal::holler::Holler {
+        sender: account.signing_key().verifying_key().to_bytes(),
+        name: name.to_owned(),
+        sent_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default(),
+        urgency: holler.urgency,
+        holler_id: holler.id,
+        phrase_id: holler.phrase,
+        phrase_digest: holler.digest,
+        text: holler.text.clone(),
+    };
+    let sealed = idfon_seal::holler::seal(&key, &holler, |message| account.signing_key().sign(message).to_bytes())
+        .map_err(|error| format!("doorbell key: {error}"))?;
+    Ok(STANDARD.encode(sealed))
+}
+
+/// What a `doorbell.seal` with `holler` asks the daemon to sign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HollerRequest {
+    pub urgency: idfon_seal::holler::Urgency,
+    pub id: [u8; 16],
+    pub phrase: [u8; 16],
+    pub digest: [u8; 16],
+    pub text: String,
+}
+
+/// The holler a `doorbell.seal` asks for: `holler {urgency, id, phrase,
+/// digest, text}` (`normal` | `urgent`; two UUIDs; the phrase's digest, 32
+/// hex; the phrase's text, one line of at most 60 characters). `Ok(None)`
+/// for a plain doorbell; any field missing or malformed is an error.
+fn holler_request(params: &serde_json::Value) -> Result<Option<HollerRequest>, String> {
+    let holler = match params.get("holler") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Object(holler)) => holler,
+        Some(_) => return Err("holler must be an object {urgency, id, phrase, digest, text}".into()),
+    };
+    let field = |name: &str| -> Result<&str, String> {
+        holler
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("holler.{name} is required (a string)"))
+    };
+    let urgency =
+        idfon_seal::holler::Urgency::parse(field("urgency")?).ok_or("holler.urgency must be normal or urgent")?;
+    let id = uuid(field("id")?).ok_or("holler.id must be a UUID")?;
+    let phrase = uuid(field("phrase")?).ok_or("holler.phrase must be a UUID")?;
+    let digest = field("digest")?;
+    let digest = (digest.len() == 32)
+        .then(|| hex::decode(digest).ok())
+        .flatten()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok())
+        .ok_or("holler.digest must be 32 hex characters")?;
+    let text = field("text")?;
+    if !idfon_seal::holler::is_text(text) {
+        return Err("holler.text must be one line of at most 60 characters".into());
+    }
+    Ok(Some(HollerRequest {
+        urgency,
+        id,
+        phrase,
+        digest,
+        text: text.to_owned(),
+    }))
+}
+
+/// A UUID's 16 bytes, from its 36-character form (`8-4-4-4-12` hex digits,
+/// either case).
+fn uuid(text: &str) -> Option<[u8; 16]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&at| bytes[at] != b'-') {
+        return None;
+    }
+    let digits: String = text.chars().filter(|c| *c != '-').collect();
+    if digits.len() != 32 {
+        return None;
+    }
+    <[u8; 16]>::try_from(hex::decode(digits).ok()?.as_slice()).ok()
+}
+
+/// `doorbell.seal { key, identity?, holler? }`: a doorbell from this
+/// identity, sealed to `key` (base64 X-Wing public key, from the contact's
+/// `IDFON-DOORBELL/2`) and signed with its account key. With `holler`
+/// (`{urgency, id, phrase, digest, text}`) it is a holler naming that phrase
+/// (`seal_holler`); the app sends it as an ordinary doorbell. Answers
+/// `{sealed}`.
 /// The apps post it from their own outbox (they keep the contact's key and
 /// ring grants); the account key never leaves the daemon.
 ///
@@ -108,6 +202,10 @@ pub fn seal_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             "key must be a doorbell key (IDFON-DOORBELL/2)".into(),
         );
     };
+    let holler = match holler_request(&request.params) {
+        Ok(holler) => holler,
+        Err(message) => return fail(ErrorCode::InvalidRequest, message),
+    };
     let (name, account) = {
         let state = store.lock().expect("store mutex poisoned");
         let Some(identity) = state.find_identity(&request_identity(request)) else {
@@ -118,7 +216,11 @@ pub fn seal_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             Err(error) => return fail(ErrorCode::Internal, format!("identity key: {error}")),
         }
     };
-    match seal(&name, &account, &key) {
+    let sealed = match &holler {
+        Some(holler) => seal_holler(&name, &account, &key, holler),
+        None => seal(&name, &account, &key),
+    };
+    match sealed {
         Ok(sealed) => success(request, serde_json::json!({"sealed": sealed})),
         Err(message) => fail(ErrorCode::Internal, message),
     }
@@ -362,6 +464,105 @@ mod tests {
         assert!(
             matches!(bad.body, idfon_protocol::ResponseBody::Failure { .. }),
             "{bad:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `doorbell.seal` with `holler` seals a holler naming the phrase given,
+    /// signed as the identity; a missing or malformed field is refused, never
+    /// sealed.
+    #[test]
+    fn seal_request_seals_a_holler() {
+        let (private, public) = keypair();
+        let (dir, store, _) = store_with_phone(None);
+        let request = |holler: serde_json::Value| Request {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: "seal".into(),
+            method: "doorbell.seal".into(),
+            params: serde_json::json!({"key": public, "identity": "default", "holler": holler}),
+        };
+        let holler = serde_json::json!({
+            "urgency": "urgent",
+            "id": "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0",
+            "phrase": "00112233-4455-6677-8899-aabbccddeeff",
+            "digest": "0123456789abcdef0123456789ABCDEF",
+            "text": "Call me back",
+        });
+        let response = seal_request(&request(holler.clone()), &store);
+        let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else {
+            panic!("{response:?}")
+        };
+        let sealed = STANDARD.decode(result["sealed"].as_str().unwrap()).unwrap();
+        let opened = idfon_seal::holler::open(&private, &sealed, now()).unwrap();
+        assert_eq!(
+            (
+                opened.urgency,
+                opened.holler_id,
+                opened.phrase_id,
+                opened.phrase_digest,
+                opened.text.as_str()
+            ),
+            (
+                idfon_seal::holler::Urgency::Urgent,
+                [0x0F, 0x1E, 0x2D, 0x3C, 0x4B, 0x5A, 0x69, 0x78, 0x87, 0x96, 0xA5, 0xB4, 0xC3, 0xD2, 0xE1, 0xF0],
+                [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF],
+                "Call me back"
+            )
+        );
+        {
+            let state = store.lock().unwrap();
+            let me = state.find_identity("default").unwrap();
+            assert_eq!(
+                (opened.name.as_str(), Some(opened.sender_id().as_str())),
+                (me.name.as_str(), me.public_key.as_deref())
+            );
+        }
+        assert!(
+            idfon_seal::doorbell::open(&private, &sealed, now()).is_err(),
+            "not a doorbell"
+        );
+        let changed = |name: &str, value: serde_json::Value| {
+            let mut holler = holler.clone();
+            match value {
+                serde_json::Value::Null => holler.as_object_mut().unwrap().remove(name),
+                value => holler.as_object_mut().unwrap().insert(name.into(), value),
+            };
+            holler
+        };
+        let refused = [
+            changed("urgency", "low".into()),
+            changed("urgency", "loud".into()),
+            changed("urgency", serde_json::Value::Null),
+            changed("id", "0F1E2D3C4B5A69788796A5B4C3D2E1F0".into()),
+            changed("id", "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1FZ".into()),
+            changed("id", 7.into()),
+            changed("phrase", "".into()),
+            changed("phrase", "00112233-4455-6677-8899-aabbccddeeff0".into()),
+            changed("digest", "0123456789abcdef".into()),
+            changed("digest", "0123456789abcdef0123456789abcdeg".into()),
+            changed("digest", "é123456789abcdef0123456789abcde".into()),
+            changed("text", "Call\nme back".into()),
+            changed("text", "x".repeat(61).into()),
+            changed("text", serde_json::Value::Null),
+            serde_json::json!("urgent"),
+            serde_json::json!([]),
+        ];
+        for holler in refused {
+            let response = seal_request(&request(holler.clone()), &store);
+            assert!(
+                matches!(
+                    &response.body,
+                    idfon_protocol::ResponseBody::Failure { error, .. } if error.code == ErrorCode::InvalidRequest
+                ),
+                "{holler}: {response:?}"
+            );
+        }
+        let longest = changed("text", "\u{1F600}".repeat(60).into());
+        let response = seal_request(&request(longest), &store);
+        assert!(
+            matches!(response.body, idfon_protocol::ResponseBody::Success { .. }),
+            "{response:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

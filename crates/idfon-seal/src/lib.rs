@@ -21,7 +21,8 @@
 //! AEAD ciphertext and tag.
 //!
 //! [`doorbell`] is the message doorbell's payload: sealed, and signed by
-//! the sender's account key.
+//! the sender's account key. [`holler`] is a holler's: a doorbell that also
+//! names the phrase to play.
 //!
 //! The same code runs everywhere: the daemon, both apps (iroh-c-ffi
 //! re-exports [`ffi`]) and the iPhone's notification extension (this crate's
@@ -36,6 +37,7 @@ use aws_lc_rs::{
 
 pub mod doorbell;
 pub mod ffi;
+pub mod holler;
 
 const ML_KEM_PUBLIC_LEN: usize = 1184;
 const ML_KEM_SECRET_LEN: usize = 2400;

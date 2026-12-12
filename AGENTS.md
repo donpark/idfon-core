@@ -76,8 +76,8 @@ reach, design the authorization first and add a negative test.
   provider; telemetry's fallback is aws-lc with `prefer-post-quantum`.
   Tests: `the_process_default_prefers_hybrid`, `aws_lc_defaults_prefer_hybrid`.
 - **What we encrypt outside iroh's TLS is hybrid post-quantum too.** The
-  message doorbell (our name, through the edge and APNs) and Transfer to New
-  iPhone use `idfon-seal` (X-Wing: ML-KEM-768 + X25519), never X25519 or
+  message doorbell and the holler (through the edge and APNs) and Transfer
+  to New iPhone use `idfon-seal` (X-Wing: ML-KEM-768 + X25519), never X25519 or
   HPKE alone, and never ML-KEM alone. One implementation for every side: the
   daemon calls it directly; the apps and the iPhone's notification extension
   through its C ABI (`idfon_seal_*`). Tests: idfon-seal's tests (round trip,
@@ -96,6 +96,22 @@ reach, design the authorization first and add a negative test.
   `old_and_future_doorbells_do_not_open`,
   `the_doorbell_opens_through_the_c_abi`,
   `seal_request_signs_as_the_identity`.
+- **A holler names its sender, phrase and text only with the sender's
+  signature.** The edge carries a holler only as the sealed payload of an
+  ordinary doorbell and holds no audio; the phrase plays from the
+  recipient's own copy, which came peer to peer. Every contact holds the
+  same doorbell key, so `idfon_seal::holler` signs the urgency, the holler
+  and phrase ids, the phrase's digest, its text and the name with the
+  sender's account key, bound to the recipient's key and the time, and the
+  phone opens it only through `idfon_holler_open` (for as long as a
+  doorbell). Never seal a holler outside the daemon or add a payload field
+  the signature doesn't cover. Tests:
+  `a_contact_cannot_holler_as_someone_else`,
+  `a_swapped_phrase_or_text_breaks_the_signature`,
+  `a_doorbell_is_not_a_holler_and_back`,
+  `a_holler_ages_out_with_the_doorbell`,
+  `the_largest_holler_fits_the_edge`,
+  `the_holler_opens_through_the_c_abi`, `seal_request_seals_a_holler`.
 - **Every endpoint requires relay protocol v3.** `tls::builder()` sets
   `min_relay_protocol_version(V3)`. With v2 or older, a relay we connect to
   can replay our handshake signature to another relay and disconnect us
