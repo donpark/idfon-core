@@ -143,15 +143,29 @@ pub(crate) fn attach_video(
     *VIDEO_SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
 }
 
+/// The video leg's signals while its subscription lives, else the audio
+/// leg's. A redial ends the video subscription while its player follows the
+/// broadcast onto the new session, and never attaches again; a watch whose
+/// sender is gone keeps its last value, so the record repeated one sample for
+/// the rest of the call (2026-12-11). The audio leg attaches on every attempt.
 fn current_signals() -> Option<watch::Receiver<NetworkSignals>> {
-    if let Some(signals) = VIDEO_SIGNALS
+    let video = VIDEO_SIGNALS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
-    {
-        return Some(signals);
+        .clone();
+    let audio = SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+    pick_signals(video, audio)
+}
+
+fn pick_signals(
+    video: Option<watch::Receiver<NetworkSignals>>,
+    audio: Option<watch::Receiver<NetworkSignals>>,
+) -> Option<watch::Receiver<NetworkSignals>> {
+    match video {
+        // `has_changed` fails once the sender is gone.
+        Some(video) if video.has_changed().is_ok() => Some(video),
+        video => audio.or(video),
     }
-    SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
 }
 
 /// The live session's channel count, for the mono/stereo tips.
@@ -822,6 +836,33 @@ fn run_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a redial the video leg's subscription is gone; the record must
+    /// follow the audio leg's fresh signals, not repeat the video leg's last.
+    #[test]
+    fn signals_follow_the_audio_leg_once_the_video_subscription_ends() {
+        let sample = |rtt_ms| NetworkSignals {
+            rtt: Duration::from_millis(rtt_ms),
+            ..NetworkSignals::default()
+        };
+        let (video_tx, video) = watch::channel(sample(9));
+        let (_audio_tx, audio) = watch::channel(sample(15));
+        let picked = pick_signals(Some(video.clone()), Some(audio.clone())).expect("signals");
+        assert_eq!(picked.borrow().rtt, Duration::from_millis(9), "a live video leg wins");
+        drop(video_tx);
+        let picked = pick_signals(Some(video.clone()), Some(audio)).expect("signals");
+        assert_eq!(
+            picked.borrow().rtt,
+            Duration::from_millis(15),
+            "a dead video leg yields"
+        );
+        let picked = pick_signals(Some(video), None).expect("signals");
+        assert_eq!(
+            picked.borrow().rtt,
+            Duration::from_millis(9),
+            "with nothing else, the last value"
+        );
+    }
 
     #[test]
     fn badges_name_the_key_exchange_and_received_codecs() {
