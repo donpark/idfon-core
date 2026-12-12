@@ -50,6 +50,22 @@
 //!   marking it held the climb back at 2% a second, 184 to 241 kbps in 12 s
 //!   on that call.
 //! - In between, the target holds.
+//! - In the simulator only ([`Tuning::floor_share`], off in calls): the
+//!   climb threshold rises by the queue's floor, the reading that a quarter
+//!   of the last [`FLOOR_SPAN`] stayed at or under ([`FLOOR_SHARE`]), by at
+//!   most [`OVERUSE`] less [`UNDERUSE`], so a delay that stands whatever the
+//!   rate does no longer holds the climb. Two real calls from a phone on
+//!   cellular (2026-12-11, 2026-12-12) read 10-30 ms on nearly every tick, a
+//!   level that did not move as the video went from 205 to 262 kbps, and
+//!   with the climb threshold at 10 ms the video crept up 0.3-0.5% a second,
+//!   from 326 to 394 kbps, while the other direction reached 2 Mbps. In the
+//!   lab the floor let the video climb past such a delay (1.2 Mbps on 6 of 6
+//!   sides, against 2 of 6), but on a capped link with the same delay audio
+//!   starved 41% more: the hold the delay caused had kept the rate off that
+//!   link's queue (docs/media-adaptation.md item 24). Off until real calls'
+//!   records (`video_rate`) say which case the phones meet. Each source keeps
+//!   its own readings (a report gap must not discard the viewer's), and a
+//!   new path starts them over; the drops never move.
 //! - While a rung encodes, the target never exceeds [`SENT_CAP`] times what
 //!   that rung actually sends, so it says what the path has carried, not
 //!   what it never tried: a rung capped below the target (the lowest) or a
@@ -60,11 +76,19 @@
 //! WARNING: Regression Zone. The thresholds set what calls look and sound
 //! like on a weak link. Before and after changing one, run the checks listed
 //! in crate::video_rung (`scripts/video-pair.sh` direct and capped) and
-//! compare audio first. For the loss rule, run the lab's fade cells paired
-//! (`--cond wifi-fades|slow-3g-fades|weak-4g-fades --fade-seed N`, both builds
-//! on each seed, docs/media-adaptation.md item 21): unpaired, two runs of the
-//! same build differed by up to 25% in audio starved.
+//! compare audio first. Then the lab's checks against the base build
+//! (`scripts/patchbay/video-call.sh check OUT --arm base=… --arm new=…
+//! --seeds 3`): they run every cell, the wander cells included, and fail on
+//! a broken contract (the record's counts, the viewer's report, the
+//! encoder following a retune, drops draining, the climb on `wifi`) or on
+//! audio starving more than the base build on any cell; the climb on
+//! `lte-wander` is shown as a known gap. For the loss rule, run the lab's
+//! fade cells paired (`--cond wifi-fades|slow-3g-fades|weak-4g-fades
+//! --fade-seed N`, both builds on each seed, docs/media-adaptation.md item
+//! 21): unpaired, two runs of the same build differed by up to 25% in audio
+//! starved.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::link::LinkSample;
@@ -102,6 +126,14 @@ const CLIMB: f64 = 0.08;
 const CLIMB_NEAR: f64 = 0.02;
 /// How close to the rate of the last push-back counts as near it.
 const NEAR: f64 = 0.9;
+/// How far back the queue's floor is read.
+const FLOOR_SPAN: Duration = Duration::from_secs(10);
+/// The floor is the reading this share of the span stayed at or under. Not
+/// the smallest: one lucky reading would undo it.
+pub const FLOOR_SHARE: f64 = 0.25;
+/// The fewest readings that make a floor (five seconds of ticks): a queue
+/// that has just risen holds the climb for that long at least.
+const FLOOR_MIN_READINGS: usize = 25;
 /// The target stays at or under this multiple of what the encoding rung sends.
 const SENT_CAP: f64 = 2.0;
 /// The span the encoding rung's rate is averaged over, and the least it must
@@ -144,6 +176,11 @@ pub struct Tuning {
     /// When set, the overuse threshold is at least this multiple of the
     /// round-trip variation, so jitter alone does not read as a queue.
     pub jitter_scaled: Option<f64>,
+    /// When set, the climb threshold rises by the queue's floor: the reading
+    /// this share of the last [`FLOOR_SPAN`] stayed at or under
+    /// ([`FLOOR_SHARE`] is the one tried). `None`, the fixed threshold, is
+    /// what calls run.
+    pub floor_share: Option<f64>,
 }
 
 /// Which round trip, less the path's minimum, counts as the queue.
@@ -174,6 +211,7 @@ impl Default for Tuning {
             signal: QueueSignal::Smoothed,
             delivered_backoff: None,
             jitter_scaled: None,
+            floor_share: None,
         }
     }
 }
@@ -235,7 +273,86 @@ pub struct Change {
     pub bps: u64,
     pub reason: &'static str,
     pub queue: Duration,
+    /// The queue's floor at the time, which the climb threshold rose by.
+    pub floor: Duration,
     pub loss: f64,
+}
+
+/// What a controller did, tick by tick: why the target moved or held. A call
+/// record carries it, so a call whose video stayed low says which rule held
+/// it (2026-12-12: the logs had only the changes, and the hold had to be
+/// found by ruling the other rules out).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RateStats {
+    /// Every sample; the counts below add up to it.
+    pub ticks: u32,
+    /// Climbed: the queue under the climb threshold.
+    pub climbed: u32,
+    /// Of those, climbs only the floor allowed (the queue at or over
+    /// [`UNDERUSE`]).
+    pub climbed_over_floor: u32,
+    /// Held: the queue between the climb threshold and [`OVERUSE`].
+    pub held_queue: u32,
+    /// Held: within [`HOLD`] of a drop, or a drop within its gap.
+    pub held_drop: u32,
+    /// Held: no rung encoding (the camera off, or a rung just started).
+    pub no_video: u32,
+    /// Pulled down to [`SENT_CAP`] times what the rung sent.
+    pub capped: u32,
+    pub dropped_queue: u32,
+    pub dropped_loss: u32,
+    /// The queue readings by band: under 10, 10-20, 20-30, 30-100 and
+    /// 100 ms or more.
+    pub queue_bands: [u32; 5],
+    /// The highest floor, in milliseconds.
+    pub floor_max_ms: u32,
+    /// Readings from the viewer's report; the rest came from the round trip
+    /// (no fresh report) or from nothing.
+    pub viewer_readings: u32,
+}
+
+impl RateStats {
+    /// `other` added in: a later stretch of the call, or another controller.
+    pub fn add(&mut self, other: &Self) {
+        self.ticks += other.ticks;
+        self.climbed += other.climbed;
+        self.climbed_over_floor += other.climbed_over_floor;
+        self.held_queue += other.held_queue;
+        self.held_drop += other.held_drop;
+        self.no_video += other.no_video;
+        self.capped += other.capped;
+        self.dropped_queue += other.dropped_queue;
+        self.dropped_loss += other.dropped_loss;
+        for (band, more) in self.queue_bands.iter_mut().zip(other.queue_bands) {
+            *band += more;
+        }
+        self.floor_max_ms = self.floor_max_ms.max(other.floor_max_ms);
+        self.viewer_readings += other.viewer_readings;
+    }
+
+    fn reading(&mut self, queue: Duration, floor: Duration, source: Option<Source>) {
+        self.ticks += 1;
+        if source == Some(Source::Viewer) {
+            self.viewer_readings += 1;
+        }
+        let band = match queue.as_millis() {
+            0..10 => 0,
+            10..20 => 1,
+            20..30 => 2,
+            30..100 => 3,
+            _ => 4,
+        };
+        self.queue_bands[band] += 1;
+        self.floor_max_ms = self.floor_max_ms.max(floor.as_millis() as u32);
+    }
+}
+
+/// Where a queue reading came from. Each keeps its own readings for the
+/// floor: the round trip carries the other side's queue as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Viewer,
+    RoundTrip,
 }
 
 /// The target bitrate for one viewer's link. See the module docs.
@@ -255,6 +372,14 @@ pub struct RateControl {
     span: Option<LossSpan>,
     /// The share of packets the last finished span lost.
     loss: f64,
+    /// The queue readings over [`FLOOR_SPAN`], oldest first, per
+    /// [`Source`]: the viewer's, then the round trip's.
+    readings: [VecDeque<(Instant, Duration)>; 2],
+    /// The path the readings were taken on.
+    readings_path: u64,
+    /// The queue's floor as of the last sample.
+    queue_floor: Duration,
+    stats: RateStats,
     tuning: Tuning,
 }
 
@@ -292,8 +417,23 @@ impl RateControl {
             pushed_back: None,
             span: None,
             loss: 0.0,
+            readings: [VecDeque::new(), VecDeque::new()],
+            readings_path: 0,
+            queue_floor: Duration::ZERO,
+            stats: RateStats::default(),
             tuning: Tuning::default(),
         }
+    }
+
+    /// What this controller did since it started, or since [`Self::take_stats`].
+    pub fn stats(&self) -> RateStats {
+        self.stats
+    }
+
+    /// What this controller did since it started, or since the last take; the
+    /// counts start over.
+    pub fn take_stats(&mut self) -> RateStats {
+        std::mem::take(&mut self.stats)
     }
 
     /// The same controller with other thresholds (the simulator's).
@@ -312,18 +452,20 @@ impl RateControl {
         let elapsed = self.last.map(|last| now.saturating_duration_since(last));
         self.last = Some(now);
         let t = self.tuning;
-        let queue = match (link.forward, link.rtt, link.min_rtt) {
-            (Some(forward), _, _) => forward,
+        let (queue, source) = match (link.forward, link.rtt, link.min_rtt) {
+            (Some(forward), _, _) => (forward, Some(Source::Viewer)),
             (None, Some(rtt), Some(min)) => {
                 let read = match t.signal {
                     QueueSignal::Smoothed => rtt,
                     QueueSignal::Latest => rtt.max(link.latest_rtt.unwrap_or(rtt)),
                     QueueSignal::RecentMin => link.recent_min_rtt.unwrap_or(rtt),
                 };
-                read.saturating_sub(min)
+                (read.saturating_sub(min), Some(Source::RoundTrip))
             }
-            _ => Duration::ZERO,
+            _ => (Duration::ZERO, None),
         };
+        self.queue_floor = self.floor_after(now, queue, source, link.path_generation);
+        self.stats.reading(queue, self.queue_floor, source);
         let lossy = self.span_loss(now, &link).filter(|loss| *loss >= LOSSY);
         let loss = self.loss;
         let since_drop = self.dropped_at.map(|at| now.saturating_duration_since(at));
@@ -332,9 +474,11 @@ impl RateControl {
             (Some(k), Some(var)) => threshold.max(var.mul_f64(k * share)),
             _ => threshold,
         };
-        let queued = queue >= jittered(t.overuse, 1.0);
+        let overuse = jittered(t.overuse, 1.0);
+        let queued = queue >= overuse;
         if queued || lossy.is_some() {
             if since_drop.is_some_and(|since| since < t.drop_gap) {
+                self.stats.held_drop += 1;
                 return None;
             }
             let backoff = if queue >= t.severe {
@@ -348,8 +492,10 @@ impl RateControl {
             let backoff = backoff.min(lossy.map_or(1.0, |loss| 1.0 - loss / 2.0));
             let reason = if queued {
                 self.pushed_back = Some(self.target);
+                self.stats.dropped_queue += 1;
                 "queue"
             } else {
+                self.stats.dropped_loss += 1;
                 "loss"
             };
             let mut target = self.target * backoff;
@@ -367,16 +513,33 @@ impl RateControl {
         }
         // Only an encoding rung's rate is evidence for a climb, and it caps
         // the target either way.
-        let video = link.video?;
+        let Some(video) = link.video else {
+            self.stats.no_video += 1;
+            return None;
+        };
         let cap = (video as f64 * t.sent_cap).max(self.floor);
         if self.target > cap {
             self.target = cap;
+            self.stats.capped += 1;
             return self.report("sent", queue, loss, false);
         }
-        if queue >= jittered(UNDERUSE, 0.5) || since_drop.is_some_and(|since| since < HOLD) {
+        if since_drop.is_some_and(|since| since < HOLD) {
+            self.stats.held_drop += 1;
             return None;
         }
-        let elapsed = elapsed?;
+        // The floor lifts the climb threshold, never to the drop's.
+        let underuse = jittered(UNDERUSE, 0.5);
+        let climb_under = (underuse + self.queue_floor).min(overuse);
+        if queue >= climb_under {
+            self.stats.held_queue += 1;
+            return None;
+        }
+        // The first sample has no span to climb over.
+        let elapsed = elapsed.unwrap_or_default();
+        self.stats.climbed += 1;
+        if queue >= underuse {
+            self.stats.climbed_over_floor += 1;
+        }
         let near = self
             .pushed_back
             .is_some_and(|edge| self.target >= edge * NEAR && self.target <= edge / NEAR);
@@ -388,6 +551,38 @@ impl RateControl {
         let grown = self.target * (1.0 + climb * elapsed.as_secs_f64());
         self.target = grown.min(cap).min(self.ceiling);
         self.report("clear", queue, loss, false)
+    }
+
+    /// The queue's floor once `queue` is read on path `path`: the reading
+    /// [`Tuning::floor_share`] of the last [`FLOOR_SPAN`] on that path stayed
+    /// at or under, from `source`, no more than [`OVERUSE`] less [`UNDERUSE`];
+    /// zero with the share unset or under [`FLOOR_MIN_READINGS`] readings.
+    fn floor_after(&mut self, now: Instant, queue: Duration, source: Option<Source>, path: u64) -> Duration {
+        let Some(share) = self.tuning.floor_share else {
+            return Duration::ZERO;
+        };
+        if self.readings_path != path {
+            self.readings_path = path;
+            self.readings.iter_mut().for_each(VecDeque::clear);
+        }
+        let Some(source) = source else {
+            return self.queue_floor;
+        };
+        let readings = &mut self.readings[source as usize];
+        readings.push_back((now, queue));
+        while readings
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > FLOOR_SPAN)
+        {
+            readings.pop_front();
+        }
+        if readings.len() < FLOOR_MIN_READINGS {
+            return Duration::ZERO;
+        }
+        let mut sorted: Vec<Duration> = readings.iter().map(|(_, queue)| *queue).collect();
+        sorted.sort_unstable();
+        let at = ((sorted.len() - 1) as f64 * share.clamp(0.0, 1.0)).floor() as usize;
+        sorted[at].min(self.tuning.overuse.saturating_sub(UNDERUSE))
     }
 
     /// The share of packets lost over the span that `link` closes, if it
@@ -428,6 +623,7 @@ impl RateControl {
             bps,
             reason,
             queue,
+            floor: self.queue_floor,
             loss,
         })
     }
@@ -757,10 +953,15 @@ mod tests {
     fn a_middling_queue_and_the_hold_after_a_drop_keep_the_target() {
         let t0 = Instant::now();
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        // A clear link, then a queue that has just risen: the floor still
+        // reads the clear seconds, so the climb holds.
+        run(&mut control, t0, 10.0, link(2, 10_000_000));
+        let before = control.applied();
         assert!(
-            run(&mut control, t0, 5.0, link(20, 10_000_000)).is_empty(),
+            run(&mut control, t0 + Duration::from_secs(10), 5.0, link(20, 10_000_000)).is_empty(),
             "between the thresholds"
         );
+        assert_eq!(control.applied(), before);
 
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
         let dropped = control.sample(t0, link(40, 700_000)).expect("a drop").bps;
@@ -770,6 +971,152 @@ mod tests {
             climbed.last().is_some_and(|change| change.bps > dropped),
             "climbs after the hold"
         );
+    }
+
+    /// Feeds the viewer's `readings` (ms) in turn, one a tick, for `seconds`.
+    /// A controller with the queue floor on (the simulator's option).
+    fn floored(start: u64) -> RateControl {
+        RateControl::new(start, FLOOR_BPS, 2_000_000).with_tuning(Tuning {
+            floor_share: Some(FLOOR_SHARE),
+            ..Tuning::default()
+        })
+    }
+
+    fn run_readings(control: &mut RateControl, from: Instant, seconds: f64, readings: &[u32]) -> Vec<Change> {
+        let ticks = (seconds / TICK.as_secs_f64()).round() as u32;
+        (1..=ticks)
+            .filter_map(|tick| {
+                let queue = readings[tick as usize % readings.len()];
+                let link = Link {
+                    forward: Some(MS * queue),
+                    ..link(0, 10_000_000)
+                };
+                control.sample(from + TICK * tick, link)
+            })
+            .collect()
+    }
+
+    /// A phone's cellular uplink (2026-12-11, 2026-12-12) read 10-30 ms on
+    /// nearly every tick whatever its video sent: the climb went 0.3-0.5% a
+    /// second. With the floor (the simulator's option), a level that stands
+    /// lets the climb through.
+    #[test]
+    fn a_queue_that_stands_whatever_the_rate_does_lets_the_climb_through() {
+        let t0 = Instant::now();
+        let cellular = [12, 18, 25, 15, 28, 22, 11, 19];
+        let mut control = floored(400_000);
+        run_readings(&mut control, t0, 20.0, &cellular);
+        assert!(control.applied() > 700_000, "{}", control.applied());
+        let stats = control.stats();
+        assert!(stats.climbed_over_floor > 0, "{stats:?}");
+
+        // Without the floor (calls) not one reading is under 10 ms: no climb.
+        let mut control = RateControl::new(400_000, FLOOR_BPS, 2_000_000);
+        run_readings(&mut control, t0, 20.0, &cellular);
+        assert_eq!(control.applied(), 400_000);
+        assert_eq!(control.stats().climbed_over_floor, 0);
+    }
+
+    /// The floor lifts the climb threshold only: a queue at [`OVERUSE`] drops
+    /// the target however high the floor stands, and the floor stops at
+    /// [`OVERUSE`] less [`UNDERUSE`].
+    #[test]
+    fn the_floor_never_lifts_the_drops() {
+        let t0 = Instant::now();
+        let mut control = floored(1_000_000);
+        run_readings(&mut control, t0, 10.0, &[24, 26, 25, 27]);
+        let change = control
+            .sample(
+                t0 + Duration::from_secs(10) + TICK,
+                Link {
+                    forward: Some(MS * 32),
+                    ..link(0, 10_000_000)
+                },
+            )
+            .expect("a queue at overuse drops the target");
+        assert_eq!(change.reason, "queue");
+        assert_eq!(change.floor, OVERUSE - UNDERUSE, "the floor's cap");
+    }
+
+    /// Each source keeps its own readings: a report gap reads the round trip
+    /// from scratch, and the viewer's floor is there again when its reports
+    /// come back. A new path starts both over.
+    #[test]
+    fn each_source_keeps_its_floor_and_a_new_path_starts_over() {
+        let t0 = Instant::now();
+        let mut control = floored(700_000);
+        run_readings(&mut control, t0, 10.0, &[20]);
+        let viewer = control.applied();
+        assert!(viewer > 700_000, "the viewer's standing 20 ms climbs: {viewer}");
+        assert_eq!(control.stats().viewer_readings, 50);
+        // No fresh report: 15 ms over the smallest round trip holds.
+        let gap = t0 + Duration::from_secs(10);
+        assert!(run(&mut control, gap, 2.0, link(15, 10_000_000)).is_empty());
+        assert_eq!(control.applied(), viewer);
+        // The reports are back, and so is the viewer's floor.
+        let back = gap + Duration::from_secs(2);
+        assert!(!run_readings(&mut control, back, 1.0, &[20]).is_empty());
+        // A new path: the same 20 ms holds until that path has a floor.
+        let new_path = Link {
+            forward: Some(MS * 20),
+            path_generation: 1,
+            ..link(0, 10_000_000)
+        };
+        let moved = back + Duration::from_secs(1);
+        let held = control.applied();
+        assert!(run(&mut control, moved, 4.0, new_path).is_empty());
+        assert_eq!(control.applied(), held);
+        assert!(!run(&mut control, moved + Duration::from_secs(4), 2.0, new_path).is_empty());
+    }
+
+    /// The counts add up to the ticks and say which rule held the target.
+    #[test]
+    fn the_stats_say_why_the_target_held() {
+        let t0 = Instant::now();
+        let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        let at = |tick: u32| t0 + TICK * tick;
+        control.sample(at(0), link(0, 10_000_000)); // climbs (no span yet)
+        control.sample(at(1), link(0, 10_000_000)); // climbs
+        control.sample(at(2), link(20, 10_000_000)); // held: middling queue
+        control.sample(at(3), link(40, 10_000_000)); // drops on the queue
+        control.sample(at(4), link(40, 10_000_000)); // held: inside the drop gap
+        control.sample(at(5), link(0, 10_000_000)); // held: inside the hold
+        let camera_off = Link {
+            video: None,
+            ..link(0, 0)
+        };
+        control.sample(at(11), camera_off); // held: nothing encodes
+        control.sample(at(12), link(0, 100_000)); // capped at twice the 100k sent
+        let stats = control.stats();
+        assert_eq!(
+            (
+                stats.climbed,
+                stats.held_queue,
+                stats.dropped_queue,
+                stats.held_drop,
+                stats.no_video,
+                stats.capped
+            ),
+            (2, 1, 1, 2, 1, 1),
+            "{stats:?}"
+        );
+        let counted = stats.climbed
+            + stats.held_queue
+            + stats.held_drop
+            + stats.no_video
+            + stats.capped
+            + stats.dropped_queue
+            + stats.dropped_loss;
+        assert_eq!(counted, stats.ticks);
+        assert_eq!(stats.queue_bands, [5, 0, 1, 2, 0]);
+        assert_eq!(stats.viewer_readings, 0, "the round trip only");
+        let mut total = RateStats::default();
+        total.add(&stats);
+        total.add(&stats);
+        assert_eq!(total.ticks, 16);
+        // Taking them starts the counts over.
+        assert_eq!(control.take_stats(), stats);
+        assert_eq!(control.stats(), RateStats::default());
     }
 
     #[test]

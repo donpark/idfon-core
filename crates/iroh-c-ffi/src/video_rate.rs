@@ -123,7 +123,11 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
                 &mut media_path,
             )
         };
-        let Some(change) = control.sample(now, link) else {
+        let change = control.sample(now, link);
+        // Each tick's counts, so a restarted driver (a device switch) or a
+        // new viewer adds to the record rather than replacing it.
+        crate::health::note_video_rate(call, control.take_stats());
+        let Some(change) = change else {
             continue;
         };
         tracing::info!(
@@ -132,6 +136,7 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             bps = change.bps,
             reason = change.reason,
             queue_ms = change.queue.as_millis() as u64,
+            floor_ms = change.floor.as_millis() as u64,
             signal = if forward.is_some() { "viewer" } else { "rtt" },
             loss_pct = (change.loss * 100.0).round() as u64,
             sent_kbps = video.map(|bps| bps / 1000),

@@ -606,6 +606,46 @@ pub struct CallRecord {
     /// Liquid's per-frame timing on this phone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liquid: Option<LiquidTiming>,
+    /// What this side's outgoing video rate did, tick by tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_rate: Option<VideoRateRecord>,
+}
+
+/// What this side's outgoing video rate did over a call, tick by tick
+/// (`idfon_adapt::video_rate::RateStats`): why it climbed or held, and what
+/// the queue read. Absent when no rate followed one viewer (no publication,
+/// or several viewers); a camera off while one is followed counts its ticks
+/// in `no_video`. On 2026-12-12 a phone's video stayed under 400 kbps on
+/// cellular, and with only the rate's changes in the log the hold had to be
+/// found by ruling the other rules out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoRateRecord {
+    /// Every sample; the counts below add up to it.
+    pub ticks: u32,
+    pub climbed: u32,
+    /// Climbs only the queue's floor allowed (the queue at 10 ms or more).
+    /// Zero while calls run without the floor (the simulator's option).
+    pub climbed_over_floor: u32,
+    /// Held by a queue between the climb threshold and the drop's.
+    pub held_queue: u32,
+    /// Held after a drop, or a drop held back within its gap.
+    pub held_drop: u32,
+    /// Held: no rung encoding.
+    pub no_video: u32,
+    /// Pulled down to twice what the rung sent.
+    pub capped: u32,
+    pub dropped_queue: u32,
+    pub dropped_loss: u32,
+    /// The queue readings by band: under 10, 10-20, 20-30, 30-100 and
+    /// 100 ms or more.
+    pub queue_bands: [u32; 5],
+    /// The highest floor under the climb threshold, in milliseconds; zero
+    /// without the floor.
+    pub floor_max_ms: u32,
+    /// Readings from the viewer's report; the rest came from the round trip.
+    /// Few means the report did not arrive (an old peer, or a stalled path).
+    #[serde(default)]
+    pub viewer_readings: u32,
 }
 
 /// What one side sent and lost on a call's connection, read at hangup: over
@@ -1008,6 +1048,7 @@ mod tests {
             packets: Some(PacketCounts::default()),
             tags: vec!["PQC".into()],
             liquid: Some(LiquidTiming::default()),
+            video_rate: Some(VideoRateRecord::default()),
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
@@ -1022,7 +1063,8 @@ mod tests {
                 "report",
                 "started_ms",
                 "tags",
-                "timeline"
+                "timeline",
+                "video_rate"
             ]
         );
         assert_eq!(

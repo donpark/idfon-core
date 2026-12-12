@@ -1575,6 +1575,78 @@ Measure first — everything below needs the same instrumentation to prove out.
     - The iPhone app logs its thermal state at call start, end and each
       change, for the same reading.
 
+24. **A delay that stands, and checks against iroh** (2026-12-12). A phone
+    on cellular (in a car, on Bluetooth hands-free) sent video at 326 → 394
+    kbps over 30 s and then held, soft and freezing in the stalls, while
+    the other direction reached 2 Mbps. Its rate started at 0.8 of what
+    the day before's cellular call settled at (that call took 76 s to get
+    from 382 back to 452 kbps). No drops, the sent cap not reached, and the
+    viewer's report read 10–30 ms on about 95% of ticks (3 clear ticks of
+    55), a level that didn't move as the video went from 205 to 262 kbps:
+    the hold band of item 18, with nothing in it that was the call's own
+    queue. The lab's cellular cells run `--jitter-ms 0`, so the lab never
+    showed it, and the log had only the rate's changes.
+    - **The record says why the rate held.** The per-call record has a
+      `video_rate` block, one count a tick (`idfon_adapt::video_rate::RateStats`):
+      `climbed`, `held_queue`, `held_drop`, `no_video`, `capped`,
+      `dropped_queue`, `dropped_loss` (they add up to `ticks`), the queue
+      readings by band (<10, 10–20, 20–30, 30–100, ≥100 ms), and
+      `viewer_readings` (ticks steered by the viewer's report, not the
+      round trip). The driver adds each tick's counts for the call health
+      follows, so a restarted driver or a new viewer adds to it.
+    - **A queue floor, tried and left off.** The climb threshold rose by
+      the queue's floor: the 25th percentile of the last 10 s of readings,
+      per source, started over on a new path, at most 20 ms; drops
+      unchanged. Simulator (64 seeds, the new wander cells, floor off → on):
+      `lte-wander` 1129 → 1634 kbps (held 76% → 15% of ticks),
+      `cell-wander` 631 → 1113 kbps; `cap1200-wander` audio starved 101 →
+      154 ms a call (4.0 → 5.0 starvations, longest 79 → 189 ms), video
+      389 → 460 kbps. Every other cell within 1%, the harness identical.
+      Lab, paired, 3 seeds × 2 sides: on `lte-wander` 2 of 6 sides reached
+      1.2 Mbps within 40 s without the floor, 6 of 6 with it, audio clean;
+      on `cap1200-wander` audio starved 2125 → 2995 ms (+41%; per seed 790
+      → 1203, 814 → 771, 521 → 1021). The delay's hold had kept the rate
+      off that link's queue; on plain `cap1200` the same rule starves 203
+      ms a call at 544 kbps (simulator). Climbing slower over the floor (4%
+      or 2% a second), no floor near the last push-back, or floor climbs
+      capped at 1–1.5× what the rung sent didn't take that cost away
+      (136–157 ms), or took the cellular gain with it. Left off
+      (2026-12-12): voice first, and a phone's cellular uplink may well be
+      capped. `Tuning::floor_share` keeps it for the simulator (`floor:on`);
+      the next cellular calls' records say which case phones meet.
+    - **The simulator** now models the viewer's report (the 500 ms minimum
+      over a 30 s baseline that calls steer by; `report:off` for the round
+      trip alone), so its numbers from before 2026-12-12 don't compare. The
+      wander (`LinkModel::wander`) stands at 60–100% of its size, held
+      0.3–1.5 s, with one step in ten a 100–200 ms dip to none, which sets
+      the viewer's baseline; it stays under the 30 ms overuse threshold, as
+      the phone's readings did.
+    - **The lab** has `-wander` cells (`lte-wander`, `cap1200-rtt60-wander`;
+      `--wander-seed N`): the uplink delay stands at 16–26 ms with the same
+      dips. They give 40–85% of readings at 10 ms or more, short of the
+      phone's 95%, and without the floor the climb holds as on the phone.
+    - **The checks.** `scripts/patchbay/video-call.sh check OUT --arm
+      base=/opt/pb/video_pair_base --arm new=/opt/pb/video_pair_new --seeds
+      N` (`build-arm NAME REV` builds an arm) runs every cell, arms
+      interleaved on the same seeds, and holds each run to contracts the
+      heuristics rely on, judged on what the lab did, over real iroh
+      connections: the record's counts, the viewer's report on 80% of
+      ticks, the encoder sending 0.3–1.3× its retuned target, the uplink
+      draining after a queue drop, the floor's climbs kept out of links
+      with no standing delay, the climb on `wifi`, and audio no worse than
+      the base build on any cell (25% and 150 ms). The base arm's own
+      results are shown, never failing; the climb on `lte-wander` is shown
+      as a known gap. It exits 1 on a broken contract.
+      (`video-call-check.py` lists them.) The landed build (floor off)
+      against main, 2 seeds: every contract held, audio no more than 13%
+      worse on any cell (cap1200; cap500 22% better), the same known gap on both arms; no false failure in 28 calls.
+    - **Open.** The checks caught the viewer's report missing on 77% of
+      one side's ticks in one `cap500` call (the sender steered by the
+      round trip, and both directions starved more); the report path is
+      untouched here, so it's older. Not checked: that a queue drop stood
+      on the tbf. On `cap500` most of the queue sits in the sender's QUIC
+      window, which the tbf backlog doesn't show.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.
