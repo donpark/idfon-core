@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use idfon_adapt::video_rate::{start_from, Link, RateControl, FIRST_START_BPS, FLOOR_BPS, SENT_SPAN, TICK};
+use idfon_adapt::video_rate::{start_from, Link, RateControl, FIRST_START_BPS, FLOOR_BPS, SENT_SPAN, TICK, VIDEO_IDLE};
 use iroh::Watcher as _;
 use moq_net::bandwidth::Rate;
 
@@ -53,6 +53,9 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
     let mut following: Option<(iroh::EndpointId, RateControl)> = None;
     let mut standing_down = None;
     let mut sent = SentMeter::default();
+    let mut flow = VideoFlow::default();
+    // Whether the last tick had no video going out, for the log.
+    let mut was_idle = None;
     // The connection and path the media last rode, for the path log.
     let mut media_path = None;
     let mut interval = tokio::time::interval(TICK);
@@ -106,15 +109,32 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             continue;
         };
         let now = Instant::now();
-        if let Some(call) = crate::media::lookup(call) {
-            call.video.record_sent(now, control.applied());
+        let stats = broadcast.stats();
+        let idle = flow.idle(now, &stats);
+        if was_idle != Some(idle) {
+            was_idle = Some(idle);
+            let state = if idle {
+                "no video going out: holding"
+            } else {
+                "video going out"
+            };
+            tracing::info!(target: "quality", call, bps = control.applied(), "video rate: {state}");
         }
-        let video = sent.sample(now, &broadcast.stats(), &rungs);
+        // Where the rate settled, for the next call, counts only while video
+        // goes out: the target holds while the camera is off, and the hold
+        // says nothing about the path.
+        if !idle {
+            if let Some(call) = crate::media::lookup(call) {
+                call.video.record_sent(now, control.applied());
+            }
+        }
+        let video = sent.sample(now, &stats, &rungs);
         // What the viewer reports of our stream outranks the round trip,
         // which carries its uplink's queue too (crate::forward).
         let forward = crate::media::lookup(call).and_then(|call| call.forward.queue_to(peer, now));
         let link = Link {
             video,
+            idle,
             forward,
             ..with_path_counts(
                 Link::from(&crate::video::link_sample(&sample)),
@@ -152,6 +172,39 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
 fn tell(call: u64, bps: Option<u64>) {
     if let Some(call) = crate::media::lookup(call) {
         call.forward.set_sending(bps);
+    }
+}
+
+/// Whether our video goes out ([`Link::idle`]): the frames the publisher has
+/// sent on every rung's track, and when that count last moved.
+#[derive(Debug, Default)]
+struct VideoFlow {
+    frames: u64,
+    moved_at: Option<Instant>,
+}
+
+impl VideoFlow {
+    /// Fold in the publisher's stats: true when no video frame went out for
+    /// [`VIDEO_IDLE`] and no rung's encoder reports a current rate, or none
+    /// ever went out. The two sources cover for each other: the count moves
+    /// with the first frame, and the encoder's rate lasts up to two seconds
+    /// past the last.
+    fn idle(&mut self, now: Instant, stats: &iroh_live::media::PublishStats) -> bool {
+        let frames = stats
+            .renditions
+            .values()
+            .filter_map(|rendition| stats.sent.get(&rendition.track))
+            .map(|sent| sent.frames)
+            .sum();
+        if frames != self.frames {
+            self.frames = frames;
+            self.moved_at = Some(now);
+        }
+        let encoding = stats.renditions.values().any(|rendition| rendition.bitrate.is_some());
+        let quiet = self
+            .moved_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= VIDEO_IDLE);
+        quiet && !encoding
     }
 }
 
@@ -243,4 +296,38 @@ fn with_path_counts(
     (link.path_generation, path.id()).hash(&mut key);
     link.path_generation = key.finish();
     link
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn stats(frames: u64, encoding: bool) -> iroh_live::media::PublishStats {
+        let mut stats = iroh_live::media::PublishStats::default();
+        let rendition = stats.renditions.entry("high".into()).or_default();
+        rendition.track = "high-1".into();
+        rendition.bitrate = encoding.then(|| Rate::from_bps(800_000));
+        stats.sent.entry("high-1".into()).or_default().frames = frames;
+        stats
+    }
+
+    #[test]
+    fn video_goes_idle_a_second_after_the_last_frame_and_back_at_the_next() {
+        let t0 = Instant::now();
+        let mut flow = VideoFlow::default();
+        assert!(flow.idle(t0, &stats(0, false)), "nothing sent yet");
+        // The first frames move the count before the encoder reports a rate.
+        assert!(!flow.idle(t0 + TICK, &stats(3, false)));
+        assert!(!flow.idle(t0 + TICK * 5, &stats(30, true)));
+        // The camera goes off: the count stops, the encoder's rate lingers.
+        let off = t0 + TICK * 5;
+        assert!(!flow.idle(off + VIDEO_IDLE, &stats(30, true)), "the rate lingers");
+        assert!(!flow.idle(off + VIDEO_IDLE - Duration::from_millis(1), &stats(30, false)));
+        assert!(flow.idle(off + VIDEO_IDLE, &stats(30, false)));
+        assert!(flow.idle(off + VIDEO_IDLE * 10, &stats(30, false)));
+        // Back on: the next frame ends it at once.
+        assert!(!flow.idle(off + VIDEO_IDLE * 10 + TICK, &stats(31, false)));
+    }
 }
