@@ -203,6 +203,8 @@ struct CallSampler {
     liquid: Mutex<(CodecClock, CodecClock)>,
     /// What the outgoing video rate did, added up from its driver's ticks.
     video_rate: Mutex<Option<idfon_adapt::video_rate::RateStats>>,
+    /// How late each incoming video frame arrived, by its sender's rate.
+    frame_waits: Mutex<idfon_adapt::forward_delay::FrameWaits>,
     video_seen: std::sync::Arc<AtomicBool>,
     underruns_at_start: u64,
     video_frames_at_start: u64,
@@ -366,6 +368,7 @@ fn start_call_sampling() {
         audio,
         liquid: Mutex::new((CodecClock::new(), CodecClock::new())),
         video_rate: Mutex::new(None),
+        frame_waits: Mutex::new(Default::default()),
         video_seen,
         underruns_at_start: crate::media::underruns(),
         video_frames_at_start,
@@ -387,6 +390,24 @@ pub(crate) fn note_video_rate(call: u64, stats: idfon_adapt::video_rate::RateSta
             .unwrap_or_else(|poison| poison.into_inner())
             .get_or_insert_default()
             .add(&stats);
+    }
+}
+
+/// A video frame of call `call` arrived `wait` later than the fastest recent
+/// one while its sender sent at `sender_bps`, for the record (crate::video,
+/// every frame). No-op unless `call` is the call health follows and it is
+/// sampling.
+pub(crate) fn note_frame_wait(call: u64, wait: Duration, sender_bps: Option<u64>) {
+    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) != call {
+        return;
+    }
+    let sampler = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(sampler) = sampler.as_ref() {
+        sampler
+            .frame_waits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .record(wait, sender_bps);
     }
 }
 
@@ -574,7 +595,18 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
         tags: tags(conn.as_ref(), context, codecs),
         liquid: liquid_timing(call),
         video_rate: video_rate(call),
+        frame_waits: frame_waits(call),
     }
+}
+
+/// The record's frame waits: each sender rate band that saw a frame, with
+/// its bins.
+fn frame_waits(call: &CallSampler) -> std::collections::BTreeMap<String, Vec<u32>> {
+    let waits = *call.frame_waits.lock().unwrap_or_else(|poison| poison.into_inner());
+    waits
+        .bands()
+        .map(|(band, bins)| (band.to_string(), bins.to_vec()))
+        .collect()
 }
 
 /// The record's video rate block, when a driver followed a viewer.

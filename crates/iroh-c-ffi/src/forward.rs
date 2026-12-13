@@ -76,9 +76,10 @@ pub(crate) struct Forward {
 }
 
 impl Forward {
-    /// A video frame from `peer` arrived at `arrival`, stamped `pts_us`.
-    pub(crate) fn record(&self, peer: EndpointId, arrival: Instant, pts_us: u64) {
-        lock(&self.measured).entry(peer).or_default().record(arrival, pts_us);
+    /// A video frame from `peer` arrived at `arrival`, stamped `pts_us`. Its
+    /// wait beyond the fastest recent frame, if it had timing.
+    pub(crate) fn record(&self, peer: EndpointId, arrival: Instant, pts_us: u64) -> Option<Duration> {
+        lock(&self.measured).entry(peer).or_default().record(arrival, pts_us)
     }
 
     /// The standing queue `viewer` last reported on the path to it, if fresh.

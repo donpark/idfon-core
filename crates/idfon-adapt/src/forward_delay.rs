@@ -86,10 +86,11 @@ impl ForwardDelay {
     }
 
     /// One video frame arrived at `arrival`, stamped `pts_us` by the sender.
-    /// A frame stamped 0 carries no timing and is skipped.
-    pub fn record(&mut self, arrival: Instant, pts_us: u64) {
+    /// Its wait beyond the baseline; `None` for a frame stamped 0 (no
+    /// timing, skipped) or one that starts the stream over.
+    pub fn record(&mut self, arrival: Instant, pts_us: u64) -> Option<Duration> {
         if pts_us == 0 {
-            return;
+            return None;
         }
         let origin = *self.origin.get_or_insert(arrival);
         let arrival_us = arrival
@@ -97,9 +98,7 @@ impl ForwardDelay {
             .as_micros()
             .min(i64::MAX as u128) as i64;
         let delay = arrival_us.saturating_sub(pts_us.min(i64::MAX as u64) as i64);
-        let Some(wait) = self.baseline.wait(arrival, delay) else {
-            return;
-        };
+        let wait = self.baseline.wait(arrival, delay)?;
         self.waits.push(wait);
         while self
             .recent
@@ -109,6 +108,7 @@ impl ForwardDelay {
             self.recent.pop_front();
         }
         self.recent.push_back((arrival, wait));
+        Some(Duration::from_micros(wait))
     }
 
     /// What arrived since the last report, or `None` if nothing did.
@@ -126,6 +126,80 @@ impl ForwardDelay {
         };
         self.waits.clear();
         Some(report)
+    }
+}
+
+/// The upper edges of [`FrameWaits`]' bins, in milliseconds: 2 ms wide to
+/// 40 ms, then 60 and 100; a last bin holds 100 ms and more.
+pub const WAIT_EDGES_MS: [u64; 22] = [
+    2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 60, 100,
+];
+/// [`FrameWaits`]' bins per rate band.
+pub const WAIT_BINS: usize = WAIT_EDGES_MS.len() + 1;
+/// The sender rate bands [`FrameWaits`] splits frames by, by their upper
+/// edge in kbps; the last band holds 700 kbps and more.
+pub const RATE_EDGES_KBPS: [u64; 4] = [150, 250, 400, 700];
+/// [`FrameWaits`]' band names, then the band for frames whose sender rate
+/// was unknown (no fresh report from the sender).
+pub const RATE_BANDS: [&str; 6] = ["<150k", "150-250k", "250-400k", "400-700k", ">=700k", "unknown"];
+
+/// Every video frame's wait beyond the baseline over a call, binned
+/// ([`WAIT_EDGES_MS`]) and split by the rate the sender said it sent at
+/// ([`RATE_BANDS`]).
+///
+/// The standing queue the rate acts on is the smallest wait over
+/// [`WINDOW`]; this keeps the frames under it. A phone's cellular uplink
+/// read 10-30 ms of queue on 60-95% of its rate ticks whatever it sent
+/// (2026-12-11, -12, -13), and its rate stalled at 150-400 kbps. The bins
+/// tell the causes apart: a delay that stands on every frame leaves few
+/// frames near 0 and a tight band above it at any rate; a wait for the
+/// cell's grant of airtime spreads frames from 0 to the grant time (a frame
+/// rides a grant audio already asked for); a queue the sender builds moves
+/// with its rate. On a clear lab link frames already spread 0-14 ms
+/// (encoding, decoding, frame size), so only the bins above that tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameWaits {
+    pub bins: [[u32; WAIT_BINS]; RATE_BANDS.len()],
+}
+
+impl Default for FrameWaits {
+    fn default() -> Self {
+        Self {
+            bins: [[0; WAIT_BINS]; RATE_BANDS.len()],
+        }
+    }
+}
+
+impl FrameWaits {
+    /// One frame waited `wait` while its sender sent at `sender_bps`.
+    pub fn record(&mut self, wait: Duration, sender_bps: Option<u64>) {
+        let band = match sender_bps {
+            Some(bps) => RATE_EDGES_KBPS
+                .iter()
+                .position(|&edge| bps < edge * 1_000)
+                .unwrap_or(RATE_EDGES_KBPS.len()),
+            None => RATE_BANDS.len() - 1,
+        };
+        let ms = wait.as_millis() as u64;
+        let bin = WAIT_EDGES_MS
+            .iter()
+            .position(|&edge| ms < edge)
+            .unwrap_or(WAIT_EDGES_MS.len());
+        self.bins[band][bin] = self.bins[band][bin].saturating_add(1);
+    }
+
+    /// Frames recorded.
+    pub fn frames(&self) -> u64 {
+        self.bins.iter().flatten().map(|&n| n as u64).sum()
+    }
+
+    /// Each band that holds a frame, by name, with its bins.
+    pub fn bands(&self) -> impl Iterator<Item = (&'static str, &[u32; WAIT_BINS])> {
+        RATE_BANDS
+            .iter()
+            .zip(self.bins.iter())
+            .filter(|(_, bins)| bins.iter().any(|&n| n > 0))
+            .map(|(name, bins)| (*name, bins))
     }
 }
 
@@ -308,7 +382,52 @@ mod tests {
     fn nothing_arrived_reports_nothing() {
         let mut meter = ForwardDelay::new();
         assert_eq!(meter.report(), None);
-        meter.record(Instant::now(), 0);
+        assert_eq!(meter.record(Instant::now(), 0), None);
         assert_eq!(meter.report(), None);
+    }
+
+    #[test]
+    fn each_frame_gives_its_wait_beyond_the_baseline() {
+        let mut meter = ForwardDelay::new();
+        let start = Instant::now();
+        assert_eq!(meter.record(start + 20 * MS, 1_000), Some(Duration::ZERO));
+        assert_eq!(meter.record(start + 33 * MS + 37 * MS, 34_000), Some(17 * MS));
+    }
+
+    #[test]
+    fn frame_waits_bin_by_wait_and_sender_rate() {
+        let mut waits = FrameWaits::default();
+        waits.record(Duration::from_micros(1_999), Some(149_999));
+        waits.record(2 * MS, Some(150_000));
+        waits.record(19 * MS, Some(262_000));
+        waits.record(39 * MS, Some(699_000));
+        waits.record(40 * MS, Some(700_000));
+        waits.record(99 * MS, Some(2_000_000));
+        waits.record(100 * MS, None);
+        waits.record(Duration::from_secs(3), None);
+        assert_eq!(waits.frames(), 8);
+        let bands: Vec<_> = waits.bands().collect();
+        let names: Vec<_> = bands.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            ["<150k", "150-250k", "250-400k", "400-700k", ">=700k", "unknown"]
+        );
+        let at = |band: usize, bin: usize| waits.bins[band][bin];
+        assert_eq!(at(0, 0), 1, "under 2 ms");
+        assert_eq!(at(1, 1), 1, "2-4 ms");
+        assert_eq!(at(2, 9), 1, "18-20 ms");
+        assert_eq!(at(3, 19), 1, "38-40 ms");
+        assert_eq!(at(4, 20), 1, "40-60 ms");
+        assert_eq!(at(4, 21), 1, "60-100 ms");
+        assert_eq!(at(5, WAIT_BINS - 1), 2, "100 ms and more");
+    }
+
+    #[test]
+    fn frame_waits_list_only_bands_that_hold_frames() {
+        let mut waits = FrameWaits::default();
+        assert_eq!(waits.bands().count(), 0);
+        waits.record(12 * MS, Some(300_000));
+        let bands: Vec<_> = waits.bands().map(|(name, bins)| (name, bins[6])).collect();
+        assert_eq!(bands, [("250-400k", 1)]);
     }
 }
