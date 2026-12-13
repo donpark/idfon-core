@@ -76,18 +76,28 @@ impl Paths {
     }
 }
 
-/// Our free-tier relay. File data never goes through it (`bulk = auto`):
-/// relay bandwidth is a cost, so the free tier relays only small traffic.
-pub const IDFON_RELAY: &str = "https://relay.idfon.net:8443";
+/// Our free-tier relays, one per region (idfon-home
+/// `docs/relay-capacity-2026-12-12.md`): San Francisco, Seoul, New Jersey.
+/// File data never goes through them (`bulk = auto`): relay bandwidth is a
+/// cost, so the free tier relays only small traffic. List a new region here
+/// before any app's relay setting names it.
+pub const IDFON_RELAYS: &[&str] = &[
+    "https://relay.idfon.net:8443",
+    "https://icn.relay.idfon.net",
+    "https://ewr.relay.idfon.net",
+];
 
 /// The shared free relays file data stays off under `bulk = auto`: ours
-/// ([`IDFON_RELAY`]) and n0's public ones (production and staging; idfon
+/// ([`IDFON_RELAYS`]) and n0's public ones (production and staging; idfon
 /// never uses them, but a peer's stale address may still name one).
 pub fn shared_relays() -> Arc<[RelayUrl]> {
     static SHARED: OnceLock<Arc<[RelayUrl]>> = OnceLock::new();
     SHARED
         .get_or_init(|| {
-            let mut urls: Vec<RelayUrl> = vec![IDFON_RELAY.parse().expect("valid relay URL")];
+            let mut urls: Vec<RelayUrl> = IDFON_RELAYS
+                .iter()
+                .map(|url| url.parse().expect("valid relay URL"))
+                .collect();
             urls.extend(iroh::defaults::prod::default_relay_map().urls::<Vec<RelayUrl>>());
             urls.extend(iroh::defaults::staging::default_relay_map().urls::<Vec<RelayUrl>>());
             urls.into()

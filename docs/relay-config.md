@@ -116,6 +116,43 @@ Worked examples (per field):
 - app settings set `urls`, launch passes `-relaytoken X` → settings URLs with
   token `X` for that run only; the next launch uses the settings again.
 
+## Several relays
+
+idfon is adding one free relay per region (idfon-home
+`docs/relay-capacity-2026-12-12.md`; `affinity::IDFON_RELAYS` names them),
+and every endpoint will list them all in `urls`. Until the regional relays
+are deployed, the defaults name `relay.idfon.net` alone. There is still no
+lookup service: an endpoint takes the closest
+relay as home (iroh's net report), `RelayLookup` answers every id with every
+relay, and iroh sends a dial's first packets through each. Only the peer's
+home relay delivers them, so the connection meets there and stays
+(`tests/multi_relay.rs`). Nothing is published, and a phone that travels
+needs no record updated.
+
+What it costs and where it stops:
+
+- **A connection to every relay per cold dial.** The dialer connects to each
+  relay it sends through (iroh closes a non-home relay connection after 60 s
+  without writes). Fine for a handful of relays; at dozens, publish each
+  endpoint's home relay instead (our own iroh-dns-server).
+- **Every relay needs IPv6 (an AAAA record).** On a dual-stack network the
+  net report picks a home after QUIC address discovery answers from two
+  relays over IPv4 and one over IPv6. With IPv4-only relays it waits for an
+  HTTPS probe from *every* relay instead: at each start it waits for the
+  farthest relay, and for the full 3 s probe timeout while one relay is
+  down (measured 2026-12-12).
+- **A hung relay delays no dial** (tested): sends to each relay run
+  concurrently.
+- **A relay that dies moves its endpoints**, within a second, to the next
+  closest relay, and new dials find them there (tested). Connections open
+  through the dead relay don't move (iroh opens no relay path on an
+  existing connection): they close at their idle timeout and the next dial
+  reconnects.
+- **Every endpoint must list every relay.** A build whose `urls` lacks a
+  relay can't dial peers homed there (they can still dial it). Add a region
+  to the apps' default, the deployments and `affinity::IDFON_RELAYS` (which
+  keeps file data off the free relays) before peers home on it.
+
 ## Direct paths for contacts only (`relay-gate`)
 
 Built with the `relay-gate` feature (idfon-core, idfon-daemon, iroh-c-ffi),
