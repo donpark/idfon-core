@@ -325,13 +325,20 @@ pub async fn dialable(endpoint: &iroh::Endpoint) {
     }
 }
 
-/// Address lookup that answers every endpoint id with our relays.
+/// Address lookup that answers every endpoint id with every relay in the map.
 ///
 /// It replaces n0's DNS (pkarr): nothing is published anywhere, and a peer
 /// known only by its id (a live ticket, a card whose relay is someone
-/// else's) is reached through the relay we use, where it is homed too.
-/// iroh asks it whenever a connection has no working path yet, so a stored
-/// address naming another relay still gets our relay as a path.
+/// else's) is reached through our relays. iroh asks it whenever a
+/// connection has no working path yet, so a stored address naming another
+/// relay still gets ours as paths.
+///
+/// With several relays (one per region), iroh sends a dial's first packets
+/// through every one; the peer's home relay delivers them (as does any relay
+/// the peer is connected to), and the connection stays there
+/// (`tests/multi_relay.rs`). That costs the dialer a
+/// connection to each relay (closed after 60 s idle), so it suits a handful
+/// of relays, not dozens (docs/relay-config.md, "Several relays").
 #[derive(Debug, Clone)]
 pub struct RelayLookup {
     urls: Vec<RelayUrl>,

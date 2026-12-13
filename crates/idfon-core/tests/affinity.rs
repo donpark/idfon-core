@@ -85,10 +85,17 @@ async fn relay_paths_follow_the_excluded_list() {
 #[test]
 fn shared_relays_are_ours_and_the_n0_defaults() {
     let shared = affinity::shared_relays();
+    let ours = affinity::IDFON_RELAYS.len();
     assert_eq!(shared[0].as_str(), "https://relay.idfon.net:8443/");
-    assert!(shared.len() >= 5, "{shared:?}");
     assert!(
-        shared[1..].iter().all(|url| url.as_str().contains(".n0.iroh.link")),
+        shared[..ours]
+            .iter()
+            .all(|url| url.host_str().is_some_and(|host| host.ends_with(".idfon.net"))),
+        "{shared:?}"
+    );
+    assert!(shared.len() >= ours + 4, "{shared:?}");
+    assert!(
+        shared[ours..].iter().all(|url| url.as_str().contains(".n0.iroh.link")),
         "{shared:?}"
     );
 }
