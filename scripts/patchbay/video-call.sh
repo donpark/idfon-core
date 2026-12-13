@@ -25,7 +25,9 @@
 # 20 ms through the lab, into ping-<side>.out); --no-camera (both cameras
 # off: an audio-only call); --camera-off FROM:TO (a's camera off from FROM to
 # TO seconds in, as a phone's while its user is in another app; 0:TO starts
-# it off); --cell CARRIER/SCENARIO [--cell-start MS] (side a
+# it off); --grant MIN:MAX (a's uplink waits MIN-MAX ms for a send slot
+# whenever it was idle, as a phone asks its cell for airtime: 18:24 LTE,
+# 5:11 5G; adds to --cond); --cell CARRIER/SCENARIO [--cell-start MS] (side a
 # on a recorded 5G phone link, e.g. tmobile/driving, from MS into the trace;
 # needs cell-setup; use --cond wifi --jitter-ms 0 --loss-pct 0, so the trace
 # is the only impairment);

@@ -679,7 +679,10 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
             info.decoder = decoder;
         }
         let pts_us = frame.timestamp.as_micros().unwrap_or(0) as u64;
-        call.forward.record(ticket.peer(), last_frame_at, pts_us);
+        if let Some(wait) = call.forward.record(ticket.peer(), last_frame_at, pts_us) {
+            let sender_bps = call.forward.sending_from(&ticket.peer(), last_frame_at);
+            crate::health::note_frame_wait(call.id, wait, sender_bps);
+        }
         if let Some(step) = abr.frame(last_frame_at, pts_us) {
             pin(&player, &abr, step, call.id);
         }

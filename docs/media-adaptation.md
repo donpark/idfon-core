@@ -1712,6 +1712,51 @@ Measure first — everything below needs the same instrumentation to prove out.
       `wifi-fades` 3487 → 4009, `wifi` 5 → 18); video p50 within the lab's
       A/A noise. Only a call's first second (before the first frame) and
       camera gaps differ.
+26. **Why a cellular uplink's delay stands: evidence first** (2026-12-13).
+    The open question from items 24 and 25: is the 10–30 ms that a phone's
+    cellular uplink reads at any rate a queue its own video builds, or a
+    delay the radio adds whatever is sent? Published measurements point at
+    the uplink's grant wait: a phone with nothing buffered asks the cell
+    for airtime before it sends, 18–24 ms on LTE with a 5 ms request
+    period (arXiv 2211.08298), about 5–11 ms on 5G (GBR-CC, SIGCOMM '26;
+    Athena, HotNets '24). At 150–400 kbps a frame is about one packet, so each
+    frame would meet that wait. A level statistic can't tell such a floor
+    from a queue (item 24's floor), so the next step is to see the frames.
+    - **The record keeps every frame's wait.** The per-call record has a
+      `frame_waits` block on the viewer's side
+      (`idfon_adapt::forward_delay::FrameWaits`): each incoming video
+      frame's wait beyond the 30 s baseline, in 2 ms bins to 40 ms, then
+      40–60, 60–100 and ≥100 ms, split by the rate the sender said it sent
+      at (`<150k`, `150-250k`, `250-400k`, `400-700k`, `>=700k`,
+      `unknown`). The phone that watches a cellular sender's video holds
+      the answer: a tight band above 10 ms with few frames near 0 at every
+      rate is a delay that stands; a spread from 0 to the grant time is the
+      grant wait; a band that moves with the rate is a queue.
+    - **The lab can add a grant wait.** `--grant MIN:MAX` puts netem's
+      `slot` (no delay of its own) on the WAN egress of side a's router: a
+      packet that finds the link idle waits MIN–MAX ms for a send slot, and
+      everything that queued meanwhile goes out in it, so a frame that
+      arrives while an audio packet waits rides its slot.
+    - **What the lab says** (one call each, 60 s, on `wifi` without jitter
+      or loss unless named; a's video as b received it): on the clear link
+      frames spread 0–14 ms (27% under 4 ms at ≥700 kbps) and the queue
+      read under 10 ms on every tick. With `--grant 18:24` (LTE) the frames
+      moved up (47% at 20–30 ms, 1–3% under 4 ms), but the 500 ms minimum
+      still found a frame that rode audio's slot on 75–77% of ticks: held
+      23–25% of ticks, the rate at the same 905 kbps p50 as the clear link.
+      `--grant 30:40` held less (3–7%: a longer wait lets more frames ride
+      along), `--grant 5:11` (5G) 3%. `lte-wander` (a delay on every
+      packet) held 77% and kept the rate at 659 kbps p50, near the phones.
+      On `cap1200-rtt60` the grant wait held 83 ticks against 6 and left
+      the rate and audio as they were (666 against 676 kbps; b starved 375
+      against 663 ms, within the lab's noise). So a grant wait as modeled
+      doesn't stand a delay under the minimum the rate steers by; a delay
+      on every packet does. Either the phones' uplinks schedule unlike this
+      model (no riding on audio's grant), or the delay is something else.
+      The records of the next cellular calls (`frame_waits` on the viewing
+      phone, `video_rate` on the sending one) decide, and with them what a
+      fix must tell apart (one idea: cut the rate briefly and see whether
+      the delay falls with it).
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),

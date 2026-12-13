@@ -6,6 +6,8 @@
 //! owns no UI. The report schema and [`Progress`] events are the contract
 //! between this module and any shell, CLI, or agent that runs a check.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// One network sample: the transport's view of its own downlink at an instant.
@@ -609,6 +611,16 @@ pub struct CallRecord {
     /// What this side's outgoing video rate did, tick by tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_rate: Option<VideoRateRecord>,
+    /// How late each video frame from the peers arrived beyond the fastest
+    /// recent one (`idfon_adapt::forward_delay::FrameWaits`): per sender
+    /// rate band (`<150k`, `150-250k`, `250-400k`, `400-700k`, `>=700k`,
+    /// `unknown`), the frame count in each wait bin: 2 ms wide up to 40 ms,
+    /// then 40-60, 60-100 and 100 ms or more (23 bins). Bands with no frame
+    /// are left out. It shows whether a sender's standing queue moves with
+    /// its rate (a queue it builds) or stands whatever it sends (a cellular
+    /// uplink's grant wait, 2026-12-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frame_waits: BTreeMap<String, Vec<u32>>,
 }
 
 /// What this side's outgoing video rate did over a call, tick by tick
@@ -630,7 +642,7 @@ pub struct VideoRateRecord {
     pub held_queue: u32,
     /// Held after a drop, or a drop held back within its gap.
     pub held_drop: u32,
-    /// Held: no rung encoding.
+    /// Held: no video going out, or no rung's rate yet.
     pub no_video: u32,
     /// Pulled down to twice what the rung sent.
     pub capped: u32,
@@ -1049,6 +1061,7 @@ mod tests {
             tags: vec!["PQC".into()],
             liquid: Some(LiquidTiming::default()),
             video_rate: Some(VideoRateRecord::default()),
+            frame_waits: BTreeMap::from([("250-400k".into(), vec![0; 23])]),
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
@@ -1057,6 +1070,7 @@ mod tests {
                 "audio",
                 "context",
                 "duration_ms",
+                "frame_waits",
                 "liquid",
                 "packets",
                 "path_switches",

@@ -8,9 +8,21 @@
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
 //!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--wander-seed N] [--ping]
-//!     [--no-camera] [--camera-off FROM:TO]
+//!     [--no-camera] [--camera-off FROM:TO] [--grant MIN:MAX]
 //!     [--cell CARRIER/SCENARIO [--cell-start MS] [--cell-dir DIR]]
 //! ```
+//!
+//! `--grant MIN:MAX` makes `a`'s uplink wait for airtime as a phone's
+//! cellular uplink does: a packet that finds the link idle waits MIN-MAX ms
+//! (uniform) for the next send slot, and every packet that queued meanwhile
+//! goes out in that slot. A phone with nothing buffered must ask the cell
+//! for a grant before it sends: 18-24 ms on LTE with a 5 ms request period
+//! (arXiv 2211.08298), about 5-11 ms on measured 5G (GBR-CC, SIGCOMM '26).
+//! It is netem's `slot` on the WAN egress of `a`'s router, with no delay of
+//! its own (a netem delay on the same qdisc would hide part of the wait), so
+//! it adds to the condition on `a`'s own egress. A frame that rides a slot
+//! audio already opened waits less, as on a real uplink. No HARQ resends or
+//! proactive grants; `b`'s uplink stays as the condition makes it.
 //!
 //! `--camera-off FROM:TO` turns `a`'s camera off from FROM to TO seconds into
 //! its run (FROM 0: it starts off), as a phone's camera goes off while its
@@ -124,6 +136,8 @@ struct Args {
     no_camera: bool,
     /// `a`'s camera is off from the first to the second second of its run.
     camera_off: Option<String>,
+    /// `a`'s uplink waits this many ms (min, max) for a send slot when idle.
+    grant: Option<(u32, u32)>,
     /// Both sides on one router, as two phones on one home network.
     same_lan: bool,
     /// Routable IPv6 addresses added to each side's LAN interface, as a phone's
@@ -164,6 +178,7 @@ fn args() -> Result<Args> {
         ping: false,
         no_camera: false,
         camera_off: None,
+        grant: None,
         same_lan: false,
         v6_addrs: 0,
     };
@@ -205,6 +220,12 @@ fn args() -> Result<Args> {
                         );
                         args.camera_off = Some(value);
                     }
+                    "--grant" => {
+                        let (min, max) = value.split_once(':').context("--grant MIN:MAX")?;
+                        let (min, max): (u32, u32) = (min.parse()?, max.parse()?);
+                        anyhow::ensure!(0 < max && min <= max, "--grant MIN:MAX needs 0 < MAX and MIN <= MAX");
+                        args.grant = Some((min, max));
+                    }
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
                             Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
@@ -232,6 +253,11 @@ fn args() -> Result<Args> {
     // 100.64.0.0/10, and a replug would leave its MTU unset.
     if args.cell.is_some() && (args.nat || args.switch_at.is_some()) {
         bail!("--cell takes neither --nat nor --switch-at");
+    }
+    // The slot sits on `a`'s router's WAN side: a replug moves `a` off it, a
+    // shared router carries `b`'s packets too, and a cell call has its own.
+    if args.grant.is_some() && (args.cell.is_some() || args.switch_at.is_some() || args.same_lan) {
+        bail!("--grant takes none of --cell, --switch-at, --same-lan");
     }
     Ok(args)
 }
@@ -416,6 +442,20 @@ async fn run(args: Args) -> Result<()> {
             .set_condition(cond, LinkDirection::Egress)
             .await?;
     }
+    if let Some((min, max)) = args.grant {
+        let wan = net_a.interfaces().into_iter().next().context("net-a has no WAN")?;
+        let script = format!(
+            "set -e; tc qdisc replace dev {wan} root netem slot {min}ms {max}ms limit 10000; tc qdisc show dev {wan}",
+            wan = wan.name()
+        );
+        let mut cmd = tokio::process::Command::new("/bin/bash");
+        cmd.args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(out.join("grant-a.out"))?))
+            .stderr(Stdio::from(File::create(out.join("grant-a.log"))?));
+        let status = net_a.spawn_command(cmd).context("spawn grant")?.wait().await?;
+        anyhow::ensure!(status.success(), "the grant slot on net-a failed: {status}");
+    }
     if args.v6_addrs > 0 {
         anyhow::ensure!(args.dual_stack, "--v6-addrs needs --dual-stack");
         for (side, dev) in [(1, &a), (2, &b)] {
@@ -485,6 +525,7 @@ async fn run(args: Args) -> Result<()> {
             "ping": args.ping,
             "no_camera": args.no_camera,
             "camera_off_a": args.camera_off,
+            "grant_a_ms": args.grant.map(|(min, max)| [min, max]),
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
