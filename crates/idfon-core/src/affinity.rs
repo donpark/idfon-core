@@ -80,7 +80,8 @@ impl Paths {
 /// `docs/relay-capacity-2026-12-12.md`): San Francisco, Seoul, New Jersey.
 /// File data never goes through them (`bulk = auto`): relay bandwidth is a
 /// cost, so the free tier relays only small traffic. List a new region here
-/// before any app's relay setting names it.
+/// before any app's relay setting names it, spelled exactly as the apps name
+/// it (scheme, host, port): exclusion compares whole URLs.
 pub const IDFON_RELAYS: &[&str] = &[
     "https://relay.idfon.net:8443",
     "https://icn.relay.idfon.net",

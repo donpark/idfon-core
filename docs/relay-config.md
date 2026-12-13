@@ -124,9 +124,10 @@ and every endpoint will list them all in `urls`. Until the regional relays
 are deployed, the defaults name `relay.idfon.net` alone. There is still no
 lookup service: an endpoint takes the closest
 relay as home (iroh's net report), `RelayLookup` answers every id with every
-relay, and iroh sends a dial's first packets through each. Only the peer's
-home relay delivers them, so the connection meets there and stays
-(`tests/multi_relay.rs`). Nothing is published, and a phone that travels
+relay, and iroh sends a dial's first packets through each. The peer's home
+relay delivers them (as does any relay the peer is connected to, such as one
+it dialed through in the last minute), so the connection meets there and
+stays (`tests/multi_relay.rs`). Nothing is published, and a phone that travels
 needs no record updated.
 
 What it costs and where it stops:
@@ -142,16 +143,25 @@ What it costs and where it stops:
   farthest relay, and for the full 3 s probe timeout while one relay is
   down (measured 2026-12-12).
 - **A hung relay delays no dial** (tested): sends to each relay run
-  concurrently.
-- **A relay that dies moves its endpoints**, within a second, to the next
-  closest relay, and new dials find them there (tested). Connections open
-  through the dead relay don't move (iroh opens no relay path on an
+  concurrently. In the map it does delay startup on IPv4-only relays (the
+  point above).
+- **A relay that dies strands its endpoints until their next net report.**
+  Nothing in iroh re-homes on relay loss; a net report runs every 20-26 s
+  (or on a network change), and moving off a dead relay took 43-44 s
+  (measured 2026-12-12). Meanwhile dials by id can't reach those endpoints
+  (they can still dial out). After the report they are homed on the next
+  closest relay and new dials find them there (tested). Connections open
+  through the dead relay don't move either (iroh opens no relay path on an
   existing connection): they close at their idle timeout and the next dial
-  reconnects.
+  reconnects. Still better than one relay, whose outage strands everyone.
+  Running a net report when the home relay's connection fails would cut the
+  wait (not done: `Endpoint::network_change` would also make every
+  connection revalidate its paths).
 - **Every endpoint must list every relay.** A build whose `urls` lacks a
   relay can't dial peers homed there (they can still dial it). Add a region
   to the apps' default, the deployments and `affinity::IDFON_RELAYS` (which
-  keeps file data off the free relays) before peers home on it.
+  keeps file data off the free relays; spell each URL exactly as the apps
+  do, since it compares whole URLs) before peers home on it.
 
 ## Direct paths for contacts only (`relay-gate`)
 

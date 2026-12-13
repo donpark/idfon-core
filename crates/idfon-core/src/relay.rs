@@ -334,8 +334,9 @@ pub async fn dialable(endpoint: &iroh::Endpoint) {
 /// relay still gets ours as paths.
 ///
 /// With several relays (one per region), iroh sends a dial's first packets
-/// through every one; only the peer's home relay can deliver them, and the
-/// connection stays there (`tests/multi_relay.rs`). That costs the dialer a
+/// through every one; the peer's home relay delivers them (as does any relay
+/// the peer is connected to), and the connection stays there
+/// (`tests/multi_relay.rs`). That costs the dialer a
 /// connection to each relay (closed after 60 s idle), so it suits a handful
 /// of relays, not dozens (docs/relay-config.md, "Several relays").
 #[derive(Debug, Clone)]

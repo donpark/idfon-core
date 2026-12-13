@@ -1,8 +1,8 @@
 //! Several relays and no lookup service (docs/relay-config.md, "Several
 //! relays"). `relay::RelayLookup` answers every endpoint id with every relay
 //! in the map, and iroh sends a dial's first packets to every address it
-//! knows for the peer, so they reach the peer through its home relay, and the
-//! connection stays there.
+//! knows for the peer, so they reach the peer through its home relay (or any
+//! relay it is connected to), and the connection stays there.
 //!
 //! Each endpoint here has only its home relay in its map, so its home is
 //! fixed, and `relay_map_only` off, so it may still send through the others
@@ -119,7 +119,7 @@ async fn a_dial_by_id_meets_the_peer_on_its_home_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hung_relay_in_the_map_delays_no_dial() {
+async fn a_hung_relay_in_the_lookup_delays_no_dial() {
     let (r1, r2) = (relay().await, relay().await);
     let (hung, _hold) = hung_relay();
     let all = [&r1.url, &r2.url, &hung];
@@ -135,23 +135,32 @@ async fn a_hung_relay_in_the_map_delays_no_dial() {
     server.close().await;
 }
 
-/// When a relay dies, its endpoints move home to another relay and new dials
-/// find them there. Connections open through the dead relay don't move (iroh
-/// opens no relay path on an existing connection): they close at their idle
-/// timeout and the next dial reconnects.
+/// A relay's death leaves its endpoints homed on it until their next net
+/// report (iroh runs one every 20-26 s; 43-44 s to move, measured), and dials
+/// by id can't reach them meanwhile: nothing re-homes on relay loss itself.
+/// After the report they are homed on the next closest relay and new dials
+/// find them there. Here adding the fallback relay to the map runs that report
+/// at once. Connections open through the dead relay don't move (iroh opens no
+/// relay path on an existing connection): they close at their idle timeout.
 #[tokio::test(flavor = "multi_thread")]
-async fn when_a_relay_dies_its_endpoints_move_and_new_dials_find_them() {
+async fn a_dead_relays_endpoints_move_at_their_next_net_report() {
     let (r1, r2) = (relay().await, relay().await);
     let all = [&r1.url, &r2.url];
     let client = endpoint(&r1, &all).await;
     let server = endpoint(&r2, &all).await;
-    let fallback = r1.map.get(&r1.url).expect("r1 config");
-    server.insert_relay(r1.url.clone(), fallback).await;
     let conn = dial(&client, &server, Duration::from_secs(10)).await;
     assert_eq!(selected_relay(&conn), Some(r2.url.clone()));
     conn.close(0u32.into(), b"done");
 
     r2.server.shutdown().await.unwrap();
+    let unreachable = tokio::time::timeout(Duration::from_secs(3), client.connect(server.id(), ALPN)).await;
+    assert!(
+        !matches!(unreachable, Ok(Ok(_))),
+        "reached the server with its home relay dead"
+    );
+
+    let fallback = r1.map.get(&r1.url).expect("r1 config");
+    server.insert_relay(r1.url.clone(), fallback).await;
     let mut addr = server.watch_addr();
     tokio::time::timeout(Duration::from_secs(10), async {
         while !addr.get().relay_urls().any(|url| *url == r1.url) {
