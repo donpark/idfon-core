@@ -118,11 +118,13 @@ Worked examples (per field):
 
 ## Several relays
 
-idfon is adding one free relay per region (idfon-home
-`docs/relay-capacity-2026-12-12.md`; `affinity::IDFON_RELAYS` names them),
-and every endpoint will list them all in `urls`. Until the regional relays
-are deployed, the defaults name `relay.idfon.net` alone. There is still no
-lookup service: an endpoint takes the closest
+idfon runs one free relay per region (idfon-home
+`docs/relay-capacity-2026-12-12.md`; `affinity::IDFON_RELAYS` names them):
+`https://relay.idfon.net:8443` (San Francisco, beside the edge),
+`https://icn.relay.idfon.net` (Seoul) and `https://ewr.relay.idfon.net` (New
+Jersey), live since 2026-12-12. Every endpoint lists them all in `urls`: the
+apps' default, the edge and demo deployments, and the agents' `.env`. There
+is no lookup service: an endpoint takes the closest
 relay as home (iroh's net report), `RelayLookup` answers every id with every
 relay, and iroh sends a dial's first packets through each. The peer's home
 relay delivers them (as does any relay the peer is connected to, such as one
