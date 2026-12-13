@@ -2,8 +2,9 @@
   "name": "@idfon/core",
   "private": true,
   "scripts": {
-    "build": "bash ./scripts/iroh.sh build && bash ./scripts/idfond.sh build",
-    "clean": "cargo clean",
+    "build": "bash ./scripts/iroh.sh build && bash ./scripts/idfond.sh build && (python3 ./scripts/cargo-gc.py || echo 'cargo-gc failed; the build succeeded' >&2)",
+    "clean": "python3 ./scripts/cargo-gc.py",
+    "clean:all": "cargo clean",
     "test": "sh ./scripts/test-rust.sh",
     "fmt": "sh ./scripts/fmt.sh",
     "lint": "sh ./scripts/fmt.sh --check && sh ./scripts/check-lock.sh && cargo clippy --workspace --all-targets -- -D warnings",
