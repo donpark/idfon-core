@@ -70,8 +70,19 @@
 //!   that rung actually sends, so it says what the path has carried, not
 //!   what it never tried: a rung capped below the target (the lowest) or a
 //!   still picture would otherwise let it climb on no evidence, and the next
-//!   rung up would open there, as a climb at its configured rate did. With
-//!   no rung encoding (the camera off) the target holds where it was.
+//!   rung up would open there, as a climb at its configured rate did.
+//! - While no video goes out ([`Link::idle`]: the camera off, or stopped by
+//!   iOS while its user is in another app) the target holds where it was:
+//!   no drop and no climb. The path then carries none of our video, so its
+//!   queue and loss say nothing about our rate, and the round trip read in
+//!   place of the viewer's report carries the other side's queue. Until
+//!   2026-12-13 the drops ran anyway: on a real call from a phone on
+//!   cellular, round-trip spikes took the target to the floor during the 94
+//!   s her camera was off, and on the other phone during the 14 s its user
+//!   spent sharing a screenshot, so each camera came on at 100 kbps (a
+//!   smeared 720p picture) and climbed 1-2% a second from there. The cost:
+//!   a camera that comes back on a link that got worse meanwhile opens above
+//!   it, until the first drops take it down.
 //!
 //! WARNING: Regression Zone. The thresholds set what calls look and sound
 //! like on a weak link. Before and after changing one, run the checks listed
@@ -149,6 +160,10 @@ const AUDIO_BPS: f64 = 50_000.0;
 const ENCODER_YIELD: f64 = 0.65;
 /// The least a rung is retuned to.
 pub const FLOOR_BPS: u64 = 100_000;
+/// No video frame out for this long reads as the camera off ([`Link::idle`]):
+/// a camera sends 15-30 frames a second, and a rung switch has the next
+/// encoder going well within it.
+pub const VIDEO_IDLE: Duration = Duration::from_secs(1);
 
 /// The thresholds, as one value the simulator can vary. `Default` is what
 /// calls run (the constants above).
@@ -242,6 +257,9 @@ pub struct Link {
     /// What the encoding rung sent, in bits per second, over [`SENT_SPAN`];
     /// `None` while no rung encodes or one has just started.
     pub video: Option<u64>,
+    /// No video frame went out for [`VIDEO_IDLE`] or more: the camera is off
+    /// or stopped, or not on yet. The target holds.
+    pub idle: bool,
     /// The standing queue the viewer last reported on the path to it
     /// ([`crate::forward_delay::Report::queue`]); `None` without a fresh
     /// report. Read in place of the round trip when set.
@@ -262,6 +280,7 @@ impl From<&LinkSample> for Link {
             lost_packets: 0,
             path_generation: sample.path_generation,
             video: None,
+            idle: false,
             forward: None,
         }
     }
@@ -295,7 +314,8 @@ pub struct RateStats {
     pub held_queue: u32,
     /// Held: within [`HOLD`] of a drop, or a drop within its gap.
     pub held_drop: u32,
-    /// Held: no rung encoding (the camera off, or a rung just started).
+    /// Held: no video going out ([`Link::idle`]), or no rung's rate yet (one
+    /// just started).
     pub no_video: u32,
     /// Pulled down to [`SENT_CAP`] times what the rung sent.
     pub capped: u32,
@@ -468,6 +488,11 @@ impl RateControl {
         self.stats.reading(queue, self.queue_floor, source);
         let lossy = self.span_loss(now, &link).filter(|loss| *loss >= LOSSY);
         let loss = self.loss;
+        // No video on the path: nothing it reads is about our rate.
+        if link.idle {
+            self.stats.no_video += 1;
+            return None;
+        }
         let since_drop = self.dropped_at.map(|at| now.saturating_duration_since(at));
         // A threshold, raised to `share` of the scaled round-trip variation.
         let jittered = |threshold: Duration, share: f64| match (t.jitter_scaled, link.rtt_var) {
@@ -928,17 +953,18 @@ mod tests {
     }
 
     #[test]
-    fn with_no_rung_encoding_the_target_holds() {
+    fn with_no_rate_from_a_rung_the_target_holds() {
         let t0 = Instant::now();
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
-        // The camera is off: nothing encodes, nothing says what the path carries.
-        let camera_off = Link {
+        // A rung has just started: nothing says yet what the path carries.
+        let starting = Link {
             video: None,
             ..link(0, 0)
         };
-        assert!(run(&mut control, t0, 10.0, camera_off).is_empty());
+        assert!(run(&mut control, t0, 10.0, starting).is_empty());
         assert_eq!(control.applied(), 700_000);
-        // A queue still drops it: audio comes first.
+        // A queue still drops it: video goes out, and its keyframe may be
+        // what queued. Audio comes first.
         let queued = Link {
             video: None,
             ..link(40, 0)
@@ -946,6 +972,41 @@ mod tests {
         assert_eq!(
             control.sample(t0 + TICK * 60, queued).map(|change| change.bps),
             Some(595_000)
+        );
+    }
+
+    #[test]
+    fn with_no_video_going_out_the_target_holds_through_queues_and_loss() {
+        let t0 = Instant::now();
+        let mut control = RateControl::new(1_500_000, FLOOR_BPS, 2_000_000);
+        // The camera is off (2026-12-13): the round trip spikes and a span
+        // loses a fifth of its packets, none of them video.
+        let mut lost = 0;
+        let changes: Vec<_> = (1..=100u32)
+            .filter_map(|tick| {
+                lost += u64::from(tick % 5 == 0);
+                let link = Link {
+                    idle: true,
+                    video: None,
+                    sent_packets: u64::from(tick) * 5,
+                    lost_packets: lost * 5,
+                    ..link(if tick % 10 < 3 { 150 } else { 0 }, 0)
+                };
+                control.sample(t0 + TICK * tick, link)
+            })
+            .collect();
+        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!(control.applied(), 1_500_000, "the camera comes back where it left");
+        let stats = control.stats();
+        assert_eq!((stats.no_video, stats.ticks), (100, 100), "{stats:?}");
+        // Back on, a queue drops it as before.
+        let queued = Link {
+            video: None,
+            ..link(40, 0)
+        };
+        assert_eq!(
+            control.sample(t0 + TICK * 101, queued).map(|change| change.bps),
+            Some(1_275_000)
         );
     }
 
@@ -1081,11 +1142,11 @@ mod tests {
         control.sample(at(3), link(40, 10_000_000)); // drops on the queue
         control.sample(at(4), link(40, 10_000_000)); // held: inside the drop gap
         control.sample(at(5), link(0, 10_000_000)); // held: inside the hold
-        let camera_off = Link {
+        let no_rate = Link {
             video: None,
             ..link(0, 0)
         };
-        control.sample(at(11), camera_off); // held: nothing encodes
+        control.sample(at(11), no_rate); // held: no rung's rate yet
         control.sample(at(12), link(0, 100_000)); // capped at twice the 100k sent
         let stats = control.stats();
         assert_eq!(

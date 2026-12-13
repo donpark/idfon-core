@@ -1674,6 +1674,44 @@ Measure first — everything below needs the same instrumentation to prove out.
       untouched here, so it's older. Not checked: that a queue drop stood
       on the tbf. On `cap500` most of the queue sits in the sender's QUIC
       window, which the tbf backlog doesn't show.
+25. **The camera off holds the rate** (2026-12-13). A real call from a
+    phone on cellular to one on home Wi-Fi: her camera was off for the
+    first 94 s and his went off for 14 s while he shared a screenshot from
+    another app (iOS stops the camera in the background). In both gaps the
+    controller kept dropping its target on round-trip spikes (the cellular
+    link stalled to 175–630 ms every 20–30 s), though the path carried none
+    of that side's video and the round trip, read in place of the viewer's
+    report, carries the other side's queue: hers went 177 → 100 kbps, his
+    1.7 Mbps → 100 kbps. Each camera came back on at the floor, a smeared
+    720p picture, and climbed 1–2% a second. The module docs already said
+    the target holds with the camera off; the drop branch ran before that
+    check. The settled rate kept for the next call also counted the
+    camera-off ticks, so her next cellular call would have started at the
+    floor.
+    - **Now:** `Link::idle` (no video frame out for `VIDEO_IDLE`, 1 s, and
+      no rung's encoder reporting a rate; the driver reads the publisher's
+      sent frame counts) holds the target: no drop, no climb, counted as
+      `no_video`. A rung that has just started (frames out, no rate yet)
+      still drops on a queue, since its keyframe may be what queued. The
+      settled rate counts only ticks with video going out. The driver logs
+      `video rate: no video going out: holding` and `video going out`.
+    - **The lab** (`--camera-off FROM:TO` on side a; `0:30` the call
+      starting with it off, `15:30` a gap; 3 cells × 2 seeds, arms paired):
+      where the base build dropped in the gap (`cap1200` seed 1), the
+      camera came back at 325 and 370 kbps against 450 and 570 held, and b
+      received 519 → 785 and 412 → 577 kbps over the 15 s after. On the
+      other calls the base build didn't drop in the gap (the lab's spikes
+      are rarer than that phone's) and the arms matched. Audio after the
+      camera came back: 3210 → 2578 ms starved over all 12 pairs (both
+      sides, 15 s each); whole calls 7785 → 7032 ms. The cost named in the
+      module docs (a camera that returns to a worse link opens above it)
+      didn't show here.
+    - **The checks** (`check`, 3 seeds, base = the same tree without the
+      fix): every contract held on every cell; paired audio within limits
+      everywhere (`cap500` 4033 → 2598 ms, `cap1200` 3035 → 2773,
+      `wifi-fades` 3487 → 4009, `wifi` 5 → 18); video p50 within the lab's
+      A/A noise. Only a call's first second (before the first frame) and
+      camera gaps differ.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
