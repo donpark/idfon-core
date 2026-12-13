@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delete cargo build intermediates that no current build uses (`pnpm clean`;
+"""Delete superseded and idle cargo build intermediates (`pnpm clean`;
 `pnpm build` here and in idfon-sdk run it after building).
 
 cargo never deletes a unit (one crate x target x features x profile x deps)
@@ -37,7 +37,10 @@ LOCK_FILES = ('.cargo-build-lock', '.cargo-lock')
 HASH_RE = re.compile(r'-([0-9a-f]{16})(?=\.|$)')
 # Fingerprint fields that name a unit config. Left out: deps (what a newer
 # copy supersedes), rustc (a toolchain update supersedes), local and
-# declared_features (change without making a different artifact).
+# declared_features (change without making a different artifact). Build-script
+# run units zero target/profile/path/config/compile_kind, so all of a package's
+# runs in a profile share a key; the older ones stay live through the deps of
+# the units that use them.
 CONFIG_FIELDS = ('features', 'target', 'profile', 'path', 'rustflags', 'config', 'compile_kind')
 
 
@@ -107,7 +110,10 @@ def lock_all(profs):
 
 
 def collect(profs):
-    units, incr = [], []
+    """Units, incremental session dirs, and new-layout unit dirs that hold files
+    but no fingerprint/ (a delete cut short, or a build that died mid-unit).
+    Empty fingerprint-less dirs (cargo makes them for doctest units) stay."""
+    units, incr, orphans = [], [], []
     for prof in profs:
         oldfp = os.path.join(prof, '.fingerprint')
         if os.path.isdir(oldfp):
@@ -139,6 +145,8 @@ def collect(profs):
                     for h in os.scandir(pkg.path):
                         fpd = os.path.join(h.path, 'fingerprint')
                         if not os.path.isdir(fpd):
+                            if h.is_dir(follow_symlinks=False) and has_files(h.path):
+                                orphans.append(h.path)
                             continue
                         u = Unit(pkg.name)
                         read_fingerprint_dir(fpd, u, prof)
@@ -147,7 +155,11 @@ def collect(profs):
         inc = os.path.join(prof, 'incremental')
         if os.path.isdir(inc):
             incr += [e.path for e in os.scandir(inc) if e.is_dir(follow_symlinks=False)]
-    return units, incr
+    return units, incr, orphans
+
+
+def has_files(path):
+    return any(fns for _, _, fns in os.walk(path))
 
 
 def newest_mtime(path, depth):
@@ -188,14 +200,35 @@ def freed_bytes(inodes, keys):
     return sum(inodes[i][1] for i in set(keys) if inodes[i][2] >= inodes[i][0])
 
 
+ERRORS = []
+
+
+def _rmtree_error(func, path, exc):
+    ERRORS.append(path)
+
+
+def rmtree(path):
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_rmtree_error)
+    else:
+        shutil.rmtree(path, onerror=_rmtree_error)
+
+
 def remove(path):
     if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path, ignore_errors=True)
+        # fingerprint/ first: a unit cut short mid-delete must look unbuilt to
+        # cargo, not fresh with half its out/ gone.
+        fp = os.path.join(path, 'fingerprint')
+        if os.path.isdir(fp):
+            rmtree(fp)
+        rmtree(path)
     else:
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
+        except OSError:
+            ERRORS.append(path)
 
 
 def main():
@@ -222,7 +255,7 @@ def main():
         print('cargo-gc: a cargo build is running in this target dir; skipped')
         return 0
 
-    units, incr = collect(profs)
+    units, incr, orphans = collect(profs)
     roots = [u for u in units if u.mtime >= grace_cut]
     newest = {}
     for u in units:
@@ -241,11 +274,12 @@ def main():
 
     garbage = [u for u in units if id(u) not in live]
     stale_incr = [p for p in incr if newest_mtime(p, 2) < grace_cut]
+    stale_orphans = [p for p in orphans if newest_mtime(p, 2) < grace_cut]
 
     inodes, unit_inodes = {}, []
     for u in garbage:
         unit_inodes.append((u.pkg, [i for p in u.paths for i in account(p, inodes)]))
-    for p in stale_incr:
+    for p in stale_incr + stale_orphans:
         account(p, inodes)
     freed = freed_bytes(inodes, inodes.keys())
     per_pkg = collections.Counter()
@@ -257,20 +291,26 @@ def main():
         for u in garbage:
             for p in u.paths:
                 remove(p)
-        for p in stale_incr:
-            shutil.rmtree(p, ignore_errors=True)
+        for p in stale_incr + stale_orphans:
+            rmtree(p)
         for prof in profs:  # new layout leaves empty build/<pkg>/ dirs
             b = os.path.join(prof, 'build')
             if os.path.isdir(b) and not os.path.isdir(os.path.join(prof, '.fingerprint')):
                 for pkg in os.scandir(b):
                     if pkg.is_dir(follow_symlinks=False) and not any(os.scandir(pkg.path)):
-                        os.rmdir(pkg.path)
+                        try:
+                            os.rmdir(pkg.path)
+                        except OSError:
+                            pass
     for fd in locks:
         os.close(fd)
 
     verb = 'would free' if a.dry_run else 'freed'
     print(f'cargo-gc: {verb} {freed / 2**30:.1f} GiB: {len(garbage)} of {len(units)} units, '
-          f'{len(stale_incr)} of {len(incr)} incremental sessions ({target})')
+          f'{len(stale_incr)} of {len(incr)} incremental sessions'
+          f'{f", {len(stale_orphans)} unbuilt unit dirs" if stale_orphans else ""} ({target})')
+    if ERRORS:
+        print(f'cargo-gc: {len(ERRORS)} paths could not be deleted (freed is an upper bound), e.g. {ERRORS[0]}')
     if a.verbose:
         for pkg, n in per_pkg.most_common(10):
             print(f'  {n / 2**30:6.2f} GiB  {pkg}')

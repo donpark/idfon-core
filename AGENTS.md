@@ -315,8 +315,8 @@ same way.
   -- -D warnings`; `pnpm test` runs it first). Fix a clippy warning rather than
   allowing it; a targeted `#[allow(..., reason = "...")]` only where the fix is
   worse.
-- `pnpm clean` (`scripts/cargo-gc.py`, `-n` for a dry run) deletes cargo
-  units no current build uses: copies a newer build of the same config
+- `pnpm clean` (`scripts/cargo-gc.py`, `-n` for a dry run) deletes stale cargo
+  units: copies a newer build of the same config
   superseded (once 2 days old), configs unbuilt for 30 days, and incremental
   sessions idle for 2 days. It skips while a cargo build holds the target dir
   and touches only cargo's profile dirs. `pnpm build` (and idfon-sdk's) runs
