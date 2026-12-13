@@ -14,8 +14,14 @@
 //! one).
 //!
 //! ```text
-//! video_pair --name a --dir <dir> --seconds 30 [--camera-at 0] [--loopback] [--content <file>] [--audio liquid]
+//! video_pair --name a --dir <dir> --seconds 30 [--camera-at 0] [--camera-off FROM:TO] [--loopback]
+//!     [--content <file>] [--audio liquid]
 //! ```
+//!
+//! `--camera-off FROM:TO` turns the camera off FROM seconds in and back on at
+//! TO, as a phone's goes off when its user turns it off or leaves the app
+//! (iOS stops the camera in the background); FROM 0 starts the call with it
+//! off.
 //!
 //! Audio is Opus at 48 kHz, or with `--audio liquid` a stand-in for
 //! LiquidCodec at 24 kHz ([`liquid_stand_in`]).
@@ -69,6 +75,8 @@ struct Args {
     dir: PathBuf,
     seconds: u64,
     camera_at: u64,
+    /// `--camera-off FROM:TO`: the camera off from FROM to TO seconds in.
+    camera_off: Option<(u64, u64)>,
     loopback: bool,
     /// `--content <file>`: real footage in place of the gradient.
     clip: Option<PathBuf>,
@@ -86,6 +94,7 @@ fn args() -> Args {
         dir: PathBuf::new(),
         seconds: 30,
         camera_at: 0,
+        camera_off: None,
         loopback: false,
         clip: None,
         liquid: false,
@@ -102,6 +111,10 @@ fn args() -> Args {
             "--dir" => args.dir = value.into(),
             "--seconds" => args.seconds = value.parse().unwrap(),
             "--camera-at" => args.camera_at = value.parse().unwrap(),
+            "--camera-off" => {
+                let (from, to) = value.split_once(':').expect("--camera-off FROM:TO");
+                args.camera_off = Some((from.parse().unwrap(), to.parse().unwrap()));
+            }
             "--rotate" => args.rotate = Some(value.parse().unwrap()),
             "--content" => args.clip = (value != "gradient").then(|| value.into()),
             "--audio" => {
@@ -303,7 +316,15 @@ fn main() {
         "publish failed: {}",
         take(media::media_live_last_error(call))
     );
-    if args.camera_at > 0 {
+    let camera_on = {
+        let (camera_at, off) = (Duration::from_secs(args.camera_at), args.camera_off);
+        move |elapsed: Duration| {
+            elapsed >= camera_at
+                && off
+                    .is_none_or(|(from, to)| elapsed < Duration::from_secs(from) || elapsed >= Duration::from_secs(to))
+        }
+    };
+    if !camera_on(Duration::ZERO) {
         // A video publish starts with the camera on; this side turns it on later.
         media::media_live_set_video_enabled(call, 0);
     }
@@ -349,7 +370,6 @@ fn main() {
     };
     let camera = {
         let stop = stop.clone();
-        let camera_at = Duration::from_secs(args.camera_at);
         let clip = args.clip.as_deref().map(Clip::open);
         std::thread::spawn(move || {
             // Without a clip: a smooth gradient that drifts, with a moving
@@ -357,12 +377,12 @@ fn main() {
             let (w, h) = (WIDTH as usize, HEIGHT as usize);
             let pool = if clip.is_none() { noise(w * h * 4) } else { Vec::new() };
             let mut frame = vec![0u8; w * h * 4];
-            let mut enabled = camera_at.is_zero();
+            let mut enabled = camera_on(Duration::ZERO);
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                if !enabled && started.elapsed() >= camera_at {
-                    media::media_live_set_video_enabled(call, 1);
-                    enabled = true;
+                if camera_on(started.elapsed()) != enabled {
+                    enabled = !enabled;
+                    media::media_live_set_video_enabled(call, enabled as u8);
                 }
                 if let Some(clip) = &clip {
                     clip.draw(n, &mut frame);

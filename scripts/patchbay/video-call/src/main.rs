@@ -8,8 +8,13 @@
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
 //!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--wander-seed N] [--ping]
-//!     [--no-camera] [--cell CARRIER/SCENARIO [--cell-start MS] [--cell-dir DIR]]
+//!     [--no-camera] [--camera-off FROM:TO]
+//!     [--cell CARRIER/SCENARIO [--cell-start MS] [--cell-dir DIR]]
 //! ```
+//!
+//! `--camera-off FROM:TO` turns `a`'s camera off from FROM to TO seconds into
+//! its run (FROM 0: it starts off), as a phone's camera goes off while its
+//! user is in another app; `b`'s stays on.
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
 //! and `dc` with the relay. The condition goes on the egress of both `a` and
@@ -117,6 +122,8 @@ struct Args {
     ping: bool,
     /// Both cameras stay off: an audio-only call.
     no_camera: bool,
+    /// `a`'s camera is off from the first to the second second of its run.
+    camera_off: Option<String>,
     /// Both sides on one router, as two phones on one home network.
     same_lan: bool,
     /// Routable IPv6 addresses added to each side's LAN interface, as a phone's
@@ -156,6 +163,7 @@ fn args() -> Result<Args> {
         wander_seed: None,
         ping: false,
         no_camera: false,
+        camera_off: None,
         same_lan: false,
         v6_addrs: 0,
     };
@@ -189,6 +197,14 @@ fn args() -> Result<Args> {
                     "--cell" => args.cell = Some(value),
                     "--cell-start" => args.cell_start = value.parse()?,
                     "--cell-dir" => args.cell_dir = value.into(),
+                    "--camera-off" => {
+                        let (from, to) = value.split_once(':').context("--camera-off FROM:TO")?;
+                        anyhow::ensure!(
+                            from.parse::<u64>()? < to.parse::<u64>()?,
+                            "--camera-off FROM:TO needs FROM before TO"
+                        );
+                        args.camera_off = Some(value);
+                    }
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
                             Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
@@ -468,6 +484,7 @@ async fn run(args: Args) -> Result<()> {
             "cell_start_ms": args.cell.as_ref().map(|_| args.cell_start),
             "ping": args.ping,
             "no_camera": args.no_camera,
+            "camera_off_a": args.camera_off,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
@@ -647,6 +664,9 @@ async fn run(args: Args) -> Result<()> {
         if args.no_camera {
             // The camera turns on after the call ends.
             pair_args.extend(["--camera-at", &camera_never]);
+        }
+        if let (Some(off), "a") = (&args.camera_off, name) {
+            pair_args.extend(["--camera-off", off.as_str()]);
         }
         match (&cell, name) {
             (Some((dir, user)), "a") => sides.push(spawn_cell(dev, dir, user, &args, &pair_args, &env, &out)?),
