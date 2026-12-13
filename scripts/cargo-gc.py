@@ -220,7 +220,10 @@ def remove(path):
         # cargo, not fresh with half its out/ gone.
         fp = os.path.join(path, 'fingerprint')
         if os.path.isdir(fp):
+            failed = len(ERRORS)
             rmtree(fp)
+            if len(ERRORS) > failed:
+                return  # keep out/: a fingerprint without its outputs would look fresh
         rmtree(path)
     else:
         try:
