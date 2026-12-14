@@ -85,6 +85,10 @@ struct Args {
     /// `--rotate DEG`: halfway through, say the camera turned DEG clockwise
     /// (`media_video_set_rotation`), as a phone held sideways does.
     rotate: Option<u32>,
+    /// `--start JSON`: where the last call with this peer settled
+    /// (`media_video_set_start`, e.g. `{"rung":"low","bps":125000}`), as an
+    /// app keeps it per contact and network.
+    start: Option<String>,
 }
 
 fn args() -> Args {
@@ -99,6 +103,7 @@ fn args() -> Args {
         clip: None,
         liquid: false,
         rotate: None,
+        start: None,
     };
     while let Some(flag) = it.next() {
         if flag == "--loopback" {
@@ -116,6 +121,7 @@ fn args() -> Args {
                 args.camera_off = Some((from.parse().unwrap(), to.parse().unwrap()));
             }
             "--rotate" => args.rotate = Some(value.parse().unwrap()),
+            "--start" => args.start = Some(value),
             "--content" => args.clip = (value != "gradient").then(|| value.into()),
             "--audio" => {
                 args.liquid = match value.as_str() {
@@ -291,6 +297,14 @@ fn main() {
 
     let call_id = CString::new("video-pair").unwrap();
     let call = media::media_call_open(call_id.as_c_str().into());
+    if let Some(start) = &args.start {
+        let start = CString::new(start.as_str()).unwrap();
+        assert_eq!(
+            video::media_video_set_start(call, start.as_c_str().into()),
+            0,
+            "--start: unreadable"
+        );
+    }
     let source = CString::new("push").unwrap();
     if args.liquid {
         liquid_stand_in::register();
