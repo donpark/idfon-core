@@ -647,6 +647,11 @@ pub struct VideoRateRecord {
     /// sent about half its target and the cap, not the link, held the rate.
     #[serde(default)]
     pub climb_capped: u32,
+    /// Climbs past the 8%-a-second step, back to the highest rate the rung
+    /// sent enough for within 30 s (a still picture or a camera flip had
+    /// pulled the cap down).
+    #[serde(default)]
+    pub returned: u32,
     /// Held by a queue between the climb threshold and the drop's.
     pub held_queue: u32,
     /// Held after a drop, or a drop held back within its gap.

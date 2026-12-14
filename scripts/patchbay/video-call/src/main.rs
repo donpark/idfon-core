@@ -8,7 +8,8 @@
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
 //!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--wander-seed N] [--ping]
-//!     [--no-camera] [--camera-off FROM:TO] [--grant MIN:MAX] [--start RUNG:BPS]
+//!     [--no-camera] [--camera-off FROM:TO] [--still EVERY:LASTS] [--gaps EVERY:MS] [--grant MIN:MAX]
+//!     [--start RUNG:BPS]
 //!     [--cell CARRIER/SCENARIO [--cell-start MS] [--cell-dir DIR]]
 //! ```
 //!
@@ -32,6 +33,13 @@
 //! `--camera-off FROM:TO` turns `a`'s camera off from FROM to TO seconds into
 //! its run (FROM 0: it starts off), as a phone's camera goes off while its
 //! user is in another app; `b`'s stays on.
+//!
+//! `--still EVERY:LASTS` holds `a`'s picture still LASTS seconds of every
+//! EVERY (the same frame again, as a phone set down or a camera flip): its
+//! encoder sends little, and the video rate's sent cap reads it.
+//!
+//! `--gaps EVERY:MS` stops `a`'s frames for MS milliseconds every EVERY
+//! seconds, as a phone's camera flip rebuilds its capture session.
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
 //! and `dc` with the relay. The condition goes on the egress of both `a` and
@@ -141,6 +149,10 @@ struct Args {
     no_camera: bool,
     /// `a`'s camera is off from the first to the second second of its run.
     camera_off: Option<String>,
+    /// `--still EVERY:LASTS`: `a`'s picture still LASTS seconds of every EVERY.
+    still: Option<String>,
+    /// `--gaps EVERY:MS`: `a`'s frames stop MS milliseconds every EVERY seconds.
+    gaps: Option<String>,
     /// `a`'s uplink waits this many ms (min, max) for a send slot when idle.
     grant: Option<(u32, u32)>,
     /// Both sides' kept start, as video_pair `--start` JSON.
@@ -185,6 +197,8 @@ fn args() -> Result<Args> {
         ping: false,
         no_camera: false,
         camera_off: None,
+        still: None,
+        gaps: None,
         grant: None,
         start: None,
         same_lan: false,
@@ -227,6 +241,22 @@ fn args() -> Result<Args> {
                             "--camera-off FROM:TO needs FROM before TO"
                         );
                         args.camera_off = Some(value);
+                    }
+                    "--still" => {
+                        let (every, lasts) = value.split_once(':').context("--still EVERY:LASTS")?;
+                        anyhow::ensure!(
+                            lasts.parse::<u64>()? < every.parse::<u64>()?,
+                            "--still EVERY:LASTS needs LASTS under EVERY"
+                        );
+                        args.still = Some(value);
+                    }
+                    "--gaps" => {
+                        let (every, ms) = value.split_once(':').context("--gaps EVERY:MS")?;
+                        anyhow::ensure!(
+                            ms.parse::<u64>()? < every.parse::<u64>()? * 1_000,
+                            "--gaps EVERY:MS needs MS under EVERY seconds"
+                        );
+                        args.gaps = Some(value);
                     }
                     "--start" => {
                         let (rung, bps) = value.split_once(':').context("--start RUNG:BPS")?;
@@ -541,6 +571,8 @@ async fn run(args: Args) -> Result<()> {
             "ping": args.ping,
             "no_camera": args.no_camera,
             "camera_off_a": args.camera_off,
+            "still_a": args.still,
+            "gaps_a": args.gaps,
             "grant_a_ms": args.grant.map(|(min, max)| [min, max]),
             "start": args.start,
             "shaping": "egress of both a and b, one-way latency each",
@@ -725,6 +757,12 @@ async fn run(args: Args) -> Result<()> {
         }
         if let (Some(off), "a") = (&args.camera_off, name) {
             pair_args.extend(["--camera-off", off.as_str()]);
+        }
+        if let (Some(still), "a") = (&args.still, name) {
+            pair_args.extend(["--still", still.as_str()]);
+        }
+        if let (Some(gaps), "a") = (&args.gaps, name) {
+            pair_args.extend(["--gaps", gaps.as_str()]);
         }
         if let Some(start) = &args.start {
             pair_args.extend(["--start", start.as_str()]);

@@ -1862,6 +1862,77 @@ Measure first — everything below needs the same instrumentation to prove out.
     audio starved 12.5 → 8.3 s; `cap500`, `cap1200`, `wifi` and `lte-wander` (2 seeds) passed every
     contract and audio line. Raising the priority alone, or only opening
     the track again, left one side in five without reports.
+29. **The climb returns after a still picture or a camera flip**
+    (2026-12-13). On a real call from a phone on cellular that otherwise
+    ran 720p at 2 Mbps both ways, three camera flips in 4 s took the
+    phone's target from 2 Mbps to 846 kbps within 2.4 s, with the viewer's
+    queue at 0–9 ms; the back camera then saw a nearly black picture
+    (230–350 kbps sent at a full 30 fps) and took it on to 461 kbps, and the
+    climb took 50 s to get back to 2 Mbps. Still moments earlier in the call
+    cut it to 1.3–1.5 Mbps the same way. Twice what the rung sent
+    (`SENT_CAP`) capped the target: a flip rebuilds the capture session and
+    loses frames (the three lost about 1 s in 6 s), and a still or dark
+    picture sends a fraction of the target. The cap came down with it, and
+    nothing but the 8%-a-second climb, held by the uplink's standing delay
+    on 43% of the ticks, brought it back. Two changes:
+
+    - **A gap in the camera's frames is not sending little.** A tick with
+      no new camera frame (counted as the app pushes them, not as they go
+      out: a backed-up path or a rung's encoder starting stalls those, 2-3
+      times a side per call on the lab's 500 kbps link) clears the sent
+      average, and none is read for the next second
+      (the encoder's own rate covers its last second); the rung then
+      encodes `SENT_SPAN` again before its rate caps the target, about 3 s
+      in all, during which the target holds (a queue still drops it). The
+      quality log says `video rate: frame gap`.
+    - **The climb returns.** A climb returns at once to the highest target
+      the rung sent enough for since the last drop, on the same rung and
+      path, if it did so within 30 s (`CARRIED_SPAN`;
+      `video_rate.returned` counts the ticks). The cap still bounds it, so
+      the target follows what the encoder sends back up, at most doubling
+      with each `SENT_SPAN`, instead of 8% a second.
+
+    Tried first and dropped: holding the target over the cap, at the rate
+    the rung last sent enough for, for up to 30 s (libwebrtc's estimate
+    likewise does not fall while its encoder sends less than it allows).
+    The simulator liked it (harness direct with stills 464 → 948 kbps), but
+    in the lab with `--still 15:5` (new: side a's picture stands still 5 s
+    of every 15) the capped cells failed their audio line: `cap1200`
+    starved 1459 → 2513 ms (limit 1824) and `cap500` 2341 → 4593 ms (limit
+    2926), worse on the side with no stills too. When the picture moved
+    again the encoder sent the held rate at once into a link that could
+    not carry it. The return keeps the cap: the encoder never sends more
+    than twice what it just sent.
+
+    Simulator (`still:on`, new: the picture stands still 5 s of every 15,
+    sending a quarter of a moving one's frames; `enc:vt`, rate on), video
+    received and audio starved, before → after:
+
+    | Link | Video, still:on | Starved, still:on | Moving picture |
+    | --- | --- | --- | --- |
+    | harness direct | 464 → 625 kbps | 0 → 0 ms | unchanged |
+    | harness cap1200 | 303 → 357 kbps | 0 → 7 ms | unchanged |
+    | harness cap500 | 261 → 256 kbps | 410 → 434 ms | unchanged |
+    | wifi-0.5% | 322 → 380 kbps | 96 → 86 ms | 699 → 675 kbps, 90 → 94 ms |
+    | cell-wander | 347 → 379 kbps | 3 → 7 ms | unchanged |
+    | weak-4g | 184 → 210 kbps | 289 → 293 ms | 382 → 377 kbps, 296 → 302 ms |
+    | 500k-40ms | 97 → 108 kbps | 72 → 151 ms | unchanged |
+    | far-relay-0.5% | 200 → 237 kbps | 507 → 510 ms | 458 → 462 kbps |
+
+    Lab, paired against main (audio starved summed over 3 seeds and both
+    sides; video rate p50), `--still 15:5`: `cap1200` 2013 → 2129 ms (limit
+    2516), 542 → 624 kbps; `cap500` 3862 → 3979 ms (limit 4828), 187 → 192
+    kbps; `lte-wander` 0 → 0 ms, 649 → 671 kbps; `wifi` 94 → 18 ms, 855 →
+    921 kbps. With `--gaps 10:500` (new: side a's camera stops 500 ms
+    every 10 s, as a flip does): `cap1200` 2708 → 2322 ms, `cap500` 6039 → 4535 ms,
+    `lte-wander` 0 → 0 ms, `wifi` 116 → 13 ms, 905 → 934 kbps; 48 frame
+    gaps read on side a, none on side b, and sent-cap ticks fell 19 → 4.
+    The full `check` suite (moving pictures, no gaps) passed 6 of 8 cells;
+    `cap250` (4101 → 5725 ms, limit 5126) and `wifi-fades` (3624 → 4616
+    ms, limit 4530) went over, but the new code never acted in any suite
+    cell (no return, no frame gap, the same drop reasons per seed), so that
+    is the lab's noise; an earlier clean 6-seed `wifi-fades` pair passed
+    (9106 → 8364 ms).
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
