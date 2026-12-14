@@ -655,10 +655,13 @@ impl RateControl {
 }
 
 /// Where a call starts with no settled rate kept for the contact on that
-/// network: under the medium rung's 700 kbps. A 1:1 viewer opens the top rung
-/// at this rate, and 700 kbps flooded a 500 kbps link's first seconds
+/// network, and the least any call starts at ([`start_from`]): under the
+/// medium rung's 700 kbps. A 1:1 viewer opens the top rung (720p) at this
+/// rate, and 700 kbps flooded a 500 kbps link's first seconds
 /// (docs/media-adaptation.md item 19). The climb is 8% a second, so a fast
-/// link reaches 700 kbps in about 6 s.
+/// link reaches 700 kbps in about 6 s. VideoToolbox sends 50-70% of its
+/// target here, so 720p gets about 225-315 kbps: over the 250 kbps where
+/// HEVC 720p starts to look better than 480p.
 pub const FIRST_START_BPS: u64 = 450_000;
 
 /// One sample of the rate a second at most.
@@ -727,9 +730,18 @@ impl RateMemory {
 }
 
 /// Where a call starts when the last one with the same contact on the same
-/// network settled at `settled`.
-pub fn start_from(settled: u64, floor: u64, ceiling: u64) -> u64 {
-    ((settled as f64 * START_SHARE) as u64).clamp(floor, ceiling.max(floor))
+/// network settled at `settled` (`None`: none kept): [`START_SHARE`] under
+/// it, but never under [`FIRST_START_BPS`], and never over `ceiling`.
+///
+/// A kept rate only ever raises the start. Until 2026-12-13 it lowered it
+/// too, down to the floor: a call cut to 100 kbps by a bug kept 100 kbps,
+/// the next started there on a link that carried far more, climbed to 280
+/// kbps in a minute (a cellular uplink's standing delay held the climb), and
+/// kept that for the one after. Whatever lowered the last call, the next
+/// starts sharp and comes down only if its own link pushes back.
+pub fn start_from(settled: Option<u64>, ceiling: u64) -> u64 {
+    let kept = settled.map_or(0, |bps| (bps as f64 * START_SHARE) as u64);
+    kept.max(FIRST_START_BPS).min(ceiling)
 }
 
 #[cfg(test)]
@@ -1227,9 +1239,14 @@ mod tests {
     }
 
     #[test]
-    fn a_call_starts_under_where_the_last_one_settled() {
-        assert_eq!(start_from(600_000, FLOOR_BPS, 2_000_000), 480_000);
-        assert_eq!(start_from(110_000, FLOOR_BPS, 2_000_000), FLOOR_BPS);
-        assert_eq!(start_from(5_000_000, FLOOR_BPS, 2_000_000), 2_000_000);
+    fn a_call_starts_under_where_the_last_one_settled_but_never_low() {
+        assert_eq!(start_from(Some(1_000_000), 2_000_000), 800_000);
+        assert_eq!(start_from(Some(5_000_000), 2_000_000), 2_000_000);
+        assert_eq!(start_from(None, 2_000_000), FIRST_START_BPS);
+        // A low call kept (the floor, or a stalled climb) doesn't lower the next.
+        assert_eq!(start_from(Some(FLOOR_BPS), 2_000_000), FIRST_START_BPS);
+        assert_eq!(start_from(Some(560_000), 2_000_000), FIRST_START_BPS);
+        // Under a ceiling below the first start, the ceiling.
+        assert_eq!(start_from(Some(1_000_000), 300_000), 300_000);
     }
 }

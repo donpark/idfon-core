@@ -1443,7 +1443,8 @@ fn live_video_rungs_shaped(codec: VideoCodec, landscape: bool) -> Vec<VideoRendi
     // 480x854: 63 VMAF at 200 kbps against H.264's 58 at 360x640. Halving the
     // frame rate cost a handheld clip 10-20 points, so every rung stays at the
     // camera's rate. The low rung is 200 kbps, not 250: at 250 a 500 kbps link
-    // lost frames and audio.
+    // lost frames and audio. Nothing above 720p: a larger rung would go out
+    // on Wi-Fi only, or on the user's explicit choice (2026-12-13).
     let low = match codec {
         VideoCodec::H265 => rung("low", 480, 854, 200_000),
         _ => rung("low", 360, 640, 200_000),

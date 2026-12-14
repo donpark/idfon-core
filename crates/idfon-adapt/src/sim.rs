@@ -1038,7 +1038,7 @@ impl<'a> Sim<'a> {
         let hint = s.policy.start_hint.as_deref();
         let abr = match s.policy.rungs {
             RungPolicy::SlideUp => Abr::Up(SlideUp::new(ladder, epoch, Some(&sample), hint)),
-            RungPolicy::SlideDown => Abr::Down(SlideDown::new(ladder, epoch, hint)),
+            RungPolicy::SlideDown => Abr::Down(SlideDown::new(ladder, epoch)),
         };
         let mut rungs: Vec<&RungModel> = s.rungs.iter().collect();
         rungs.sort_by_key(|rung| rung.bitrate);

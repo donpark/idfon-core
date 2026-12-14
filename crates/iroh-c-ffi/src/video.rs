@@ -738,7 +738,7 @@ enum Abr {
 impl Abr {
     fn new(one_to_one: bool, rungs: Vec<Rung>, now: Instant, link: Option<&LinkSample>, hint: Option<&str>) -> Self {
         if one_to_one {
-            Abr::Down(SlideDown::new(rungs, now, hint))
+            Abr::Down(SlideDown::new(rungs, now))
         } else {
             Abr::Up(SlideUp::new(rungs, now, link, hint))
         }

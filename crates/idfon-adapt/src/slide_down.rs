@@ -9,10 +9,14 @@
 //! rate the publisher already runs, so the top rung (720p) at 300 kbps costs
 //! what the middle one would; the rung sets only the picture size. So:
 //!
-//! - It starts on the top rung, unless the last call settled on the lowest.
-//!   The publisher's rate starts under where the last call settled, or at
-//!   [`FIRST_START_BPS`](crate::video_rate::FIRST_START_BPS), and moves
-//!   from there.
+//! - It always starts on the top rung (720p), and the publisher's rate at
+//!   [`FIRST_START_BPS`](crate::video_rate::FIRST_START_BPS) or more
+//!   ([`start_from`](crate::video_rate::start_from)), and moves down from
+//!   there as fast as the link pushes back. Until 2026-12-13 a call whose
+//!   last call with the contact settled on the lowest rung started there,
+//!   at that call's rate: one bad call (a camera-off bug cut its rate to
+//!   the floor) made the next start blurry at 100 kbps on 480p, and that
+//!   call kept a low rate for the one after.
 //! - On the top rung it leaves congestion to the publisher's rate. It drops
 //!   to the lowest rung when frames run very late or skips repeat, when the
 //!   audio runs dry [`DRY_SPELLS`] times within [`DRY_WINDOW`], or when the
@@ -93,7 +97,6 @@ pub struct SlideDown {
     playing: Option<usize>,
     landed_at: Option<Instant>,
     entered_at: Instant,
-    start_reason: &'static str,
     hold: Duration,
     unclean_at: Option<Instant>,
     anchor: Instant,
@@ -110,21 +113,16 @@ pub struct SlideDown {
 }
 
 impl SlideDown {
-    /// A policy for `rungs`, starting on the top rung unless `hint` (the rung
-    /// the last call with this contact on this network settled on) is the
-    /// lowest.
-    pub fn new(mut rungs: Vec<Rung>, now: Instant, hint: Option<&str>) -> Self {
+    /// A policy for `rungs`, starting on the top rung.
+    pub fn new(mut rungs: Vec<Rung>, now: Instant) -> Self {
         rungs.sort_by(|a, b| (a.bitrate, &a.name).cmp(&(b.bitrate, &b.name)));
-        let top = rungs.len().saturating_sub(1);
-        let low_hint = top > 0 && hint.is_some_and(|hint| rungs[0].name == hint);
-        let (target, start_reason) = if low_hint { (0, "last call") } else { (top, "top") };
+        let target = rungs.len().saturating_sub(1);
         Self {
             rungs,
             target,
             playing: None,
             landed_at: None,
             entered_at: now,
-            start_reason,
             hold: BASE_HOLD,
             unclean_at: None,
             anchor: now,
@@ -140,8 +138,9 @@ impl SlideDown {
         }
     }
 
+    /// Why it started where it did: always the top rung.
     pub fn start_reason(&self) -> &'static str {
-        self.start_reason
+        "top"
     }
 
     /// The ladder, lowest bitrate first.
@@ -367,17 +366,24 @@ mod tests {
     }
 
     #[test]
-    fn it_starts_on_the_top_rung_unless_the_last_call_settled_low() {
+    fn it_starts_on_the_top_rung() {
         let now = Instant::now();
-        assert_eq!(SlideDown::new(ladder(), now, None).target_name(), "high");
-        assert_eq!(SlideDown::new(ladder(), now, Some("medium")).target_name(), "high");
-        assert_eq!(SlideDown::new(ladder(), now, Some("low")).target_name(), "low");
+        let abr = SlideDown::new(ladder(), now);
+        assert_eq!((abr.target_name(), abr.start_reason()), ("high", "top"));
+    }
+
+    /// A policy that dropped to the lowest rung on a thin stream, and when.
+    fn on_the_lowest_rung(now: Instant) -> (SlideDown, Instant) {
+        let mut abr = SlideDown::new(ladder(), now);
+        let (at, step) = play(&mut abr, now, 30, Some(150_000)).expect("drop");
+        assert_eq!(step.to, 0);
+        (abr, at)
     }
 
     #[test]
     fn a_full_stream_stays_on_top() {
         let now = Instant::now();
-        let mut abr = SlideDown::new(ladder(), now, None);
+        let mut abr = SlideDown::new(ladder(), now);
         assert_eq!(play(&mut abr, now, 30, Some(600_000)), None);
         assert_eq!(abr.settled_name(), Some("high"));
     }
@@ -385,16 +391,16 @@ mod tests {
     #[test]
     fn without_the_publishers_rate_it_holds_its_rung() {
         let now = Instant::now();
-        let mut abr = SlideDown::new(ladder(), now, None);
+        let mut abr = SlideDown::new(ladder(), now);
         assert_eq!(play(&mut abr, now, 30, None), None);
-        let mut abr = SlideDown::new(ladder(), now, Some("low"));
-        assert_eq!(play(&mut abr, now, 60, None), None);
+        let (mut abr, at) = on_the_lowest_rung(now);
+        assert_eq!(play(&mut abr, at, 60, None), None);
     }
 
     #[test]
     fn a_thin_stream_drops_to_the_lowest_rung_after_a_while() {
         let now = Instant::now();
-        let mut abr = SlideDown::new(ladder(), now, None);
+        let mut abr = SlideDown::new(ladder(), now);
         let (at, step) = play(&mut abr, now, 30, Some(150_000)).expect("drop");
         assert_eq!((step.to, step.reason), (0, "thin"));
         let after = at.duration_since(now);
@@ -407,7 +413,7 @@ mod tests {
     #[test]
     fn one_or_two_dry_spells_leave_the_rate_to_handle_it() {
         let now = Instant::now();
-        let mut abr = SlideDown::new(ladder(), now, None);
+        let mut abr = SlideDown::new(ladder(), now);
         assert_eq!(abr.audio_dry(now + MS * 1_000), None);
         assert_eq!(abr.audio_dry(now + MS * 3_000), None);
         assert_eq!(abr.audio_dry(now + MS * 14_000), None, "the first two aged out");
@@ -418,8 +424,7 @@ mod tests {
 
     #[test]
     fn the_lowest_rung_climbs_back_with_room_and_a_failed_climb_waits_longer() {
-        let now = Instant::now();
-        let mut abr = SlideDown::new(ladder(), now, Some("low"));
+        let (mut abr, now) = on_the_lowest_rung(Instant::now());
         // Over the lowest rung's rate, but not by enough: a climb would land
         // where the top rung drops.
         assert_eq!(play(&mut abr, now, 20, Some(240_000)), None);
@@ -443,9 +448,9 @@ mod tests {
     #[test]
     fn a_rate_between_the_lines_neither_drops_nor_climbs() {
         let now = Instant::now();
-        let mut abr = SlideDown::new(ladder(), now, None);
+        let mut abr = SlideDown::new(ladder(), now);
         assert_eq!(play(&mut abr, now, 30, Some(220_000)), None, "the top rung stays");
-        let mut abr = SlideDown::new(ladder(), now, Some("low"));
-        assert_eq!(play(&mut abr, now, 30, Some(220_000)), None, "the lowest rung stays");
+        let (mut abr, at) = on_the_lowest_rung(now);
+        assert_eq!(play(&mut abr, at, 30, Some(220_000)), None, "the lowest rung stays");
     }
 }
