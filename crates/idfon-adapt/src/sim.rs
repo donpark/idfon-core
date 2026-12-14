@@ -207,6 +207,29 @@ pub struct EncoderModel {
     pub fps: u32,
     /// From a subscription landing to the first frame.
     pub startup: Duration,
+    /// Stretches where the picture stands still; `None`, a picture that
+    /// always moves.
+    pub still: Option<Still>,
+}
+
+/// Stretches where the picture stands still (a phone set down, a camera
+/// flip) and the encoder sends a share of what it sends of a moving one: a
+/// real call's (2026-12-13) sent rate fell to a quarter of its target after
+/// a flip, and the target's sent cap followed it down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Still {
+    /// One stretch starts this often, the first `every` in.
+    pub every: Duration,
+    pub lasts: Duration,
+    /// The share of its moving size each frame keeps.
+    pub share: f64,
+}
+
+impl Still {
+    /// The picture stands still at `now`.
+    fn at(&self, now: Duration) -> bool {
+        now >= self.every && now.as_nanos() % self.every.as_nanos() < self.lasts.as_nanos()
+    }
 }
 
 impl EncoderModel {
@@ -227,6 +250,7 @@ impl EncoderModel {
             size_sigma: 0.6,
             fps: 30,
             startup: Duration::from_millis(50),
+            still: None,
         }
     }
 
@@ -1238,6 +1262,10 @@ impl<'a> Sim<'a> {
                 key_bits
             } else {
                 delta * self.rng.lognormal(model.size_sigma)
+            };
+            let bits = match model.still {
+                Some(still) if still.at(self.now) => bits * still.share,
+                _ => bits,
             };
             let bytes = (bits / 8.0).max(1.0) as u32;
             let (rung, frame) = (encoder.rung, encoder.frames);

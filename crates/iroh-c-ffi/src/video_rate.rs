@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use idfon_adapt::video_rate::{start_from, Link, RateControl, FLOOR_BPS, SENT_SPAN, TICK, VIDEO_IDLE};
 use iroh::Watcher as _;
@@ -52,6 +52,7 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
     let mut standing_down = None;
     let mut sent = SentMeter::default();
     let mut flow = VideoFlow::default();
+    let mut camera = CameraFlow::default();
     // Whether the last tick had no video going out, for the log.
     let mut was_idle = None;
     // The connection and path the media last rode, for the path log.
@@ -109,6 +110,17 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
         let now = Instant::now();
         let stats = broadcast.stats();
         let idle = flow.idle(now, &stats);
+        // A gap in the camera's frames says nothing about the path: the rate
+        // the encoder reports over its last second then reads low for a
+        // second after the frames come back, and the cap would follow it
+        // down.
+        let stalled = camera.stalled(crate::media::video_frames_pushed());
+        if stalled && !idle {
+            if !sent.in_gap() {
+                tracing::info!(target: "quality", call, bps = control.applied(), "video rate: frame gap");
+            }
+            sent.gap(now);
+        }
         if was_idle != Some(idle) {
             was_idle = Some(idle);
             let state = if idle {
@@ -187,6 +199,28 @@ struct VideoFlow {
     moved_at: Option<Instant>,
 }
 
+/// The camera's frames (`media_video_push_frame`), counted as they come in:
+/// a gap in them is the camera's, not the path's.
+#[derive(Debug, Default)]
+struct CameraFlow {
+    pushed: Option<u64>,
+}
+
+impl CameraFlow {
+    /// The camera pushed frames before and none since the last tick: it
+    /// stopped for a moment at least (a tick sees 3-6 frames at 15-30 fps).
+    /// A camera flip rebuilds the capture session: on a real call
+    /// (2026-12-13) three flips lost about 1 s of frames in 6 s. The frames
+    /// the publisher sent would stall too on a backed-up path or while a
+    /// rung's encoder starts, so they are not the count: in the lab they
+    /// read a gap 2-3 times a side per call on a 500 kbps link.
+    fn stalled(&mut self, pushed: u64) -> bool {
+        let stalled = self.pushed.is_some_and(|before| before > 0 && before == pushed);
+        self.pushed = Some(pushed);
+        stalled
+    }
+}
+
 impl VideoFlow {
     /// Fold in the publisher's stats: true when no video frame went out for
     /// [`VIDEO_IDLE`] and no rung's encoder reports a current rate, or none
@@ -218,7 +252,13 @@ struct SentMeter {
     rung: Option<String>,
     /// Per-second rates the publisher reported, newest last.
     samples: std::collections::VecDeque<(Instant, u64)>,
+    /// After a gap in the frames, no rate is read until then.
+    quiet_until: Option<Instant>,
 }
+
+/// The span the encoder's own rate covers (`EncodeStats::bitrate`: bits
+/// published over the last second).
+const BITRATE_WINDOW: Duration = Duration::from_secs(1);
 
 impl SentMeter {
     /// Fold in the publisher's stats, returning the encoding rung's average
@@ -238,6 +278,9 @@ impl SentMeter {
             self.rung = Some(name.clone());
             self.samples.clear();
         }
+        if self.in_gap_at(now) {
+            return None;
+        }
         self.samples.push_back((now, bps));
         let first = self.samples.front()?.0;
         if now.saturating_duration_since(first) > SENT_SPAN {
@@ -248,6 +291,36 @@ impl SentMeter {
         }
         let total: u64 = self.samples.iter().map(|(_, bps)| bps).sum();
         Some(total / self.samples.len() as u64)
+    }
+
+    /// The frames stopped at `now`: forget what was read, and read nothing
+    /// until the encoder's own rate no longer covers the gap. The rung must
+    /// then encode for [`SENT_SPAN`] again before its rate caps the target:
+    /// about 3 s in all, during which the target holds (no rate, no cap and
+    /// no climb; a queue still drops it). Until 2026-12-13 the gap counted
+    /// as sending little: during camera flips on a real call the average
+    /// fell from 948 to 423 kbps in 2.4 s and the cap took the target from
+    /// 2 Mbps to 846 kbps with no queue (a dark picture from the back
+    /// camera then took it to 461 kbps; the climb's return rule in
+    /// `idfon_adapt::video_rate` covers that part).
+    fn gap(&mut self, now: Instant) {
+        self.samples.clear();
+        self.quiet_until = Some(now + BITRATE_WINDOW);
+    }
+
+    /// Within a gap's quiet, as of the last tick.
+    fn in_gap(&self) -> bool {
+        self.quiet_until.is_some() && self.samples.is_empty()
+    }
+
+    fn in_gap_at(&mut self, now: Instant) -> bool {
+        match self.quiet_until {
+            Some(until) if now < until => true,
+            _ => {
+                self.quiet_until = None;
+                false
+            }
+        }
     }
 }
 
@@ -315,6 +388,61 @@ mod tests {
         rendition.bitrate = encoding.then(|| Rate::from_bps(800_000));
         stats.sent.entry("high-1".into()).or_default().frames = frames;
         stats
+    }
+
+    /// A camera flip (2026-12-13) stops the frames for 0.3-0.5 s. The tick
+    /// that sees none forgets the rate read so far, and none is read until
+    /// the encoder's last second no longer holds the gap, and then
+    /// [`SENT_SPAN`] of it: the gap never reads as sending little.
+    #[test]
+    fn a_gap_in_the_frames_is_not_read_as_sending_little() {
+        let t0 = Instant::now();
+        let rungs = [("high".to_string(), 2_000_000)];
+        let (mut flow, mut camera, mut sent) = (VideoFlow::default(), CameraFlow::default(), SentMeter::default());
+        let at = |tick: u32| t0 + TICK * tick;
+        // Streaming: 6 frames a tick, 800 kbps.
+        let mut read = None;
+        for tick in 0..20 {
+            assert!(!flow.idle(at(tick), &stats(u64::from(tick) * 6, true)));
+            assert!(!camera.stalled(u64::from(tick) * 6));
+            read = sent.sample(at(tick), &stats(u64::from(tick) * 6, true), &rungs);
+        }
+        assert_eq!(read, Some(800_000));
+        // The camera flips: one tick with no new frame.
+        let gap = stats(19 * 6, true);
+        assert!(!flow.idle(at(20), &gap));
+        assert!(camera.stalled(19 * 6), "a tick with no frame");
+        sent.gap(at(20));
+        assert!(sent.in_gap());
+        assert_eq!(sent.sample(at(20), &gap, &rungs), None);
+        // Frames again: nothing read for the encoder's second, then for the
+        // span, while the encoder's rate holds the gap.
+        let mut first = None;
+        for tick in 21..40 {
+            let frames = stats(u64::from(tick) * 6, true);
+            assert!(!flow.idle(at(tick), &frames));
+            assert!(!camera.stalled(u64::from(tick) * 6));
+            if sent.sample(at(tick), &frames, &rungs).is_some() && first.is_none() {
+                first = Some(tick);
+            }
+        }
+        let first = at(first.expect("read again"));
+        assert!(first >= at(20) + BITRATE_WINDOW + SENT_SPAN - TICK, "read too soon");
+        assert!(!sent.in_gap());
+    }
+
+    /// The camera's frames, not the frames sent, tell a gap: on a backed-up
+    /// path or while a rung's encoder starts the sent count stalls with the
+    /// camera running, and the cap must keep reading the rate.
+    #[test]
+    fn only_the_camera_stopping_is_a_gap() {
+        let mut camera = CameraFlow::default();
+        assert!(!camera.stalled(0), "no frame yet");
+        assert!(!camera.stalled(0), "still none: the camera never started");
+        assert!(!camera.stalled(6));
+        assert!(!camera.stalled(12), "frames came: whatever was sent");
+        assert!(camera.stalled(12), "none came");
+        assert!(!camera.stalled(18));
     }
 
     #[test]

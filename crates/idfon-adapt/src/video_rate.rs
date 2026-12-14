@@ -80,6 +80,21 @@
 //!   on cellular 118 climbs that should have compounded to 6.6× moved the
 //!   rate 2.8×, from 100 to 280 kbps in a minute ([`RateStats::climb_capped`]
 //!   now counts such climbs).
+//! - A climb returns at once to the highest target the rung sent enough for
+//!   since the last drop, on the same rung and path, if it did so within
+//!   [`CARRIED_SPAN`] ([`RateStats::returned`]); the cap still bounds it, so
+//!   the target follows what the encoder sends back up, at most doubling
+//!   with each [`SENT_SPAN`]. A still or dark picture sends less for a
+//!   while, and the cap pulls the target down with it: on a real call
+//!   (2026-12-13) camera flips took a phone's target from 2 Mbps to 846 kbps
+//!   in 2.4 s with no queue, a dark picture from the back camera then to
+//!   461 kbps, and the 8%-a-second climb took 50 s to get back (the flips'
+//!   gaps in the frames no longer count: iroh-c-ffi's driver resets the
+//!   sent average). Holding the target over the cap instead, as libwebrtc
+//!   does while its encoder sends less, cost audio in the lab: on capped
+//!   links the encoder sent the held rate again at once when the picture
+//!   moved, and the viewer starved twice as long (docs/media-adaptation.md
+//!   item 29).
 //! - While no video goes out ([`Link::idle`]: the camera off, or stopped by
 //!   iOS while its user is in another app) the target holds where it was:
 //!   no drop and no climb. The path then carries none of our video, so its
@@ -96,7 +111,10 @@
 //! WARNING: Regression Zone. The thresholds set what calls look and sound
 //! like on a weak link. Before and after changing one, run the checks listed
 //! in crate::video_rung (`scripts/video-pair.sh` direct and capped) and
-//! compare audio first. Then the lab's checks against the base build
+//! compare audio first; for the sent cap and [`CARRIED_SPAN`], the
+//! simulator with `still:on` and the lab's capped cells with `--still 15:5`
+//! and `--gaps 10:500` too (the lab's footage never stands still or stops
+//! otherwise). Then the lab's checks against the base build
 //! (`scripts/patchbay/video-call.sh check OUT --arm base=… --arm new=…
 //! --seeds 3`): they run every cell, the wander cells included, and fail on
 //! a broken contract (the record's counts, the viewer's report, the
@@ -159,6 +177,11 @@ const SENT_CAP: f64 = 2.0;
 /// The least [`SENT_CAP`] caps the target at, on a rung configured this high
 /// or higher ([`Link::rung_bps`]): where a call starts.
 const SENT_CAP_FLOOR: f64 = FIRST_START_BPS as f64;
+/// How long a climb may return to the highest target the encoding rung
+/// sent enough to justify, from the last time it did: long enough for a few
+/// camera flips or a still moment, short enough that the path has likely
+/// not changed.
+const CARRIED_SPAN: Duration = Duration::from_secs(30);
 /// The span the encoding rung's rate is averaged over, and the least it must
 /// have encoded before its rate caps the target (its first second carries
 /// its keyframe).
@@ -328,6 +351,10 @@ pub struct RateStats {
     pub climbed_over_floor: u32,
     /// Of those, climbs [`SENT_CAP`] stopped short of the step.
     pub climb_capped: u32,
+    /// Of those, climbs past the step, back toward the highest target the
+    /// rung sent enough for within [`CARRIED_SPAN`] (a still picture or a
+    /// camera flip had pulled it down).
+    pub returned: u32,
     /// Held: the queue between the climb threshold and [`OVERUSE`].
     pub held_queue: u32,
     /// Held: within [`HOLD`] of a drop, or a drop within its gap.
@@ -356,6 +383,7 @@ impl RateStats {
         self.climbed += other.climbed;
         self.climbed_over_floor += other.climbed_over_floor;
         self.climb_capped += other.climb_capped;
+        self.returned += other.returned;
         self.held_queue += other.held_queue;
         self.held_drop += other.held_drop;
         self.no_video += other.no_video;
@@ -407,6 +435,9 @@ pub struct RateControl {
     /// The target the last drop on a queue came from: where the link
     /// pushed back.
     pushed_back: Option<f64>,
+    /// The highest target the encoding rung sent enough to justify since
+    /// the last drop, and when it last did ([`CARRIED_SPAN`]).
+    carried: Option<Carried>,
     /// Where the loss span under way started.
     span: Option<LossSpan>,
     /// The share of packets the last finished span lost.
@@ -420,6 +451,16 @@ pub struct RateControl {
     queue_floor: Duration,
     stats: RateStats,
     tuning: Tuning,
+}
+
+/// A target the encoding rung sent enough to justify (no more than
+/// [`SENT_CAP`] times what it sent): when, and on which rung and path.
+#[derive(Debug, Clone, Copy)]
+struct Carried {
+    bps: f64,
+    at: Instant,
+    rung_bps: Option<u64>,
+    path_generation: u64,
 }
 
 /// The start of a loss span: when, the running counts then, and their path.
@@ -454,6 +495,7 @@ impl RateControl {
             last: None,
             dropped_at: None,
             pushed_back: None,
+            carried: None,
             span: None,
             loss: 0.0,
             readings: [VecDeque::new(), VecDeque::new()],
@@ -534,6 +576,8 @@ impl RateControl {
             };
             // Half the share lost, once per span.
             let backoff = backoff.min(lossy.map_or(1.0, |loss| 1.0 - loss / 2.0));
+            // The path pushed back: no return past the drop.
+            self.carried = None;
             let reason = if queued {
                 self.pushed_back = Some(self.target);
                 self.stats.dropped_queue += 1;
@@ -561,14 +605,25 @@ impl RateControl {
             self.stats.no_video += 1;
             return None;
         };
-        // The cap's floor only for a rung that can send it: what the lowest
-        // sends says nothing of the path above its configured rate, and the
-        // top rung would open on no evidence.
-        let floor = match link.rung_bps {
-            Some(rung) if (rung as f64) < SENT_CAP_FLOOR => self.floor,
-            _ => self.floor.max(SENT_CAP_FLOOR),
-        };
-        let cap = (video as f64 * t.sent_cap).max(floor);
+        let cap = self.sent_cap(video, link.rung_bps);
+        // The highest target the rung sent enough for, on this rung and path,
+        // within the span: where a climb returns to.
+        let carried = self
+            .carried
+            .filter(|carried| {
+                carried.rung_bps == link.rung_bps
+                    && carried.path_generation == link.path_generation
+                    && now.saturating_duration_since(carried.at) < CARRIED_SPAN
+            })
+            .map(|carried| carried.bps);
+        if self.target <= cap && carried.is_none_or(|bps| self.target >= bps) {
+            self.carried = Some(Carried {
+                bps: self.target,
+                at: now,
+                rung_bps: link.rung_bps,
+                path_generation: link.path_generation,
+            });
+        }
         if self.target > cap {
             self.target = cap;
             self.stats.capped += 1;
@@ -599,12 +654,32 @@ impl RateControl {
             Some(_) if near => t.climb_near,
             Some(_) => t.climb,
         };
-        let grown = self.target * (1.0 + climb * elapsed.as_secs_f64());
+        let step = self.target * (1.0 + climb * elapsed.as_secs_f64());
+        // Back to where the rung last sent enough for, as far as the cap
+        // lets it: no slower climb to a rate the path just carried.
+        let grown = carried.map_or(step, |bps| step.max(bps));
         if grown > cap && cap < self.ceiling {
             self.stats.climb_capped += 1;
         }
-        self.target = grown.min(cap).min(self.ceiling);
-        self.report("clear", queue, loss, false)
+        let target = grown.min(cap).min(self.ceiling);
+        if target > step.min(self.ceiling) {
+            self.stats.returned += 1;
+        }
+        self.target = target;
+        let reason = if target > step { "return" } else { "clear" };
+        self.report(reason, queue, loss, false)
+    }
+
+    /// [`SENT_CAP`] times `video`, what the encoding rung sent, but not under
+    /// the cap's floor: [`SENT_CAP_FLOOR`] only for a rung that can send it.
+    /// What the lowest sends says nothing of the path above its configured
+    /// rate, and the top rung would open on no evidence.
+    fn sent_cap(&self, video: u64, rung_bps: Option<u64>) -> f64 {
+        let floor = match rung_bps {
+            Some(rung) if (rung as f64) < SENT_CAP_FLOOR => self.floor,
+            _ => self.floor.max(SENT_CAP_FLOOR),
+        };
+        (video as f64 * self.tuning.sent_cap).max(floor)
     }
 
     /// The queue's floor once `queue` is read on path `path`: the reading
@@ -1048,6 +1123,88 @@ mod tests {
         }
         assert!(control.applied() > 1_000_000, "{}", control.applied());
         assert_eq!(control.stats().climb_capped, 0);
+    }
+
+    /// Feeds `link(sent)` every tick for `seconds`, where `sent` is `share`
+    /// of the target applied (an encoder's yield; the meter's lag left out).
+    fn run_sending(control: &mut RateControl, from: Instant, seconds: f64, share: f64, link: impl Fn(u64) -> Link) {
+        let ticks = (seconds / TICK.as_secs_f64()).round() as u32;
+        for tick in 1..=ticks {
+            let sent = (control.applied() as f64 * share) as u64;
+            control.sample(from + TICK * tick, link(sent));
+        }
+    }
+
+    /// A real call (2026-12-13): camera flips took a phone's target from 2
+    /// Mbps to 846 kbps in 2 s and on to 461 kbps, with no queue, and the
+    /// climb took 50 s to get back. Now it returns as fast as the encoder
+    /// sends more.
+    #[test]
+    fn after_a_still_picture_the_climb_returns_to_what_the_rung_sent_enough_for() {
+        let t0 = Instant::now();
+        let top = |sent| Link {
+            rung_bps: Some(2_000_000),
+            ..link(0, sent)
+        };
+        let mut control = RateControl::new(2_000_000, FLOOR_BPS, 2_000_000);
+        run_sending(&mut control, t0, 5.0, 0.7, top);
+        assert_eq!(control.applied(), 2_000_000);
+        // The camera flips: the rung sends a tenth of what it did, and the
+        // cap pulls the target down with it, as before.
+        let still = t0 + Duration::from_secs(5);
+        run(&mut control, still, 5.0, top(200_000));
+        assert_eq!(control.applied(), 450_000);
+        // Moving again, sending 70% of its target: back at 2 Mbps within a
+        // few steps of the cap, not 20 s of 8% a second.
+        let moving = still + Duration::from_secs(5);
+        run_sending(&mut control, moving, 3.0, 0.7, top);
+        assert_eq!(control.applied(), 2_000_000);
+        assert!(control.stats().returned > 0, "{:?}", control.stats());
+    }
+
+    /// The climb returns only to a rate the rung sent enough for within the
+    /// span, on the same rung and path, with no drop since.
+    #[test]
+    fn the_return_needs_a_recent_rate_on_the_same_rung_and_path_and_no_drop() {
+        let t0 = Instant::now();
+        let on = |rung_bps, path_generation| {
+            move |sent| Link {
+                rung_bps: Some(rung_bps),
+                path_generation,
+                ..link(0, sent)
+            }
+        };
+        // Pulled down from 2 Mbps for `still`, a queue drop after it if
+        // `queue`, then moving under `moving`: the rate 3 s later.
+        let back = |still: Duration, moving: &dyn Fn(u64) -> Link, queue: bool| {
+            let mut control = RateControl::new(2_000_000, FLOOR_BPS, 2_000_000);
+            run_sending(&mut control, t0, 3.0, 0.7, on(2_000_000, 0));
+            let at = t0 + Duration::from_secs(3);
+            run(&mut control, at, still.as_secs_f64(), on(2_000_000, 0)(200_000));
+            let mut at = at + still;
+            if queue {
+                let queued = Link {
+                    forward: Some(MS * 40),
+                    ..on(2_000_000, 0)(200_000)
+                };
+                control.sample(at + TICK, queued).expect("a queue drops it");
+                at += HOLD + TICK;
+            }
+            run_sending(&mut control, at, 3.0, 0.7, moving);
+            control.applied()
+        };
+        let quick = Duration::from_secs(5);
+        assert_eq!(back(quick, &on(2_000_000, 0), false), 2_000_000, "returns");
+        // 8% a second from 450k or less for 3 s: under 600k.
+        let slow = 600_000;
+        let late = back(quick + CARRIED_SPAN, &on(2_000_000, 0), false);
+        assert!(late < slow, "too long ago: {late}");
+        let other = back(quick, &on(700_000, 0), false);
+        assert!(other < slow, "another rung: {other}");
+        let moved = back(quick, &on(2_000_000, 1), false);
+        assert!(moved < slow, "a new path: {moved}");
+        let dropped = back(quick, &on(2_000_000, 0), true);
+        assert!(dropped < slow, "a drop since: {dropped}");
     }
 
     #[test]

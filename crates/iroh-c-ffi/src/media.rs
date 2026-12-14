@@ -3409,6 +3409,11 @@ fn bgra_to_rgba(pixels: &mut [u8]) {
     }
 }
 
+/// Camera frames pushed so far (`media_video_push_frame`), every call's.
+pub(crate) fn video_frames_pushed() -> u64 {
+    VIDEO_FRAMES_PUSHED.load(Ordering::Relaxed)
+}
+
 /// One camera frame: `width` x `height` BGRA pixels. The camera is one
 /// device: the frame reaches every focused call whose camera is on
 /// (`media_live_set_video_enabled`).

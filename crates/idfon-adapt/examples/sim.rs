@@ -26,7 +26,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use idfon_adapt::sim::{self, Cc, DecodeWait, Delivery, EncoderModel, LinkModel, Report, RungPolicy, Scenario};
+use idfon_adapt::sim::{self, Cc, DecodeWait, Delivery, EncoderModel, LinkModel, Report, RungPolicy, Scenario, Still};
 use idfon_adapt::video_rate::{QueueSignal, Tuning, FLOOR_SHARE};
 
 fn harness_links() -> Vec<(&'static str, LinkModel)> {
@@ -52,8 +52,11 @@ static VT: AtomicBool = AtomicBool::new(false);
 static FLOOR_ON: AtomicBool = AtomicBool::new(false);
 /// `report:off`: no viewer's report; the round trip steers the rate.
 static REPORT_OFF: AtomicBool = AtomicBool::new(false);
+/// `still:on`: the picture stands still for 5 s of every 15, sending a
+/// quarter of a moving one's frames.
+static STILL_ON: AtomicBool = AtomicBool::new(false);
 
-/// A scenario as `harness` builds it, with `enc:vt`, `floor:on` and
+/// A scenario as `harness` builds it, with `enc:vt`, `floor:on`, `still:on` and
 /// `report:off` applied.
 fn base_scenario(link: LinkModel) -> Scenario {
     let mut scenario = Scenario::harness(link);
@@ -62,6 +65,13 @@ fn base_scenario(link: LinkModel) -> Scenario {
     }
     scenario.policy.rate_tuning = base_tuning();
     scenario.viewer_report = !REPORT_OFF.load(Ordering::Relaxed);
+    if STILL_ON.load(Ordering::Relaxed) {
+        scenario.encoder.still = Some(Still {
+            every: Duration::from_secs(15),
+            lasts: Duration::from_secs(5),
+            share: 0.25,
+        });
+    }
     scenario
 }
 
@@ -736,6 +746,7 @@ fn main() {
     VT.store(args.iter().any(|a| a == "enc:vt"), Ordering::Relaxed);
     FLOOR_ON.store(args.iter().any(|a| a == "floor:on"), Ordering::Relaxed);
     REPORT_OFF.store(args.iter().any(|a| a == "report:off"), Ordering::Relaxed);
+    STILL_ON.store(args.iter().any(|a| a == "still:on"), Ordering::Relaxed);
     let seeds = |at: usize| args.get(at).and_then(|s| s.parse().ok()).unwrap_or(8);
     match args.first().map(String::as_str) {
         Some("harness") => sweep(harness_links(), seeds(1), |_| {}),
