@@ -32,11 +32,23 @@ use serde::{Deserialize, Serialize};
 
 /// The latest-value track name in each call broadcast.
 pub(crate) const TRACK: &str = "rx";
+/// The track's delivery priority, as its writer publishes it and its reader
+/// subscribes: after audio (hang's 80), ahead of video (60). A few hundred
+/// bytes five times a second, it steers the video's rate. Until 2026-12-13
+/// it went at moq's default 0, under video on both counts, so on a
+/// saturated uplink it could wait behind the very video it should slow.
+/// Raising it alone did not bring the report back in the lab; a group per
+/// update did ([`create_track`]).
+const PRIORITY: i8 = 70;
 /// How often each end publishes what it measured.
 const PERIOD: Duration = Duration::from_millis(200);
 /// A report older than this is not used: the peer stopped measuring (no
 /// frames, or a stalled path), and the round trip is all there is.
 const FRESH: Duration = Duration::from_millis(1_000);
+/// After a failed read, the wait before the track opens again; it doubles
+/// with each failure in a row, up to [`REOPEN_MAX`].
+const REOPEN_AFTER: Duration = Duration::from_millis(500);
+const REOPEN_MAX: Duration = Duration::from_secs(8);
 
 /// One sender's entry on the wire.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -147,11 +159,24 @@ impl Forward {
 }
 
 /// Create the report track (milliseconds, the value track's default
-/// timescale) on a call broadcast being published.
+/// timescale) on a call broadcast being published: at [`PRIORITY`], each
+/// update a group of its own.
+///
+/// Not deltas (the writer's default), which keep every change of the call in
+/// the group the first value opened, one stream. A reader joins at the live
+/// edge, and one whose subscribe arrived after that group opened (late on a
+/// congested link) waited for a next group that never came: in the lab, on
+/// a 250 kbps link, one side in five heard no report all call, with no
+/// error. A group per update costs a full value each time (about 200 bytes,
+/// 8 kbps) and gives a late or behind reader the next one within
+/// [`PERIOD`].
 pub(crate) fn create_track(
     broadcast: &iroh_live::moq_net::broadcast::Producer,
 ) -> Result<iroh_live::ValueWriter<Value>, iroh_live::ValueError> {
-    iroh_live::ValueWriter::new(broadcast, TRACK)
+    let opts = iroh_live::ValueOpts::default()
+        .with_priority(PRIORITY)
+        .with_deltas(false);
+    iroh_live::ValueWriter::with_opts(broadcast, TRACK, opts)
 }
 
 /// Publish call `call`'s measurements and sending rate every [`PERIOD`] until
@@ -169,7 +194,7 @@ pub(crate) fn spawn_reporter(call: u64, writer: iroh_live::ValueWriter<Value>) -
                 continue;
             };
             if let Err(error) = writer.update(&value) {
-                tracing::debug!(target: "quality", call = call.id, %error, "forward report not published");
+                tracing::info!(target: "quality", call = call.id, %error, "forward reports: not published, stopping");
                 return;
             }
         }
@@ -179,33 +204,77 @@ pub(crate) fn spawn_reporter(call: u64, writer: iroh_live::ValueWriter<Value>) -
 /// Read what `peer` reports of our stream (`me`), and the rate it sends at,
 /// from its broadcast into call `call`, until the subscription ends.
 /// The reader stops when the returned guard drops.
+///
+/// The reader subscribes at [`PRIORITY`] (iroh-live's `value_track` reads at
+/// 0, under video). A failed read, or a track that ends (the peer published
+/// a new broadcast), opens the track again on the broadcast that serves the
+/// subscription then, after [`reopen_wait`]; until 2026-12-13 the first
+/// error ended the reader for the rest of the call. A peer that publishes no
+/// such track is asked again, less and less often.
 pub(crate) fn spawn_reader(
     call: u64,
     peer: EndpointId,
     me: EndpointId,
     subscription: &iroh_live::Subscription,
-) -> Option<Reader> {
-    let mut reader = subscription.value_track::<Value>(TRACK).ok()?;
+) -> Reader {
+    let subscription = subscription.clone();
     let me = me.to_string();
-    Some(Reader(crate::util::TOKIO_EXECUTOR.spawn(async move {
+    Reader(crate::util::TOKIO_EXECUTOR.spawn(async move {
+        let mut failures = 0u32;
         loop {
-            match reader.latest().await {
-                Ok(Some(value)) => {
-                    let Some(call) = crate::media::lookup(call) else {
-                        return;
-                    };
-                    if let Some(wire) = value.value.peers.get(&me) {
-                        call.forward.heard(peer, *wire);
+            let error = match open(&subscription) {
+                Ok(mut reader) => loop {
+                    match reader.latest().await {
+                        Ok(Some(value)) => {
+                            if failures > 0 {
+                                tracing::info!(target: "quality", call, failures, "forward reports: reading again");
+                                failures = 0;
+                            }
+                            let Some(call) = crate::media::lookup(call) else {
+                                return;
+                            };
+                            if let Some(wire) = value.value.peers.get(&me) {
+                                call.forward.heard(peer, *wire);
+                            }
+                            if let Some(bps) = value.value.sending_bps {
+                                call.forward.sends(peer, bps);
+                            }
+                        }
+                        Ok(None) => break "the track ended".to_string(),
+                        Err(error) => break error.to_string(),
                     }
-                    if let Some(bps) = value.value.sending_bps {
-                        call.forward.sends(peer, bps);
-                    }
-                }
-                // The subscription closed, or the peer publishes no reports.
-                Ok(None) | Err(_) => return,
+                },
+                Err(error) => error.to_string(),
+            };
+            failures += 1;
+            if failures == 1 {
+                tracing::info!(target: "quality", call, %error, "forward reports: track lost, opening again");
+            }
+            tokio::select! {
+                () = subscription.closed() => return,
+                () = tokio::time::sleep(reopen_wait(failures)) => {}
             }
         }
-    })))
+    }))
+}
+
+/// Track [`TRACK`] of the broadcast that serves `subscription` now, read at
+/// [`PRIORITY`].
+fn open(
+    subscription: &iroh_live::Subscription,
+) -> Result<iroh_live::json::snapshot::Consumer<Value>, iroh_live::moq_net::Error> {
+    let track = subscription.broadcast().track(TRACK)?;
+    let mut config = iroh_live::json::snapshot::consumer::Config::default();
+    config.priority = PRIORITY;
+    Ok(iroh_live::json::snapshot::Consumer::new(track, config))
+}
+
+/// The wait before the track opens again after `failures` failed reads in a
+/// row (one or more).
+fn reopen_wait(failures: u32) -> Duration {
+    REOPEN_AFTER
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(REOPEN_MAX)
 }
 
 /// A running report reader; dropping it stops the reader.
@@ -261,6 +330,15 @@ mod tests {
             None,
             "a stale report is not used"
         );
+    }
+
+    #[test]
+    fn a_failed_read_opens_the_track_again_less_and_less_often() {
+        assert_eq!(reopen_wait(1), REOPEN_AFTER);
+        assert_eq!(reopen_wait(2), REOPEN_AFTER * 2);
+        assert_eq!(reopen_wait(4), REOPEN_AFTER * 8);
+        assert_eq!(reopen_wait(5), REOPEN_MAX);
+        assert_eq!(reopen_wait(u32::MAX), REOPEN_MAX);
     }
 
     #[test]
