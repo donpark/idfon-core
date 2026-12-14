@@ -1496,6 +1496,7 @@ impl<'a> Sim<'a> {
         if ms.is_multiple_of(RATE_TICK.as_millis()) {
             if let Some(rate) = self.rate.as_mut() {
                 let video = self.meter.sample(self.now, &self.encoders);
+                let rung_bps = self.meter.rung.map(|rung| self.s.rungs[rung].bitrate);
                 let now = self.now;
                 let forward = self
                     .forward_latest
@@ -1503,6 +1504,7 @@ impl<'a> Sim<'a> {
                     .map(|(_, queue)| queue);
                 let link = Link {
                     video,
+                    rung_bps,
                     forward,
                     sent_packets: self.sent_packets,
                     lost_packets: self.lost_packets,

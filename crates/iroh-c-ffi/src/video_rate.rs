@@ -127,11 +127,17 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             }
         }
         let video = sent.sample(now, &stats, &rungs);
+        let rung_bps = sent
+            .rung
+            .as_ref()
+            .and_then(|name| rungs.iter().find(|(rung, _)| rung == name))
+            .map(|(_, bps)| *bps);
         // What the viewer reports of our stream outranks the round trip,
         // which carries its uplink's queue too (crate::forward).
         let forward = crate::media::lookup(call).and_then(|call| call.forward.queue_to(peer, now));
         let link = Link {
             video,
+            rung_bps,
             idle,
             forward,
             ..with_path_counts(

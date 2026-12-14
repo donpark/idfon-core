@@ -638,13 +638,18 @@ pub struct VideoRateRecord {
     /// Climbs only the queue's floor allowed (the queue at 10 ms or more).
     /// Zero while calls run without the floor (the simulator's option).
     pub climbed_over_floor: u32,
+    /// Climbs cut short by the cap at twice what the rung sent (never under
+    /// the 450 kbps a call starts at). Many, on a phone, means the encoder
+    /// sent about half its target and the cap, not the link, held the rate.
+    #[serde(default)]
+    pub climb_capped: u32,
     /// Held by a queue between the climb threshold and the drop's.
     pub held_queue: u32,
     /// Held after a drop, or a drop held back within its gap.
     pub held_drop: u32,
     /// Held: no video going out, or no rung's rate yet.
     pub no_video: u32,
-    /// Pulled down to twice what the rung sent.
+    /// Pulled down to twice what the rung sent (never under 450 kbps).
     pub capped: u32,
     pub dropped_queue: u32,
     pub dropped_loss: u32,
