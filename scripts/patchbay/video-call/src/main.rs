@@ -98,7 +98,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use patchbay::{Device, IpSupport, Lab, LinkCondition, LinkDirection, RouterPreset};
 
 const RELAY_PORT: u16 = 3340;
@@ -797,7 +797,8 @@ async fn run(args: Args) -> Result<()> {
 /// tbf child (handle 10:) is the bottleneck; its backlog is the queue. Also
 /// `tcp <wall ms> <bytes>`: the Send-Q of this side's TCP connections to the
 /// relay, where a relayed call queues above the tbf.
-const QUEUE_LOOP: &str = "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
+const QUEUE_LOOP: &str =
+    "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
     echo \"tcp $t $(ss -tnH '( dport = :3340 )' | awk '{s+=$3} END {print s+0}')\"; sleep 0.05; done";
 
 /// A `-fades` condition's fades on one side's uplink: every 4-12 s, all
