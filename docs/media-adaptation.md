@@ -566,8 +566,17 @@ lost). Now:
 - The health samples read loss off the selected path's own counts, less MTU
   probes and less the losses taken back (`PathLoss` in iroh-c-ffi health.rs),
   as the video rate has since 2026-12-04. The record's timeline, the live
-  checks and the status line all read that. The audio rendition policy still
-  reads the sampler's loss.
+  checks and the status line all read that.
+- The audio rendition policy (iroh-c-ffi `audio_rendition.rs`) read the
+  sampler's loss, which also counted spurious losses and was the wrong
+  direction: a subscriber's own packets (its acks, and its own audio and
+  video), not the audio it plays. A subscriber whose own video filled its
+  uplink could swap the music it heard (a Music & Stereo call: Opus played,
+  LiquidCodec on offer) to LiquidCodec for 10 s or more. Since 2026-12-14 it
+  reads the incoming audio's own loss (`IncomingLoss`): the share of packets
+  the decoder rebuilt or concealed over 2 s, from 20 packets up. The delivery
+  estimate (< 64 kbps) stays: it is the path toward the subscriber. Liquid
+  calls are unchanged; their cheapest rendition is the one they play.
 
 The same calls counted 210–313 missing frames, and a clean loopback harness
 call 133, against no lost packets. After a declared pause the decode path
