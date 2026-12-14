@@ -6,8 +6,14 @@
 //!    chose — when this side can decode it;
 //! 2. otherwise the first rendition this side can decode (LiquidCodec only once its implementation is
 //!    registered, so a call starts on Opus and moves to LiquidCodec when it is ready);
-//! 3. under a **constrained** network (sustained loss or a low delivery rate), the cheapest decodable
-//!    rendition, until the network has been good for a while.
+//! 3. under a **constrained** network (sustained loss on the incoming audio, or a low delivery
+//!    rate), the cheapest decodable rendition, until the network has been good for a while.
+//!
+//! Loss is the incoming audio's own ([`IncomingLoss`]): the packets its decoder had to rebuild or
+//! conceal. The connection's loss counts would not do: they count this side's own packets, so the
+//! subscriber's uplink (its acknowledgements, and its own audio and video in a call) and not the
+//! audio it plays, and the link sampler's also count packets declared lost that arrived after all
+//! (3.5% read for 0.2% on a 2026-12-13 call).
 //!
 //! "Can decode" is the caller's answer: a leg whose LiquidCodec has failed a few times stops counting
 //! it (`LegRetry::can_decode` in `media.rs`), so the leg plays Opus instead of retrying a decoder
@@ -15,6 +21,7 @@
 //!
 //! Pure policy, no I/O: the decode loop feeds it the catalog and network samples and acts on the answer.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// One audio rendition as the catalog describes it.
@@ -72,6 +79,64 @@ pub(crate) fn decodable(codec: &str) -> bool {
     }
 }
 
+/// The share of the incoming audio's packets that its decoder made up, read over a window.
+///
+/// Counts come from the playing consumer (moq-audio `Consumer::stats().decoded` and `losses()`):
+/// packets decoded, and packets rebuilt from redundancy or concealed. A packet that missed its
+/// decode wait counts as made up, as the listener heard it. A hole too long to bridge counts only
+/// for the packets concealed at its start: the consumer counts such holes, not their packets, and
+/// on an older wire a talker's pause can read as one.
+#[derive(Debug, Default)]
+pub(crate) struct IncomingLoss {
+    /// (when, decoded, made up): the consumer's running counts, oldest first.
+    readings: VecDeque<(Instant, u64, u64)>,
+}
+
+impl IncomingLoss {
+    /// The span loss is read over.
+    const WINDOW: Duration = Duration::from_secs(2);
+    /// The fewest packets a window needs for a loss rate: 0.4 s of 20 ms Opus. Fewer (a pause, or
+    /// 80 ms LiquidCodec packets) read as no loss.
+    const MIN_PACKETS: u64 = 20;
+
+    /// Folds in the consumer's running counts at `now`: packets `decoded`, and packets `made_up`
+    /// (rebuilt or concealed). Returns the share made up over the last [`WINDOW`](Self::WINDOW):
+    /// zero until a window holds [`MIN_PACKETS`](Self::MIN_PACKETS).
+    pub fn read(&mut self, now: Instant, decoded: u64, made_up: u64) -> f64 {
+        // Counts that went back belong to a new consumer: start over.
+        if self
+            .readings
+            .back()
+            .is_some_and(|&(_, last_decoded, last_made_up)| decoded < last_decoded || made_up < last_made_up)
+        {
+            self.readings.clear();
+        }
+        self.readings.push_back((now, decoded, made_up));
+        // Keep the newest reading at least a window old, and what follows.
+        while self
+            .readings
+            .get(1)
+            .is_some_and(|next| now.saturating_duration_since(next.0) >= Self::WINDOW)
+        {
+            self.readings.pop_front();
+        }
+        let Some(&(at, base_decoded, base_made_up)) = self.readings.front() else {
+            return 0.0;
+        };
+        let made_up = made_up - base_made_up;
+        let packets = decoded - base_decoded + made_up;
+        if now.saturating_duration_since(at) < Self::WINDOW || packets < Self::MIN_PACKETS {
+            return 0.0;
+        }
+        made_up as f64 / packets as f64
+    }
+
+    /// Starts over, for a consumer whose counts begin again at zero.
+    pub fn reset(&mut self) {
+        self.readings.clear();
+    }
+}
+
 /// Network constraint with hysteresis: down after two bad samples in a row, back up only after
 /// `RECOVER` of good ones, so a flapping link does not flip codecs.
 #[derive(Debug)]
@@ -82,7 +147,7 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
-    /// Loss above this is constrained.
+    /// Incoming audio loss ([`IncomingLoss`]) above this is constrained.
     const LOSS: f64 = 0.05;
     /// A delivery-rate estimate below this (bits/s) is constrained.
     const DELIVERY_BPS: u64 = 64_000;
@@ -97,7 +162,8 @@ impl Policy {
         }
     }
 
-    /// Feed one network sample (`loss` as a fraction, `delivery_bps` when estimated).
+    /// Feed one network sample: `loss`, the incoming audio's ([`IncomingLoss`]), as a fraction,
+    /// and `delivery_bps`, the estimate of what the path delivers to this side, when there is one.
     pub fn sample(&mut self, now: Instant, loss: f64, delivery_bps: Option<u64>) {
         let bad = loss > Self::LOSS || delivery_bps.is_some_and(|bps| bps > 0 && bps < Self::DELIVERY_BPS);
         if bad {
@@ -201,6 +267,70 @@ mod tests {
         p.sample(t0 + Duration::from_secs(12), 0.0, Some(2_000_000));
         assert!(!p.constrained());
         assert_eq!(p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec, "opus");
+    }
+
+    /// Feeds `loss` 500 ms readings of 20 ms Opus (25 packets each) with `made_up` of them made
+    /// up, from running counts `(decoded, made_up)`; returns the last share and the counts.
+    fn feed(loss: &mut IncomingLoss, t: &mut Instant, counts: &mut (u64, u64), made_up: u64, n: u32) -> f64 {
+        let mut share = 0.0;
+        for _ in 0..n {
+            *t += Duration::from_millis(500);
+            counts.0 += 25 - made_up;
+            counts.1 += made_up;
+            share = loss.read(*t, counts.0, counts.1);
+        }
+        share
+    }
+
+    #[test]
+    fn incoming_loss_is_the_share_made_up_over_a_full_window() {
+        let mut loss = IncomingLoss::default();
+        let mut t = Instant::now();
+        let mut counts = (0, 0);
+        assert_eq!(loss.read(t, 0, 0), 0.0);
+        // Under a full window: no reading yet, however lossy.
+        assert_eq!(feed(&mut loss, &mut t, &mut counts, 5, 3), 0.0);
+        // A full window of 1 in 5 made up.
+        assert!((feed(&mut loss, &mut t, &mut counts, 5, 1) - 0.2).abs() < 1e-9);
+        // Clean readings push the loss out of the window.
+        assert!(feed(&mut loss, &mut t, &mut counts, 0, 2) > 0.0);
+        assert_eq!(feed(&mut loss, &mut t, &mut counts, 0, 2), 0.0);
+    }
+
+    #[test]
+    fn incoming_loss_needs_enough_packets_and_starts_over_on_a_new_consumer() {
+        let mut loss = IncomingLoss::default();
+        let t0 = Instant::now();
+        // A talker's pause: 2 s with a few packets, all made up, is no reading.
+        loss.read(t0, 100, 0);
+        assert_eq!(loss.read(t0 + Duration::from_secs(2), 102, 5), 0.0);
+        // A new consumer's counts start at zero: no negative span, a fresh window.
+        assert_eq!(loss.read(t0 + Duration::from_millis(2_500), 3, 1), 0.0);
+        assert_eq!(loss.read(t0 + Duration::from_millis(4_500), 83, 21), 0.2);
+        // An explicit reset also waits for a full window.
+        loss.reset();
+        assert_eq!(loss.read(t0 + Duration::from_secs(5), 200, 50), 0.0);
+        assert_eq!(loss.read(t0 + Duration::from_secs(6), 220, 50), 0.0);
+    }
+
+    #[test]
+    fn incoming_loss_over_the_bar_constrains_the_policy() {
+        let mut loss = IncomingLoss::default();
+        let mut policy = Policy::new();
+        let mut t = Instant::now();
+        let mut counts = (0, 0);
+        // 2 in 25 made up (8%) for 3 s: constrained once a full window reads it twice.
+        for _ in 0..6 {
+            let share = feed(&mut loss, &mut t, &mut counts, 2, 1);
+            policy.sample(t, share, Some(2_000_000));
+        }
+        assert!(policy.constrained());
+        // 1 in 25 (4%) is under the bar: back after 10 s of it.
+        for _ in 0..24 {
+            let share = feed(&mut loss, &mut t, &mut counts, 1, 1);
+            policy.sample(t, share, Some(2_000_000));
+        }
+        assert!(!policy.constrained());
     }
 
     #[test]

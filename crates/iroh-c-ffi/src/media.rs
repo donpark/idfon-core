@@ -2643,6 +2643,8 @@ async fn subscribe_decode_once(
         // picks, and can switch mid-call (crate::audio_rendition).
         let preferred = lock(&call.audio_preference).clone();
         let mut policy = crate::audio_rendition::Policy::new();
+        // The policy's loss: what the playing consumer's decoder made up, not the connection's.
+        let mut incoming_loss = crate::audio_rendition::IncomingLoss::default();
         let renditions = audio_renditions(&catalog);
         let Some((chosen, reason)) = policy
             .choose_with_reason(&renditions, preferred.as_deref(), |codec| leg.can_decode(codec))
@@ -2873,10 +2875,13 @@ async fn subscribe_decode_once(
             // decode now, and the network. A change opens the new track alongside the old one.
             if pending_switch.is_none() && last_choice.elapsed() >= std::time::Duration::from_millis(500) {
                 last_choice = std::time::Instant::now();
-                {
-                    let signals = signals.borrow();
-                    policy.sample(last_choice, signals.loss_rate, signals.delivery_bps);
-                }
+                let losses = consumer.losses();
+                let loss = incoming_loss.read(
+                    last_choice,
+                    consumer.stats().decoded,
+                    losses.recovered + losses.concealed,
+                );
+                policy.sample(last_choice, loss, signals.borrow().delivery_bps);
                 let Some(catalog) = remote.catalog().borrow().clone() else {
                     continue;
                 };
@@ -2942,6 +2947,7 @@ async fn subscribe_decode_once(
                                     consumer = next;
                                     decode_wait_set = DECODE_WAIT_MAX;
                                     losses_seen = moq_audio::decode::Losses::default();
+                                    incoming_loss.reset();
                                     current = want;
                                     if first.data.is_empty() { continue; }
                                     Some(first)
