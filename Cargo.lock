@@ -1355,7 +1355,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1841,7 +1841,7 @@ dependencies = [
 [[package]]
 name = "hang"
 version = "0.22.2"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3223,7 +3223,7 @@ dependencies = [
 [[package]]
 name = "kio"
 version = "0.7.2"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -3236,7 +3236,7 @@ dependencies = [
 [[package]]
 name = "kio-macros"
 version = "0.1.1"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3565,7 +3565,7 @@ dependencies = [
 [[package]]
 name = "moq-audio"
 version = "0.22.3"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "block2",
  "bytes",
@@ -3693,7 +3693,7 @@ dependencies = [
 [[package]]
 name = "moq-json"
 version = "0.22.2"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "bytes",
  "kio",
@@ -3708,7 +3708,7 @@ dependencies = [
 [[package]]
 name = "moq-msf"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "serde",
  "serde_json",
@@ -3718,7 +3718,7 @@ dependencies = [
 [[package]]
 name = "moq-mux"
 version = "0.22.3"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "base64 0.23.1",
  "bitstream-io",
@@ -3751,7 +3751,7 @@ dependencies = [
 [[package]]
 name = "moq-net"
 version = "0.22.2"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3788,7 +3788,7 @@ dependencies = [
 [[package]]
 name = "moq-video"
 version = "0.22.3"
-source = "git+https://github.com/donpark/moq?rev=b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1#b8a6bde4bbc2c34dcc4be86bdc4523e0d7730cd1"
+source = "git+https://github.com/donpark/moq?rev=a33240be7f22103426fd4601e399f2faf38b35a5#a33240be7f22103426fd4601e399f2faf38b35a5"
 dependencies = [
  "anyhow",
  "ash",
@@ -5193,7 +5193,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5594,7 +5594,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5696,7 +5696,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6621,7 +6621,7 @@ dependencies = [
  "fastrand",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7364,7 +7364,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
