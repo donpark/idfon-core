@@ -80,9 +80,10 @@ char *  media_video_settled_start(uint64_t call);
   its last minute (empty if neither). It is opaque: read it before
   `media_call_close`, keep it per contact and network as it is, and pass it
   to the next call's `media_video_set_start` before `media_video_start` and
-  `media_live_start`. The rung picks where their video starts
-  (`idfon-adapt/src/slide_down.rs`, `video_rung.rs`); our rate starts a
-  fifth under the kept one (`video_rate.rs`, `start_from`).
+  `media_live_start`. The rung picks where their video starts in a group
+  call (`idfon-adapt/src/video_rung.rs`); a 1:1 call always opens the top
+  rung (`slide_down.rs`). Our rate starts a fifth under the kept one, but
+  between 450 kbps and 1 Mbps (`video_rate.rs`, `start_from`).
 
 - `media_live_subscribe_with_addrs` is the 1:1 entry: its leg replaces this
   call's legs. Other calls keep theirs.

@@ -8,9 +8,14 @@
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
 //!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--wander-seed N] [--ping]
-//!     [--no-camera] [--camera-off FROM:TO] [--grant MIN:MAX]
+//!     [--no-camera] [--camera-off FROM:TO] [--grant MIN:MAX] [--start RUNG:BPS]
 //!     [--cell CARRIER/SCENARIO [--cell-start MS] [--cell-dir DIR]]
 //! ```
+//!
+//! `--start RUNG:BPS` gives both sides a start kept from an earlier call
+//! (video_pair `--start`; e.g. `low:125000`: their video settled on the low
+//! rung and ours at 125 kbps), as an app keeps one per contact and network;
+//! without it each side's call is its first.
 //!
 //! `--grant MIN:MAX` makes `a`'s uplink wait for airtime as a phone's
 //! cellular uplink does: a packet that finds the link idle waits MIN-MAX ms
@@ -138,6 +143,8 @@ struct Args {
     camera_off: Option<String>,
     /// `a`'s uplink waits this many ms (min, max) for a send slot when idle.
     grant: Option<(u32, u32)>,
+    /// Both sides' kept start, as video_pair `--start` JSON.
+    start: Option<String>,
     /// Both sides on one router, as two phones on one home network.
     same_lan: bool,
     /// Routable IPv6 addresses added to each side's LAN interface, as a phone's
@@ -179,6 +186,7 @@ fn args() -> Result<Args> {
         no_camera: false,
         camera_off: None,
         grant: None,
+        start: None,
         same_lan: false,
         v6_addrs: 0,
     };
@@ -219,6 +227,11 @@ fn args() -> Result<Args> {
                             "--camera-off FROM:TO needs FROM before TO"
                         );
                         args.camera_off = Some(value);
+                    }
+                    "--start" => {
+                        let (rung, bps) = value.split_once(':').context("--start RUNG:BPS")?;
+                        let bps: u64 = bps.parse().context("--start RUNG:BPS")?;
+                        args.start = Some(serde_json::json!({ "rung": rung, "bps": bps }).to_string());
                     }
                     "--grant" => {
                         let (min, max) = value.split_once(':').context("--grant MIN:MAX")?;
@@ -267,6 +280,9 @@ fn args() -> Result<Args> {
 /// round trip unless `--buffer-ms` overrides it.
 fn condition(name: &str) -> Result<LinkCondition> {
     Ok(match name {
+        // Half of where a 1:1 call starts (450 kbps of video plus audio): a
+        // start that guessed too high.
+        "cap250-rtt60" => LinkCondition::new().rate_kbit(250).rtt_ms(60).label("cap250-rtt60"),
         "cap500-rtt40" => LinkCondition::new().rate_kbit(500).rtt_ms(40).label("cap500-rtt40"),
         "cap1200-rtt60" => LinkCondition::new().rate_kbit(1200).rtt_ms(60).label("cap1200-rtt60"),
         // A home LAN whose round trip, like the 13-20 ms of a 2026-12-11 call between
@@ -526,6 +542,7 @@ async fn run(args: Args) -> Result<()> {
             "no_camera": args.no_camera,
             "camera_off_a": args.camera_off,
             "grant_a_ms": args.grant.map(|(min, max)| [min, max]),
+            "start": args.start,
             "shaping": "egress of both a and b, one-way latency each",
         })
         .to_string(),
@@ -708,6 +725,9 @@ async fn run(args: Args) -> Result<()> {
         }
         if let (Some(off), "a") = (&args.camera_off, name) {
             pair_args.extend(["--camera-off", off.as_str()]);
+        }
+        if let Some(start) = &args.start {
+            pair_args.extend(["--start", start.as_str()]);
         }
         match (&cell, name) {
             (Some((dir, user)), "a") => sides.push(spawn_cell(dev, dir, user, &args, &pair_args, &env, &out)?),

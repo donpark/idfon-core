@@ -80,6 +80,7 @@ _spec.loader.exec_module(report)
 # name: (runner flags, kind). "{seed}" is the run's seed.
 CELLS = {
     "wifi": (["--cond", "wifi"], "clean"),
+    "cap250": (["--cond", "cap250-rtt60"], "capped"),
     "cap500": (["--cond", "cap500-rtt40"], "capped"),
     "cap1200": (["--cond", "cap1200-rtt60"], "capped"),
     "cap1200-deep": (["--cond", "cap1200-rtt60", "--buffer-ms", "400"], "capped"),

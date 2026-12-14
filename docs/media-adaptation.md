@@ -1322,6 +1322,8 @@ Measure first — everything below needs the same instrumentation to prove out.
       (`video_rate::FIRST_START_BPS`), not the medium rung's 700: SlideDown
       opens 720p at that rate, and 700 flooded a 500 kbps link's first
       seconds. At the 8%/s climb a fast link reaches 700 kbps in about 6 s.
+      Since 2026-12-13 a 1:1 call always opens 720p, at 450 kbps to 1 Mbps,
+      whatever the last one kept (item 27).
 
     Results (two connections per call, so the start costs are overstated:
     item 15). Lab (direct links, OpenH264, camera footage): audio starved
@@ -1757,6 +1759,68 @@ Measure first — everything below needs the same instrumentation to prove out.
       phone, `video_rate` on the sending one) decide, and with them what a
       fix must tell apart (one idea: cut the rate briefly and see whether
       the delay falls with it).
+27. **Every 1:1 call starts sharp** (2026-12-13). A call from a phone on
+    cellular started blurry, sharpened too slowly and went soft again with
+    movement. The last call with that contact had kept the lowest rung and
+    the 100 kbps floor (a camera-off bug, since fixed), so this one opened
+    480p at 100 kbps, climbed to 280 kbps in a minute, and kept that for the
+    next: the memory recorded a failure, not the link. Three changes:
+    - **What a call keeps no longer lowers the next.** A 1:1 viewer always
+      opens the top rung (720p; `SlideDown::new` takes no hint), and the
+      rate starts a fifth under the kept one but between 450 kbps and 1 Mbps
+      (`video_rate::start_from`, `START_CEILING_BPS`). The ceiling because
+      the memory is per network kind: a call kept on one Wi-Fi may start a
+      call from another, or to a viewer on cellular (LiveKit caps its seed
+      at 1 Mbps for the same reason). Nothing goes above 720p; a larger rung
+      would go out on Wi-Fi only, or on the user's choice.
+    - **The sent cap no longer pins a rung under the start.** VideoToolbox
+      sends about half its target at 100–300 kbps, so twice what it sent
+      was the target itself: that call's 118 climb ticks should have
+      compounded to 6.6× and moved the rate 2.8×. On a rung configured at
+      450 kbps or more the cap now stops at 450 kbps (`SENT_CAP_FLOOR`);
+      the lowest rung keeps the plain cap, or a climb back to 720p would
+      open at 450 kbps whatever the link carried meanwhile. The record's
+      `video_rate.climb_capped` counts climbs the cap still cuts short, so
+      the next phone call says whether it holds the rate above 450 kbps.
+    - **Thin drops fast when the link pushes hard.** A rate under the
+      lowest rung's from within 10 s of the start (it fell from 450 kbps
+      or more: the start guessed wrong), or under 60% of it, drops to 480p
+      after 1.5 s, not 5 (`THIN_FOR_HARD`).
+
+    Lab (OpenH264, camera footage; both sides start from a kept low call,
+    `--start low:125000`; 2 seeds × 2 sides; `cap250-rtt60`, a link half
+    the start's rate, is new; the first four rows ran before the floor and
+    the fast drop, which never act in the lab, see below): share of the
+    first 10 s on 720p, the rate at 10 s, audio starved in the first 15 s
+    and over the calls:
+
+    | Link | 720p, first 10 s | Rate at 10 s | Starved, first 15 s | Starved, calls |
+    | --- | --- | --- | --- | --- |
+    | wifi | 0 → 91% | 159 → 713k | 8 → 0 ms | 40 → 126 ms |
+    | lte-wander | 0 → 90% | 151 → 670k | 0 → 0 ms | 0 → 0 ms |
+    | cap1200-rtt60 | 0 → 88% | 156 → 634k | 0 → 429 ms | 1366 → 1368 ms |
+    | cap500-rtt40 | 0 → 35% | 136 → 221k | 0 → 2104 ms | 887 → 3021 ms |
+    | cap250-rtt60 | 0 → 16% | 111 → 108k | 1511 → 2662 ms | 3147 → 3824 ms |
+
+    The sharp start costs audio on a capped link in its first seconds, as
+    a first call already did (item 19): there the kept low start was
+    right. OpenH264 overstates that cost: it sends its whole target and
+    its 720p keyframes are larger than VideoToolbox's (item 19), which
+    sends 50–70% of a 450 kbps start. The check suite against the base
+    build (first calls, 3 seeds) passed every contract but two audio
+    lines, `cap250` (6065 → 8581 ms) and `cap1200-wander` (2087 → 2629
+    ms). Neither is the change: on `cap250` neither build's cap pulled the
+    rate down or dropped a thin stream, so both decided alike, and over
+    the whole suite no rate change put the target over twice what was
+    sent; `cap500` moved the other way (4420 → 3635 ms). In the lab the
+    floor and the fast thin drop never acted (OpenH264 sends its target;
+    audio running dry dropped 720p first on every capped run), so the
+    phones decide them. The simulator agrees with VideoToolbox's model
+    (`harness 64 enc:vt`, `links 32`: unchanged); with its synthetic
+    camera the floor cost `cap1200` 216 → 294 ms and `bursty` 641 → 941
+    ms, a climb the cap had stalled reaching the link sooner. On
+    `cap250` the report track also failed for whole calls on both builds
+    (the reader stops at its first error): a gap to close.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),

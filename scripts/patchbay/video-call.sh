@@ -15,7 +15,7 @@
 #                                                         # (for --cell and `check --cells cell`)
 #   scripts/patchbay/video-call.sh down                   # stop the VM
 #
-# Runner flags (video-call/src/main.rs): --cond cap500-rtt40 | cap1200-rtt60 | lan-rtt16 |
+# Runner flags (video-call/src/main.rs): --cond cap250-rtt60 | cap500-rtt40 | cap1200-rtt60 | lan-rtt16 |
 # weak-4g | slow-3g | congested-cellular | wifi | lte; any of these
 # with -fades (e.g. wifi-fades: fades in place of netem loss; --fade-seed N
 # gives two builds the same fades) or -wander (e.g. lte-wander: an uplink
@@ -27,7 +27,8 @@
 # TO seconds in, as a phone's while its user is in another app; 0:TO starts
 # it off); --grant MIN:MAX (a's uplink waits MIN-MAX ms for a send slot
 # whenever it was idle, as a phone asks its cell for airtime: 18:24 LTE,
-# 5:11 5G; adds to --cond); --cell CARRIER/SCENARIO [--cell-start MS] (side a
+# 5:11 5G; adds to --cond); --start RUNG:BPS (both sides start from a kept
+# earlier call, e.g. low:125000); --cell CARRIER/SCENARIO [--cell-start MS] (side a
 # on a recorded 5G phone link, e.g. tmobile/driving, from MS into the trace;
 # needs cell-setup; use --cond wifi --jitter-ms 0 --loss-pct 0, so the trace
 # is the only impairment);

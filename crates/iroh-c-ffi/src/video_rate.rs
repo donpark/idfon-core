@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use idfon_adapt::video_rate::{start_from, Link, RateControl, FIRST_START_BPS, FLOOR_BPS, SENT_SPAN, TICK, VIDEO_IDLE};
+use idfon_adapt::video_rate::{start_from, Link, RateControl, FLOOR_BPS, SENT_SPAN, TICK, VIDEO_IDLE};
 use iroh::Watcher as _;
 use moq_net::bandwidth::Rate;
 
@@ -48,8 +48,6 @@ pub(crate) fn stop(call: u64) {
 
 async fn drive(call: u64, rungs: Vec<(String, u64)>) {
     let ceiling = rungs.iter().map(|(_, bps)| *bps).max().unwrap_or(FLOOR_BPS);
-    // With no settled rate kept for this contact and network.
-    let start = FIRST_START_BPS.clamp(FLOOR_BPS, ceiling.max(FLOOR_BPS));
     let mut following: Option<(iroh::EndpointId, RateControl)> = None;
     let mut standing_down = None;
     let mut sent = SentMeter::default();
@@ -86,10 +84,10 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
         standing_down = None;
         if following.as_ref().is_none_or(|(followed, _)| followed != peer) {
             // Under where the last call with them on this network settled,
-            // when the shell kept it (`media_video_set_start`).
-            let start = crate::media::lookup(call)
-                .and_then(|call| call.video.start_bps())
-                .map_or(start, |settled| start_from(settled, FLOOR_BPS, ceiling));
+            // when the shell kept it (`media_video_set_start`), but never
+            // under a first call's start.
+            let settled = crate::media::lookup(call).and_then(|call| call.video.start_bps());
+            let start = start_from(settled, ceiling);
             let control = RateControl::new(start, FLOOR_BPS, ceiling);
             tracing::info!(target: "quality", call, bps = control.applied(), "video rate: following the viewer");
             retune(&broadcast, &rungs, Some(control.applied()));
@@ -129,11 +127,17 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             }
         }
         let video = sent.sample(now, &stats, &rungs);
+        let rung_bps = sent
+            .rung
+            .as_ref()
+            .and_then(|name| rungs.iter().find(|(rung, _)| rung == name))
+            .map(|(_, bps)| *bps);
         // What the viewer reports of our stream outranks the round trip,
         // which carries its uplink's queue too (crate::forward).
         let forward = crate::media::lookup(call).and_then(|call| call.forward.queue_to(peer, now));
         let link = Link {
             video,
+            rung_bps,
             idle,
             forward,
             ..with_path_counts(

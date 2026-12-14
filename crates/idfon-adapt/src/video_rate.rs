@@ -70,7 +70,16 @@
 //!   that rung actually sends, so it says what the path has carried, not
 //!   what it never tried: a rung capped below the target (the lowest) or a
 //!   still picture would otherwise let it climb on no evidence, and the next
-//!   rung up would open there, as a climb at its configured rate did.
+//!   rung up would open there, as a climb at its configured rate did. On a
+//!   rung configured at or over [`SENT_CAP_FLOOR`] the cap never goes under
+//!   it: a call starts there on no evidence anyway. The lowest rung (200
+//!   kbps) keeps the plain cap, or the top rung would open at 450 kbps
+//!   whatever the link carried while the viewer watched the lowest. Until 2026-12-13 it went down to the floor, and on
+//!   phones, where VideoToolbox sends about half its target at low rates,
+//!   twice what was sent was the target itself: on a real call from a phone
+//!   on cellular 118 climbs that should have compounded to 6.6× moved the
+//!   rate 2.8×, from 100 to 280 kbps in a minute ([`RateStats::climb_capped`]
+//!   now counts such climbs).
 //! - While no video goes out ([`Link::idle`]: the camera off, or stopped by
 //!   iOS while its user is in another app) the target holds where it was:
 //!   no drop and no climb. The path then carries none of our video, so its
@@ -147,6 +156,9 @@ pub const FLOOR_SHARE: f64 = 0.25;
 const FLOOR_MIN_READINGS: usize = 25;
 /// The target stays at or under this multiple of what the encoding rung sends.
 const SENT_CAP: f64 = 2.0;
+/// The least [`SENT_CAP`] caps the target at, on a rung configured this high
+/// or higher ([`Link::rung_bps`]): where a call starts.
+const SENT_CAP_FLOOR: f64 = FIRST_START_BPS as f64;
 /// The span the encoding rung's rate is averaged over, and the least it must
 /// have encoded before its rate caps the target (its first second carries
 /// its keyframe).
@@ -257,6 +269,9 @@ pub struct Link {
     /// What the encoding rung sent, in bits per second, over [`SENT_SPAN`];
     /// `None` while no rung encodes or one has just started.
     pub video: Option<u64>,
+    /// The encoding rung's configured rate, which its encoder never sends
+    /// over whatever the target; `None` when unknown.
+    pub rung_bps: Option<u64>,
     /// No video frame went out for [`VIDEO_IDLE`] or more: the camera is off
     /// or stopped, or not on yet. The target holds.
     pub idle: bool,
@@ -280,6 +295,7 @@ impl From<&LinkSample> for Link {
             lost_packets: 0,
             path_generation: sample.path_generation,
             video: None,
+            rung_bps: None,
             idle: false,
             forward: None,
         }
@@ -310,6 +326,8 @@ pub struct RateStats {
     /// Of those, climbs only the floor allowed (the queue at or over
     /// [`UNDERUSE`]).
     pub climbed_over_floor: u32,
+    /// Of those, climbs [`SENT_CAP`] stopped short of the step.
+    pub climb_capped: u32,
     /// Held: the queue between the climb threshold and [`OVERUSE`].
     pub held_queue: u32,
     /// Held: within [`HOLD`] of a drop, or a drop within its gap.
@@ -337,6 +355,7 @@ impl RateStats {
         self.ticks += other.ticks;
         self.climbed += other.climbed;
         self.climbed_over_floor += other.climbed_over_floor;
+        self.climb_capped += other.climb_capped;
         self.held_queue += other.held_queue;
         self.held_drop += other.held_drop;
         self.no_video += other.no_video;
@@ -542,7 +561,14 @@ impl RateControl {
             self.stats.no_video += 1;
             return None;
         };
-        let cap = (video as f64 * t.sent_cap).max(self.floor);
+        // The cap's floor only for a rung that can send it: what the lowest
+        // sends says nothing of the path above its configured rate, and the
+        // top rung would open on no evidence.
+        let floor = match link.rung_bps {
+            Some(rung) if (rung as f64) < SENT_CAP_FLOOR => self.floor,
+            _ => self.floor.max(SENT_CAP_FLOOR),
+        };
+        let cap = (video as f64 * t.sent_cap).max(floor);
         if self.target > cap {
             self.target = cap;
             self.stats.capped += 1;
@@ -574,6 +600,9 @@ impl RateControl {
             Some(_) => t.climb,
         };
         let grown = self.target * (1.0 + climb * elapsed.as_secs_f64());
+        if grown > cap && cap < self.ceiling {
+            self.stats.climb_capped += 1;
+        }
         self.target = grown.min(cap).min(self.ceiling);
         self.report("clear", queue, loss, false)
     }
@@ -655,11 +684,22 @@ impl RateControl {
 }
 
 /// Where a call starts with no settled rate kept for the contact on that
-/// network: under the medium rung's 700 kbps. A 1:1 viewer opens the top rung
-/// at this rate, and 700 kbps flooded a 500 kbps link's first seconds
+/// network, and the least any call starts at ([`start_from`]): under the
+/// medium rung's 700 kbps. A 1:1 viewer opens the top rung (720p) at this
+/// rate, and 700 kbps flooded a 500 kbps link's first seconds
 /// (docs/media-adaptation.md item 19). The climb is 8% a second, so a fast
-/// link reaches 700 kbps in about 6 s.
+/// link reaches 700 kbps in about 6 s. VideoToolbox sends 50-70% of its
+/// target here, so 720p gets about 225-315 kbps, around the 250 kbps where
+/// HEVC 720p starts to look better than 480p.
 pub const FIRST_START_BPS: u64 = 450_000;
+/// The most any call starts at ([`start_from`]), whatever the last one
+/// settled at: a call kept on one Wi-Fi may be the start of a call from
+/// another, or to a viewer on cellular, and a start too high costs the
+/// audio. LiveKit seeds its start the same way, capped at 1 Mbps (its
+/// Android SDK, PR 973: lower starts left video blurry for 5-15 s, higher
+/// ones choppy for 30 s on constrained links). From here the climb reaches
+/// 2 Mbps in about 9 s.
+pub const START_CEILING_BPS: u64 = 1_000_000;
 
 /// One sample of the rate a second at most.
 const MEMORY_EVERY: Duration = Duration::from_secs(1);
@@ -727,9 +767,19 @@ impl RateMemory {
 }
 
 /// Where a call starts when the last one with the same contact on the same
-/// network settled at `settled`.
-pub fn start_from(settled: u64, floor: u64, ceiling: u64) -> u64 {
-    ((settled as f64 * START_SHARE) as u64).clamp(floor, ceiling.max(floor))
+/// network settled at `settled` (`None`: none kept): [`START_SHARE`] under
+/// it, but never under [`FIRST_START_BPS`], and never over
+/// [`START_CEILING_BPS`] or `ceiling`.
+///
+/// A kept rate only ever raises the start. Until 2026-12-13 it lowered it
+/// too, down to the floor: a call cut to 100 kbps by a bug kept 100 kbps,
+/// the next started there on a link that carried far more, climbed to 280
+/// kbps in a minute (a cellular uplink's standing delay held the climb), and
+/// kept that for the one after. Whatever lowered the last call, the next
+/// starts sharp and comes down only if its own link pushes back.
+pub fn start_from(settled: Option<u64>, ceiling: u64) -> u64 {
+    let kept = settled.map_or(0, |bps| (bps as f64 * START_SHARE) as u64);
+    kept.clamp(FIRST_START_BPS, START_CEILING_BPS).min(ceiling)
 }
 
 #[cfg(test)]
@@ -929,11 +979,17 @@ mod tests {
     fn a_climb_stops_at_twice_what_was_sent_and_at_the_ceiling() {
         let t0 = Instant::now();
         let mut control = RateControl::new(300_000, FLOOR_BPS, 2_000_000);
-        run(&mut control, t0, 30.0, link(0, 200_000));
+        run(&mut control, t0, 30.0, link(0, 300_000));
         // Twice what the session sent, less a last step under the hysteresis:
         // the cap follows a send rate that jitters, so it is not a bound.
         let applied = control.applied();
-        assert!((380_000..=400_000).contains(&applied), "{applied}");
+        assert!((570_000..=600_000).contains(&applied), "{applied}");
+
+        // Sending little, it still climbs to where a call starts.
+        let mut control = RateControl::new(300_000, FLOOR_BPS, 2_000_000);
+        run(&mut control, t0, 30.0, link(0, 100_000));
+        let applied = control.applied();
+        assert!((428_000..=450_000).contains(&applied), "{applied}");
 
         let mut control = RateControl::new(1_500_000, FLOOR_BPS, 2_000_000);
         run(&mut control, t0, 30.0, link(0, 10_000_000));
@@ -943,13 +999,55 @@ mod tests {
     #[test]
     fn a_rung_sending_little_caps_the_target_at_twice_its_rate() {
         let t0 = Instant::now();
+        let lowest = |sent| Link {
+            rung_bps: Some(200_000),
+            ..link(0, sent)
+        };
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
         // The lowest rung, capped at 200 kbps, sends 150: the next rung up
         // opens at 300, not 700.
         let change = control
-            .sample(t0, link(0, 150_000))
+            .sample(t0, lowest(150_000))
             .expect("the cap pulls the target down");
         assert_eq!((change.bps, change.reason), (300_000, "sent"));
+
+        // The top rung sending 150 (a still picture) pulls it down only to
+        // where a call starts.
+        let top = Link {
+            rung_bps: Some(2_000_000),
+            ..link(0, 150_000)
+        };
+        let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        let change = control.sample(t0, top).expect("the cap pulls the target down");
+        assert_eq!((change.bps, change.reason), (FIRST_START_BPS, "sent"));
+    }
+
+    /// VideoToolbox sends about half its target at low rates: with the cap at
+    /// twice what was sent, the cap was the target, and climbs went nowhere
+    /// (2026-12-13).
+    #[test]
+    fn an_encoder_sending_half_its_target_holds_where_a_call_starts() {
+        let t0 = Instant::now();
+        let mut control = RateControl::new(FIRST_START_BPS, FLOOR_BPS, 2_000_000);
+        let mut at = t0;
+        for _ in 0..150 {
+            let sent = control.applied() / 2;
+            control.sample(at, link(0, sent));
+            at += TICK;
+        }
+        // At 450k the cap holds it (twice 225k sent); a climb needs the
+        // encoder to send more than half.
+        assert_eq!(control.applied(), FIRST_START_BPS);
+        let stats = control.take_stats();
+        // All but the first, which has no span to climb over.
+        assert_eq!(stats.climb_capped, stats.climbed - 1, "{stats:?}");
+        for _ in 0..150 {
+            let sent = control.applied() * 6 / 10;
+            control.sample(at, link(0, sent));
+            at += TICK;
+        }
+        assert!(control.applied() > 1_000_000, "{}", control.applied());
+        assert_eq!(control.stats().climb_capped, 0);
     }
 
     #[test]
@@ -1147,7 +1245,7 @@ mod tests {
             ..link(0, 0)
         };
         control.sample(at(11), no_rate); // held: no rung's rate yet
-        control.sample(at(12), link(0, 100_000)); // capped at twice the 100k sent
+        control.sample(at(12), link(0, 100_000)); // capped where a call starts
         let stats = control.stats();
         assert_eq!(
             (
@@ -1227,9 +1325,15 @@ mod tests {
     }
 
     #[test]
-    fn a_call_starts_under_where_the_last_one_settled() {
-        assert_eq!(start_from(600_000, FLOOR_BPS, 2_000_000), 480_000);
-        assert_eq!(start_from(110_000, FLOOR_BPS, 2_000_000), FLOOR_BPS);
-        assert_eq!(start_from(5_000_000, FLOOR_BPS, 2_000_000), 2_000_000);
+    fn a_call_starts_under_where_the_last_one_settled_but_never_low() {
+        assert_eq!(start_from(Some(1_000_000), 2_000_000), 800_000);
+        assert_eq!(start_from(Some(5_000_000), 2_000_000), START_CEILING_BPS);
+        assert_eq!(start_from(Some(1_500_000), 2_000_000), START_CEILING_BPS);
+        assert_eq!(start_from(None, 2_000_000), FIRST_START_BPS);
+        // A low call kept (the floor, or a stalled climb) doesn't lower the next.
+        assert_eq!(start_from(Some(FLOOR_BPS), 2_000_000), FIRST_START_BPS);
+        assert_eq!(start_from(Some(560_000), 2_000_000), FIRST_START_BPS);
+        // Under a ceiling below the first start, the ceiling.
+        assert_eq!(start_from(Some(1_000_000), 300_000), 300_000);
     }
 }
