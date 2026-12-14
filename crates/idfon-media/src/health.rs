@@ -54,6 +54,10 @@ pub struct Leg {
     pub video_rendition: Option<String>,
     /// Milliseconds since the receiver last presented a video frame.
     pub video_frame_age_ms: Option<u64>,
+    /// How long the window ran, in milliseconds: the verdict reads
+    /// dropouts per minute of it. Zero (a peer that sends none) reads the
+    /// count alone.
+    pub window_ms: u64,
 }
 
 impl Leg {
@@ -728,11 +732,18 @@ const QUEUE_MIN_MS: u64 = 150;
 /// Underruns above this many samples (about 100 ms at 48 kHz) mean the
 /// listener heard a dropout.
 const UNDERRUN_AUDIBLE: u64 = 4_800;
-/// Playout dropouts in one leg that make it poor; one or two make it fair.
-/// Arrival gaps over 100 ms no longer count (2026-12-06): LiquidCodec frames
-/// arrive every 80 ms, so ordinary Wi-Fi jitter made 17-27 of them in a 30 s
-/// call that played out with one 163 ms dropout, and every call read poor.
+/// Playout dropouts in one leg that make it poor, at
+/// [`STARVATIONS_POOR_PER_MIN`] or more; fewer make it fair. Arrival gaps
+/// over 100 ms no longer count (2026-12-06): LiquidCodec frames arrive every
+/// 80 ms, so ordinary Wi-Fi jitter made 17-27 of them in a 30 s call that
+/// played out with one 163 ms dropout, and every call read poor.
 const STARVATIONS_POOR: u64 = 3;
+/// Playout dropouts a minute that make a leg poor, once there are
+/// [`STARVATIONS_POOR`]: a 30 s check with three is poor, a 4.5 min call with
+/// five is fair. Until 2026-12-13 the count alone set it, and a call record
+/// covers the whole call: that call, five dropouts of 130 ms on average (0.24%
+/// of it silent), read poor and told its user to turn the video off.
+const STARVATIONS_POOR_PER_MIN: f64 = 2.0;
 /// Frames after a declared pause that may carry its pts jump
 /// ([`AudioArrival::record`]).
 const PAUSE_TAIL_FRAMES: u8 = 2;
@@ -765,7 +776,7 @@ impl Report {
             if context.video_on
                 && (leg.loss_pct_mean >= LOSS_VIDEO_OFF_PCT
                     || leg.audio_underrun_samples > UNDERRUN_AUDIBLE
-                    || leg.audio_starvations > 0
+                    || starving(leg)
                     || leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_CRITICAL_KBPS))
             {
                 tips.push(Tip {
@@ -809,10 +820,7 @@ impl Report {
 }
 
 fn leg_verdict(leg: &Leg) -> Verdict {
-    if leg.loss_pct_mean >= LOSS_POOR_PCT
-        || leg.audio_underrun_samples > UNDERRUN_AUDIBLE
-        || leg.audio_starvations >= STARVATIONS_POOR
-    {
+    if leg.loss_pct_mean >= LOSS_POOR_PCT || leg.audio_underrun_samples > UNDERRUN_AUDIBLE || starving(leg) {
         Verdict::Poor
     } else if leg.loss_pct_mean >= LOSS_FAIR_PCT
         || leg.audio_underrun_samples > 0
@@ -823,6 +831,17 @@ fn leg_verdict(leg: &Leg) -> Verdict {
     } else {
         Verdict::Good
     }
+}
+
+/// The listener heard dropouts often enough to make the leg poor: at least
+/// [`STARVATIONS_POOR`], and [`STARVATIONS_POOR_PER_MIN`] a minute of the
+/// window when it says how long it ran.
+fn starving(leg: &Leg) -> bool {
+    let per_min = match leg.window_ms {
+        0 => f64::INFINITY,
+        ms => leg.audio_starvations as f64 * 60_000.0 / ms as f64,
+    };
+    leg.audio_starvations >= STARVATIONS_POOR && per_min >= STARVATIONS_POOR_PER_MIN
 }
 
 fn queues(leg: &Leg) -> bool {
@@ -946,13 +965,40 @@ mod tests {
         };
         let report = Report::one_sided(one, video);
         assert_eq!(report.verdict, Verdict::Fair);
-        assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
+        assert!(report.tips.is_empty(), "one dropout is no reason to turn the video off");
 
         let three = Leg {
             audio_starvations: 3,
             ..jittery
         };
-        assert_eq!(Report::one_sided(three, Context::default()).verdict, Verdict::Poor);
+        let report = Report::one_sided(three, video);
+        assert_eq!(report.verdict, Verdict::Poor);
+        assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
+    }
+
+    /// 2026-12-13: a 4.5 min call's record had five dropouts (641 ms in all)
+    /// and read poor, with the tip to turn the video off. Dropouts count per
+    /// minute of the window.
+    #[test]
+    fn dropouts_count_per_minute_of_the_window() {
+        let video = Context {
+            video_on: true,
+            stereo: false,
+        };
+        let leg = |starvations, window_ms| Leg {
+            audio_starvations: starvations,
+            window_ms,
+            ..Leg::fold(&[sample(90, 0.2)], 0)
+        };
+        let call = Report::one_sided(leg(5, 267_000), video);
+        assert_eq!(call.verdict, Verdict::Fair);
+        assert!(call.tips.is_empty(), "{:?}", call.tips);
+        // Three in a 30 s check is poor, as before.
+        assert_eq!(Report::one_sided(leg(3, 30_000), video).verdict, Verdict::Poor);
+        // Twenty in ten minutes is two a minute.
+        assert_eq!(Report::one_sided(leg(20, 600_000), video).verdict, Verdict::Poor);
+        // A leg that says no window (an older peer's) reads the count alone.
+        assert_eq!(Report::one_sided(leg(3, 0), video).verdict, Verdict::Poor);
     }
 
     #[test]
@@ -996,6 +1042,7 @@ mod tests {
         assert_eq!(leg.video_frames_received, 0);
         assert_eq!(leg.video_rendition, None);
         assert_eq!(leg.video_frame_age_ms, None);
+        assert_eq!(leg.window_ms, 0);
     }
 
     #[test]
@@ -1142,7 +1189,8 @@ mod tests {
                 "rtt_ms_min",
                 "video_frame_age_ms",
                 "video_frames_received",
-                "video_rendition"
+                "video_rendition",
+                "window_ms"
             ]
         );
         assert_eq!(json["report"]["verdict"], "good", "verdict is a snake_case string");

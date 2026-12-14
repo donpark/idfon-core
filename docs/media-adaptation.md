@@ -548,6 +548,27 @@ dropout. The verdict and the turn-off-video tip now read playout dropouts
 (`Leg::audio_starvations`): one or two make a leg fair, three poor. The
 arrival-gap counter keeps its definition, so harness numbers stay comparable.
 
+**2026-12-13 — per minute, and only real loss.** A 4.5 min video call
+between a phone on home Wi-Fi and one on cellular read poor, with the tip to
+turn the video off, on the Wi-Fi phone. Its record had five dropouts (641 ms
+in all, 0.24% of the call) and 3.5% loss. But a record covers the whole call,
+so three dropouts made any call poor however long it ran. And the loss came
+from iroh-live's link sampler, which counts every packet noq declares lost:
+noq declares late or reordered packets lost and takes them back once they are
+acknowledged, and 1,717 of that call's 1,827 losses were taken back (0.2%
+lost). Now:
+
+- Three dropouts make a leg poor only at two or more a minute of its window
+  (`Leg::window_ms`; a leg without it, from an older peer, reads the count
+  alone). A 30 s check with three is still poor. That call is fair.
+- The turn-off-video tip waits for that too. One dropout, or a few in a
+  long call, no longer suggests it.
+- The health samples read loss off the selected path's own counts, less MTU
+  probes and less the losses taken back (`PathLoss` in iroh-c-ffi health.rs),
+  as the video rate has since 2026-12-04. The record's timeline, the live
+  checks and the status line all read that. The audio rendition policy still
+  reads the sampler's loss.
+
 The same calls counted 210–313 missing frames, and a clean loopback harness
 call 133, against no lost packets. After a declared pause the decode path
 hands over a short tail on the old timeline (2.75 ms in the harness) before
