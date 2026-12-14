@@ -26,7 +26,9 @@
 # off: an audio-only call); --camera-off FROM:TO (a's camera off from FROM to
 # TO seconds in, as a phone's while its user is in another app; 0:TO starts
 # it off); --still EVERY:LASTS (a's picture still LASTS of every EVERY
-# seconds: its encoder sends little); --grant MIN:MAX (a's uplink waits MIN-MAX ms for a send slot
+# seconds: its encoder sends little); --gaps EVERY:MS (a's frames stop MS ms
+# every EVERY seconds, as a camera flip rebuilds the capture session);
+# --grant MIN:MAX (a's uplink waits MIN-MAX ms for a send slot
 # whenever it was idle, as a phone asks its cell for airtime: 18:24 LTE,
 # 5:11 5G; adds to --cond); --start RUNG:BPS (both sides start from a kept
 # earlier call, e.g. low:125000); --cell CARRIER/SCENARIO [--cell-start MS] (side a

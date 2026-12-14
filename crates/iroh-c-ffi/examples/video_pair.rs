@@ -15,7 +15,7 @@
 //!
 //! ```text
 //! video_pair --name a --dir <dir> --seconds 30 [--camera-at 0] [--camera-off FROM:TO] [--loopback]
-//!     [--content <file>] [--audio liquid] [--still EVERY:LASTS]
+//!     [--content <file>] [--audio liquid] [--still EVERY:LASTS] [--gaps EVERY:MS]
 //! ```
 //!
 //! `--camera-off FROM:TO` turns the camera off FROM seconds in and back on at
@@ -26,6 +26,10 @@
 //! `--still EVERY:LASTS` holds the picture still for LASTS seconds of every
 //! EVERY, from EVERY in: the camera sends the same frame, as a phone set down
 //! or between the two cameras of a flip, and the encoder sends little.
+//!
+//! `--gaps EVERY:MS` stops the frames for MS milliseconds every EVERY
+//! seconds, from EVERY in, as a camera flip rebuilds the capture session
+//! (three flips lost about 1 s of frames in 6 s on a real call).
 //!
 //! Audio is Opus at 48 kHz, or with `--audio liquid` a stand-in for
 //! LiquidCodec at 24 kHz ([`liquid_stand_in`]).
@@ -83,6 +87,8 @@ struct Args {
     camera_off: Option<(u64, u64)>,
     /// `--still EVERY:LASTS`: the picture still LASTS seconds of every EVERY.
     still: Option<(u64, u64)>,
+    /// `--gaps EVERY:MS`: no frames for MS milliseconds of every EVERY seconds.
+    gaps: Option<(u64, u64)>,
     loopback: bool,
     /// `--content <file>`: real footage in place of the gradient.
     clip: Option<PathBuf>,
@@ -106,6 +112,7 @@ fn args() -> Args {
         camera_at: 0,
         camera_off: None,
         still: None,
+        gaps: None,
         loopback: false,
         clip: None,
         liquid: false,
@@ -130,6 +137,10 @@ fn args() -> Args {
             "--still" => {
                 let (every, lasts) = value.split_once(':').expect("--still EVERY:LASTS");
                 args.still = Some((every.parse().unwrap(), lasts.parse().unwrap()));
+            }
+            "--gaps" => {
+                let (every, ms) = value.split_once(':').expect("--gaps EVERY:MS");
+                args.gaps = Some((every.parse().unwrap(), ms.parse().unwrap()));
             }
             "--rotate" => args.rotate = Some(value.parse().unwrap()),
             "--start" => args.start = Some(value),
@@ -396,7 +407,7 @@ fn main() {
     let camera = {
         let stop = stop.clone();
         let clip = args.clip.as_deref().map(Clip::open);
-        let still = args.still;
+        let (still, gaps) = (args.still, args.gaps);
         std::thread::spawn(move || {
             // Without a clip: a smooth gradient that drifts, with a moving
             // 192x192 noise patch.
@@ -438,7 +449,13 @@ fn main() {
                 }
                 drawn = true;
                 let pts_ms = started.elapsed().as_millis() as u64;
-                unsafe { media::media_video_push_frame(frame.as_ptr(), frame.len(), WIDTH, HEIGHT, pts_ms) };
+                let gap = gaps.is_some_and(|(every, ms)| {
+                    let every = every * 1_000;
+                    every > 0 && pts_ms >= every && pts_ms % every < ms
+                });
+                if !gap {
+                    unsafe { media::media_video_push_frame(frame.as_ptr(), frame.len(), WIDTH, HEIGHT, pts_ms) };
+                }
                 n += 1;
                 let due = started + Duration::from_micros(n * 1_000_000 / 30);
                 if let Some(wait) = due.checked_duration_since(Instant::now()) {
