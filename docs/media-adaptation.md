@@ -1819,8 +1819,28 @@ Measure first — everything below needs the same instrumentation to prove out.
     (`harness 64 enc:vt`, `links 32`: unchanged); with its synthetic
     camera the floor cost `cap1200` 216 → 294 ms and `bursty` 641 → 941
     ms, a climb the cap had stalled reaching the link sooner. On
-    `cap250` the report track also failed for whole calls on both builds
-    (the reader stops at its first error): a gap to close.
+    `cap250` the viewer's report also went missing for whole calls on both
+    builds (item 28).
+28. **The viewer's report reaches its sender on a saturated link**
+    (2026-12-13). On `cap250-rtt60` one side in five to ten read no report
+    from the viewer for a whole call (`video_rate.viewer_readings` 0, every
+    incoming frame in the `unknown` rate band of `frame_waits`), with no
+    error: its rate steered by the round trip, which carries the other
+    side's queue too. Three causes, fixed in `crate::forward`: the report
+    track (`rx`) wrote every change of the call into the one group its
+    first value opened (moq-json's deltas), so a reader whose subscribe
+    arrived after it opened waited for a next group that never came; it
+    went at moq's default priority 0, written and read, under video's 60;
+    and the reader ended at its first error. Now each update is a group of
+    its own (about 8 kbps), at priority 70 on both ends (after audio's 80),
+    and a failed or ended track opens again, backing off from 0.5 to 8 s.
+    Lab, paired against the base build: on `cap250` (5 seeds) the sides
+    with the viewer's report on 80% of ticks or more (the check suite's
+    contract) went 9/10 → 10/10 (one base side at 0%), on 90% or more 4/10
+    → 10/10; over all cells the mean went 90 → 97% of ticks; `cap250`
+    audio starved 12.5 → 8.3 s; `cap500`, `cap1200`, `wifi` and `lte-wander` (2 seeds) passed every
+    contract and audio line. Raising the priority alone, or only opening
+    the track again, left one side in five without reports.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
