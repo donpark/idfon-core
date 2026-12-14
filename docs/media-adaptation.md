@@ -587,6 +587,29 @@ on either of the two frames after a pause, and reports the lost media in
 milliseconds (`audio.missing_ms`): the iOS card turned frames into seconds at
 20 ms a frame, a quarter of LiquidCodec's.
 
+**2026-12-14 — mic gaps, not padded samples.** A 75 s video call between
+two phones on one home Wi-Fi (direct, 7–29 ms round trip, no dropouts either
+way) read poor on the answering phone and told its user to turn the video
+off. Its only fault was 12,392 padded mic samples: iOS halts the audio
+engine within a second of every call start, and on the answering phone that
+lands just as its mic starts sending, so the far side lost about 0.5 s. Any
+4,800 padded samples made a leg poor (meant as 100 ms at 48 kHz; calls send
+24 kHz), and any padding at all made it fair, though padding inside a frame
+is no hole anyone hears. Now:
+
+- The send pump counts mic gaps (`Leg::audio_mic_gaps`,
+  `audio_mic_gap_ms`): runs of padded frames that add up to a frame (20 ms)
+  or more, each once, and logs each as it ends (`mic gap`, its length in ms).
+  Padding before the mic's first samples is startup, for up to 1 s; a mic
+  that has not delivered by then is counted from then on.
+- Mic gaps set the verdict like dropouts: one makes a leg fair; three at two
+  a minute, or a second or more that is 5% of the window, make it poor.
+  `audio_underrun_samples` stays, for diagnosis only.
+- Mic gaps never suggest turning the video off: the audio engine makes them,
+  not the network.
+- The iPhone restarts a halted engine at once instead of 0.3 s later
+  (idfon-ios `AudioIO.engineConfigurationChanged`), which shortens that gap.
+
 **Continuation:** [epic #208](https://github.com/donpark/idfon-legacy/issues/208)
 tracks what remains: two-phone validation of the rung ladder, rung/threshold
 calibration, and a separately approved release decision. No device call or

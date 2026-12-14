@@ -375,6 +375,12 @@ app (observed; the debounce + cap make it impossible). Never restart from
 inside notification callbacks either: the engine notification arrives on an
 internal queue and teardown/restart there can deadlock (dispatch it).
 
+**Since 2026-12-14** a self-stop with the graph intact restarts at once (still
+dispatched); only a rebuild keeps the 0.3 s debounce. In 92 halts on real calls
+each came alone and no restart halted again, and the wait was 0.3 s of a
+0.5 s mic gap on the answering phone (media-adaptation.md, "mic gaps, not
+padded samples"). The retry streak since replaced the per-call cap.
+
 **Diagnosing next time.** The `audio:` lines carry the whole story: `loop
 scheduled frames=… rms=…` proves non-silent PCM reached the bus, `output at
 ring outputs=[…] volume=…` the hardware state, and `loop check sampleTime=…

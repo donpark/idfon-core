@@ -39,8 +39,15 @@ pub struct Leg {
     pub goodput_kbps_mean: Option<u64>,
     /// Mean publisher delivery-rate estimate in bits per second.
     pub delivery_bps_mean: Option<u64>,
-    /// Mic-capture samples the encoder had to pad during the window.
+    /// Mic-capture samples the send pump had to pad during the window, once
+    /// the mic first delivered. Diagnosis: the verdict reads the gaps below.
     pub audio_underrun_samples: u64,
+    /// Mic gaps during the window: runs of padded send frames that add up to
+    /// a frame (20 ms) or more, each counted once. The far side heard each as
+    /// a hole in this side's audio.
+    pub audio_mic_gaps: u64,
+    /// How long those gaps ran in all, in milliseconds.
+    pub audio_mic_gap_ms: u64,
     /// Decoded audio arrival gaps longer than 100 ms during the window.
     pub audio_stalls_over_100ms: u64,
     /// Audio frames inferred missing from PTS discontinuities in the window.
@@ -734,21 +741,28 @@ const GOODPUT_LOW_KBPS: u64 = 600;
 const GOODPUT_CRITICAL_KBPS: u64 = 300;
 const QUEUE_RATIO: u64 = 3;
 const QUEUE_MIN_MS: u64 = 150;
-/// Underruns above this many samples (about 100 ms at 48 kHz) mean the
-/// listener heard a dropout.
-const UNDERRUN_AUDIBLE: u64 = 4_800;
-/// Playout dropouts in one leg that make it poor, at
-/// [`STARVATIONS_POOR_PER_MIN`] or more; fewer make it fair. Arrival gaps
-/// over 100 ms no longer count (2026-12-06): LiquidCodec frames arrive every
-/// 80 ms, so ordinary Wi-Fi jitter made 17-27 of them in a 30 s call that
-/// played out with one 163 ms dropout, and every call read poor.
-const STARVATIONS_POOR: u64 = 3;
-/// Playout dropouts a minute that make a leg poor, once there are
-/// [`STARVATIONS_POOR`]: a 30 s check with three is poor, a 4.5 min call with
+/// Dropouts in one leg that make it poor, at [`DROPOUTS_POOR_PER_MIN`] or
+/// more; fewer make it fair. Playout dropouts (what this side heard) and mic
+/// gaps (what the far side heard of this side) each count on their own.
+/// Arrival gaps over 100 ms no longer count (2026-12-06): LiquidCodec frames
+/// arrive every 80 ms, so ordinary Wi-Fi jitter made 17-27 of them in a 30 s
+/// call that played out with one 163 ms dropout, and every call read poor.
+const DROPOUTS_POOR: u64 = 3;
+/// Dropouts a minute that make a leg poor, once there are
+/// [`DROPOUTS_POOR`]: a 30 s check with three is poor, a 4.5 min call with
 /// five is fair. Until 2026-12-13 the count alone set it, and a call record
 /// covers the whole call: that call, five dropouts of 130 ms on average (0.24%
 /// of it silent), read poor and told its user to turn the video off.
-const STARVATIONS_POOR_PER_MIN: f64 = 2.0;
+const DROPOUTS_POOR_PER_MIN: f64 = 2.0;
+/// Mic gaps this long in all make a leg poor, when they are also
+/// [`MIC_GAP_POOR_PCT`] of its window: a mic that went quiet for a stretch.
+/// Until 2026-12-14 any 4,800 padded samples made a leg poor (meant as 100 ms
+/// at 48 kHz; calls send 24 kHz, so 200 ms), and told its user to turn the
+/// video off. The answering phone's audio engine restarts as its mic starts
+/// sending (iOS reconfigures it), and that one 0.5 s gap at the start of a
+/// 75 s call read poor.
+const MIC_GAP_POOR_MS: u64 = 1_000;
+const MIC_GAP_POOR_PCT: u64 = 5;
 /// Frames after a declared pause that may carry its pts jump
 /// ([`AudioArrival::record`]).
 const PAUSE_TAIL_FRAMES: u8 = 2;
@@ -778,9 +792,10 @@ impl Report {
                 verdict = worse;
             }
 
+            // Not for mic gaps: the mic's audio engine, not the network, makes
+            // them, and less video would not fill them.
             if context.video_on
                 && (leg.loss_pct_mean >= LOSS_VIDEO_OFF_PCT
-                    || leg.audio_underrun_samples > UNDERRUN_AUDIBLE
                     || starving(leg)
                     || leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_CRITICAL_KBPS))
             {
@@ -825,28 +840,38 @@ impl Report {
 }
 
 fn leg_verdict(leg: &Leg) -> Verdict {
-    if leg.loss_pct_mean >= LOSS_POOR_PCT || leg.audio_underrun_samples > UNDERRUN_AUDIBLE || starving(leg) {
+    if leg.loss_pct_mean >= LOSS_POOR_PCT || starving(leg) || mic_failing(leg) {
         Verdict::Poor
-    } else if leg.loss_pct_mean >= LOSS_FAIR_PCT
-        || leg.audio_underrun_samples > 0
-        || leg.audio_starvations > 0
-        || queues(leg)
-    {
+    } else if leg.loss_pct_mean >= LOSS_FAIR_PCT || leg.audio_mic_gaps > 0 || leg.audio_starvations > 0 || queues(leg) {
         Verdict::Fair
     } else {
         Verdict::Good
     }
 }
 
-/// The listener heard dropouts often enough to make the leg poor: at least
-/// [`STARVATIONS_POOR`], and [`STARVATIONS_POOR_PER_MIN`] a minute of the
-/// window when it says how long it ran.
+/// The listener heard dropouts often enough to make the leg poor.
 fn starving(leg: &Leg) -> bool {
-    let per_min = match leg.window_ms {
+    often(leg.audio_starvations, leg.window_ms)
+}
+
+/// The far side heard this side's mic drop out often enough, or for long
+/// enough, to make the leg poor. One gap, or a few in a long call, is fair.
+fn mic_failing(leg: &Leg) -> bool {
+    // A leg without a window (an older peer's) reads the length alone.
+    let long =
+        leg.audio_mic_gap_ms >= MIC_GAP_POOR_MS && leg.audio_mic_gap_ms * 100 >= leg.window_ms * MIC_GAP_POOR_PCT;
+    often(leg.audio_mic_gaps, leg.window_ms) || long
+}
+
+/// `count` dropouts make a leg poor: at least [`DROPOUTS_POOR`], and
+/// [`DROPOUTS_POOR_PER_MIN`] a minute of the window when it says how long it
+/// ran.
+fn often(count: u64, window_ms: u64) -> bool {
+    let per_min = match window_ms {
         0 => f64::INFINITY,
-        ms => leg.audio_starvations as f64 * 60_000.0 / ms as f64,
+        ms => count as f64 * 60_000.0 / ms as f64,
     };
-    leg.audio_starvations >= STARVATIONS_POOR && per_min >= STARVATIONS_POOR_PER_MIN
+    count >= DROPOUTS_POOR && per_min >= DROPOUTS_POOR_PER_MIN
 }
 
 fn queues(leg: &Leg) -> bool {
@@ -923,11 +948,65 @@ mod tests {
         assert!(report.tips.iter().any(|t| t.action == Action::RelayOnly));
     }
 
+    /// Padding inside a frame (the mic's bursts landing just after a tick)
+    /// is no gap: no hole the far side could hear.
     #[test]
-    fn audible_underruns_verdict_poor() {
+    fn padded_samples_without_a_gap_do_not_set_the_verdict() {
         let leg = Leg::fold(&[sample(25, 0.0)], 5_000);
-        let report = Report::one_sided(leg, Context::default());
-        assert_eq!(report.verdict, Verdict::Poor);
+        assert_eq!(Report::one_sided(leg, Context::default()).verdict, Verdict::Good);
+    }
+
+    /// 2026-12-14: the answering phone's audio engine restarted as its mic
+    /// started sending, one 516 ms gap in a 75 s video call. The record read
+    /// poor and told its user to turn the video off. One gap is fair, and mic
+    /// gaps never suggest less video.
+    #[test]
+    fn one_mic_gap_is_fair_and_does_not_turn_video_off() {
+        let leg = Leg {
+            audio_mic_gaps: 1,
+            audio_mic_gap_ms: 516,
+            window_ms: 75_258,
+            ..Leg::fold(&[sample(10, 0.0)], 12_392)
+        };
+        let report = Report::one_sided(
+            leg,
+            Context {
+                video_on: true,
+                stereo: false,
+            },
+        );
+        assert_eq!(report.verdict, Verdict::Fair);
+        assert!(report.tips.is_empty(), "{:?}", report.tips);
+    }
+
+    #[test]
+    fn frequent_or_long_mic_gaps_are_poor() {
+        let gaps = |count, ms, window_ms| Leg {
+            audio_mic_gaps: count,
+            audio_mic_gap_ms: ms,
+            window_ms,
+            ..Leg::fold(&[sample(10, 0.0)], 0)
+        };
+        let verdict = |leg| {
+            Report::one_sided(
+                leg,
+                Context {
+                    video_on: true,
+                    stereo: false,
+                },
+            )
+            .verdict
+        };
+        assert_eq!(verdict(gaps(3, 600, 60_000)), Verdict::Poor, "three a minute");
+        assert_eq!(verdict(gaps(3, 600, 600_000)), Verdict::Fair, "three in ten minutes");
+        assert_eq!(
+            verdict(gaps(1, 30_000, 120_000)),
+            Verdict::Poor,
+            "a mic quiet for a stretch"
+        );
+        assert_eq!(verdict(gaps(1, 1_200, 120_000)), Verdict::Fair, "1.2 s of a 2 min call");
+        assert_eq!(verdict(gaps(1, 900, 10_000)), Verdict::Fair, "under a second");
+        assert_eq!(verdict(gaps(1, 1_000, 0)), Verdict::Poor, "no window: the length alone");
     }
 
     #[test]
@@ -940,9 +1019,9 @@ mod tests {
         assert_eq!(leg.video_frames_received, 3);
         assert_eq!(leg.video_rendition, None);
         assert_eq!(leg.video_frame_age_ms, None);
-        // Fair from the 12 padded mic samples; the arrival stall alone is not
-        // heard, so it no longer makes the leg poor.
-        assert_eq!(Report::one_sided(leg, Context::default()).verdict, Verdict::Fair);
+        // Twelve padded samples are no gap, and the arrival stall alone is
+        // not heard: neither sets the verdict.
+        assert_eq!(Report::one_sided(leg, Context::default()).verdict, Verdict::Good);
     }
 
     /// 2026-12-06: a 30 s LiquidCodec call (frames every 80 ms) had 17-27
@@ -1183,6 +1262,8 @@ mod tests {
         assert_eq!(
             keys(&json["report"]["local"]),
             [
+                "audio_mic_gap_ms",
+                "audio_mic_gaps",
                 "audio_missing_frames",
                 "audio_stalls_over_100ms",
                 "audio_starvations",
