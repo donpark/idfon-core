@@ -1264,9 +1264,16 @@ impl VideoPtsClock {
 /// not delivered by then is counted from then on, so a mute mic still shows.
 const MIC_STARTUP_FRAMES: u32 = 50;
 
+/// Send frames a gap may run (1 s) before it counts while still running: a
+/// mute mic shows before the call ends. A shorter gap counts when it ends:
+/// at hang-up the shell stops the mic just before the call's record folds,
+/// and that last run is no gap (a 21 ms one made a call fair, 2026-12-14).
+const MIC_OPEN_GAP_FRAMES: usize = 50;
+
 /// What a send pump padded, sorted into what the far side heard: a gap is a
-/// run of padded frames that adds up to a frame or more. Padding inside one
-/// frame (the mic's bursts landing just after a tick) is no gap.
+/// run of padded frames that adds up to a frame or more and then ends, or
+/// runs [`MIC_OPEN_GAP_FRAMES`]. Padding inside one frame (the mic's bursts
+/// landing just after a tick) is no gap.
 #[derive(Debug, Default)]
 struct MicWatch {
     /// The mic has delivered since the pump started.
@@ -1286,8 +1293,8 @@ struct MicFrame {
     padded: usize,
     /// This frame made the run a gap.
     gap: bool,
-    /// Samples to add to the gap time: the whole run when it becomes a gap,
-    /// the frame's padding after that.
+    /// Samples to add to the gap time: the whole run when it counts, the
+    /// frame's padding after that.
     gap_samples: usize,
     /// A gap ended with this frame, this many samples long.
     ended: Option<usize>,
@@ -1305,10 +1312,7 @@ impl MicWatch {
         }
         self.delivered = true;
         if missing == 0 {
-            return MicFrame {
-                ended: self.end(),
-                ..MicFrame::default()
-            };
+            return self.end(frame);
         }
         self.run += missing;
         let mut out = MicFrame {
@@ -1317,7 +1321,7 @@ impl MicWatch {
         };
         if self.counted {
             out.gap_samples = missing;
-        } else if self.run >= frame {
+        } else if self.run >= frame * MIC_OPEN_GAP_FRAMES {
             self.counted = true;
             out.gap = true;
             out.gap_samples = self.run;
@@ -1325,13 +1329,23 @@ impl MicWatch {
         out
     }
 
-    /// The run is over (a full frame, or the call stopped sending audio): its
-    /// length, when it was a gap.
-    fn end(&mut self) -> Option<usize> {
-        let ended = self.counted.then_some(self.run);
+    /// The run is over (a full frame, or the call stopped sending audio): a
+    /// gap when it reached a frame, counted now unless it already was.
+    fn end(&mut self, frame: usize) -> MicFrame {
+        let mut out = MicFrame::default();
+        if self.counted {
+            out.ended = Some(self.run);
+        } else if self.run >= frame {
+            out = MicFrame {
+                gap: true,
+                gap_samples: self.run,
+                ended: Some(self.run),
+                ..MicFrame::default()
+            };
+        }
         self.run = 0;
         self.counted = false;
-        ended
+        out
     }
 }
 
@@ -1373,10 +1387,7 @@ fn audio_stream(
                     q.clear();
                 }
                 bytes.resize(frame_samples * 4, 0);
-                MicFrame {
-                    ended: mic.end(),
-                    ..MicFrame::default()
-                }
+                mic.end(frame_samples)
             };
             if counted.padded > 0 {
                 capture.underruns.fetch_add(counted.padded as u64, Ordering::Relaxed);
@@ -4121,9 +4132,9 @@ mod tests {
     }
 
     /// The mic's startup is no gap, padding inside a frame is no gap, and a
-    /// run of padding a frame or longer is one gap, timed from its start
-    /// (2026-12-14: the answering phone's audio engine restarted as its mic
-    /// started sending, and the call read poor on the padding alone).
+    /// run of padding a frame or longer is one gap when it ends, timed from
+    /// its start (2026-12-14: the answering phone's audio engine restarted as
+    /// its mic started sending, and the call read poor on the padding alone).
     #[test]
     fn mic_gaps_are_runs_of_a_frame_or_more_after_the_mic_delivers() {
         use super::{MicFrame, MicWatch};
@@ -4134,36 +4145,57 @@ mod tests {
         assert_eq!(mic.frame(FRAME, 0), MicFrame::default());
         let jitter = mic.frame(FRAME, 32);
         assert_eq!((jitter.padded, jitter.gap), (32, false), "padding inside a frame");
-        assert_eq!(mic.frame(FRAME, 0).ended, None, "and no gap ends");
+        assert_eq!(mic.frame(FRAME, 0), MicFrame::default(), "and no gap ends");
 
-        let opened = mic.frame(FRAME, 200);
-        assert!(!opened.gap);
-        let counted = mic.frame(FRAME, FRAME);
-        assert!(counted.gap, "the run reached a frame");
-        assert_eq!(counted.gap_samples, 200 + FRAME, "timed from the run's start");
-        let more = mic.frame(FRAME, FRAME);
-        assert_eq!((more.gap, more.gap_samples), (false, FRAME), "one gap, still running");
-        assert_eq!(mic.frame(FRAME, 0).ended, Some(200 + 2 * FRAME));
+        assert!(!mic.frame(FRAME, 200).gap);
+        assert!(!mic.frame(FRAME, FRAME).gap, "a gap counts when it ends");
+        assert!(!mic.frame(FRAME, FRAME).gap);
+        let ended = mic.frame(FRAME, 0);
+        assert!(ended.gap);
+        assert_eq!(ended.gap_samples, 200 + 2 * FRAME, "timed from the run's start");
+        assert_eq!(ended.ended, Some(200 + 2 * FRAME));
 
         // Muting ends a run; unmuting starts no new startup grace.
         mic.frame(FRAME, FRAME);
         mic.frame(FRAME, FRAME);
-        assert_eq!(mic.end(), Some(2 * FRAME));
+        let muted = mic.end(FRAME);
+        assert_eq!((muted.gap, muted.ended), (true, Some(2 * FRAME)));
         assert!(mic.frame(FRAME, FRAME).padded > 0);
     }
 
-    /// A mic that never delivers is counted once the startup second is over:
-    /// a mute mic must not read as a clean call.
+    /// At hang-up the shell stops the mic just before the call's record
+    /// folds: a run still going then is no gap (2026-12-14, 21 ms).
+    #[test]
+    fn a_gap_still_running_under_a_second_is_not_counted() {
+        use super::MicWatch;
+        const FRAME: usize = 480;
+        let mut mic = MicWatch::default();
+        mic.frame(FRAME, 0);
+        for _ in 0..10 {
+            let frame = mic.frame(FRAME, FRAME);
+            assert!(!frame.gap && frame.gap_samples == 0);
+        }
+    }
+
+    /// A mic that never delivers is counted once the startup second and then
+    /// a second of gap are over: a mute mic must not read as a clean call.
     #[test]
     fn a_mic_that_never_delivers_is_a_gap_after_the_startup_second() {
-        use super::{MicWatch, MIC_STARTUP_FRAMES};
+        use super::{MicWatch, MIC_OPEN_GAP_FRAMES, MIC_STARTUP_FRAMES};
         const FRAME: usize = 960;
         let mut mic = MicWatch::default();
         for _ in 0..MIC_STARTUP_FRAMES {
             assert_eq!(mic.frame(FRAME, FRAME).padded, 0);
         }
-        let late = mic.frame(FRAME, FRAME);
-        assert!(late.gap && late.padded == FRAME);
+        for _ in 1..MIC_OPEN_GAP_FRAMES {
+            let frame = mic.frame(FRAME, FRAME);
+            assert!(!frame.gap && frame.padded == FRAME);
+        }
+        let counted = mic.frame(FRAME, FRAME);
+        assert!(counted.gap);
+        assert_eq!(counted.gap_samples, FRAME * MIC_OPEN_GAP_FRAMES);
+        let more = mic.frame(FRAME, FRAME);
+        assert_eq!((more.gap, more.gap_samples), (false, FRAME), "one gap, still running");
     }
 
     #[test]
