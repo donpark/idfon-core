@@ -59,6 +59,10 @@ static AUDIO_FRAMES_DECODED: AtomicU64 = AtomicU64::new(0);
 /// Samples a send pump had to pad because capture fell behind, every call
 /// since launch. Health reads deltas of it.
 static AUDIO_UNDERRUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// Mic gaps the send pumps sent ([`MicWatch`]), and their length in
+/// microseconds, every call since launch. Health reads deltas of them.
+static AUDIO_MIC_GAPS: AtomicU64 = AtomicU64::new(0);
+static AUDIO_MIC_GAP_US: AtomicU64 = AtomicU64::new(0);
 static VIDEO_FRAMES_PUSHED: AtomicU64 = AtomicU64::new(0);
 static VIDEO_FRAMES_CONSUMED: AtomicU64 = AtomicU64::new(0);
 /// The camera's clockwise turn in degrees, a quarter turn
@@ -115,6 +119,15 @@ struct LiveConfig {
 /// Audio samples the send pumps could not fill in time, for health checks.
 pub(crate) fn underruns() -> u64 {
     AUDIO_UNDERRUN_SAMPLES.load(Ordering::Relaxed)
+}
+
+/// Mic gaps the send pumps sent, and how long they ran in microseconds, for
+/// health checks.
+pub(crate) fn mic_gaps() -> (u64, u64) {
+    (
+        AUDIO_MIC_GAPS.load(Ordering::Relaxed),
+        AUDIO_MIC_GAP_US.load(Ordering::Relaxed),
+    )
 }
 
 /// Whether any call sends video, for health-check tips.
@@ -1246,16 +1259,95 @@ impl VideoPtsClock {
     }
 }
 
+/// Send frames the mic may take to deliver its first samples after a pump
+/// starts (1 s): padding before them is startup, not a gap. A mic that has
+/// not delivered by then is counted from then on, so a mute mic still shows.
+const MIC_STARTUP_FRAMES: u32 = 50;
+
+/// What a send pump padded, sorted into what the far side heard: a gap is a
+/// run of padded frames that adds up to a frame or more. Padding inside one
+/// frame (the mic's bursts landing just after a tick) is no gap.
+#[derive(Debug, Default)]
+struct MicWatch {
+    /// The mic has delivered since the pump started.
+    delivered: bool,
+    /// Frames sent while sending audio, for [`MIC_STARTUP_FRAMES`].
+    frames: u32,
+    /// Samples padded in the run now going.
+    run: usize,
+    /// The run now going has been counted as a gap.
+    counted: bool,
+}
+
+/// What one sent frame adds to the counters.
+#[derive(Debug, Default, PartialEq)]
+struct MicFrame {
+    /// Samples to count as underruns.
+    padded: usize,
+    /// This frame made the run a gap.
+    gap: bool,
+    /// Samples to add to the gap time: the whole run when it becomes a gap,
+    /// the frame's padding after that.
+    gap_samples: usize,
+    /// A gap ended with this frame, this many samples long.
+    ended: Option<usize>,
+}
+
+impl MicWatch {
+    /// A frame sent while sending audio: `missing` of its `frame` samples
+    /// were padded.
+    fn frame(&mut self, frame: usize, missing: usize) -> MicFrame {
+        self.frames = self.frames.saturating_add(1);
+        if !self.delivered && self.frames <= MIC_STARTUP_FRAMES {
+            // Startup, the frame with the mic's first samples included.
+            self.delivered = missing < frame;
+            return MicFrame::default();
+        }
+        self.delivered = true;
+        if missing == 0 {
+            return MicFrame {
+                ended: self.end(),
+                ..MicFrame::default()
+            };
+        }
+        self.run += missing;
+        let mut out = MicFrame {
+            padded: missing,
+            ..MicFrame::default()
+        };
+        if self.counted {
+            out.gap_samples = missing;
+        } else if self.run >= frame {
+            self.counted = true;
+            out.gap = true;
+            out.gap_samples = self.run;
+        }
+        out
+    }
+
+    /// The run is over (a full frame, or the call stopped sending audio): its
+    /// length, when it was a gap.
+    fn end(&mut self) -> Option<usize> {
+        let ended = self.counted.then_some(self.run);
+        self.run = 0;
+        self.counted = false;
+        ended
+    }
+}
+
 /// The call's send pump: one 20 ms frame per tick from the capture queue.
 /// While the call is muted or on hold it sends silence, and that silence is
 /// not an underrun.
 fn audio_stream(
+    call: u64,
     capture: Arc<Capture>,
     queue: Arc<Mutex<VecDeque<f32>>>,
     sample_rate: u32,
     channels: u32,
 ) -> BoxStream<AudioFrame> {
     let frame_samples = sample_rate as usize / 50 * channels as usize;
+    // Samples a second, to time the gaps.
+    let samples_per_s = (sample_rate as usize * channels as usize).max(1);
     let epoch = capture.epoch().unwrap_or_else(std::time::Instant::now);
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + std::time::Duration::from_millis(20),
@@ -1263,36 +1355,49 @@ fn audio_stream(
     );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     Box::pin(unfold(
-        (capture, queue, ticker),
-        move |(capture, queue, mut ticker)| async move {
+        (capture, queue, ticker, MicWatch::default()),
+        move |(capture, queue, mut ticker, mut mic)| async move {
             ticker.tick().await;
             let now = std::time::Instant::now();
             // The frame's one allocation: the bytes move into the frame.
             let mut bytes = Vec::with_capacity(frame_samples * 4);
-            let missing = if capture.sending_audio() {
+            let counted = if capture.sending_audio() {
                 let mut q = queue.lock().ok()?;
                 let available = q.len().min(frame_samples);
                 for _ in 0..frame_samples {
                     bytes.extend_from_slice(&q.pop_front().unwrap_or(0.0).to_le_bytes());
                 }
-                frame_samples - available
+                mic.frame(frame_samples, frame_samples - available)
             } else {
                 if let Ok(mut q) = queue.lock() {
                     q.clear();
                 }
                 bytes.resize(frame_samples * 4, 0);
-                0
+                MicFrame {
+                    ended: mic.end(),
+                    ..MicFrame::default()
+                }
             };
-            if missing > 0 {
-                capture.underruns.fetch_add(missing as u64, Ordering::Relaxed);
-                AUDIO_UNDERRUN_SAMPLES.fetch_add(missing as u64, Ordering::Relaxed);
+            if counted.padded > 0 {
+                capture.underruns.fetch_add(counted.padded as u64, Ordering::Relaxed);
+                AUDIO_UNDERRUN_SAMPLES.fetch_add(counted.padded as u64, Ordering::Relaxed);
+            }
+            if counted.gap {
+                AUDIO_MIC_GAPS.fetch_add(1, Ordering::Relaxed);
+            }
+            if counted.gap_samples > 0 {
+                let us = counted.gap_samples * 1_000_000 / samples_per_s;
+                AUDIO_MIC_GAP_US.fetch_add(us as u64, Ordering::Relaxed);
+            }
+            if let Some(samples) = counted.ended {
+                tracing::info!(target: "quality", call, ms = samples * 1_000 / samples_per_s, "mic gap");
             }
             AUDIO_FRAMES_ENCODED.fetch_add(1, Ordering::Relaxed);
             let pts = media_pts_us(epoch, now);
             let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
             Some((
                 AudioFrame::new(timestamp, bytes::Bytes::from(bytes)),
-                (capture, queue, ticker),
+                (capture, queue, ticker, mic),
             ))
         },
     ))
@@ -1320,6 +1425,8 @@ fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
 
 /// Platform capture adapter: PCM pushed by the shell via `media_audio_push_samples`.
 struct ShellAudioCapture {
+    /// The call's id, for the log.
+    call: u64,
     capture: Arc<Capture>,
     sample_rate: u32,
     channels: u32,
@@ -1334,7 +1441,7 @@ impl AudioCapture for ShellAudioCapture {
                 sample_rate: self.sample_rate,
                 channels: self.channels,
             },
-            audio_stream(self.capture, queue, self.sample_rate, self.channels),
+            audio_stream(self.call, self.capture, queue, self.sample_rate, self.channels),
         )
     }
 }
@@ -1577,6 +1684,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             // remains available through `media_audio_push_samples`.
             let source: Box<dyn AudioCapture> = if push_audio {
                 Box::new(ShellAudioCapture {
+                    call: call.id,
                     capture: capture.clone(),
                     sample_rate,
                     channels,
@@ -3549,6 +3657,7 @@ fn rebuild_audio_track(call: &MediaCall) -> bool {
         // whatever it holds; a device source re-opens.
         let capture: Box<dyn AudioCapture> = if push_audio {
             Box::new(ShellAudioCapture {
+                call: call.id,
                 capture: call.capture.clone(),
                 sample_rate,
                 channels,
@@ -4009,6 +4118,52 @@ mod tests {
         assert_eq!(first, 2_000_000);
         assert_eq!(next, 2_033_000);
         assert_eq!(restarted, 4_000_000);
+    }
+
+    /// The mic's startup is no gap, padding inside a frame is no gap, and a
+    /// run of padding a frame or longer is one gap, timed from its start
+    /// (2026-12-14: the answering phone's audio engine restarted as its mic
+    /// started sending, and the call read poor on the padding alone).
+    #[test]
+    fn mic_gaps_are_runs_of_a_frame_or_more_after_the_mic_delivers() {
+        use super::{MicFrame, MicWatch};
+        const FRAME: usize = 480; // 20 ms at 24 kHz mono
+        let mut mic = MicWatch::default();
+        assert_eq!(mic.frame(FRAME, FRAME), MicFrame::default(), "before the mic delivers");
+        assert_eq!(mic.frame(FRAME, 300), MicFrame::default(), "the mic's first samples");
+        assert_eq!(mic.frame(FRAME, 0), MicFrame::default());
+        let jitter = mic.frame(FRAME, 32);
+        assert_eq!((jitter.padded, jitter.gap), (32, false), "padding inside a frame");
+        assert_eq!(mic.frame(FRAME, 0).ended, None, "and no gap ends");
+
+        let opened = mic.frame(FRAME, 200);
+        assert!(!opened.gap);
+        let counted = mic.frame(FRAME, FRAME);
+        assert!(counted.gap, "the run reached a frame");
+        assert_eq!(counted.gap_samples, 200 + FRAME, "timed from the run's start");
+        let more = mic.frame(FRAME, FRAME);
+        assert_eq!((more.gap, more.gap_samples), (false, FRAME), "one gap, still running");
+        assert_eq!(mic.frame(FRAME, 0).ended, Some(200 + 2 * FRAME));
+
+        // Muting ends a run; unmuting starts no new startup grace.
+        mic.frame(FRAME, FRAME);
+        mic.frame(FRAME, FRAME);
+        assert_eq!(mic.end(), Some(2 * FRAME));
+        assert!(mic.frame(FRAME, FRAME).padded > 0);
+    }
+
+    /// A mic that never delivers is counted once the startup second is over:
+    /// a mute mic must not read as a clean call.
+    #[test]
+    fn a_mic_that_never_delivers_is_a_gap_after_the_startup_second() {
+        use super::{MicWatch, MIC_STARTUP_FRAMES};
+        const FRAME: usize = 960;
+        let mut mic = MicWatch::default();
+        for _ in 0..MIC_STARTUP_FRAMES {
+            assert_eq!(mic.frame(FRAME, FRAME).padded, 0);
+        }
+        let late = mic.frame(FRAME, FRAME);
+        assert!(late.gap && late.padded == FRAME);
     }
 
     #[test]

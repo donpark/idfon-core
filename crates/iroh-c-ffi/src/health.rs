@@ -278,6 +278,7 @@ struct CallSampler {
     frame_waits: Mutex<idfon_adapt::forward_delay::FrameWaits>,
     video_seen: std::sync::Arc<AtomicBool>,
     underruns_at_start: u64,
+    mic_gaps_at_start: (u64, u64),
     video_frames_at_start: u64,
 }
 
@@ -442,6 +443,7 @@ fn start_call_sampling() {
         frame_waits: Mutex::new(Default::default()),
         video_seen,
         underruns_at_start: crate::media::underruns(),
+        mic_gaps_at_start: crate::media::mic_gaps(),
         video_frames_at_start,
     });
 }
@@ -645,6 +647,7 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
         video_frames,
     );
     leg.audio_starvations = audio.starvations;
+    set_mic_gaps(&mut leg, call.mic_gaps_at_start);
     leg.video_rendition = crate::video::current_rendition();
     leg.video_frame_age_ms = crate::video::last_frame_age_ms();
     leg.window_ms = call.started.elapsed().as_millis() as u64;
@@ -838,6 +841,13 @@ impl ProtocolHandler for HealthProtocol {
     }
 }
 
+/// The mic gaps the send pumps sent since `at_start` ([`crate::media::mic_gaps`]).
+fn set_mic_gaps(leg: &mut Leg, at_start: (u64, u64)) {
+    let (gaps, us) = crate::media::mic_gaps();
+    leg.audio_mic_gaps = gaps.saturating_sub(at_start.0);
+    leg.audio_mic_gap_ms = us.saturating_sub(at_start.1) / 1_000;
+}
+
 /// Sample this endpoint's downlink over `window`, the responder half.
 async fn sample_leg(window: Duration) -> Leg {
     let Some(signals) = current_signals() else {
@@ -845,6 +855,7 @@ async fn sample_leg(window: Duration) -> Leg {
     };
     let start = Instant::now();
     let underruns_at_start = crate::media::underruns();
+    let mic_gaps_at_start = crate::media::mic_gaps();
     let video_frames_at_start = crate::video::frames_presented();
     let audio_at_start = audio_arrival_snapshot();
     let mut samples = Vec::new();
@@ -857,6 +868,7 @@ async fn sample_leg(window: Duration) -> Leg {
     let (stalls, missing, starvations) = audio_window_counts(audio_at_start);
     let mut leg = Leg::fold_with_media(&samples, underruns, stalls, missing, video_frames);
     leg.audio_starvations = starvations;
+    set_mic_gaps(&mut leg, mic_gaps_at_start);
     leg.video_rendition = crate::video::current_rendition();
     leg.video_frame_age_ms = crate::video::last_frame_age_ms();
     leg.window_ms = start.elapsed().as_millis() as u64;
@@ -948,6 +960,7 @@ fn run_check(
         });
         let start = Instant::now();
         let underruns_at_start = crate::media::underruns();
+        let mic_gaps_at_start = crate::media::mic_gaps();
         let video_frames_at_start = crate::video::frames_presented();
         let audio_at_start = audio_arrival_snapshot();
         let mut samples = Vec::new();
@@ -964,6 +977,7 @@ fn run_check(
         let (stalls, missing, starvations) = audio_window_counts(audio_at_start);
         let mut local = Leg::fold_with_media(&samples, underruns, stalls, missing, video_frames);
         local.audio_starvations = starvations;
+        set_mic_gaps(&mut local, mic_gaps_at_start);
         local.video_rendition = crate::video::current_rendition();
         local.video_frame_age_ms = crate::video::last_frame_age_ms();
         local.window_ms = start.elapsed().as_millis() as u64;
