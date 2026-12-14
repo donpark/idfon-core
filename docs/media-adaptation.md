@@ -1322,6 +1322,8 @@ Measure first — everything below needs the same instrumentation to prove out.
       (`video_rate::FIRST_START_BPS`), not the medium rung's 700: SlideDown
       opens 720p at that rate, and 700 flooded a 500 kbps link's first
       seconds. At the 8%/s climb a fast link reaches 700 kbps in about 6 s.
+      Since 2026-12-13 a 1:1 call always opens 720p, at 450 kbps to 1 Mbps,
+      whatever the last one kept (item 27).
 
     Results (two connections per call, so the start costs are overstated:
     item 15). Lab (direct links, OpenH264, camera footage): audio starved

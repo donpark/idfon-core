@@ -98,7 +98,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use patchbay::{Device, IpSupport, Lab, LinkCondition, LinkDirection, RouterPreset};
 
 const RELAY_PORT: u16 = 3340;
@@ -280,6 +280,9 @@ fn args() -> Result<Args> {
 /// round trip unless `--buffer-ms` overrides it.
 fn condition(name: &str) -> Result<LinkCondition> {
     Ok(match name {
+        // Half of where a 1:1 call starts (450 kbps of video plus audio): a
+        // start that guessed too high.
+        "cap250-rtt60" => LinkCondition::new().rate_kbit(250).rtt_ms(60).label("cap250-rtt60"),
         "cap500-rtt40" => LinkCondition::new().rate_kbit(500).rtt_ms(40).label("cap500-rtt40"),
         "cap1200-rtt60" => LinkCondition::new().rate_kbit(1200).rtt_ms(60).label("cap1200-rtt60"),
         // A home LAN whose round trip, like the 13-20 ms of a 2026-12-11 call between
@@ -794,8 +797,7 @@ async fn run(args: Args) -> Result<()> {
 /// tbf child (handle 10:) is the bottleneck; its backlog is the queue. Also
 /// `tcp <wall ms> <bytes>`: the Send-Q of this side's TCP connections to the
 /// relay, where a relayed call queues above the tbf.
-const QUEUE_LOOP: &str =
-    "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
+const QUEUE_LOOP: &str = "while :; do t=$(date +%s%3N); printf '%s ' $t; tc -s -j qdisc show dev eth0 | tr -d '\\n'; echo; \
     echo \"tcp $t $(ss -tnH '( dport = :3340 )' | awk '{s+=$3} END {print s+0}')\"; sleep 0.05; done";
 
 /// A `-fades` condition's fades on one side's uplink: every 4-12 s, all

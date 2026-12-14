@@ -21,7 +21,11 @@
 //!   to the lowest rung when frames run very late or skips repeat, when the
 //!   audio runs dry [`DRY_SPELLS`] times within [`DRY_WINDOW`], or when the
 //!   publisher's rate stays under the lowest rung's for [`THIN_FOR`]: below
-//!   that the smaller picture looks better for the same bits.
+//!   that the smaller picture looks better for the same bits. How fast it
+//!   drops follows how hard the link pushed: a rate that falls under the
+//!   lowest rung's within [`START_WINDOW`] of the start (from 450 kbps or
+//!   more, so the start was a wrong guess) or deep under it
+//!   ([`DEEP_THIN`]) drops after [`THIN_FOR_HARD`].
 //! - On the lowest rung it climbs back once the rung has played cleanly for
 //!   its hold and the publisher's rate has cleared the lowest rung's by
 //!   [`ROOM`] for [`ROOM_FOR`]. The top rung then opens at that rate. A
@@ -30,13 +34,13 @@
 //!
 //! The publisher's rate is the one it says it sends at (iroh-c-ffi's
 //! `forward` track), not what arrives: an encoder sends under its target
-//! (VideoToolbox about 70%, OpenH264 about all of it), and the lowest rung
+//! (VideoToolbox 50-70%, OpenH264 about all of it), and the lowest rung
 //! caps what arrives, so rules on what arrives either never climb or climb
 //! into a stream they then call thin. They did that on a 500 kbps link in
 //! the lab, every 20 s (docs/media-adaptation.md item 19). On the lowest
-//! rung the publisher's rate still says what the path carries: it is held
-//! to twice what that rung sends (`crate::video_rate`). Without the rate,
-//! neither rule fires.
+//! rung the publisher's rate is held to twice what that rung sends, but not
+//! under where a call starts (`crate::video_rate`): under that, the link
+//! pushed it down. Without the rate, neither rule fires.
 //!
 //! Lateness is measured as in `SlideUp`: each frame's receive time minus its
 //! timestamp, less the smallest such difference seen.
@@ -76,11 +80,21 @@ const DRY_SPELLS: usize = 3;
 const DRY_WINDOW: Duration = Duration::from_secs(10);
 /// The publisher's rate under the lowest rung's for this long drops to it.
 const THIN_FOR: Duration = Duration::from_secs(5);
+/// The rate thin for this long drops to the lowest rung when the link
+/// pushed hard: thin from within [`START_WINDOW`] of the start, or under
+/// [`DEEP_THIN`] of the lowest rung's rate. A blurry 720p is the picture the
+/// drop is for, and a rate that fell that far says it will not come back
+/// soon; [`THIN_FOR`] waits out a dip.
+const THIN_FOR_HARD: Duration = Duration::from_millis(1_500);
+/// The start of a call, during which thin is pushed hard.
+const START_WINDOW: Duration = Duration::from_secs(10);
+/// Under this share of the lowest rung's rate, thin is pushed hard.
+const DEEP_THIN: f64 = 0.6;
 /// The publisher's rate over the lowest rung's by this much, for
 /// [`ROOM_FOR`], climbs back: a gap, so a climb does not land on a rate the
-/// top rung drops at. Not more: on the lowest rung the rate is held to twice
-/// what it sends, and VideoToolbox sends about 70% of it, so 1.4× is the most
-/// it can show.
+/// top rung drops at. On the lowest rung the rate is held to twice what it
+/// sends but never under 450 kbps, so only the link's push-back keeps it
+/// under this.
 const ROOM: f64 = 1.25;
 const ROOM_FOR: Duration = Duration::from_secs(3);
 /// After a switch, frames still in flight on the old rung run late.
@@ -97,6 +111,7 @@ pub struct SlideDown {
     playing: Option<usize>,
     landed_at: Option<Instant>,
     entered_at: Instant,
+    started_at: Instant,
     hold: Duration,
     unclean_at: Option<Instant>,
     anchor: Instant,
@@ -123,6 +138,7 @@ impl SlideDown {
             playing: None,
             landed_at: None,
             entered_at: now,
+            started_at: now,
             hold: BASE_HOLD,
             unclean_at: None,
             anchor: now,
@@ -252,13 +268,19 @@ impl SlideDown {
             let landed = self
                 .landed_at
                 .is_some_and(|at| now.saturating_duration_since(at) >= SETTLE);
-            let thin = matches!((sending, low), (Some(sending), Some(low)) if sending < low);
-            if !(landed && thin) {
+            let (Some(sending), Some(low)) = (sending, low) else {
+                self.thin_since = None;
+                return None;
+            };
+            if !landed || sending >= low {
                 self.thin_since = None;
                 return None;
             }
             let since = *self.thin_since.get_or_insert(now);
-            if now.duration_since(since) >= THIN_FOR {
+            let hard = since.saturating_duration_since(self.started_at) < START_WINDOW
+                || (sending as f64) < low as f64 * DEEP_THIN;
+            let thin_for = if hard { THIN_FOR_HARD } else { THIN_FOR };
+            if now.duration_since(since) >= thin_for {
                 return self.drop_low(now, "thin");
             }
             return None;
@@ -398,16 +420,30 @@ mod tests {
     }
 
     #[test]
-    fn a_thin_stream_drops_to_the_lowest_rung_after_a_while() {
+    fn a_stream_thin_from_the_start_drops_soon() {
         let now = Instant::now();
         let mut abr = SlideDown::new(ladder(), now);
         let (at, step) = play(&mut abr, now, 30, Some(150_000)).expect("drop");
         assert_eq!((step.to, step.reason), (0, "thin"));
         let after = at.duration_since(now);
         assert!(
-            after >= THIN_FOR + SETTLE && after < THIN_FOR + SETTLE + MS * 300,
+            after >= THIN_FOR_HARD + SETTLE && after < THIN_FOR_HARD + SETTLE + MS * 300,
             "{after:?}"
         );
+    }
+
+    #[test]
+    fn later_a_thin_stream_drops_after_a_while_unless_deep_under() {
+        for (sending, thin_for) in [(150_000, THIN_FOR), (100_000, THIN_FOR_HARD)] {
+            let now = Instant::now();
+            let mut abr = SlideDown::new(ladder(), now);
+            assert_eq!(play(&mut abr, now, 15, Some(600_000)), None);
+            let thin = now + MS * 15_000;
+            let (at, step) = play(&mut abr, thin, 30, Some(sending)).expect("drop");
+            assert_eq!((step.to, step.reason), (0, "thin"));
+            let after = at.duration_since(thin);
+            assert!(after >= thin_for && after < thin_for + MS * 300, "{sending}: {after:?}");
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@
 #                                                         # (for --cell and `check --cells cell`)
 #   scripts/patchbay/video-call.sh down                   # stop the VM
 #
-# Runner flags (video-call/src/main.rs): --cond cap500-rtt40 | cap1200-rtt60 | lan-rtt16 |
+# Runner flags (video-call/src/main.rs): --cond cap250-rtt60 | cap500-rtt40 | cap1200-rtt60 | lan-rtt16 |
 # weak-4g | slow-3g | congested-cellular | wifi | lte; any of these
 # with -fades (e.g. wifi-fades: fades in place of netem loss; --fade-seed N
 # gives two builds the same fades) or -wander (e.g. lte-wander: an uplink

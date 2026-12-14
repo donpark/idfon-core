@@ -530,7 +530,8 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
     // (idfon_adapt::video_rung). The player holds whichever rung it is pinned
     // to. Audio stays with the audio leg; video presents on arrival here and
     // against the audio playout clock below (av.rs). The last call's settled
-    // rung (`media_video_set_start`) steers the start.
+    // rung (`media_video_set_start`) steers a group call's start only: a 1:1
+    // call opens the top rung whatever the last one settled on.
     let link = subscription.serving_link().map(|link| link_sample(&link.sample));
     let hint = lock(&call.video.start).rung.clone();
     let one_to_one = !call.is_group_peer(&ticket.peer());
@@ -889,6 +890,26 @@ mod tests {
         );
         let rung_only: Start = serde_json::from_str(r#"{"rung":"low"}"#).expect("a rung alone");
         assert_eq!(rung_only.bps, None);
+    }
+
+    /// A 1:1 call opens the top rung whatever the last call kept; a group
+    /// call still starts where the hint says (2026-12-13: a call that kept
+    /// the lowest rung made the next one start blurry).
+    #[test]
+    fn a_one_to_one_call_opens_the_top_rung_whatever_was_kept() {
+        let rungs = || {
+            [("low", 200_000), ("medium", 700_000), ("high", 2_000_000)]
+                .map(|(name, bps)| Rung {
+                    name: name.into(),
+                    bitrate: Some(bps),
+                })
+                .to_vec()
+        };
+        let now = Instant::now();
+        let one_to_one = Abr::new(true, rungs(), now, None, Some("low"));
+        assert_eq!((one_to_one.target_name(), one_to_one.start_reason()), ("high", "top"));
+        let group = Abr::new(false, rungs(), now, None, Some("low"));
+        assert_eq!(group.target_name(), "low");
     }
 
     /// A 3x2 picture whose pixels are numbered row by row.
