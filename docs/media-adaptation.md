@@ -599,9 +599,12 @@ is no hole anyone hears. Now:
 
 - The send pump counts mic gaps (`Leg::audio_mic_gaps`,
   `audio_mic_gap_ms`): runs of padded frames that add up to a frame (20 ms)
-  or more, each once, and logs each as it ends (`mic gap`, its length in ms).
-  Padding before the mic's first samples is startup, for up to 1 s; a mic
-  that has not delivered by then is counted from then on.
+  or more, each once when it ends (or once it has run 1 s), and logs each as
+  it ends (`mic gap`, its length in ms). A gap still running at hang-up is
+  none: the shell stops the mic just before the record folds (the first call
+  on this build counted a 21 ms one). Padding before the mic's first samples
+  is startup, for up to 1 s; a mic that has not delivered by then is counted
+  from then on.
 - Mic gaps set the verdict like dropouts: one makes a leg fair; three at two
   a minute, or a second or more that is 5% of the window, make it poor.
   `audio_underrun_samples` stays, for diagnosis only.
