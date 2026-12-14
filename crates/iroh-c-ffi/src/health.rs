@@ -174,14 +174,85 @@ pub(crate) fn set_channels(channels: u64) {
 }
 
 fn take_sample(signals: &watch::Receiver<NetworkSignals>) -> Sample {
+    let loss = path_loss();
     let signals = signals.borrow();
     Sample {
         rtt_ms: signals.rtt.as_millis() as u64,
         min_rtt_ms: signals.min_rtt.as_millis() as u64,
-        loss_pct: signals.loss_rate * 100.0,
+        loss_pct: loss.unwrap_or(signals.loss_rate) * 100.0,
         goodput_kbps: signals.goodput_bps.map(|bps| bps / 1_000),
         delivery_bps: signals.delivery_bps,
     }
+}
+
+/// The span loss is read over, as iroh-live's link sampler reads it.
+const LOSS_WINDOW: Duration = Duration::from_secs(2);
+/// The fewest packets a window needs for a loss rate; under it, none.
+const LOSS_MIN_PACKETS: u64 = 20;
+
+/// Running counts of one path, read over time, for a loss rate that leaves
+/// out what was not lost. iroh-live's link sampler counts every loss noq
+/// declares, and noq declares packets that arrive late or out of order lost
+/// first and takes them back later (our fork's `spurious_lost_packets`): on a
+/// real call (2026-12-13) a phone sending over Wi-Fi to one on cellular
+/// declared 1,827 packets lost, 1,717 of them spurious, so its record read
+/// 3.5% loss for 0.2%, and the verdict told its user to turn the video off.
+/// The video rate has read the counts this way since 2026-12-04.
+#[derive(Debug, Default)]
+struct PathLoss {
+    /// (when, which path, sent, lost), oldest first.
+    readings: std::collections::VecDeque<(Instant, (usize, iroh::endpoint::PathId), u64, u64)>,
+}
+
+impl PathLoss {
+    /// Folds in path `path`'s running counts at `now`: packets sent, and
+    /// lost less those acknowledged after all. Returns the share lost over
+    /// the last [`LOSS_WINDOW`]: zero until the path has one with
+    /// [`LOSS_MIN_PACKETS`] sent. A new path starts over.
+    fn read(&mut self, now: Instant, path: (usize, iroh::endpoint::PathId), sent: u64, lost: u64) -> f64 {
+        if self.readings.back().is_some_and(|reading| reading.1 != path) {
+            self.readings.clear();
+        }
+        self.readings.push_back((now, path, sent, lost));
+        // Keep the newest reading at least a window old, and what follows.
+        while self
+            .readings
+            .get(1)
+            .is_some_and(|next| now.saturating_duration_since(next.0) >= LOSS_WINDOW)
+        {
+            self.readings.pop_front();
+        }
+        let Some(&(at, _, base_sent, base_lost)) = self.readings.front() else {
+            return 0.0;
+        };
+        let sent = sent.saturating_sub(base_sent);
+        if now.saturating_duration_since(at) < LOSS_WINDOW || sent < LOSS_MIN_PACKETS {
+            return 0.0;
+        }
+        (lost.saturating_sub(base_lost) as f64 / sent as f64).min(1.0)
+    }
+}
+
+static PATH_LOSS: Mutex<PathLoss> = Mutex::new(PathLoss {
+    readings: std::collections::VecDeque::new(),
+});
+
+/// The share of packets lost on the attached connection's selected path over
+/// the last [`LOSS_WINDOW`], less MTU probes and less the losses acknowledged
+/// after all ([`PathLoss`]); `None` without a connection or a selected path.
+fn path_loss() -> Option<f64> {
+    let conn = CONN.lock().unwrap_or_else(|poison| poison.into_inner()).clone()?;
+    let paths = conn.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    let stats = path.stats();
+    let sent = stats.sent_packets.saturating_sub(stats.sent_plpmtud_probes);
+    let lost = stats
+        .lost_packets
+        .saturating_sub(stats.lost_plpmtud_probes)
+        .saturating_sub(stats.spurious_lost_packets);
+    let mut loss = PATH_LOSS.lock().unwrap_or_else(|poison| poison.into_inner());
+    // The clock read under the lock: readers on other threads stay in order.
+    Some(loss.read(Instant::now(), (conn.stable_id(), path.id()), sent, lost))
 }
 
 // --- Per-call quality record (docs/media-adaptation.md §C1) --------------
@@ -576,6 +647,7 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
     leg.audio_starvations = audio.starvations;
     leg.video_rendition = crate::video::current_rendition();
     leg.video_frame_age_ms = crate::video::last_frame_age_ms();
+    leg.window_ms = call.started.elapsed().as_millis() as u64;
     let report = Report::one_sided(leg, context);
     // One snapshot: a guard held across the literal would deadlock `tags`.
     let conn = CONN.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
@@ -786,6 +858,7 @@ async fn sample_leg(window: Duration) -> Leg {
     leg.audio_starvations = starvations;
     leg.video_rendition = crate::video::current_rendition();
     leg.video_frame_age_ms = crate::video::last_frame_age_ms();
+    leg.window_ms = start.elapsed().as_millis() as u64;
     leg
 }
 
@@ -892,6 +965,7 @@ fn run_check(
         local.audio_starvations = starvations;
         local.video_rendition = crate::video::current_rendition();
         local.video_frame_age_ms = crate::video::last_frame_age_ms();
+        local.window_ms = start.elapsed().as_millis() as u64;
         let context = Context {
             video_on: crate::media::video_enabled(),
             stereo: CHANNELS.load(Ordering::Relaxed) > 1,
@@ -910,6 +984,32 @@ fn run_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The counts already leave out the spurious losses ([`path_loss`]); the
+    /// rate reads them over a window, starts over on a new path, and stays
+    /// at zero while too few packets went out.
+    #[test]
+    fn path_loss_is_read_over_a_window_and_starts_over_on_a_new_path() {
+        use iroh::endpoint::PathId;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let path = (1, PathId::ZERO);
+        let mut loss = PathLoss::default();
+        assert_eq!(loss.read(at(0), path, 0, 0), 0.0, "no window yet");
+        assert_eq!(loss.read(at(1_000), path, 500, 5), 0.0, "no window yet");
+        // 2 s in: 10 of 1,000 lost.
+        assert_eq!(loss.read(at(2_000), path, 1_000, 10), 0.01);
+        // The window moves on: 1,000 to 2,000 sent, 10 to 10 lost.
+        assert_eq!(loss.read(at(4_000), path, 2_000, 10), 0.0);
+        // A loss taken back (acknowledged after all) brings the count down.
+        assert_eq!(loss.read(at(6_000), path, 3_000, 8), 0.0);
+        // Too few packets for a rate.
+        assert_eq!(loss.read(at(8_000), path, 3_010, 18), 0.0);
+        // A new path starts over, whatever its counts.
+        let moved = (2, PathId::ZERO);
+        assert_eq!(loss.read(at(8_500), moved, 100, 50), 0.0);
+        assert_eq!(loss.read(at(10_500), moved, 600, 55), 0.01);
+    }
 
     /// After a redial the video leg's subscription is gone; the record must
     /// follow the audio leg's fresh signals, not repeat the video leg's last.
