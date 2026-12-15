@@ -1298,6 +1298,18 @@ Measure first — everything below needs the same instrumentation to prove out.
       queue delays every frame; a keyframe delays the few behind it, so the
       smallest wait over 500 ms tells them apart.
 
+    A third came from a phone call (2026-12-15): **a new capture source is
+    not a queue.** The sender's timestamps are capture times, and the camera
+    stamps a frame about 58 ms earlier against its push than the screen
+    does. The pts mapping was set once per call, so back on the camera after
+    a screen share every frame read 58 ms over the screen's baseline; the
+    sender cut video 520k → 100k, and the viewer dropped to the low rung,
+    until the 30 s baseline let go. Now `media_video_push_frame` takes a
+    `source` (the apps give a new one per capture session) and
+    `VideoPtsClock` maps each source on its own, at its fastest push:
+    capture spacing stays, and every source sits the same way against the
+    push.
+
     Lab A/B (`scripts/patchbay/video-call.sh`, real footage, arms
     interleaved; audio starved per side per 45 s, mean, and the mean video
     target over the last 30 s):
