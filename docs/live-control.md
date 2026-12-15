@@ -48,6 +48,7 @@ ticket=<broadcast ticket>
 | `ringing` | callee | My device rings; the caller shows "Ringing…". Once per call. |
 | `answered` | callee | I answered; my return leg follows once my media is up. The caller shows the call as connected now. |
 | `text` | caller | Text for an agent from on-device speech recognition (`text_b64`). |
+| `show` | either | Show the chat picture `item` names in both sides' call view; without `item`, show nothing any more. |
 
 Receivers log and ignore an action they do not know.
 
@@ -75,6 +76,7 @@ In canonical order.
 | `duration` | seconds, one decimal | How long that show is. |
 | `reason` | `declined` \| `busy` \| `unavailable` | Why a stop ended a ring. A callee on another call says `busy` only to contacts in its presence audience, `unavailable` to everyone else. |
 | `text_b64` | base64 UTF-8 | The caller's text (`action=text`). |
+| `item` | message key | What a `show` puts in the call view: the key of a message in the 1:1 chat between the two sides, the key reactions and edits name it by. |
 
 ## Flows
 
@@ -88,8 +90,29 @@ In canonical order.
 - **Hang-up.** Either side sends `stop` naming the call. A callee that
   declines sends `reason=declined`; one already on a call answers a second
   caller `reason=busy` or `unavailable`.
+- **Show.** In a connected call, either side sends `show` with `item`, the
+  key of a picture in their 1:1 chat. Both sides put that picture in the
+  call view. A later `show` replaces it; one without `item` ends it, and so
+  does the end of the call. The picture itself travels as an ordinary chat
+  message; a receiver that has not got it yet waits for it.
 - **Re-publish.** A side that re-publishes (a stereo/mono switch, a route
   change) sends a fresh `start` with the new `ticket`; the call keeps its id.
+
+## Show
+
+A `show` reaches a receiver from the other side of a call, so the receiver
+treats it as untrusted input from that contact:
+
+- It acts only on a `show` from the peer of its connected call, naming that
+  call's id. Any other `show` is dropped.
+- It looks `item` up only among the messages of its 1:1 chat with that
+  peer, and shows only a picture. A key from another chat or a group finds
+  nothing, so a caller can never pull another conversation's picture onto
+  the screen (or into a screen share).
+- `item` is at most 256 bytes of UTF-8; a longer one is dropped.
+- A `show` carried by a message with a lower sender sequence than the
+  newest `show` already taken in this call is a straggler and is dropped,
+  so a late one never puts an old picture back.
 
 ## Call id
 
