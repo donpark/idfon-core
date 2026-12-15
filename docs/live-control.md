@@ -109,7 +109,10 @@ treats it as untrusted input from that contact:
   peer, and shows only a picture. A key from another chat or a group finds
   nothing, so a caller can never pull another conversation's picture onto
   the screen (or into a screen share).
-- `item` is at most 256 characters; a longer one is dropped.
+- `item` is at most 256 bytes of UTF-8; a longer one is dropped.
+- A `show` carried by a message with a lower sender sequence than the
+  newest `show` already taken in this call is a straggler and is dropped,
+  so a late one never puts an old picture back.
 
 ## Call id
 
