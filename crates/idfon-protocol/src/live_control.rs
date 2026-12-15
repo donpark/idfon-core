@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! IDFON-LIVE/1
-//! action=start           (start | stop | ringing | text; the first line)
+//! action=start           (start | stop | ringing | answered | text | show; the first line)
 //! call_id=<call id>
 //! media=video-call       (absent or `audio`: audio; `video`: a one-way share)
 //! ticket=<broadcast ticket>
@@ -41,6 +41,9 @@ pub enum LiveAction {
     Answered,
     /// Caller text for an agent (`text_b64`): on-device speech recognition.
     Text,
+    /// Either side of a connected call shows a chat item (`item`, a message
+    /// key) in both sides' call view; without `item`, nothing is shown.
+    Show,
     /// An action this codec does not know; receivers log and ignore it.
     Other(String),
 }
@@ -53,6 +56,7 @@ impl From<String> for LiveAction {
             "ringing" => Self::Ringing,
             "answered" => Self::Answered,
             "text" => Self::Text,
+            "show" => Self::Show,
             _ => Self::Other(value),
         }
     }
@@ -72,6 +76,7 @@ impl LiveAction {
             Self::Ringing => "ringing",
             Self::Answered => "answered",
             Self::Text => "text",
+            Self::Show => "show",
             Self::Other(value) => value,
         }
     }
@@ -171,6 +176,10 @@ pub struct LiveControl {
     /// Caller text, UTF-8 (`text_b64` on the wire).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What a `show` puts in the call view: the key of a message in the 1:1
+    /// chat between the two sides (the key reactions and edits name it by).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
     /// Lines this codec does not know, in order. Kept so a newer sender's
     /// fields can be logged, and re-encoded after the known ones.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -296,6 +305,9 @@ impl LiveControl {
         if let Some(said) = &self.text {
             line("text_b64", &b64(said));
         }
+        if let Some(item) = &self.item {
+            line("item", item);
+        }
         for (key, value) in &self.extra {
             line(key, value);
         }
@@ -362,6 +374,7 @@ impl LiveControl {
                     }
                 }
                 "text_b64" => control.text = unb64(value).filter(|s| !s.is_empty()),
+                "item" => control.item = text(value),
                 _ => control.extra.push((key.to_owned(), value.to_owned())),
             }
         }
@@ -382,6 +395,19 @@ mod tests {
         let wire = control.encode();
         assert_eq!(wire, "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nscore=80");
         assert_eq!(LiveControl::decode(&wire), Some(control));
+    }
+
+    #[test]
+    fn a_show_and_its_end_round_trip() {
+        let mut show = LiveControl::new(LiveAction::Show);
+        show.call_id = Some("c1".into());
+        show.item = Some("ios-42".into());
+        let wire = show.encode();
+        assert_eq!(wire, "IDFON-LIVE/1\naction=show\ncall_id=c1\nitem=ios-42");
+        assert_eq!(LiveControl::decode(&wire), Some(show));
+        // No item: nothing is shown any more.
+        let end = LiveControl::decode("IDFON-LIVE/1\naction=show\ncall_id=c1\nitem=").expect("control");
+        assert_eq!((end.action, end.item), (LiveAction::Show, None));
     }
 
     #[test]
