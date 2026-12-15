@@ -454,7 +454,7 @@ fn main() {
                     every > 0 && pts_ms >= every && pts_ms % every < ms
                 });
                 if !gap {
-                    unsafe { media::media_video_push_frame(frame.as_ptr(), frame.len(), WIDTH, HEIGHT, pts_ms) };
+                    unsafe { media::media_video_push_frame(frame.as_ptr(), frame.len(), WIDTH, HEIGHT, pts_ms, 0) };
                 }
                 n += 1;
                 let due = started + Duration::from_micros(n * 1_000_000 / 30);

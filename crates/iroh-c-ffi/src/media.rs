@@ -741,13 +741,11 @@ impl Capture {
     }
 
     /// Park one camera frame for the encoder, its capture pts mapped onto the
-    /// call's media timeline.
-    fn park_frame(&self, width: u32, height: u32, pixels: Vec<u8>, pts_ms: u64, now: std::time::Instant) {
-        // Camera PTS uses CoreMedia's clock; calibrate its origin to the call's
-        // monotonic audio timeline, then preserve the camera's capture spacing.
+    /// call's media timeline ([`VideoPtsClock`]).
+    fn park_frame(&self, width: u32, height: u32, pixels: Vec<u8>, pts_ms: u64, source: u32, now: std::time::Instant) {
         let pts_us = self.epoch().map_or_else(
             || pts_ms.saturating_mul(1_000),
-            |epoch| lock(&self.video_pts).map(pts_ms, epoch, now),
+            |epoch| lock(&self.video_pts).map(source, pts_ms, epoch, now),
         );
         *lock(&self.video_queue) = Some((width, height, pixels, pts_us));
     }
@@ -1239,23 +1237,57 @@ fn media_pts_us(epoch: std::time::Instant, now: std::time::Instant) -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+/// Maps capture timestamps onto the call's media timeline. Viewers time a
+/// queue as `arrival − pts` over the smallest one they saw in the last 30 s
+/// (idfon-adapt `forward_delay`), so a frame's pts must sit the same way
+/// against the moment it is pushed whatever captured it. The camera stamps
+/// a frame when the sensor exposes it, the screen when the frame is
+/// composed: the same host clock, but about 58 ms apart against the push
+/// (2026-12-15). One mapping kept across a screen share and back to the
+/// camera put every camera frame 58 ms "late", the viewer read it as a
+/// queue for 30 s, and the sender cut video to its floor.
+///
+/// So each capture source gets its own mapping: `pts = capture + offset`,
+/// the offset the smallest push lag (`push − capture`) its frames have
+/// shown. Capture spacing stays (the encoder and the player pace by it), no
+/// frame is stamped after it was pushed, and a new source starts its own
+/// offset instead of inheriting the last one's.
 #[derive(Default)]
 struct VideoPtsClock {
-    capture_origin_ms: Option<u64>,
-    last_capture_ms: Option<u64>,
-    media_origin_us: u64,
+    /// The source whose offset this is (`media_video_push_frame`'s `source`).
+    source: Option<u32>,
+    /// Media µs minus capture µs for the source.
+    offset_us: i64,
+    last_capture_ms: u64,
+    /// The last pts handed out: pts only go forward.
+    last_us: Option<u64>,
 }
 
+/// A push lag this far from the source's offset is a new capture clock, not
+/// a late frame: start the source over.
+const PTS_DISCONTINUITY_US: i64 = 5_000_000;
+
 impl VideoPtsClock {
-    fn map(&mut self, capture_pts_ms: u64, epoch: std::time::Instant, now: std::time::Instant) -> u64 {
-        if self.capture_origin_ms.is_none() || self.last_capture_ms.is_some_and(|last| capture_pts_ms < last) {
-            self.capture_origin_ms = Some(capture_pts_ms);
-            self.media_origin_us = media_pts_us(epoch, now);
+    fn map(&mut self, source: u32, capture_pts_ms: u64, epoch: std::time::Instant, now: std::time::Instant) -> u64 {
+        let capture_us = i64::try_from(capture_pts_ms.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        let push_us = i64::try_from(media_pts_us(epoch, now)).unwrap_or(i64::MAX);
+        let lag = push_us.saturating_sub(capture_us);
+        let restart = self.source != Some(source)
+            || capture_pts_ms < self.last_capture_ms
+            || (lag - self.offset_us).abs() > PTS_DISCONTINUITY_US;
+        if restart {
+            self.source = Some(source);
+            self.offset_us = lag;
+        } else {
+            // A frame pushed sooner after capture than any before it: the
+            // offset was too large by the difference.
+            self.offset_us = self.offset_us.min(lag);
         }
-        self.last_capture_ms = Some(capture_pts_ms);
-        let capture_origin_ms = self.capture_origin_ms.unwrap_or(capture_pts_ms);
-        self.media_origin_us
-            .saturating_add(capture_pts_ms.saturating_sub(capture_origin_ms).saturating_mul(1_000))
+        self.last_capture_ms = capture_pts_ms;
+        let pts = u64::try_from(capture_us.saturating_add(self.offset_us)).unwrap_or(0);
+        let pts = self.last_us.map_or(pts, |last| pts.max(last + 1));
+        self.last_us = Some(pts);
+        pts
     }
 }
 
@@ -3543,11 +3575,17 @@ pub(crate) fn video_frames_pushed() -> u64 {
 /// device: the frame reaches every focused call whose camera is on
 /// (`media_live_set_video_enabled`).
 ///
+/// `pts_ms` is the frame's capture time; `source` names what captured it.
+/// Give a new `source` whenever the frames start coming from another capture
+/// (a camera session started or rebuilt, the other camera, the screen):
+/// each source's timestamps are mapped to the call's timeline on their own
+/// ([`VideoPtsClock`]).
+///
 /// # Safety
 ///
 /// `data` is NULL or valid for `len` reads.
 #[ffi_export]
-pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, height: u32, pts_ms: u64) {
+pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, height: u32, pts_ms: u64, source: u32) {
     if data.is_null() || width == 0 || height == 0 || len < width as usize * height as usize * 4 {
         return;
     }
@@ -3564,9 +3602,9 @@ pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, he
     let mut pixels = unsafe { std::slice::from_raw_parts(data, width as usize * height as usize * 4) }.to_vec();
     bgra_to_rgba(&mut pixels);
     for capture in rest {
-        capture.park_frame(width, height, pixels.clone(), pts_ms, now);
+        capture.park_frame(width, height, pixels.clone(), pts_ms, source, now);
     }
-    last.park_frame(width, height, pixels, pts_ms, now);
+    last.park_frame(width, height, pixels, pts_ms, source, now);
 }
 
 /// Nonzero samples waiting in the calls' capture queues (a capture probe).
@@ -4121,14 +4159,63 @@ mod tests {
 
     #[test]
     fn video_pts_map_to_audio_epoch_and_keep_capture_spacing() {
+        use std::time::Duration;
         let epoch = std::time::Instant::now();
         let mut clock = super::VideoPtsClock::default();
-        let first = clock.map(9_000_000, epoch, epoch + std::time::Duration::from_secs(2));
-        let next = clock.map(9_000_033, epoch, epoch + std::time::Duration::from_secs(3));
-        let restarted = clock.map(0, epoch, epoch + std::time::Duration::from_secs(4));
+        let first = clock.map(1, 9_000_000, epoch, epoch + Duration::from_secs(2));
+        let next = clock.map(1, 9_000_033, epoch, epoch + Duration::from_secs(3));
+        let restarted = clock.map(1, 0, epoch, epoch + Duration::from_secs(4));
         assert_eq!(first, 2_000_000);
-        assert_eq!(next, 2_033_000);
-        assert_eq!(restarted, 4_000_000);
+        assert_eq!(next, 2_033_000, "capture spacing, not push spacing");
+        assert_eq!(restarted, 4_000_000, "a capture clock going back starts over");
+    }
+
+    /// 2026-12-15: the camera stamps frames ~58 ms before the screen does,
+    /// against the push. Back on the camera after a screen share, its frames
+    /// kept the screen's mapping, read 58 ms late at the viewer, and the
+    /// sender cut video to its floor for 30 s.
+    #[test]
+    fn each_video_source_maps_to_its_own_push_time() {
+        use std::time::Duration;
+        let epoch = std::time::Instant::now();
+        let at = |ms: u64| epoch + Duration::from_millis(ms);
+        let mut clock = super::VideoPtsClock::default();
+        // Camera: captured 60 ms before each push.
+        assert_eq!(clock.map(1, 10_000, epoch, at(1_060)), 1_060_000);
+        assert_eq!(clock.map(1, 10_033, epoch, at(1_093)), 1_093_000);
+        // Screen: captured 2 ms before each push.
+        assert_eq!(clock.map(2, 10_100, epoch, at(1_102)), 1_102_000);
+        assert_eq!(clock.map(2, 10_133, epoch, at(1_135)), 1_135_000);
+        // Back to a camera session: its frames sit on their push time again,
+        // not 58 ms before it.
+        assert_eq!(clock.map(3, 11_000, epoch, at(2_060)), 2_060_000);
+        assert_eq!(clock.map(3, 11_033, epoch, at(2_093)), 2_093_000);
+    }
+
+    /// A source's offset is its fastest push: a first frame that came late
+    /// does not set it, and pts never go back.
+    #[test]
+    fn video_pts_take_the_fastest_push_and_only_go_forward() {
+        use std::time::Duration;
+        let epoch = std::time::Instant::now();
+        let at = |ms: u64| epoch + Duration::from_millis(ms);
+        let mut clock = super::VideoPtsClock::default();
+        assert_eq!(clock.map(1, 10_000, epoch, at(1_080)), 1_080_000, "80 ms late");
+        assert_eq!(
+            clock.map(1, 10_033, epoch, at(1_093)),
+            1_093_000,
+            "60 ms: the new offset"
+        );
+        assert_eq!(clock.map(1, 10_066, epoch, at(1_126)), 1_126_000);
+        assert_eq!(
+            clock.map(1, 10_099, epoch, at(1_190)),
+            1_159_000,
+            "a late push keeps capture spacing"
+        );
+        let mut clock = super::VideoPtsClock::default();
+        let first = clock.map(1, 10_000, epoch, at(1_080));
+        let faster = clock.map(1, 10_001, epoch, at(1_002));
+        assert!(faster > first, "{faster} after {first}");
     }
 
     /// The mic's startup is no gap, padding inside a frame is no gap, and a
