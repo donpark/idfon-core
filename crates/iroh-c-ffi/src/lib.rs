@@ -6,6 +6,7 @@ pub mod client;
 pub mod daemon;
 mod forward;
 pub mod health;
+mod ink;
 pub mod liquid;
 pub mod media;
 mod mixer;
