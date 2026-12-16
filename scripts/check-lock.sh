@@ -4,9 +4,10 @@
 # fails with duplicate symbols, on x86_64 only (the AVX2 paths), so no Apple
 # silicon build sees it. 2026-12-11: kodecs-h265 0.2.6+ wants kodecs-h264 0.4
 # while moq-video and kodecs-vaapi want 0.3, and the demo agent's Linux build
-# failed (kodecs_h264_h16_avx2). Pin kodecs-h265 to 0.2.5 until moq moves to
-# kodecs-h264 0.4. After a dependency bump, also run an x86_64 Linux build
-# (the demo's `cargo zigbuild` in idfon-edge scripts/demo.sh).
+# failed (kodecs_h264_h16_avx2). kodecs-h265 was held at 0.2.5 until moq moved to
+# kodecs-h264 0.4, which moq main did (2026-12-15). After a dependency bump, also
+# run an x86_64 Linux build (the demo's `cargo zigbuild` in idfon-edge
+# scripts/demo.sh).
 #
 #   scripts/check-lock.sh [Cargo.lock]
 set -eu

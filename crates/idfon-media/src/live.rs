@@ -63,29 +63,25 @@ impl MountedNode {
     }
 }
 
-/// Mounts `node` on every MoQ ALPN of the daemon's transport as side channels,
-/// for as long as the returned guards live.
-pub(crate) fn mount_side_channels(
+/// Mounts `node` on the daemon transport's MoQ ALPN as a side channel, for as
+/// long as the returned guard lives. iroh-live speaks one MoQ version between
+/// iroh peers (moq-lite-07), so there is one ALPN.
+pub(crate) fn mount_side_channel(
     transport: &idfon_core::transport::IrohTransport,
     node: &Node,
-) -> Vec<idfon_core::transport::SideChannelGuard> {
-    iroh_live::node::alpns()
-        .into_iter()
-        .map(|alpn| {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
-            let guard = transport.add_side_channel(alpn, tx);
+) -> idfon_core::transport::SideChannelGuard {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
+    let guard = transport.add_side_channel(iroh_live::node::ALPN, tx);
+    let node = node.clone();
+    tokio::spawn(async move {
+        while let Some(connection) = rx.recv().await {
             let node = node.clone();
             tokio::spawn(async move {
-                while let Some(connection) = rx.recv().await {
-                    let node = node.clone();
-                    tokio::spawn(async move {
-                        let _ = node.accept(connection).await;
-                    });
-                }
+                let _ = node.accept(connection).await;
             });
-            guard
-        })
-        .collect()
+        }
+    });
+    guard
 }
 
 /// A running file-source publisher. Holds the live endpoint, router, and
@@ -375,11 +371,11 @@ async fn answer_wav(
     wait: u64,
     callers: &[EndpointId],
 ) -> anyhow::Result<ListenStats> {
-    // Mount a node on the daemon endpoint (side channels on the MoQ ALPNs)
+    // Mount a node on the daemon endpoint (a side channel on the MoQ ALPN)
     // and take the caller's call broadcast over its session.
     let layout = LiveLayout::default();
     let node = Node::new(transport.endpoint().clone(), layout.config());
-    let side = mount_side_channels(transport, &node);
+    let side = mount_side_channel(transport, &node);
     let mut accepted = node.accepted();
     let session = tokio::time::timeout(Duration::from_secs(wait), async {
         use n0_future::StreamExt as _;
