@@ -3799,13 +3799,20 @@ mod tests {
             Self { handle, call }
         }
 
-        /// Publish the call's audio (`push`: the shell's PCM, else the
-        /// default input device); its ticket.
-        fn publish(&self, push: bool, codec: AudioCodec, sample_rate: u32, channels: u32) -> String {
+        /// Publish the call's audio from the shell's pushes; its ticket.
+        ///
+        /// WARNING: Regression Zone. Never from the host's microphone: mono
+        /// Opus is a voice encode, which sends nothing while its talker is
+        /// silent (moq-audio's DTX gate), so in a quiet room the mic tests'
+        /// subscriber got no frame and "never played" in most full-suite runs
+        /// (2026-12-15). A test that needs audio pushes it ([`Talker`]).
+        /// Check: no `opened microphone` line in a `cargo test -p iroh-c-ffi
+        /// --lib` log.
+        fn publish(&self, codec: AudioCodec, sample_rate: u32, channels: u32) -> String {
             let config = super::LiveConfig {
                 audio: true,
                 video: false,
-                push_audio: push,
+                push_audio: true,
                 file_audio: None,
                 codec,
                 sample_rate,
@@ -3823,6 +3830,49 @@ mod tests {
     impl Drop for TestCall {
         fn drop(&mut self) {
             super::media_call_close(self.handle);
+        }
+    }
+
+    /// The shell's mic for a test call: a 440 Hz tone of 48 kHz mono (RMS
+    /// ~0.177, which a voice encode sends) pushed in real time until dropped.
+    /// The push reaches every call sending mono, so it stops with its test.
+    struct Talker {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Talker {
+        fn start() -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = stop.clone();
+            let thread = std::thread::spawn(move || {
+                let clock = std::time::Instant::now();
+                let mut n = 0usize;
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let frame: Vec<f32> = (n..n + 960)
+                        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.25)
+                        .collect();
+                    unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 1) };
+                    n += 960;
+                    let due = clock + std::time::Duration::from_micros(n as u64 * 1_000_000 / 48_000);
+                    if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for Talker {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 
@@ -3987,8 +4037,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let (a, b) = (TestCall::open(), TestCall::open());
-        let ticket_a: super::BroadcastTicket = a.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
-        let ticket_b: super::BroadcastTicket = b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket_a: super::BroadcastTicket = a.publish(AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket_b: super::BroadcastTicket = b.publish(AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
         for ticket in [&ticket_a, &ticket_b] {
             assert!(
                 ticket.path().to_string().contains("idfon-live-")
@@ -4445,7 +4495,7 @@ mod tests {
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
 
-        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket_text = call.publish(AudioCodec::Opus, 48_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let drawer = ticket.peer().to_string();
         let before: serde_json::Value =
@@ -4509,7 +4559,9 @@ mod tests {
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
 
-        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket_text = call.publish(AudioCodec::Opus, 48_000, 1);
+        // Talking until the test ends: the record folds whatever the hang-up finds.
+        let _talker = Talker::start();
         // An id-only ticket resolves through discovery; talk to the publisher
         // directly, the way the invite's `addr=` does, from a separate node.
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
@@ -4523,24 +4575,6 @@ mod tests {
             0,
             "subscribe"
         );
-
-        // Push from the subscriber's first decoded frame on (the pump pads silence until
-        // then): a subscribe through a relay can take seconds, and a push that started at
-        // publish would be over before the record had anything to fold.
-        let decoded_before = super::AUDIO_FRAMES_DECODED.load(std::sync::atomic::Ordering::Relaxed);
-        std::thread::spawn(move || {
-            let waited = std::time::Instant::now();
-            while super::AUDIO_FRAMES_DECODED.load(std::sync::atomic::Ordering::Relaxed) == decoded_before
-                && waited.elapsed() < std::time::Duration::from_secs(20)
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            for _ in 0..150u32 {
-                let frame = vec![0.05f32; 960];
-                unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 1) };
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        });
 
         // Playback starts once the decoder has frames; the record has something
         // to fold from that point (deadlock guard, not a latency budget).
@@ -4595,7 +4629,8 @@ mod tests {
         let call = TestCall::open();
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket_text = call.publish(AudioCodec::Opus, 48_000, 1);
+        let _talker = Talker::start();
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         assert_eq!(
             super::start_listen_leg(
@@ -4609,8 +4644,7 @@ mod tests {
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         while super::media_live_state(call.handle) != super::SUB_PLAYING && std::time::Instant::now() < deadline {
-            unsafe { super::media_audio_push_frames(vec![0.05f32; 960].as_ptr(), 960, 1) };
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(
             super::media_live_state(call.handle),
@@ -4667,7 +4701,7 @@ mod tests {
 
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket_text = call.publish(AudioCodec::Opus, 48_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         assert_eq!(
             ticket.peer(),
@@ -4684,13 +4718,7 @@ mod tests {
             0,
             "subscribe"
         );
-        std::thread::spawn(|| {
-            for _ in 0..400u32 {
-                let frame = vec![0.05f32; 960];
-                unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 1) };
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        });
+        let talker = Talker::start();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         while super::media_live_state(call.handle) != super::SUB_PLAYING && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -4702,6 +4730,7 @@ mod tests {
         );
 
         super::media_live_stop(call.handle);
+        drop(talker);
         super::media_live_unsubscribe(call.handle);
         clear_playback_cb();
         assert!(!super::plane_live(), "the media plane is gone after hangup");
@@ -4731,7 +4760,7 @@ mod tests {
             0
         );
         let ticket: super::BroadcastTicket = anonymous_call
-            .publish(true, AudioCodec::Opus, 48_000, 1)
+            .publish(AudioCodec::Opus, 48_000, 1)
             .parse()
             .expect("ticket");
         assert_eq!(ticket.peer(), anonymous.endpoint().id(), "on the anonymous endpoint");
@@ -4773,7 +4802,7 @@ mod tests {
         // No speaker in CI: the shell render callback is a no-op sink.
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
-        let ticket_text = call.publish(true, AudioCodec::Opus, 48_000, 2);
+        let ticket_text = call.publish(AudioCodec::Opus, 48_000, 2);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         // Talk to the in-process publisher's address directly, from a separate node.
         let addr = publisher_addr(call.handle);
@@ -4937,7 +4966,7 @@ mod tests {
         assert_eq!(crate::liquid::media_liquid_available(), 1);
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
 
-        let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
+        let ticket_text = call.publish(AudioCodec::Liquid, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
@@ -5086,7 +5115,7 @@ mod tests {
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"liquid".into());
 
-        let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
+        let ticket_text = call.publish(AudioCodec::Liquid, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
@@ -5369,7 +5398,7 @@ mod tests {
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"liquid".into());
 
-        let ticket_text = call.publish(true, AudioCodec::Liquid, 24_000, 1);
+        let ticket_text = call.publish(AudioCodec::Liquid, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
@@ -5481,7 +5510,7 @@ mod tests {
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"".into());
 
-        let ticket_text = call.publish(true, AudioCodec::Opus, 24_000, 1);
+        let ticket_text = call.publish(AudioCodec::Opus, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
@@ -5570,7 +5599,7 @@ mod tests {
         unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         super::media_live_set_audio_preference(call.handle, c"".into());
-        let ticket_text = call.publish(true, AudioCodec::Opus, 24_000, 1);
+        let ticket_text = call.publish(AudioCodec::Opus, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
@@ -5675,7 +5704,7 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         no_relay();
         let call = TestCall::open();
-        let ticket_text = call.publish(true, AudioCodec::Opus, 24_000, 1);
+        let ticket_text = call.publish(AudioCodec::Opus, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let missing = super::BroadcastTicket::at(
             ticket.peer(),
@@ -5985,7 +6014,7 @@ mod tests {
         if codec == AudioCodec::Liquid {
             register_stand_in_liquid();
         }
-        let ticket_text = call.publish(true, codec, 24_000, 1);
+        let ticket_text = call.publish(codec, 24_000, 1);
         let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
@@ -6252,8 +6281,8 @@ mod tests {
         start_group_collect();
         let members = vec![tone_publisher(440.0), tone_publisher(660.0)];
         let (a, b) = (TestCall::open(), TestCall::open());
-        a.publish(true, AudioCodec::Opus, 48_000, 1);
-        let ticket_b: super::BroadcastTicket = b.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        a.publish(AudioCodec::Opus, 48_000, 1);
+        let ticket_b: super::BroadcastTicket = b.publish(AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
         assert_eq!(subscribe(&a, &members[0]), 0);
         assert_eq!(subscribe(&b, &members[1]), 0);
         assert!(
@@ -6302,7 +6331,7 @@ mod tests {
         start_group_collect();
         let member = tone_publisher(440.0);
         let call = TestCall::open();
-        let ticket: super::BroadcastTicket = call.publish(true, AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let ticket: super::BroadcastTicket = call.publish(AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
         assert_eq!(subscribe(&call, &member), 0);
         assert!(
             wait_for_mix(&[440.0], &[], std::time::Duration::from_secs(15)),
