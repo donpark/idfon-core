@@ -7,6 +7,9 @@
 #   scripts/patchbay/video-call.sh run OUT [runner flags] # one call, e.g. --cond weak-4g --relay-only
 #   scripts/patchbay/video-call.sh matrix OUT [RUNS]      # every cell RUNS times (default 2)
 #   scripts/patchbay/video-call.sh report OUT...          # summarize runs (video-call-report.py)
+#   scripts/patchbay/video-call.sh mixed OLD NEW [SECS]   # release gate: builds OLD and NEW (from
+#                                                         # build-arm) call each other, each side
+#                                                         # dialing; fails if a side gets no video
 #   scripts/patchbay/video-call.sh build-arm NAME [REV]   # video_pair at REV (default: this tree)
 #                                                         # as /opt/pb/video_pair_NAME
 #   scripts/patchbay/video-call.sh check OUT [--arm NAME=/opt/pb/video_pair_NAME ...]
@@ -152,6 +155,14 @@ case "$cmd" in
     shift || true
     mkdir -p "$out"
     python3 -I "$root/scripts/patchbay/video-call-check.py" run "$(cd "$out" && pwd)" "$@"
+    ;;
+  mixed)
+    # The mixed-version release gate (idfon-home docs/stepwise-upgrades.md
+    # rule 6): build the previous release's rev as OLD and this tree as NEW
+    # with build-arm first, e.g. `build-arm prev <rev>` and `build-arm next`.
+    old=${1:?usage: video-call.sh mixed OLD NEW [SECONDS]}
+    new=${2:?usage: video-call.sh mixed OLD NEW [SECONDS]}
+    vm "bash '$root/scripts/patchbay/video-call-mixed.sh' '$old' '$new' '${3:-20}'"
     ;;
   cell-setup)
     # CellReplay (NSDI '25; GPL-3.0, so built in the VM and never vendored
