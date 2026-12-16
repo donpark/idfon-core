@@ -1006,20 +1006,18 @@ fn mount_on_identity(
     health: bool,
 ) -> Vec<idfon_core::transport::SideChannelGuard> {
     use iroh::protocol::ProtocolHandler;
-    let mut guards = Vec::new();
-    for alpn in iroh_live::node::alpns() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
-        guards.push(transport.add_side_channel(alpn, tx));
-        let node = node.clone();
-        tokio::spawn(async move {
-            while let Some(connection) = rx.recv().await {
-                let node = node.clone();
-                tokio::spawn(async move {
-                    let _ = node.accept(connection).await;
-                });
-            }
-        });
-    }
+    // iroh-live speaks one MoQ version between iroh peers (moq-lite-07), so one ALPN.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
+    let mut guards = vec![transport.add_side_channel(iroh_live::node::ALPN, tx)];
+    let node = node.clone();
+    tokio::spawn(async move {
+        while let Some(connection) = rx.recv().await {
+            let node = node.clone();
+            tokio::spawn(async move {
+                let _ = node.accept(connection).await;
+            });
+        }
+    });
     if !health {
         return guards;
     }

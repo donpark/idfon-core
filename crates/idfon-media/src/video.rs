@@ -11,7 +11,7 @@ use iroh_live::media::{EncodedVideo, FileEnd, LocalBroadcast, MediaSpec, Subscri
 use iroh_live::{Audience, BroadcastTicket, Node, NodeConfig, Reach};
 use moq_video::encode::{Config as EncodeConfig, Encoder};
 
-use crate::live::{build_endpoint, identity_node, mount_side_channels, MountedNode, CALL_NAME};
+use crate::live::{build_endpoint, identity_node, mount_side_channel, MountedNode, CALL_NAME};
 use crate::seam::FileVideoCapture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +254,7 @@ pub fn answer_to_h264(
         runtime.block_on(async move {
             let layout = LiveLayout::default();
             let node = Node::new(transport.endpoint().clone(), layout.config());
-            let side = mount_side_channels(&transport, &node);
+            let side = mount_side_channel(&transport, &node);
             let mut accepted = node.accepted();
             let session = tokio::time::timeout(std::time::Duration::from_secs(wait), async {
                 use n0_future::StreamExt as _;
