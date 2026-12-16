@@ -1,15 +1,16 @@
-//! Marks people draw in a call: on a picture shown in it ("Show in Call"),
-//! or on someone's live video (docs/ink.md).
+//! Marks people draw in a call (docs/ink.md).
 //!
 //! Each end publishes its own marks, whole, on a latest-value track
 //! ([`TRACK`]) in its call broadcast, which only the call's members may
 //! read (`CallState::audience`). Each end reads the track from the
 //! broadcasts it subscribes to and keeps each peer's marks for the app,
-//! which draws them. A mark is a stroke: points on the picture it was drawn
-//! on (0…[`SCALE`] each way from the picture's top left), the picture it
-//! names (`on`), and a color from a fixed palette. Fading, undo and
-//! clearing are the app's: a value holds what is on screen now. The value
-//! also says whether the end's video is its screen.
+//! which draws them. A mark is a stroke: the tool that drew it, points
+//! (0…[`SCALE`] each way), and a color from a fixed palette. The tool says
+//! what the points lie on and how the mark behaves; core knows no tool and
+//! carries every one, and an app skips a tool it doesn't know. The first,
+//! `pen`, draws on the drawer's call screen (its size comes along) and
+//! fades. Fading is the app's: a value holds what is on screen now. The
+//! value also says whether the end's video is its screen.
 //!
 //! Marks come from peers, so a value is checked on the way in
 //! ([`clean`]): a bounded size before parsing ([`MAX_BYTES`]), and bounded
@@ -39,9 +40,10 @@ pub const MAX_STROKES: usize = 48;
 pub const MAX_POINTS: usize = 512;
 /// Points in one value, all strokes together.
 pub const MAX_TOTAL_POINTS: usize = 2048;
-/// Bytes of a stroke's `on`: `item:` and a message key (256 bytes at
-/// most, `CallShow.maxKeyBytes`), or `video:` and an endpoint id.
-pub const MAX_ON_BYTES: usize = 300;
+/// Bytes of a stroke's tool name.
+pub const MAX_TOOL_BYTES: usize = 32;
+/// Points each way of a drawer's call screen.
+pub const MAX_SIZE: u16 = 8192;
 /// Palette entries; a color past them reads as the first.
 pub const COLORS: u8 = 8;
 /// A value's bytes, refused before parsing. The bounds above keep a real
@@ -62,15 +64,17 @@ const REOPEN_MAX: Duration = Duration::from_secs(8);
 pub(crate) struct Stroke {
     /// The drawer's number for it, new for each stroke.
     pub id: u32,
-    /// What it was drawn on: `item:<message key>` or `video:<endpoint id>`.
-    pub on: String,
+    /// The tool that drew it: `pen` (on the call screen, fading), or one a
+    /// later app knows.
+    pub tool: String,
     /// A palette entry, below [`COLORS`].
     #[serde(default)]
     pub color: u8,
     /// The finger lifted: no more points come.
     #[serde(default)]
     pub done: bool,
-    /// x, y, x, y, … each 0…[`SCALE`].
+    /// x, y, x, y, … each 0…[`SCALE`]; for `pen`, across the drawer's
+    /// call screen from its top left.
     pub p: Vec<u16>,
 }
 
@@ -79,26 +83,35 @@ pub(crate) struct Stroke {
 pub(crate) struct Value {
     #[serde(default)]
     pub strokes: Vec<Stroke>,
-    /// This end's video is its screen. Marks on a live screen never reach
-    /// the sharer (iOS lets no app draw over another), so a viewer freezes
-    /// a frame to draw on instead.
+    /// The drawer's call screen, width and height in points: a viewer fits
+    /// that shape into its own, so writing keeps its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[u16; 2]>,
+    /// This end's video is its screen. The sharer is in another app, where
+    /// no mark reaches them (iOS lets no app draw over another), so a
+    /// viewer doesn't draw on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub screen: bool,
 }
 
-/// `value` within every bound: strokes naming no picture, with an odd or
-/// empty point list, a point past [`SCALE`] or too many points are dropped;
-/// strokes past [`MAX_STROKES`] or [`MAX_TOTAL_POINTS`] too (the earliest
-/// go first: the newest are the ones being drawn); a color past the palette
-/// reads as 0.
+/// `value` within every bound: strokes with no tool or one past
+/// [`MAX_TOOL_BYTES`], an odd or empty point list, a point past [`SCALE`]
+/// or too many points are dropped; strokes past [`MAX_STROKES`] or
+/// [`MAX_TOTAL_POINTS`] too (the earliest go first: the newest are the ones
+/// being drawn); a color past the palette reads as 0; a screen size of 0
+/// or past [`MAX_SIZE`] goes.
 pub(crate) fn clean(mut value: Value) -> Value {
     value.strokes.retain(|stroke| {
-        let named = stroke.on.len() <= MAX_ON_BYTES
-            && (stroke.on.strip_prefix("item:").is_some_and(|key| !key.is_empty())
-                || stroke.on.strip_prefix("video:").is_some_and(|id| !id.is_empty()));
+        let named = (1..=MAX_TOOL_BYTES).contains(&stroke.tool.len());
         let points = stroke.p.len() / 2;
         named && stroke.p.len() % 2 == 0 && (1..=MAX_POINTS).contains(&points) && stroke.p.iter().all(|&v| v <= SCALE)
     });
+    if value
+        .size
+        .is_some_and(|size| size.iter().any(|&side| side == 0 || side > MAX_SIZE))
+    {
+        value.size = None;
+    }
     let mut total = 0;
     let mut keep = 0;
     for stroke in value.strokes.iter().rev() {
@@ -125,10 +138,10 @@ pub(crate) struct Ink {
     /// Our marks and how many times the app set them.
     mine: Mutex<(u64, Value)>,
     /// Each peer's marks, by endpoint id: from the moment its leg opens,
-    /// so the app knows whose video is whose before anyone draws.
+    /// so the app knows who is in the call before anyone draws.
     heard: Mutex<BTreeMap<String, Value>>,
-    /// The endpoint id our broadcast goes out from: what peers name our
-    /// video by (`video:<id>`).
+    /// The endpoint id our broadcast goes out from (the apps pick each
+    /// side's color by the two ids).
     me: Mutex<String>,
     /// Bumped whenever a peer's marks, or `me`, change.
     heard_version: AtomicU64,
@@ -308,8 +321,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// Our marks in call `call`, whole: JSON `{"strokes": [{"id", "on",
-/// "color", "done", "p"}]}` (docs/ink.md). They go out within a fraction of
+/// Our marks in call `call`, whole: JSON `{"strokes": [{"id", "tool",
+/// "color", "done", "p"}], "size": [w, h]}` (docs/ink.md). They go out within a fraction of
 /// a second, and every time they change; strokes past a bound are dropped
 /// (`MAX_STROKES` and the rest). Returns 0, 1 for an unknown call, 2 for
 /// JSON it cannot read.
@@ -349,10 +362,10 @@ pub fn media_ink_peers(call: u64, since: u64) -> char_p::Box {
 mod tests {
     use super::*;
 
-    fn stroke(id: u32, on: &str, points: usize) -> Stroke {
+    fn stroke(id: u32, tool: &str, points: usize) -> Stroke {
         Stroke {
             id,
-            on: on.to_owned(),
+            tool: tool.to_owned(),
             color: 1,
             done: true,
             p: (0..points * 2).map(|n| (n % 4096) as u16).collect(),
@@ -361,35 +374,44 @@ mod tests {
 
     #[test]
     fn a_value_keeps_only_strokes_within_bounds() {
-        let mut bad_color = stroke(9, "item:k", 2);
+        let mut bad_color = stroke(9, "pen", 2);
         bad_color.color = 200;
-        let mut past_scale = stroke(4, "item:k", 2);
+        let mut past_scale = stroke(4, "pen", 2);
         past_scale.p[1] = SCALE + 1;
-        let mut odd = stroke(5, "item:k", 2);
+        let mut odd = stroke(5, "pen", 2);
         odd.p.pop();
         let value = clean(Value {
             strokes: vec![
-                stroke(1, "item:k", 3),
-                stroke(2, "nowhere", 3),
-                stroke(3, "item:", 3),
+                stroke(1, "pen", 3),
+                stroke(2, "a-later-tool", 3),
+                stroke(3, "", 3),
                 past_scale,
                 odd,
-                stroke(6, "video:ab12", MAX_POINTS + 1),
-                stroke(7, &format!("item:{}", "k".repeat(MAX_ON_BYTES)), 2),
-                stroke(8, "video:ab12", 0),
+                stroke(6, "pen", MAX_POINTS + 1),
+                stroke(7, &"t".repeat(MAX_TOOL_BYTES + 1), 2),
+                stroke(8, "pen", 0),
                 bad_color,
             ],
+            size: Some([393, 852]),
             ..Value::default()
         });
         let ids: Vec<u32> = value.strokes.iter().map(|s| s.id).collect();
-        assert_eq!(ids, [1, 9]);
-        assert_eq!(value.strokes[1].color, 0, "a color past the palette");
+        assert_eq!(ids, [1, 2, 9], "a tool core doesn't know still goes through");
+        assert_eq!(value.strokes[2].color, 0, "a color past the palette");
+        assert_eq!(value.size, Some([393, 852]));
+        for size in [[0, 852], [393, MAX_SIZE + 1]] {
+            let value = clean(Value {
+                size: Some(size),
+                ..Value::default()
+            });
+            assert_eq!(value.size, None, "{size:?}");
+        }
     }
 
     #[test]
     fn too_many_strokes_or_points_lose_the_earliest() {
         let value = clean(Value {
-            strokes: (0..MAX_STROKES as u32 + 5).map(|id| stroke(id, "item:k", 2)).collect(),
+            strokes: (0..MAX_STROKES as u32 + 5).map(|id| stroke(id, "pen", 2)).collect(),
             ..Value::default()
         });
         assert_eq!(value.strokes.len(), MAX_STROKES);
@@ -397,7 +419,7 @@ mod tests {
 
         // Five strokes of 500 points: 2500 in all, past MAX_TOTAL_POINTS.
         let value = clean(Value {
-            strokes: (0..5).map(|id| stroke(id, "item:k", 500)).collect(),
+            strokes: (0..5).map(|id| stroke(id, "pen", 500)).collect(),
             ..Value::default()
         });
         let ids: Vec<u32> = value.strokes.iter().map(|s| s.id).collect();
@@ -409,7 +431,8 @@ mod tests {
         let ink = Ink::default();
         assert!(ink.changed_since(None).is_none(), "nothing drawn yet");
         ink.set(Value {
-            strokes: vec![stroke(1, "item:k", 2)],
+            strokes: vec![stroke(1, "pen", 2)],
+            size: Some([393, 852]),
             screen: false,
         });
         let (version, value) = ink.changed_since(None).expect("drawn");
@@ -423,7 +446,7 @@ mod tests {
         let text = serde_json::to_string(&value).expect("encodes");
         assert_eq!(
             text,
-            r#"{"strokes":[{"id":1,"on":"item:k","color":1,"done":true,"p":[0,1,2,3]}]}"#
+            r#"{"strokes":[{"id":1,"tool":"pen","color":1,"done":true,"p":[0,1,2,3]}],"size":[393,852]}"#
         );
         let sharing: Value = serde_json::from_str(r#"{"strokes":[],"screen":true}"#).expect("decodes");
         assert!(sharing.screen);

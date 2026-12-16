@@ -214,8 +214,9 @@ reach, design the authorization first and add a negative test.
 - **A call peer's marks are bounded before the app sees them.** The `ink`
   track (docs/ink.md) rides the call broadcast, so only call members read
   it, and every value from a peer passes `ink::clean`: at most 64 KiB before
-  parsing, 48 strokes, 512 points each, 2048 in all, a target naming a
-  picture, coordinates within the scale, colors within the palette. Don't
+  parsing, 48 strokes, 512 points each, 2048 in all, a tool name of 1–32
+  bytes, coordinates within the scale, colors within the palette, a screen
+  size within 8192 points. Don't
   let a value reach `media_ink_peers` unchecked or raise a bound past what
   a phone draws at 60 Hz. Tests: `a_value_keeps_only_strokes_within_bounds`,
   `too_many_strokes_or_points_lose_the_earliest`,

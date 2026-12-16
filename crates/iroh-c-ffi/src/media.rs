@@ -4451,7 +4451,7 @@ mod tests {
         let before: serde_json::Value =
             serde_json::from_str(crate::ink::media_ink_peers(call.handle, 0).to_str()).expect("our id");
         assert_eq!(before["peers"], serde_json::json!({}), "no leg yet");
-        let marks = cr#"{"strokes":[{"id":1,"on":"item:k","color":2,"done":true,"p":[0,0,4095,4095]},{"id":2,"on":"elsewhere","p":[1,1]}],"screen":true}"#;
+        let marks = cr#"{"strokes":[{"id":1,"tool":"pen","color":2,"done":true,"p":[0,0,4095,4095]},{"id":2,"tool":"","p":[1,1]}],"size":[393,852],"screen":true}"#;
         assert_eq!(crate::ink::media_ink_set(call.handle, marks.into()), 0);
         assert_eq!(crate::ink::media_ink_set(call.handle, c"not json".into()), 2);
         assert_eq!(crate::ink::media_ink_set(0, marks.into()), 1, "unknown call");
@@ -4485,6 +4485,7 @@ mod tests {
         assert_eq!(theirs["strokes"].as_array().map(Vec::len), Some(1), "{peers}");
         assert_eq!(theirs["strokes"][0]["p"][2], 4095);
         assert_eq!(theirs["screen"], true);
+        assert_eq!(theirs["size"], serde_json::json!([393, 852]));
         let version = read["version"].as_u64().expect("version");
         assert_eq!(
             crate::ink::media_ink_peers(call.handle, version).to_str(),
