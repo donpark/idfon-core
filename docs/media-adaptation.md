@@ -764,7 +764,8 @@ Measure first — everything below needs the same instrumentation to prove out.
      and rebuilding on top of it costs another second. Trade: a genuinely dead
      direct path takes ~5 s instead of ~3 s unless its close event lands first.
    - the shell sees it: `media_live_state(call)` (idle/connecting/playing/
-     reconnecting/failed) drives the call bar's status line,
+     reconnecting/failed) drives the call bar's status line; a far side
+     in a declared pause (a silent talker) reads as playing,
      `media_live_summary(call)` says direct or relay, and `PathSwitch` records the
      selected path's local + remote address so a record tells Wi-Fi from
      cellular after the fact.

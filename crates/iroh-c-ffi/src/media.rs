@@ -2101,9 +2101,9 @@ const SUB_FAILED: u8 = 4;
 /// silent for 2 s.
 static PATH_CHANGED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// What the call's listening legs are doing: 0 idle, 1 connecting, 2 playing,
-/// 3 reconnecting, 4 failed. 0 for an unknown call. Cheap; safe to poll from
-/// the call UI.
+/// What the call's listening legs are doing: 0 idle, 1 connecting, 2 playing
+/// (audio, or the far side's declared silence), 3 reconnecting, 4 failed. 0
+/// for an unknown call. Cheap; safe to poll from the call UI.
 #[ffi_export]
 pub fn media_live_state(call: u64) -> u8 {
     lookup(call).map_or(SUB_IDLE, |call| call.sub_state.load(Ordering::Relaxed))
@@ -2173,6 +2173,11 @@ pub(crate) struct LegRetry {
     /// the publisher's cache drops the group, a fresh subscription may never
     /// see the pause marker again.
     pub(crate) paused: bool,
+    /// The last attempt ended at [`PAUSE_BACKSTOP`] on a live link: a routine
+    /// refresh of a silent talker's subscription, which the call UI must not
+    /// show. The next attempt keeps reading as playing; only a failure of its
+    /// own says reconnecting.
+    pub(crate) refresh: bool,
     /// The leg's link state, marked up when a subscription answers.
     pub(crate) link: Option<Arc<LegLink>>,
     /// LiquidCodec faults on this leg (its decoder would not open, or a
@@ -2455,7 +2460,7 @@ fn start_listen_leg(
                     break;
                 }
                 attempt += 1;
-                if attempt > 1 {
+                if attempt > 1 && !std::mem::take(&mut leg.refresh) {
                     call.set_sub_state(SUB_RECONNECTING);
                 }
                 let res = subscribe_decode_once(
@@ -2969,6 +2974,10 @@ async fn subscribe_decode_once(
         if paused {
             // Playout running dry is that silence, not a dropout.
             playback.set_paused(true);
+            // Subscribed again within the pause: the call is up, the talker
+            // silent. Not "reconnecting" until they speak (a resubscribe at
+            // the pause backstop never hears the marker again).
+            call.set_sub_state(SUB_PLAYING);
         }
         let mut first_frame_seen = false;
         let mut last_choice = std::time::Instant::now();
@@ -2999,13 +3008,15 @@ async fn subscribe_decode_once(
             // A fresh attempt gets the full window before its first frame: the 500 ms window after a
             // path change is for noticing a stream that went quiet, and a resubscribe needs longer
             // than that to deliver anything, so it used to end every retry before audio could arrive.
+            let mut routine_backstop = false;
             let window = if paused {
                 // A long silence is ordinary. Only a dead link ends the attempt
                 // (the connection closed, or has no path), or this backstop.
                 if peer_conn.as_ref().is_some_and(link_dead) {
                     std::time::Duration::ZERO
                 } else {
-                    PAUSE_BACKSTOP
+                    routine_backstop = true;
+                    pause_backstop()
                 }
             } else if first_frame_seen {
                 stall_window(call, relay)
@@ -3030,7 +3041,19 @@ async fn subscribe_decode_once(
                     redial,
                     "subscribe stalled: no frames within the window; treating as early track end"
                 );
-                call.set_sub_state(SUB_RECONNECTING);
+                // The pause backstop on a live link is a routine refresh of
+                // a silent talker's subscription, not an outage: the call
+                // still reads as playing (the bar's 1 s tick caught the
+                // ~0.2 s blip as "Reconnecting…"). If the refresh fails, its
+                // setup says reconnecting.
+                leg.refresh = routine_backstop;
+                if !leg.refresh {
+                    call.set_sub_state(SUB_RECONNECTING);
+                }
+                #[cfg(test)]
+                if leg.refresh {
+                    PAUSE_REFRESHES.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(anyhow::anyhow!(SubscribeEndError::Transient));
             }
             // Rendition choice: re-checked every 500 ms against the catalog, what this side can
@@ -3145,7 +3168,9 @@ async fn subscribe_decode_once(
                             crate::health::note_pause();
                         }
                         paused = true;
-                        // A declared pause: the link delivers.
+                        // A declared pause: the link delivers, and a silent
+                        // far side is a call that plays, not one connecting.
+                        call.set_sub_state(SUB_PLAYING);
                         leg.paused = true;
                         leg.stalls_in_row = 0;
                         last_frame = std::time::Instant::now();
@@ -3326,8 +3351,30 @@ async fn subscribe_decode_once(
 }
 
 /// How long a declared pause may last before the attempt is rebuilt anyway:
-/// a backstop for a link that died without closing.
+/// a backstop for a link that died without closing. On a live link the
+/// rebuild is a routine refresh the call UI never sees ([`LegRetry::refresh`]).
 const PAUSE_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`PAUSE_BACKSTOP`], or the shorter one a test set (`tests::ShortBackstop`).
+fn pause_backstop() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let ms = PAUSE_BACKSTOP_TEST_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    PAUSE_BACKSTOP
+}
+
+/// A test's pause backstop in ms; 0 for [`PAUSE_BACKSTOP`].
+#[cfg(test)]
+static PAUSE_BACKSTOP_TEST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Routine refreshes at the pause backstop, for the test that checks the
+/// call reads as playing through them.
+#[cfg(test)]
+static PAUSE_REFRESHES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a call connection is dead: closed, or left with no open path.
 ///
@@ -3833,6 +3880,23 @@ mod tests {
         }
     }
 
+    /// A shorter pause backstop for one test, back to [`super::PAUSE_BACKSTOP`]
+    /// when dropped (media tests run one at a time).
+    struct ShortBackstop;
+
+    impl ShortBackstop {
+        fn set(backstop: std::time::Duration) -> Self {
+            super::PAUSE_BACKSTOP_TEST_MS.store(backstop.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for ShortBackstop {
+        fn drop(&mut self) {
+            super::PAUSE_BACKSTOP_TEST_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The shell's mic for a test call: 48 kHz tones pushed in real time
     /// until dropped, paced by a clock so the send pump never pads a gap into
     /// them. The push reaches every call sending as many channels, so it
@@ -3890,6 +3954,76 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// A far side that answers and stays silent sends no audio, only its
+    /// voice encode's declared pause: the leg reads as playing on it, not
+    /// "connecting" until they speak (iOS said "Still connecting…" to a
+    /// caller whose callee answered and was quiet, 2026-12-15), and keeps
+    /// reading as playing through the pause backstop's refresh (a 7–200 ms
+    /// "reconnecting" blip there, which the bar's 1 s tick could show).
+    #[test]
+    fn a_silent_talker_reads_as_playing() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        let backstop = std::time::Duration::from_secs(4);
+        let _backstop = ShortBackstop::set(backstop);
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        let ticket: super::BroadcastTicket = call.publish(AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        // Nothing pushed: the send pump sends silence, which the encode
+        // withholds. Subscribe past its first packets, as a late joiner.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&call),
+                ticket,
+                Some(publisher_addr(call.handle))
+            ),
+            0,
+            "subscribe"
+        );
+        let decoded = || super::AUDIO_FRAMES_DECODED.load(std::sync::atomic::Ordering::Relaxed);
+        let before = decoded();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::media_live_state(call.handle) != super::SUB_PLAYING && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            super::media_live_state(call.handle),
+            super::SUB_PLAYING,
+            "a declared pause reads as playing"
+        );
+        // Silent past the backstop: its refresh never shows.
+        let refreshes = super::PAUSE_REFRESHES.load(std::sync::atomic::Ordering::Relaxed);
+        let until = std::time::Instant::now() + backstop + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            assert_eq!(
+                super::media_live_state(call.handle),
+                super::SUB_PLAYING,
+                "a silent talker's refresh reads as playing"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            super::PAUSE_REFRESHES.load(std::sync::atomic::Ordering::Relaxed) > refreshes,
+            "the pause backstop refreshed the subscription"
+        );
+        assert_eq!(decoded(), before, "nothing was heard: the talker is silent");
+        // And the talker is heard once they speak.
+        let _talker = Talker::start();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while decoded() == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(decoded() > before, "the talker is heard");
+        assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING);
+        super::media_live_stop(call.handle);
+        super::media_live_unsubscribe(call.handle);
+        clear_playback_cb();
     }
 
     /// The first plane taken for a call fixes its identity: a set after a
