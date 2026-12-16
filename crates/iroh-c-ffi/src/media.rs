@@ -1006,9 +1006,12 @@ fn mount_on_identity(
     health: bool,
 ) -> Vec<idfon_core::transport::SideChannelGuard> {
     use iroh::protocol::ProtocolHandler;
-    // iroh-live speaks one MoQ version between iroh peers (moq-lite-07), so one ALPN.
+    // moq-lite-07, and moq-lite-06, which builds before 0.20 dial with (docs/forks.md).
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
-    let mut guards = vec![transport.add_side_channel(iroh_live::node::ALPN, tx)];
+    let mut guards: Vec<_> = iroh_live::node::ACCEPTED_ALPNS
+        .iter()
+        .map(|alpn| transport.add_side_channel(alpn, tx.clone()))
+        .collect();
     let node = node.clone();
     tokio::spawn(async move {
         while let Some(connection) = rx.recv().await {
@@ -4876,6 +4879,30 @@ mod tests {
             super::SUB_PLAYING,
             "subscriber never played"
         );
+
+        // A build before 0.20 dials moq-lite-06 (idfon-home docs/forks.md): the
+        // identity endpoint takes it as a MoQ session.
+        super::tokio_executor(async {
+            let wait = std::time::Duration::from_secs(10);
+            let old = super::bind_call_endpoint().await.expect("old build's endpoint");
+            let connection = tokio::time::timeout(
+                wait,
+                old.connect(publisher_addr(call.handle), iroh_live::node::PREVIOUS_ALPN),
+            )
+            .await
+            .expect("moq-lite-06 dial timed out")
+            .expect("moq-lite-06 dial");
+            let transport = moq_transport_iroh::Transport::new(connection).expect("a MoQ ALPN");
+            let (session, _driver) = tokio::time::timeout(
+                wait,
+                moq_net::Client::new().connect(moq_net::clock::Instant::now(), transport),
+            )
+            .await
+            .expect("moq-lite-06 handshake timed out")
+            .expect("moq-lite-06 handshake");
+            assert_eq!(session.version().alpn(), "moq-lite-06");
+            old.close().await;
+        });
 
         super::media_live_stop(call.handle);
         drop(talker);

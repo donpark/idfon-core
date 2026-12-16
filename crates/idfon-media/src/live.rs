@@ -63,15 +63,18 @@ impl MountedNode {
     }
 }
 
-/// Mounts `node` on the daemon transport's MoQ ALPN as a side channel, for as
-/// long as the returned guard lives. iroh-live speaks one MoQ version between
-/// iroh peers (moq-lite-07), so there is one ALPN.
+/// Mounts `node` on the daemon transport's MoQ ALPNs as side channels, for as
+/// long as the returned guards live: moq-lite-07, and moq-lite-06, which
+/// builds before 0.20 dial with (docs/forks.md).
 pub(crate) fn mount_side_channel(
     transport: &idfon_core::transport::IrohTransport,
     node: &Node,
-) -> idfon_core::transport::SideChannelGuard {
+) -> Vec<idfon_core::transport::SideChannelGuard> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
-    let guard = transport.add_side_channel(iroh_live::node::ALPN, tx);
+    let guards = iroh_live::node::ACCEPTED_ALPNS
+        .iter()
+        .map(|alpn| transport.add_side_channel(alpn, tx.clone()))
+        .collect();
     let node = node.clone();
     tokio::spawn(async move {
         while let Some(connection) = rx.recv().await {
@@ -81,7 +84,7 @@ pub(crate) fn mount_side_channel(
             });
         }
     });
-    guard
+    guards
 }
 
 /// A running file-source publisher. Holds the live endpoint, router, and
