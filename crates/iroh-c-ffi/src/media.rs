@@ -3833,16 +3833,28 @@ mod tests {
         }
     }
 
-    /// The shell's mic for a test call: a 440 Hz tone of 48 kHz mono (RMS
-    /// ~0.177, which a voice encode sends) pushed in real time until dropped.
-    /// The push reaches every call sending mono, so it stops with its test.
+    /// The shell's mic for a test call: 48 kHz tones pushed in real time
+    /// until dropped, paced by a clock so the send pump never pads a gap into
+    /// them. The push reaches every call sending as many channels, so it
+    /// stops with its test.
     struct Talker {
         stop: Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Talker {
+        /// Mono 440 Hz (RMS ~0.177, which a voice encode sends).
         fn start() -> Self {
+            Self::tones(&[440.0], 0.25)
+        }
+
+        /// Stereo: 440 Hz left, 880 Hz right.
+        fn stereo() -> Self {
+            Self::tones(&[440.0, 880.0], 0.5)
+        }
+
+        /// One tone per channel, interleaved.
+        fn tones(hz: &'static [f64], amplitude: f64) -> Self {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let thread_stop = stop.clone();
             let thread = std::thread::spawn(move || {
@@ -3850,9 +3862,13 @@ mod tests {
                 let mut n = 0usize;
                 while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let frame: Vec<f32> = (n..n + 960)
-                        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.25)
+                        .flat_map(|i| {
+                            hz.iter().map(move |hz| {
+                                ((2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() * amplitude) as f32
+                            })
+                        })
                         .collect();
-                    unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 1) };
+                    unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, hz.len() as u32) };
                     n += 960;
                     let due = clock + std::time::Duration::from_micros(n as u64 * 1_000_000 / 48_000);
                     if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
@@ -4791,7 +4807,6 @@ mod tests {
     /// deterministic — a LiveTicket is id-only and resolves via the relay lookup.
     #[test]
     fn stereo_tone_roundtrip_keeps_channel_separation() {
-        use std::f32::consts::PI;
         use std::sync::atomic::Ordering;
 
         let _guard = crate::util::MEDIA_TEST_GUARD
@@ -4807,19 +4822,8 @@ mod tests {
         // Talk to the in-process publisher's address directly, from a separate node.
         let addr = publisher_addr(call.handle);
         let listener = remote_listener(&call);
-
-        let pusher = std::thread::spawn(move || {
-            for frame_index in 0..120u32 {
-                let mut frame = vec![0f32; 960 * 2];
-                for (n, pair) in frame.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    let t = (frame_index as usize * 960 + n) as f32 / 48_000.0;
-                    pair[0] = (2.0 * PI * 440.0 * t).sin() * 0.5;
-                    pair[1] = (2.0 * PI * 880.0 * t).sin() * 0.5;
-                }
-                unsafe { super::media_audio_push_frames(frame.as_ptr(), 960, 2) };
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        });
+        // Talking for the whole decode.
+        let talker = Talker::stereo();
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watchdog = {
@@ -4858,7 +4862,7 @@ mod tests {
             )
             .await
         });
-        pusher.join().unwrap();
+        drop(talker);
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
         super::media_live_stop(call.handle);
@@ -4871,23 +4875,30 @@ mod tests {
         assert_eq!(channels, 2, "stereo catalog must decode as stereo");
         assert!(samples.len() > 48_000, "capture too short: {}", samples.len());
 
-        // Single-frequency correlation per channel, skipping the encoder's
-        // first 0.2 s. 440 Hz must sit in ch0, 880 Hz in ch1 — and stay out
-        // of the other one.
-        let start = (48_000 / 5) as usize * 2;
-        let magnitude = |channel: usize, freq: f32| -> f64 {
-            let mut re = 0.0f64;
-            let mut im = 0.0f64;
-            let mut n = 0;
-            while start + channel + 2 * n < samples.len() {
-                let t = n as f64 / 48_000.0;
-                let x = samples[start + channel + 2 * n] as f64;
-                let phase = 2.0 * std::f64::consts::PI * freq as f64 * t;
-                re += x * phase.cos();
-                im += x * phase.sin();
-                n += 1;
+        // Single-frequency correlation per channel over 100 ms Hann windows,
+        // summed, skipping the encoder's first 0.2 s. 440 Hz must sit in ch0,
+        // 880 Hz in ch1, and stay out of the other one. Per window, not one
+        // sum over the capture: a gap the send pump padded shifts a tone's
+        // phase, and the shifts cancelled the 880 Hz sum below the bar in a
+        // full-suite run (2026-12-15).
+        const WINDOW: usize = 4_800;
+        let frames = samples.len() / 2;
+        let magnitude = |channel: usize, freq: f64| -> f64 {
+            let mut total = 0.0;
+            let mut at = 48_000 / 5;
+            while at + WINDOW <= frames {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for k in 0..WINDOW {
+                    let hann = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * k as f64 / (WINDOW - 1) as f64).cos();
+                    let x = f64::from(samples[(at + k) * 2 + channel]) * hann;
+                    let phase = 2.0 * std::f64::consts::PI * freq * k as f64 / 48_000.0;
+                    re += x * phase.cos();
+                    im += x * phase.sin();
+                }
+                total += (re * re + im * im).sqrt();
+                at += WINDOW;
             }
-            (re * re + im * im).sqrt()
+            total
         };
         let low = magnitude(0, 440.0);
         let high = magnitude(1, 880.0);
