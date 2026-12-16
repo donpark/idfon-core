@@ -21,7 +21,6 @@
 use futures_util::FutureExt as _;
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -39,6 +38,8 @@ use hyper_util::rt::TokioIo;
 use idfon_core::transport::IrohTransport;
 use idfon_h3::H3Client;
 use iroh::EndpointAddr;
+use rustls::pki_types::pem::{self, PemObject as _};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::net::{TcpListener, TcpStream};
@@ -660,16 +661,25 @@ fn load_tls(config: &TlsConfig) -> std::io::Result<rustls::ServerConfig> {
 
 /// Parses the cert/key pair from disk (the startup and reload path).
 fn certified_key(config: &TlsConfig) -> std::io::Result<CertifiedKey> {
-    let mut cert_reader = BufReader::new(std::fs::File::open(&config.cert)?);
-    let certs = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(std::io::Error::other)?;
-    let mut key_reader = BufReader::new(std::fs::File::open(&config.key)?);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(std::io::Error::other)?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no private key in the TLS key file"))?;
+    let certs = CertificateDer::pem_file_iter(&config.cert)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(pem_error)?;
+    let key = PrivateKeyDer::from_pem_file(&config.key).map_err(|e| match e {
+        pem::Error::NoItemsFound => {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "no private key in the TLS key file")
+        }
+        e => pem_error(e),
+    })?;
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     CertifiedKey::from_der(certs, key, &provider).map_err(std::io::Error::other)
+}
+
+/// A PEM read error as io::Error, keeping a file error's own kind.
+fn pem_error(e: pem::Error) -> std::io::Error {
+    match e {
+        pem::Error::Io(e) => e,
+        e => std::io::Error::other(e),
+    }
 }
 
 /// The newest mtime of the cert/key files; the reload trigger.
