@@ -1964,6 +1964,10 @@ mod tests {
     // Throwaway self-signed localhost cert/key for the TLS test only.
     const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIDBjCCAe6gAwIBAgIUJwjjiqFWM9QftAcJGMI/keSP1zAwDQYJKoZIhvcNAQEL\nBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTAwNzE4NDQxOFoYDzIxMjYw\nOTEzMTg0NDE4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB\nAQUAA4IBDwAwggEKAoIBAQCz4P/Pr9In6Gbqt7Xk9GMlEvS9b95bKHjwd2IRydju\nCLXBwiotoOLandPED0iiehLJktnelsClFETszGh40mmsOIoX4DOVin1CqrV6pH5U\nmX8vjhKNoRN2WnVBz7tEGbNGaFQl2qvHwzvLHe6Lif3feB5mirBNOMOb3qHKO83b\nCOyDdTNQ8XFQ1OBgzd36aPBusTRIccPoPbQt4ZmZbAYmZ+vpl3q+2BLFHRPcURjO\n4gZbKT6TWDorl5z3pkTaPbQ2xQ7qxBZzripek61fPaXFScgKxByAD2ilv+qHahiF\nX6Es+JQ49BXzfsFI6cUV1x9SBCnzxeywzMJMBCp3jXYHAgMBAAGjTjBMMB0GA1Ud\nDgQWBBR9vfFbO8cxxGppa9N0GMLAvne/4TAPBgNVHRMBAf8EBTADAQH/MBoGA1Ud\nEQQTMBGCCWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAJJPmLa0F\nsPl5K7QbyQ9LCKe6kw5UkSvHY3wipoZDIykVIhPBoPeGr+uKjtfGS8vKQ+olpeLS\na0zN/MCP83arhSv4186jj39KX7MPFOpDs/i3X3sZWZnKbXjYZPe+xR4nS8xl9Z5V\n/SPFg5eGJeolXV8hUOCxABwFTWw5SDyZCT01dYzJb2PQDMxbt64FVdkBMey8YpG3\nOmgQEmf3eF6cKRMMlTrenWufRajk6iBEpmF1dg+OtGrpYfciEzuGghwxLKCZMY4M\nrdo21Z4idz9R6qNA5qmtBjmtYsPbHkikvQEf6biKIim78TlFjysuTCCGwCvxFndP\n8bpmxClB2xrKUg==\n-----END CERTIFICATE-----\n";
     const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCz4P/Pr9In6Gbq\nt7Xk9GMlEvS9b95bKHjwd2IRydjuCLXBwiotoOLandPED0iiehLJktnelsClFETs\nzGh40mmsOIoX4DOVin1CqrV6pH5UmX8vjhKNoRN2WnVBz7tEGbNGaFQl2qvHwzvL\nHe6Lif3feB5mirBNOMOb3qHKO83bCOyDdTNQ8XFQ1OBgzd36aPBusTRIccPoPbQt\n4ZmZbAYmZ+vpl3q+2BLFHRPcURjO4gZbKT6TWDorl5z3pkTaPbQ2xQ7qxBZzripe\nk61fPaXFScgKxByAD2ilv+qHahiFX6Es+JQ49BXzfsFI6cUV1x9SBCnzxeywzMJM\nBCp3jXYHAgMBAAECggEAGJ2jVEAa0dRHdTpzvWPGR5YLAPuUocPtnPaxaH7HXXe6\nq8vO6tSYBtPPXYa76WQsOwKKJyBZN54I+qDUcShWRresCi1n0cCUeLGUyTZGhXxF\n//OAzXnsCGfDoSB035Jmyq1PSqjclic9AQRVFypooBK3kk/LZZ3tguCaImtBtgYM\n7T3gH6aR9VlOHAOVMA4gjmuiUClpiIUXLgVwFH8QcLI6E6DR/IIdu9Xlc/SP5Lkq\nTZQMnaiManYAT89MScVn84WNY97u1zgIox9nnmDt8Vr4fBjD5TKphbuwtxc0DSNf\nucVxUYsW69BwLS2EiGdcQVs2aN4X4Y7SXmLmXKtIoQKBgQDy0XLDgItM/fncy3CG\n5gQkkCpe0zpi/TkqKqmR0Jf6VfpbvvhIeUu1jnixnPTkHcC1OhLLPEgFFViMY9Ut\nUFy/FrIpmzUqB+3PuxFY5KeCxk+JXo479mfY2wjlVRPbMJ9dHsbfl+ZCmBUnJnLA\nqiLbzH1Q9F9Ewa3MFLLUS9kO4QKBgQC9pNsxL9/SxlakCVIPM3g0DgThBi/HvJng\noJD1GqWFSp8fZFPDwLp/yDNIZ6LFkyvSCvhUqcte3H09p4JdJFrveb7ruJ7uTO1U\nbQRJGIkGkm0DDk9srWBLX8DP/wfd9GMvxUIv+DsnsbEbH4w/jXX9Xh9H+c5ksYuE\nni8TiC8p5wKBgGz2Qjqq11fgbJyBCmjulRNXQjw1K3E6UsmyRU+yvFBQ/rzm8IGN\nNMUvPsftOBOZql1oxwA+d88YKhktv37LHiN96ssy4+ONlVDvkDREv0q29QAe11Lf\nGvC8Mby/td5ZbloaMoIppuFhX7Sm0z3T2zqpA98tGgc/pl77Nth/hNLhAoGAPpxf\n9aRNrCPpVOzy16vxgpYiTDyjp7j/wKaiVRnADfquAEo6UYWezTNGox/8IGjPbeBL\nToBkcWQwQRu9sYygLTIvs1lXt2tUa6w2Xv+ntbDAJuMhm8q94QSy/ri/WyslWA8z\nI+07coZ6526J+i11B/p8L2ItHxdy7YzgE/3BPH8CgYA1n88J7KuMtvr2E7STB97E\nz2DVuTW6F/4qVL+W20Nq2y9RiYHghKNkkg/o/hIeKe3RIxIr5oz9mkFKDB4kMX0d\nUFVtUDNk38bK5lZpYjD6rofmFtoTOeM7f+T0LOPmLAeX78Fd3U/qJJ3vT4K42MZs\nLM6YOpxFZLwnEmDMr2WEfQ==\n-----END PRIVATE KEY-----\n";
+    /// A P-256 cert with a SEC1 `EC PRIVATE KEY`, the shape acme.sh `ec-256`
+    /// writes for the edge. Self-signed, test-only.
+    const TEST_EC_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBejCCASCgAwIBAgIUBQ0zzgnLwahYdboA170Ws1vGLFEwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNjAwMzczOFoYDzIxMjYxMTIy\nMDAzNzM4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAASsj4aUACsENjT6lG82PSeah6j1OAI1knRz7vVKre2efCn6zezREBut\n2YBJA9RvEq/bowTmbPWto6q4xC1i+OLpo04wTDAdBgNVHQ4EFgQUMaprUn7ZnuS0\nLbNztNiUc5HGK4owDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgfWFB5c4uS6cS8g2xrO1635QGLRgo\nt320qXFa8lPLe+UCIQCAB0TnvGaNzPQEN/r4e6aZbixVOsfO9bt+SpHCMT2okQ==\n-----END CERTIFICATE-----\n";
+    const TEST_EC_KEY: &str = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIJAVID3BXH/kyaXlwDkiTpif3hIWz42jSjPPpl+lxN9noAoGCCqGSM49\nAwEHoUQDQgAErI+GlAArBDY0+pRvNj0nmoeo9TgCNZJ0c+71Sq3tnnwp+s3s0RAb\nrdmASQPUbxKv26ME5mz1raOquMQtYvji6Q==\n-----END EC PRIVATE KEY-----\n";
 
     #[tokio::test]
     async fn serves_https_and_health_checks() {
@@ -2083,6 +2087,32 @@ mod tests {
             Arc::ptr_eq(&reloaded, &fallback),
             "a failed reload keeps the last good key"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn certified_key_reads_a_sec1_ec_key_and_names_a_missing_key() {
+        let dir = std::env::temp_dir().join(format!("idfon-gw-pem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = TlsConfig {
+            cert: dir.join("cert.pem"),
+            key: dir.join("key.pem"),
+        };
+        std::fs::write(&config.cert, TEST_EC_CERT).unwrap();
+        std::fs::write(&config.key, TEST_EC_KEY).unwrap();
+        certified_key(&config).expect("a SEC1 EC key loads");
+
+        // A key file with no key in it (certs only) says so.
+        std::fs::write(&config.key, TEST_EC_CERT).unwrap();
+        let error = certified_key(&config).expect_err("no key");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "no private key in the TLS key file");
+
+        // A missing file keeps its NotFound.
+        std::fs::remove_file(&config.key).unwrap();
+        let error = certified_key(&config).expect_err("missing key file");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 
         let _ = std::fs::remove_dir_all(dir);
     }
