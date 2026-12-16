@@ -603,6 +603,8 @@ pub(crate) struct MediaCall {
     /// How late each peer's video reaches us, and what each viewer reports
     /// of ours (crate::forward).
     pub(crate) forward: crate::forward::Forward,
+    /// What we and each peer draw in the call (crate::ink).
+    pub(crate) ink: crate::ink::Ink,
     /// The call's incoming video (crate::video).
     pub(crate) video: crate::video::CallVideo,
     /// The media plane a ringing callee's warm-up dial holds
@@ -775,6 +777,7 @@ impl MediaCall {
             av: crate::av::Clock::new(),
             audio_dry: Arc::new(AtomicU64::new(0)),
             forward: crate::forward::Forward::default(),
+            ink: crate::ink::Ink::default(),
             video: crate::video::CallVideo::new(),
             warm_plane: Mutex::new(None),
             identity: Mutex::new((DEFAULT_IDENTITY.to_owned(), false)),
@@ -1038,6 +1041,8 @@ struct Publication {
     broadcast: Option<LocalBroadcast>,
     /// Publishes the call's forward-delay reports (crate::forward).
     reporter: tokio::task::JoinHandle<()>,
+    /// Publishes our marks (crate::ink).
+    ink: tokio::task::JoinHandle<()>,
     ticket: String,
     /// The plane it is published on, kept up while the call publishes.
     plane: Arc<MediaPlane>,
@@ -1052,6 +1057,7 @@ impl Publication {
 impl Drop for Publication {
     fn drop(&mut self) {
         self.reporter.abort();
+        self.ink.abort();
         if let Some(broadcast) = self.broadcast.take() {
             // Closing (and dropping) a broadcast spawns its teardown, which
             // needs a Tokio context; the shells call in from bare threads.
@@ -1709,12 +1715,13 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         tracing::info!(target: "idfon.media", "live broadcast creation begin");
         // Members only (see `CallState::audience`), not `layout.publish`'s
         // `Audience::Granted`, which the layout's policy grants to every peer.
-        let (_publication, (broadcast, reports)) = plane.node.publish_with(
+        let (_publication, (broadcast, reports, ink)) = plane.node.publish_with(
             layout.path(plane.node.id(), &call.broadcast_name)?,
             iroh_live::Audience::Peers(audience),
             |producer| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
                 let reports = crate::forward::create_track(producer)?;
-                Ok((LocalBroadcast::try_from(producer.clone())?, reports))
+                let ink = crate::ink::create_track(producer)?;
+                Ok((LocalBroadcast::try_from(producer.clone())?, reports, ink))
             },
         )?;
         tracing::info!(target: "idfon.media", "live broadcast created");
@@ -1759,11 +1766,13 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         set_video_rotation(&broadcast, VIDEO_ROTATION.load(Ordering::Relaxed));
         tracing::info!(target: "idfon.media", "live track setup complete; creating ticket");
         let ticket = layout.ticket(plane.node.id(), &call.broadcast_name)?.to_string();
+        call.ink.set_me(plane.node.id().to_string());
         let mut state = call.state();
         anyhow::ensure!(!call.closed(), "call closed during publish setup");
         state.publication = Some(Publication {
             broadcast: Some(broadcast),
             reporter: crate::forward::spawn_reporter(call.id, reports),
+            ink: crate::ink::spawn_publisher(call.id, ink),
             ticket: ticket.clone(),
             plane,
         });
@@ -2762,6 +2771,8 @@ async fn subscribe_decode_once(
         // What the peer reports of our stream steers our video rate; the
         // reader ends with the subscription.
         let _reports = crate::forward::spawn_reader(call.id, ticket.peer(), session.node.id(), &subscription);
+        // What the peer draws in the call (crate::ink); ends with it too.
+        let _ink = crate::ink::spawn_reader(call.id, ticket.peer(), &subscription);
         let signals = crate::health::signals_of(&subscription);
         // Health checks sample this session's downlink (docs/media-adaptation.md §B2.2).
         if let Some(conn) = peer_conn.as_ref() {
@@ -4418,6 +4429,68 @@ mod tests {
         assert_eq!(
             derive(redundancy::INBAND, AudioCodec::Opus, 2, true),
             redundancy::INBAND
+        );
+    }
+
+    /// Marks set on a call reach whoever reads its broadcast, on the `ink`
+    /// track (crate::ink), checked on the way in: a stroke naming no
+    /// picture is dropped, and the sharer's screen flag comes along.
+    #[test]
+    fn marks_reach_a_listener_of_the_call() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+
+        let ticket_text = call.publish(false, AudioCodec::Opus, 48_000, 1);
+        let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
+        let drawer = ticket.peer().to_string();
+        let before: serde_json::Value =
+            serde_json::from_str(crate::ink::media_ink_peers(call.handle, 0).to_str()).expect("our id");
+        assert_eq!(before["peers"], serde_json::json!({}), "no leg yet");
+        let marks = cr#"{"strokes":[{"id":1,"tool":"pen","color":2,"done":true,"p":[0,0,4095,4095]},{"id":2,"tool":"","p":[1,1]}],"size":[393,852],"screen":true}"#;
+        assert_eq!(crate::ink::media_ink_set(call.handle, marks.into()), 0);
+        assert_eq!(crate::ink::media_ink_set(call.handle, c"not json".into()), 2);
+        assert_eq!(crate::ink::media_ink_set(0, marks.into()), 1, "unknown call");
+        assert_eq!(
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&call),
+                ticket,
+                Some(publisher_addr(call.handle))
+            ),
+            0,
+            "subscribe"
+        );
+
+        // The peer is listed, with no marks, as soon as its leg opens; its
+        // marks follow.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        let (peers, read) = loop {
+            let text = crate::ink::media_ink_peers(call.handle, 0).to_str().to_owned();
+            let read: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let drawn = read["peers"][&drawer]["strokes"]
+                .as_array()
+                .is_some_and(|strokes| !strokes.is_empty());
+            if drawn || std::time::Instant::now() > deadline {
+                break (text, read);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert_eq!(read["me"], drawer.as_str(), "our own id: {peers}");
+        let theirs = &read["peers"][&drawer];
+        assert_eq!(theirs["strokes"].as_array().map(Vec::len), Some(1), "{peers}");
+        assert_eq!(theirs["strokes"][0]["p"][2], 4095);
+        assert_eq!(theirs["screen"], true);
+        assert_eq!(theirs["size"], serde_json::json!([393, 852]));
+        let version = read["version"].as_u64().expect("version");
+        assert_eq!(
+            crate::ink::media_ink_peers(call.handle, version).to_str(),
+            "",
+            "nothing new"
         );
     }
 
