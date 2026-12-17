@@ -21,7 +21,7 @@
 use futures_util::FutureExt as _;
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -239,6 +239,24 @@ pub trait LocalRoute: Send + Sync + 'static {
         uri: &Uri,
         body: Incoming,
     ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + '_>>;
+    /// [`handle`](Self::handle) with the client's IP address: the TCP peer,
+    /// `None` when the listener can't say. The gateway calls this one; a
+    /// route that limits per client (the edge's `/c/<slug>` lookups)
+    /// overrides it. The default ignores the address.
+    #[allow(clippy::too_many_arguments)] // `handle`'s, plus the client
+    fn handle_from(
+        &self,
+        client: Option<IpAddr>,
+        method: &Method,
+        account: &str,
+        path: &str,
+        headers: &HeaderMap,
+        uri: &Uri,
+        body: Incoming,
+    ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + '_>> {
+        let _ = client;
+        self.handle(method, account, path, headers, uri, body)
+    }
 }
 
 /// HTML for error responses a browser asked for. When a request's `Accept`
@@ -566,6 +584,7 @@ async fn accept_loop<L, B, A>(
         };
         let shared = shared.clone();
         let tls = tls.clone();
+        let client = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
         tokio::spawn(async move {
             let _permit = permit;
             match tls {
@@ -573,11 +592,11 @@ async fn accept_loop<L, B, A>(
                     if let Ok(Ok(stream)) =
                         tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await
                     {
-                        let _ = serve_connection(TokioIo::new(stream), shared).await;
+                        let _ = serve_connection(TokioIo::new(stream), shared, client).await;
                     }
                 }
                 None => {
-                    let _ = serve_connection(TokioIo::new(stream), shared).await;
+                    let _ = serve_connection(TokioIo::new(stream), shared, client).await;
                 }
             }
         });
@@ -600,7 +619,8 @@ struct Shared<B, A> {
 }
 
 /// Serves one accepted connection (plain or TLS-wrapped) with HTTP/1.
-async fn serve_connection<I, B, A>(io: I, shared: Arc<Shared<B, A>>) -> Result<(), hyper::Error>
+/// `client` is the peer's IP address, for local routes.
+async fn serve_connection<I, B, A>(io: I, shared: Arc<Shared<B, A>>, client: Option<IpAddr>) -> Result<(), hyper::Error>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     B: Backend,
@@ -609,7 +629,7 @@ where
     let service = service_fn(move |request| {
         let shared = shared.clone();
         async move {
-            let mut response = handle(shared.clone(), request).await;
+            let mut response = handle(shared.clone(), request, client).await;
             if shared.security_headers {
                 add_security_headers(&mut response, shared.tls);
             }
@@ -747,6 +767,7 @@ impl ResolvesServerCert for ReloadingCert {
 async fn handle<B: Backend, A: Authorizer>(
     shared: Arc<Shared<B, A>>,
     request: Request<Incoming>,
+    client: Option<IpAddr>,
 ) -> Response<ResponseBody> {
     let started = Instant::now();
     let method = request.method().clone();
@@ -758,7 +779,7 @@ async fn handle<B: Backend, A: Authorizer>(
         .map(str::to_owned);
     let probe = shared.health_path.as_deref() == Some(uri.path()) || shared.metrics_path.as_deref() == Some(uri.path());
     let wants_html = accepts_html(request.headers());
-    let (response, caller, account) = handle_inner(shared.clone(), request, &uri).await;
+    let (response, caller, account) = handle_inner(shared.clone(), request, &uri, client).await;
     let response = match shared.error_page.as_deref() {
         Some(pages) if wants_html => browser_error(pages, response),
         _ => response,
@@ -785,6 +806,7 @@ async fn handle_inner<B: Backend, A: Authorizer>(
     shared: Arc<Shared<B, A>>,
     request: Request<Incoming>,
     uri: &Uri,
+    client: Option<IpAddr>,
 ) -> (Response<ResponseBody>, Option<String>, Option<String>) {
     // Local routes run before requester authentication and the method gate:
     // they own their policy (see [`LocalRoute`]).
@@ -802,7 +824,8 @@ async fn handle_inner<B: Backend, A: Authorizer>(
             // an abort mid-request leaves the client with a bare -1005
             // "network connection was lost" and no access-log line (the C19
             // debugging trap). Catch it, 500, and log.
-            let response = match std::panic::AssertUnwindSafe(route.handle(
+            let response = match std::panic::AssertUnwindSafe(route.handle_from(
+                client,
                 &method,
                 &account,
                 &path,
@@ -1443,6 +1466,59 @@ mod tests {
             .map(|(_, body)| body.to_owned())
             .unwrap_or_default();
         (status, body)
+    }
+
+    /// Answers with the client address the gateway handed it.
+    struct EchoClient;
+
+    impl LocalRoute for EchoClient {
+        fn matches(&self, _method: &Method, _account: &str, path: &str) -> bool {
+            path == "/whoami"
+        }
+
+        fn handle(
+            &self,
+            _method: &Method,
+            _account: &str,
+            _path: &str,
+            _headers: &HeaderMap,
+            _uri: &Uri,
+            _body: Incoming,
+        ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + '_>> {
+            Box::pin(async { plain(StatusCode::OK, "no client") })
+        }
+
+        fn handle_from(
+            &self,
+            client: Option<IpAddr>,
+            _method: &Method,
+            _account: &str,
+            _path: &str,
+            _headers: &HeaderMap,
+            _uri: &Uri,
+            _body: Incoming,
+        ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + '_>> {
+            let body = client.map_or("none".to_owned(), |ip| ip.to_string());
+            Box::pin(async move { plain(StatusCode::OK, &body) })
+        }
+    }
+
+    #[tokio::test]
+    async fn local_routes_see_the_client_address() {
+        let handle = serve(
+            Config {
+                local_routes: vec![Arc::new(EchoClient)],
+                ..Config::default()
+            },
+            Static(HashMap::new()),
+            PublicOnly,
+        )
+        .await
+        .expect("gateway binds");
+        let (status, body) = get(handle.local_addr(), "/acct/whoami", "127.0.0.1", None, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "127.0.0.1");
+        handle.shutdown();
     }
 
     #[tokio::test]
