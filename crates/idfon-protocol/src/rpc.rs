@@ -175,7 +175,7 @@ methods! {
     "identity.update" => IdentityUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub identity: Option<String>,
-        /// Ask before sharing my card: `"ask"` or `"ok"`.
+        /// Ask Contacts Not to Share My Card: `"ask"` or `"ok"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub share: Option<String>,
     }

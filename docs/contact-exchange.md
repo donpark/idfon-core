@@ -89,7 +89,7 @@ with `contact.inspect { link }` and shows "Introduced by Don" (a check mark
 when `intro.valid` and `intro.introducer_is_contact`) and the note; adding
 passes it on as `peer.add { contact_ticket, intro }`. An `intro` that is not
 valid is ignored and the contact is still added. The card itself may carry
-`share: "ask"` (its owner asked to be asked before it is shared).
+`share: "ask"` (its owner asked people not to share it).
 
 The modal shows the agent's `criteria`, and the admission code — a per-load,
 one-shot nonce embedded in the QR and the tap link, so the link is safe to

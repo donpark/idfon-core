@@ -103,7 +103,7 @@ contact acts as the identity that contact is bound to; `identity` overrides.
 |---|---|---|
 | `identity.list` | — | `{ identities: [{id, name, active, public_key, endpoint_id, share?, anonymous?, handed_out?}] }` — `default` (`active: true`), then `anonymous` (`anonymous: true`; `handed_out: true` once its card went out); `share: "ask"` when set (absent = ok) |
 | `identity.rename` | `{ name }` | your name (what your named card shows); refused for the anonymous identity |
-| `identity.update` | `{ share }` | `{ identity, share }` — your sharing preference, `"ask"` (Ask Before Sharing My Card) or `"ok"`; your card carries it (see "Introductions") |
+| `identity.update` | `{ share }` | `{ identity, share }` — your sharing preference, `"ask"` (Ask Contacts Not to Share My Card) or `"ok"`; your card carries it (see "Introductions") |
 | `identity.create`, `identity.delete` | — | refused (the pair is fixed) |
 
 ### Tags and visibility
@@ -161,8 +161,8 @@ values fold into `ring_score` once (`ring_score_v1`).
 
 `introduced_by` = `{ peer_id, name, issued, note?, mutual }`: who introduced
 this contact (from a valid `intro` at `peer.add`, or the introduction on an
-accepted contact request). `share`: `"ask"` when the contact asked to be asked
-before their card is shared (from their card or `IDFON-SHARE/1`); absent = ok.
+accepted contact request). `share`: `"ask"` when the contact asked people not
+to share their card (from their card or `IDFON-SHARE/1`); absent = ok.
 See "Introductions".
 
 `mcp_ticket` (M3) is an MCP contact ticket; when present it fills any omitted
