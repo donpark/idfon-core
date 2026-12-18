@@ -4,7 +4,8 @@
 fixed pair:
 
 - **`default`, the named identity:** your name, your contacts so far.
-- **`anonymous`:** its own account key, endpoint, doorbell key and name,
+- **`anonymous`:** its own account key, endpoint key, device set, doorbell
+  key and name,
   "Anonymous (3f9a2c)" (the first six characters of its key). It is the card
   you hand a stranger (Nearby, QR code, Share Link), and nothing on it or on
   the wire links it to the named identity (idfon-home
@@ -168,10 +169,13 @@ introduced sees "introduced by Don" on your recipient's contact request.
 ## Identity methods
 
 - `identity.list` → `{ identities: [{ id, name, endpoint_id, public_key,
-  active, share?, anonymous?, handed_out?, handle }] }`: `default` first (`active:
-  true`), then `anonymous` (`anonymous: true`, `handed_out` once its card went
-  out; both flags are left out when false). `endpoint_id` is `null` until
-  the identity's endpoint has run once.
+  device_set, active, share?, anonymous?, handed_out?, handle }] }`:
+  `default` first (`active: true`), then `anonymous` (`anonymous: true`,
+  `handed_out` once its card went out; both flags are left out when false).
+  `public_key` is the account key, which signs and is the id contacts
+  store; `endpoint_id` is this device's endpoint key, a different key
+  (`null` until the identity's endpoint has run once); `device_set` is the
+  account's signed list of its endpoints (`docs/multi-device.md` §5).
 - `identity.rename { name }` changes your name, which your named card shows;
   the anonymous identity's name can't change. `identity.update { share }` sets
   Ask Contacts Not to Share My Card (`"ask"` | `"ok"`).
