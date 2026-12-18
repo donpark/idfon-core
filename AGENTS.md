@@ -250,7 +250,10 @@ reach, design the authorization first and add a negative test.
   and a signed message replays from any endpoint. Tests:
   `a_card_naming_an_endpoint_its_account_did_not_sign_is_refused`,
   `a_contact_speaks_only_from_the_devices_its_key_signed`,
-  `every_identity_runs_its_own_endpoint_key_and_signs_it`.
+  `every_identity_runs_its_own_endpoint_key_and_signs_it`,
+  `a_moved_device_is_announced_and_taken_in_silently` (the move's
+  `IDFON-DEVICES/1` is consumed by the daemon, never shown or held as a
+  contact request).
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

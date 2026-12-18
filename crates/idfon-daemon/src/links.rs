@@ -675,6 +675,7 @@ mod tests {
             fake.set_endpoint_ticket("default", full_addr(endpoint).into_bytes());
             state.identities.push(idfon_protocol::Identity {
                 device_set: None,
+                devices_announced: None,
                 id: "work".into(),
                 name: "Don at Work".into(),
                 endpoint_id: None,

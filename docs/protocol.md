@@ -137,7 +137,9 @@ contact's account names is refused with `invalid_request`, unless it is the
 account id itself and no set is known (a single-key node such as the edge
 or an agent holder). Your own accounts and ids that are not keys take any
 endpoint. A newer set, from a card or a message, replaces the contact's
-endpoints.
+endpoints. When this device's own set changes, the daemon tells every contact
+holding a set with `IDFON-DEVICES/1` (docs/chat-envelopes.md), which the
+receiving daemon takes in and never surfaces.
 
 The edge dials the ref in a URL as an endpoint, and an account key is not
 one: `web.url` and the gateway's edge leg (`--prefer edge`/`auto`) put a

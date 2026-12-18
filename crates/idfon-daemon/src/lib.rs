@@ -618,6 +618,7 @@ impl Store {
                 let store = Self {
                     identities: vec![Identity {
                         device_set: None,
+                        devices_announced: None,
                         id: DEFAULT_IDENTITY.into(),
                         name: "Default".into(),
                         endpoint_id: None,
@@ -730,6 +731,7 @@ impl Store {
                 0,
                 Identity {
                     device_set: None,
+                    devices_announced: None,
                     id: DEFAULT_IDENTITY.into(),
                     name: "Default".into(),
                     endpoint_id: None,
@@ -745,6 +747,7 @@ impl Store {
         if !self.identities.iter().any(|identity| identity.id == ANONYMOUS_IDENTITY) {
             self.identities.push(Identity {
                 device_set: None,
+                devices_announced: None,
                 id: ANONYMOUS_IDENTITY.into(),
                 name: String::new(),
                 endpoint_id: None,
@@ -911,8 +914,16 @@ impl Store {
         }
         // Each identity signs the devices it runs on, this one first.
         for (index, (key, endpoint)) in keys.iter().enumerate() {
-            let endpoints = devices::own_endpoints(&self.peers, &self.identities[index], endpoint);
-            devices::refresh_own_set(&mut self.identities[index], key, &endpoints);
+            let identity = &mut self.identities[index];
+            let held = devices::own_version(identity);
+            let endpoints = devices::own_endpoints(&self.peers, identity, endpoint);
+            devices::refresh_own_set(identity, key, &endpoints);
+            // A store from before announcements counts the set it held as
+            // told; with none held, the first set has no one to tell. Only a
+            // set signed from here on is news (`announce_devices`).
+            if identity.devices_announced.is_none() {
+                identity.devices_announced = held.or_else(|| devices::own_version(identity));
+            }
         }
         // Backfill the derived account handle for peers stored before it existed.
         for peer in &mut self.peers {
@@ -1357,6 +1368,9 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         }
     }
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
+    // A new phone (Transfer to New iPhone leaves the endpoint key behind)
+    // tells its contacts where it is now.
+    announce_devices(&store, &transport);
     // Used invites whose links the edge didn't delete last run (swaps.rs).
     links::delete_used_invites_later(Arc::clone(&store));
     // Relay auto-enrollment (idfon-edge/docs/relay-auth.md §6): keeps every identity and
@@ -2207,6 +2221,64 @@ fn rejection(error: &io::Error) -> Option<&idfon_protocol::ApiError> {
 /// Refused for good: resending the same message gets the same answer.
 fn refused(error: &io::Error) -> bool {
     rejection(error).is_some_and(|error| !error.retryable)
+}
+
+/// Startup: an identity whose own devices changed since its contacts were
+/// last told (a new endpoint key after a transfer, a device enrolled or
+/// dropped) sends each contact that keeps sets one [`devices::ANNOUNCEMENT`],
+/// in the outbox, so one offline now hears it on a later retry. Silent at
+/// both ends: the receiving daemon takes the set in and drops the message,
+/// and the apps track only the sends they made. Without it, a contact that
+/// can't see the person's presence (whose pings carry the set too) dialed
+/// the old phone until the new one messaged them.
+fn announce_devices(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
+    let due: Vec<(String, u64, Vec<String>)> = {
+        let state = store.lock().expect("store mutex poisoned");
+        state
+            .identities
+            .iter()
+            .filter_map(|identity| {
+                let version = devices::unannounced(identity)?;
+                Some((
+                    identity.id.clone(),
+                    version,
+                    devices::announce_to(&state.peers, identity),
+                ))
+            })
+            .collect()
+    };
+    for (identity, version, contacts) in due {
+        let mut sent = 0;
+        for contact in &contacts {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: format!("devices-{version}"),
+                method: "message.send".into(),
+                params: serde_json::json!({
+                    "identity": identity,
+                    "to": contact,
+                    "text": devices::ANNOUNCEMENT,
+                    // One per contact and set: a restart before the version is
+                    // marked told finds the queued send, not a second one.
+                    "idempotency_key": format!("devices-{version}"),
+                    "durable": true,
+                    "retries": 2,
+                }),
+            };
+            match send_message(&request, store, Some(transport)).body {
+                idfon_protocol::ResponseBody::Success { .. } => sent += 1,
+                idfon_protocol::ResponseBody::Failure { error, .. } => {
+                    tracing::warn!(target: "idfon.daemon", identity = %identity, error = %error.message, "could not queue a device announcement");
+                }
+            }
+        }
+        tracing::info!(target: "idfon.daemon", identity = %identity, version, contacts = contacts.len(), sent, "announced this identity's devices");
+        let mut state = store.lock().expect("store mutex poisoned");
+        if let Some(entry) = state.identities.iter_mut().find(|entry| entry.id == identity) {
+            entry.devices_announced = Some(version);
+        }
+        state.save_or_warn();
+    }
 }
 
 /// Startup: retry the outbox a previous process left queued or mid-send.
@@ -5728,6 +5800,20 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             tracing::info!(target: "idfon.daemon", sender = %envelope.sender.peer_id, version = set.version(), "contact's devices updated from their signed set");
             state.save_or_warn();
         }
+    }
+    // A contact telling us its devices changed (`IDFON-DEVICES/1`): the set
+    // taken in above is the whole message. Never shown: no event, no chat
+    // row, no contact request. Anyone who can connect reaches this, a
+    // stranger included, and gains nothing past the checks above: the
+    // signature, an endpoint the signer's newest set names (`vouches`),
+    // and `adopt`, which moves only the signer's own records and only to a
+    // newer set its key signed. A stranger's is dropped, not held.
+    if devices::is_announcement(text) {
+        drop(state);
+        return success(
+            request,
+            serde_json::json!({"message_id": envelope.message_id, "status": "delivered"}),
+        );
     }
     // The sender's endpoint as far as this message proves it: the
     // connection's, or a claim its signed devices back (room gossip).
@@ -10635,6 +10721,7 @@ mod tests {
         for name in ["Work", "Private"] {
             store.identities.push(Identity {
                 device_set: None,
+                devices_announced: None,
                 id: name.into(),
                 name: name.into(),
                 endpoint_id: None,
@@ -11063,6 +11150,7 @@ mod tests {
             let mut state = store.lock().unwrap();
             state.identities.push(Identity {
                 device_set: None,
+                devices_announced: None,
                 id: "default".into(),
                 name: "default".into(),
                 endpoint_id: None,
@@ -11914,6 +12002,154 @@ mod tests {
         // The old phone, with its older set: cut off.
         assert!(!receive(from_device(&ana, &phone, &phone, Some(&first), "m7")).ok);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// After a move (a new endpoint key: Transfer to New iPhone leaves the
+    /// old one behind), the daemon tells every contact that keeps sets,
+    /// once, whether or not they may see the person's presence. The contact
+    /// takes the new device in and shows nothing: no event, no chat row, no
+    /// contact request. Agent holders (single-key) are never sent it.
+    #[test]
+    fn a_moved_device_is_announced_and_taken_in_silently() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+        let own = |store: &Arc<Mutex<Store>>| {
+            let state = store.lock().unwrap();
+            let identity = state
+                .identities
+                .iter()
+                .find(|identity| identity.id == DEFAULT_IDENTITY)
+                .unwrap();
+            (
+                identity.public_key.clone().unwrap(),
+                identity
+                    .endpoint_id
+                    .clone()
+                    .unwrap_or_else(|| state.endpoint_key(DEFAULT_IDENTITY).unwrap().peer_id()),
+                identity.device_set.clone().unwrap(),
+                identity.devices_announced,
+            )
+        };
+        let (dir, ben_dir) = (temp_dir("moved-me"), temp_dir("moved-ben"));
+        let ben_store = Arc::new(Mutex::new(Store::load(&ben_dir).unwrap()));
+        let (ben, ben_phone, ben_set, _) = own(&ben_store);
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (me, old_phone, old_set, told) = own(&store);
+        assert_eq!(
+            told,
+            idfon_core::devices::DeviceSet::decode(&me, &old_set)
+                .ok()
+                .map(|set| set.version()),
+            "a first set has no one to tell"
+        );
+        // Ben keeps sets; I hide my presence from him. Then an agent holder.
+        let added = rpc_call(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": ben, "name": "Ben", "endpoint_id": ben_phone, "device_set": ben_set}),
+        );
+        assert!(added.ok, "{added:?}");
+        let hidden = rpc_call(
+            &store,
+            "peer.update",
+            serde_json::json!({"ref": ben, "visibility": {"presence": false}}),
+        );
+        assert!(hidden.ok, "{hidden:?}");
+        let holder = idfon_core::IdentityKey::generate().peer_id();
+        assert!(rpc_call(&store, "peer.add", serde_json::json!({"id": holder, "name": "Helper"})).ok);
+        for subject in [&ben, &holder] {
+            store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageSend,
+                identity: DEFAULT_IDENTITY.into(),
+                subject: subject.clone(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        store.lock().unwrap().save_or_warn();
+        // Ben has my card, from my old phone.
+        let mine = rpc_call(
+            &ben_store,
+            "peer.add",
+            serde_json::json!({"id": me, "name": "Me", "endpoint_id": old_phone, "device_set": old_set}),
+        );
+        assert!(mine.ok, "{mine:?}");
+        chat_grant(&ben_store, &me);
+
+        // The move: my profile without its endpoint key.
+        drop(store);
+        std::fs::remove_file(dir.join("endpoint-default.key")).unwrap();
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (_, new_phone, new_set, _) = own(&store);
+        assert_ne!(new_phone, old_phone);
+        let fake = FakeTransport::default();
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        announce_devices(&store, &transport);
+        settle();
+        let sent = fake.take_sent_to();
+        assert_eq!(sent.len(), 1, "Ben only, not the holder: {sent:?}");
+        let (_, envelope) = &sent[0];
+        let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+        assert_eq!(text, devices::ANNOUNCEMENT);
+        assert_eq!(envelope.device_set.as_deref(), Some(new_set.as_str()));
+        // Told once: a restart sends nothing more.
+        announce_devices(&store, &transport);
+        settle();
+        assert!(fake.take_sent_to().is_empty(), "announced once");
+
+        // Ben's daemon takes it from my new phone: I move, nothing shows.
+        let mut params = serde_json::to_value(envelope).unwrap();
+        params["identity"] = DEFAULT_IDENTITY.into();
+        params[REMOTE_ID_PARAM] = new_phone.clone().into();
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: "announce".into(),
+            method: "message.receive".into(),
+            params,
+        };
+        let received = dispatch(request, &ben_store);
+        assert!(received.ok, "{received:?}");
+        {
+            let state = ben_store.lock().unwrap();
+            let record = state.peers.iter().find(|peer| peer.id == me).unwrap();
+            assert_eq!(record.endpoint_id.as_deref(), Some(new_phone.as_str()), "I moved");
+            assert!(!record.knows_endpoint(&old_phone));
+            assert!(state.received.is_empty(), "no chat row");
+            assert!(state.contact_requests.is_empty(), "no contact request");
+        }
+        assert!(events_of(&ben_store, "message.received").is_empty(), "no event");
+
+        // From a stranger, it is no contact request either.
+        let stranger = idfon_core::IdentityKey::generate();
+        let mut message = idfon_core::sign_message(
+            &stranger,
+            stranger.peer_id(),
+            "s1",
+            idfon_protocol::MessageContent::Text {
+                text: devices::ANNOUNCEMENT.into(),
+            },
+            "s1",
+            None,
+        )
+        .unwrap();
+        message.device_set = None;
+        let mut params = serde_json::to_value(&message).unwrap();
+        params["identity"] = DEFAULT_IDENTITY.into();
+        params[REMOTE_ID_PARAM] = stranger.peer_id().into();
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: "s1".into(),
+            method: "message.receive".into(),
+            params,
+        };
+        assert!(dispatch(request, &ben_store).ok);
+        assert!(ben_store.lock().unwrap().contact_requests.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(ben_dir).unwrap();
     }
 
     /// Security invariant: a card (or a `peer.add`) naming an endpoint its
@@ -13738,6 +13974,7 @@ mod tests {
         let key = idfon_core::IdentityKey::generate();
         store.lock().unwrap().identities.push(Identity {
             device_set: None,
+            devices_announced: None,
             id: "default".into(),
             name: "default".into(),
             endpoint_id: None,
@@ -13857,6 +14094,7 @@ mod tests {
         let own = idfon_core::IdentityKey::generate().peer_id();
         state.identities.push(Identity {
             device_set: None,
+            devices_announced: None,
             id: "default".into(),
             name: "default".into(),
             endpoint_id: None,

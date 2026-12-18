@@ -217,10 +217,21 @@ as it talks to them.
 
 **What it doesn't.** The identity key is still on the device, since it signs
 every message, so a thief who can open idfon can sign a newer set. Dropping
-a lost phone protects only when the thief can't use the app. Contacts learn
-a moved device from its next message (presence pings included); one that
-messages first waits in their outbox until then. An explicit announcement
-(a daemon-only control that agent holders ignore) is a follow-up.
+a lost phone protects only when the thief can't use the app.
+
+**Announcing a move.** Every message carries the sender's set, so a contact
+learns a moved device from its next message, presence pings included. For
+contacts that get no presence, the daemon also tells them: at start, an
+identity whose set is newer than the one its contacts were told
+(`devices_announced`) sends `IDFON-DEVICES/1` to every contact it holds a
+set for. It goes in the outbox (`durable`), so a contact offline now hears
+it on a later retry, and each set is told once. The receiving daemon takes
+the set in and drops the message: no event, no chat row, no contact request,
+and no doorbell (the apps ring only for their own sends). Agent holders and
+the edge hold no set, so they aren't sent it, and holders drop it if they
+get one. What it tells a contact hidden from your presence: that your
+devices changed, and roughly when. Your next message to them would tell
+them that anyway. A store from before this counts the set it held as told.
 
 **Migration.** An identity from before this change gets an endpoint key on
 first start, so its endpoint id changes. Contacts holding its old card dial

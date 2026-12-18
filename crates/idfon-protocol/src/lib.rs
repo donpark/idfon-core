@@ -353,6 +353,11 @@ pub struct Identity {
     /// identity signed. Re-signed when this device's endpoint key changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_set: Option<String>,
+    /// The version of `device_set` this identity's contacts were last told
+    /// (`IDFON-DEVICES/1`, docs/multi-device.md §5). A newer set is sent to
+    /// every contact that holds one at the next daemon start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices_announced: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {

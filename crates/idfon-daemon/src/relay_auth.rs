@@ -524,6 +524,7 @@ mod tests {
     fn identity(id: &str, name: &str, endpoint: &str) -> Identity {
         Identity {
             device_set: None,
+            devices_announced: None,
             id: id.into(),
             name: name.into(),
             endpoint_id: Some(endpoint.into()),
