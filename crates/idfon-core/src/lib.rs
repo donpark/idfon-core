@@ -11,6 +11,7 @@ use thiserror::Error;
 #[cfg(not(target_family = "wasm"))]
 pub mod affinity;
 pub mod alpn;
+pub mod devices;
 #[cfg(all(feature = "relay-gate", not(target_family = "wasm")))]
 pub mod direct_gate;
 pub mod path;
@@ -181,6 +182,7 @@ pub fn sign_message_with_ticket(
         signature: String::new(),
     };
     let unsigned = MessageEnvelope {
+        device_set: None,
         message_id: message_id.into(),
         sender: sender.clone(),
         content,
@@ -307,7 +309,9 @@ impl CapabilityTicket {
         hex::encode(self.delegation.issuer().as_bytes())
     }
 
-    /// The subject endpoint id, or `None` for a public/bearer ticket.
+    /// The subject: the holder's account id (lowercase hex), never one of its
+    /// endpoint ids, or `None` for a public/bearer ticket. Receivers compare it
+    /// with a message's signer (`sender.peer_id`).
     pub fn subject(&self) -> Option<String> {
         (!self.doc.bearer).then(|| hex::encode(self.delegation.audience().as_bytes()))
     }

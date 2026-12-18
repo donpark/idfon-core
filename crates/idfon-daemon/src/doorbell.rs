@@ -258,12 +258,11 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
         let Some(reference) = request_text(&request.params, "peer") else {
             return fail(ErrorCode::InvalidRequest, "peer is required".into());
         };
-        let Some(peer) = state.peers.iter().find(|peer| {
-            peer.identity == identity.id
-                && (peer.id == reference
-                    || peer.name == reference
-                    || peer.aliases.iter().any(|alias| alias == &reference))
-        }) else {
+        let Some(peer) = state
+            .peers
+            .iter()
+            .find(|peer| peer.identity == identity.id && super::peer_matches(peer, &reference))
+        else {
             return fail(ErrorCode::InvalidRequest, "peer not found".into());
         };
         let Some(key) = peer.doorbell_key.clone().filter(|key| usable(key)) else {

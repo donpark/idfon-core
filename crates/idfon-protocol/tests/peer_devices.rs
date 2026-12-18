@@ -12,6 +12,7 @@ fn device(id: &str, addr: Option<&str>, class: Option<&str>) -> PeerDevice {
 
 fn sample() -> Peer {
     Peer {
+        device_set: None,
         doorbell_key: None,
         id: "account".into(),
         identity: "default".into(),

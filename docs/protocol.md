@@ -125,7 +125,19 @@ See `docs/identity.md`.
 
 ### Peers
 
-`ref` in every method matches peer id, name, alias, or endpoint id.
+`ref` in every method matches peer id, name, alias, or endpoint id. A contact
+param (`to`, `peer`, `subject`, `from`, `ref`, `peer_id`, `members`) naming a
+contact only by one of its endpoint ids is taken as that contact's id.
+
+**Device sets** (docs/multi-device.md §5). A contact's endpoints come only
+from a device set its account key signed (`device_set`, a `d1.` token). A
+card carries its owner's; `peer.add` and `peer.update` take one as
+`device_set`. An `endpoint_id` (or `devices` entry) that no set of the
+contact's account names is refused with `invalid_request`, unless it is the
+account id itself and no set is known (a single-key node such as the edge
+or an agent holder). Your own accounts and ids that are not keys take any
+endpoint. A newer set, from a card or a message, replaces the contact's
+endpoints.
 
 `ring_score` (integer `0..=100`) is how urgent/important **this device's**
 calls to that peer are: the sender's default, sent with every call (invite
@@ -373,8 +385,11 @@ Outbound envelopes may carry `introduction` (an introduction token as JSON
 text, unsigned like `trace`): see "Introductions".
 
 The `event.wait`/`event.list` methods below are how received messages surface: a
-`message.received` event with `data: { message_id, peer_id, conversation,
-idempotency_key, text }`. `message_id` is per recipient (a room send makes one
+`message.received` event with `data: { message_id, peer_id, endpoint_id,
+conversation, idempotency_key, text }`. `endpoint_id` is the sender's device
+when the message proves it (the connection's endpoint, or a room message's
+claim that the sender's device set backs), else `null`: what a call's media
+admits (`media_live_admit`), never `peer_id`. `message_id` is per recipient (a room send makes one
 per member); `idempotency_key` is the sender's key for the message, and a room
 send gives every member the same base key with a `:<member>` suffix, so apps
 use the part before the first `:` to name a message (see
@@ -432,8 +447,9 @@ then.
 
 Grants live on the granter's daemon and gate that daemon's own side:
 `message.send` = this daemon may send to the subject; `message.receive` =
-this daemon may receive from the subject. Subjects are peer endpoint ids
-(public keys), never names.
+this daemon may receive from the subject. Subjects are contacts' account ids
+(their public keys), never names or endpoint ids: a known contact's endpoint
+id given as `subject` is taken as its account id.
 
 | method | params | result |
 |---|---|---|

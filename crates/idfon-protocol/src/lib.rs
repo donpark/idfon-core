@@ -119,6 +119,14 @@ pub struct MessageEnvelope {
     /// it adds is the signer. Older receivers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap: Option<String>,
+    /// The sender identity's device set (`idfon_core::devices`, a `d1.`
+    /// token): the endpoints its key signed as its own. Outside the message
+    /// signature like `trace`: it carries its own signature by the sender's
+    /// account key, and a receiver keeps it only when it verifies against
+    /// `sender.peer_id` and is newer than the set it holds. How a contact
+    /// learns the sender's new phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_set: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -339,6 +347,12 @@ pub struct Identity {
     /// endpoint starts with the daemon from then on.
     #[serde(default, skip_serializing_if = "is_false")]
     pub handed_out: bool,
+    /// This identity's device set (`idfon_core::devices`, a `d1.` token),
+    /// signed by its key: the endpoints it runs on, this device's first. Its
+    /// cards and messages carry it, so contacts dial only endpoints the
+    /// identity signed. Re-signed when this device's endpoint key changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_set: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -540,6 +554,12 @@ pub struct Peer {
     /// `IDFON-DOORBELL/2`: `peer.doorbell` seals our name to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doorbell_key: Option<String>,
+    /// The newest device set this contact's key signed that we have seen (a
+    /// `d1.` token, `idfon_core::devices`). `endpoint_id` and `devices` come
+    /// from it. `None`: a card from before the account/endpoint split, whose
+    /// endpoint id is the account id itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_set: Option<String>,
 }
 
 /// Messages from a sender who isn't a peer, held until the person accepts
@@ -565,6 +585,10 @@ pub struct ContactRequest {
     /// introduction token for this identity (invalid tokens are dropped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduction: Option<RequestIntroduction>,
+    /// The newest device set the sender's messages brought (a `d1.` token,
+    /// verified on receipt): accepting the request dials what it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_set: Option<String>,
 }
 
 /// One text message held in a [`ContactRequest`].
@@ -823,6 +847,12 @@ pub struct ContactTicket {
     /// (advisory). Absent = ok.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
+    /// The account's device set (a `d1.` token, `idfon_core::devices`): its
+    /// key's signature that `endpoint_id` is one of its endpoints. Required
+    /// unless `endpoint_id` is `account_id` itself (a card from before the
+    /// split); a card that names another endpoint without one is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_set: Option<String>,
 }
 
 /// Net-new MCP contact ticket: everything the user side needs to add an agent
@@ -1175,6 +1205,7 @@ mod tests {
     #[test]
     fn message_envelope_round_trips_with_authentication_fields() {
         let message = MessageEnvelope {
+            device_set: None,
             message_id: "msg_1".into(),
             sender: PeerAuth {
                 peer_id: "alice".into(),

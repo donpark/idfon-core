@@ -3,6 +3,7 @@ use idfon_protocol::ContactTicket;
 
 fn ticket() -> ContactTicket {
     ContactTicket {
+        device_set: None,
         version: 1,
         account_id: "account-1".into(),
         endpoint_id: "endpoint-1".into(),

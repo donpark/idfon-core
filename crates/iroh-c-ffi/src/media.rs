@@ -2334,10 +2334,12 @@ fn known_addr(ticket: &BroadcastTicket, addrs_json: &str) -> Option<EndpointAddr
 /// listens to it. The caller admits the callee that answered its invite
 /// (`action=answered`, C23): the callee's subscribe otherwise waits until our
 /// leg to its return ticket exists, 0.25-0.7 s of silence after Accept
-/// (call-ux runs, 2026-12-07). The shell admits only the sender of the answer
-/// to the call it is dialing (idfon-apple `CallLifecycle`'s `.admit`), a peer
-/// the invite already gave the ticket. The peer stays admitted until the call
-/// closes. Returns 0, or 1 for an unknown call or an id that does not parse.
+/// (call-ux runs, 2026-12-07). The shell admits only the device the answer to
+/// the call it is dialing came from (idfon-apple `CallLifecycle`'s `.admit`:
+/// the `endpoint_id` the daemon verified for that `message.received`, not the
+/// contact's account id), of a peer the invite already gave the ticket. The
+/// peer stays admitted until the call closes. Returns 0, or 1 for an unknown
+/// call or an id that does not parse.
 #[ffi_export]
 pub fn media_live_admit(call: u64, peer: char_p::Ref<'_>) -> u8 {
     let Some(call) = lookup(call) else {

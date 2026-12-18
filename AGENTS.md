@@ -46,8 +46,9 @@ reach, design the authorization first and add a negative test.
   endpoint, whose id is on every contact card. So the call publication in
   `iroh-c-ffi` must use `Audience::Peers(CallState::audience)`, one per call,
   kept in sync with that call's own listen legs plus the peers it admitted
-  (`media_live_admit`: only the sender of the answer to the call being
-  dialed, a peer the invite already gave the ticket); a member of one call
+  (`media_live_admit`: only the device the answer to the call being dialed
+  came from, the `endpoint_id` the daemon verified for that message, of a
+  peer the invite already gave the ticket); a member of one call
   never sees another call's media. Never `LiveLayout::publish` or
   `Audience::Granted` for a call, and never a fixed broadcast name. Test:
   `only_call_members_can_subscribe_to_the_call` (re-run it on every iroh-live
@@ -233,6 +234,23 @@ reach, design the authorization first and add a negative test.
   identity minted, or keep a token after it is brought back. Tests:
   `a_swap_token_adds_the_person_who_brings_it_back_once`,
   `a_swap_needs_the_senders_own_connection_and_settles_what_waited`.
+- **A contact's endpoints come only from its signed device set.** An
+  identity key signs; it never runs an endpoint. Each device has its own
+  endpoint key (`endpoint-<identity>.key`, never copied), and the identity
+  key signs the list of them (`idfon_core::devices`, docs/multi-device.md
+  §5). A card or `peer.add`/`peer.update`/`peer.device.*` naming an endpoint
+  no set of the contact's account names is refused (`devices::settle_local`,
+  `endpoint_signed`); without any set, only the account key itself is an
+  endpoint (a single-key node), and never again once a set is seen. A direct
+  message is taken only from an endpoint the signer's newest set names
+  (`devices::vouches` on the transport's `remote_endpoint_id`, which
+  `gossip_receive_request` drops); a newer verified set moves the contact
+  (`devices::adopt`), an older one changes nothing. Without this a forged
+  card (Ana's account, Mallory's endpoint) sends Ana's messages to Mallory,
+  and a signed message replays from any endpoint. Tests:
+  `a_card_naming_an_endpoint_its_account_did_not_sign_is_refused`,
+  `a_contact_speaks_only_from_the_devices_its_key_signed`,
+  `every_identity_runs_its_own_endpoint_key_and_signs_it`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that
