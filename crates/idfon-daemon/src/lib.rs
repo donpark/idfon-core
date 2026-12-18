@@ -5801,20 +5801,6 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             state.save_or_warn();
         }
     }
-    // A contact telling us its devices changed (`IDFON-DEVICES/1`): the set
-    // taken in above is the whole message. Never shown: no event, no chat
-    // row, no contact request. Anyone who can connect reaches this, a
-    // stranger included, and gains nothing past the checks above: the
-    // signature, an endpoint the signer's newest set names (`vouches`),
-    // and `adopt`, which moves only the signer's own records and only to a
-    // newer set its key signed. A stranger's is dropped, not held.
-    if devices::is_announcement(text) {
-        drop(state);
-        return success(
-            request,
-            serde_json::json!({"message_id": envelope.message_id, "status": "delivered"}),
-        );
-    }
     // The sender's endpoint as far as this message proves it: the
     // connection's, or a claim its signed devices back (room gossip).
     let sender_endpoint = remote.clone().or_else(|| {
@@ -5878,7 +5864,29 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             &idfon_protocol::Capability::MessageReceive,
             envelope.conversation.as_deref(),
         );
+    let blocked = !known_peer
+        && state
+            .blocked_senders
+            .iter()
+            .any(|blocked| blocked.identity == receiving_identity && blocked.peer_id == envelope.sender.peer_id);
     drop(state);
+    // A contact telling us its devices changed (`IDFON-DEVICES/1`): the set
+    // taken in above is the whole message. Never shown: no event, no chat
+    // row, no contact request. Anyone who can connect reaches this, a
+    // stranger included, and gains nothing past the checks above: the
+    // signature, an endpoint the signer's newest set names (`vouches`),
+    // and `adopt`, which moves only the signer's own records and only to a
+    // newer set its key signed. A stranger's is dropped, not held; one this
+    // identity blocked gets the refusal their other messages get.
+    if devices::is_announcement(text) {
+        if blocked {
+            return refuse_unknown_sender(request, &receiving_identity, &envelope, "blocked");
+        }
+        return success(
+            request,
+            serde_json::json!({"message_id": envelope.message_id, "status": "delivered"}),
+        );
+    }
     if known_peer && envelope.swap.is_some() {
         // A contact who added our card again from an invite or QR code:
         // nothing to add, but the token is spent, so a copy adds no one.
@@ -12125,28 +12133,42 @@ mod tests {
 
         // From a stranger, it is no contact request either.
         let stranger = idfon_core::IdentityKey::generate();
-        let mut message = idfon_core::sign_message(
-            &stranger,
-            stranger.peer_id(),
-            "s1",
-            idfon_protocol::MessageContent::Text {
-                text: devices::ANNOUNCEMENT.into(),
-            },
-            "s1",
-            None,
-        )
-        .unwrap();
-        message.device_set = None;
-        let mut params = serde_json::to_value(&message).unwrap();
-        params["identity"] = DEFAULT_IDENTITY.into();
-        params[REMOTE_ID_PARAM] = stranger.peer_id().into();
-        let request = Request {
-            version: PROTOCOL_VERSION,
-            id: "s1".into(),
-            method: "message.receive".into(),
-            params,
+        let from_stranger = |text: &str, id: &str| {
+            let message = idfon_core::sign_message(
+                &stranger,
+                stranger.peer_id(),
+                id,
+                idfon_protocol::MessageContent::Text { text: text.into() },
+                id,
+                None,
+            )
+            .unwrap();
+            let mut params = serde_json::to_value(&message).unwrap();
+            params["identity"] = DEFAULT_IDENTITY.into();
+            params[REMOTE_ID_PARAM] = stranger.peer_id().into();
+            Request {
+                version: PROTOCOL_VERSION,
+                id: id.into(),
+                method: "message.receive".into(),
+                params,
+            }
         };
-        assert!(dispatch(request, &ben_store).ok);
+        assert!(dispatch(from_stranger(devices::ANNOUNCEMENT, "s1"), &ben_store).ok);
+        assert!(ben_store.lock().unwrap().contact_requests.is_empty());
+        // Once blocked, refused as their messages are: the same answer.
+        ben_store.lock().unwrap().blocked_senders.push(BlockedSender {
+            identity: DEFAULT_IDENTITY.into(),
+            peer_id: stranger.peer_id(),
+            blocked_at: "0".into(),
+        });
+        let announcement = dispatch(from_stranger(devices::ANNOUNCEMENT, "s2"), &ben_store);
+        let message = dispatch(from_stranger("hi", "s3"), &ben_store);
+        assert!(!announcement.ok, "{announcement:?}");
+        assert_eq!(
+            serde_json::to_value(&announcement.body).unwrap()["error"],
+            serde_json::to_value(&message.body).unwrap()["error"],
+            "a blocked sender's announcement is refused like their messages"
+        );
         assert!(ben_store.lock().unwrap().contact_requests.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(ben_dir).unwrap();
