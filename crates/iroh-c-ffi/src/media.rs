@@ -2169,6 +2169,9 @@ pub(crate) struct LegRetry {
     /// Stalls since audio or a declared pause last arrived. The first
     /// resubscribes on the same connection; a second in a row redials.
     pub(crate) stalls_in_row: u32,
+    /// Attempts in a row that ended without audio or a declared pause: the
+    /// retry's backoff ([`LegRetry::retry_backoff`]).
+    pub(crate) failures_in_row: u32,
     /// The talker was in a declared pause when the last attempt ended. The
     /// next attempt waits for it as a pause (the backstop), not a stall: once
     /// the publisher's cache drops the group, a fresh subscription may never
@@ -2241,6 +2244,30 @@ impl LegRetry {
             self.liquid_faults = 0;
             self.liquid_ok_since = None;
         }
+    }
+
+    /// An attempt ended without delivering: how long the retry waits. The
+    /// wait doubles with each failure in a row, 200 ms to 1 s; a routine
+    /// refresh at the pause backstop waits nothing and counts for nothing.
+    ///
+    /// WARNING: Regression Zone. Until 2026-12-17 the wait followed the
+    /// call's attempt count, which never went back down and counted the
+    /// refreshes of a silent talker every 30 s: from the fourth attempt of
+    /// a call on, every outage waited a full second more before its
+    /// resubscribe, however long the call had played since. Check:
+    /// `the_retry_backoff_counts_failures_in_a_row`.
+    fn retry_backoff(&mut self) -> std::time::Duration {
+        if self.refresh {
+            return std::time::Duration::ZERO;
+        }
+        self.failures_in_row += 1;
+        std::time::Duration::from_millis((100u64 << self.failures_in_row.min(4)).min(1_000))
+    }
+
+    /// The attempt delivered audio or a declared pause: the link works.
+    fn delivered(&mut self) {
+        self.stalls_in_row = 0;
+        self.failures_in_row = 0;
     }
 
     /// A stall ended the attempt: whether the retry redials. A pause past the
@@ -2494,9 +2521,7 @@ fn start_listen_leg(
                         // when the phone's network flipped (Wi-Fi returning)
                         // mid-redial, and sat at "Audio lost" for 4.5 min.
                         // Retry both; only a stop ends the loop.
-                        let backoff = std::time::Duration::from_millis(
-                            (100u64 << attempt.min(4)).min(1_000),
-                        );
+                        let backoff = leg.retry_backoff();
                         // At call start our subscribe can beat the
                         // publisher admitting us to its audience; it is
                         // refused as `unauthorized` and the retry gets in.
@@ -3173,7 +3198,7 @@ async fn subscribe_decode_once(
                         // far side is a call that plays, not one connecting.
                         call.set_sub_state(SUB_PLAYING);
                         leg.paused = true;
-                        leg.stalls_in_row = 0;
+                        leg.delivered();
                         last_frame = std::time::Instant::now();
                         continue;
                     }
@@ -3216,7 +3241,7 @@ async fn subscribe_decode_once(
             }
             if !first_frame_seen {
                 first_frame_seen = true;
-                leg.stalls_in_row = 0;
+                leg.delivered();
                 tracing::info!(
                     target: "idfon.media",
                     attempt,
@@ -4089,6 +4114,26 @@ mod tests {
             .await
             .map(|subscription| subscription.map_err(anyhow::Error::from))
         })
+    }
+
+    /// The retry waits by failures in a row, not the call's attempts: a
+    /// call that played between outages, or refreshed a silent talker's
+    /// subscription, retries its next outage as fast as its first.
+    #[test]
+    fn the_retry_backoff_counts_failures_in_a_row() {
+        let ms = std::time::Duration::from_millis;
+        let mut leg = super::LegRetry::default();
+        let waits: Vec<_> = (0..6).map(|_| leg.retry_backoff()).collect();
+        assert_eq!(waits, [ms(200), ms(400), ms(800), ms(1_000), ms(1_000), ms(1_000)]);
+        leg.delivered();
+        assert_eq!(leg.retry_backoff(), ms(200), "audio came: the next outage starts over");
+        leg.delivered();
+        leg.refresh = true;
+        for _ in 0..5 {
+            assert_eq!(leg.retry_backoff(), ms(0), "a routine refresh waits nothing");
+        }
+        leg.refresh = false;
+        assert_eq!(leg.retry_backoff(), ms(200), "and counts for nothing");
     }
 
     /// A long pause never redials while the link is up (it cut the silent
