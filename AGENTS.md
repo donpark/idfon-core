@@ -221,6 +221,16 @@ reach, design the authorization first and add a negative test.
   a phone draws at 60 Hz. Tests: `a_value_keeps_only_strokes_within_bounds`,
   `too_many_strokes_or_points_lose_the_earliest`,
   `marks_reach_a_listener_of_the_call`.
+- **Only a swap token this identity minted adds a stranger, once.** A
+  message from someone who isn't a contact becomes a contact without a
+  request only through `admit_by_swap` (swaps.rs): the token must be one the
+  receiving identity minted (its own list, by hash), unused and unexpired;
+  it is used up; only the message's signer is added; only when the
+  transport's `remote_endpoint_addr` says the authenticated QUIC remote is
+  the endpoint the message claims; never for a blocked sender. Never add a
+  stranger from any other envelope field, accept a token another identity
+  minted, or keep a token after it adds someone. Test:
+  `a_swap_token_adds_the_person_who_brings_it_back_once`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

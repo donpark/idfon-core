@@ -118,15 +118,21 @@ pub fn add_link_from_str(link: &str) -> Result<AddLink, String> {
 fn add_link_from_json(bytes: &[u8]) -> Result<AddLink, String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|error| format!("invalid contact ticket: {error}"))?;
-    let (contact, intro) = match value.get("contact") {
-        Some(contact) => (contact.clone(), value.get("intro").cloned()),
-        None => (value, None),
+    let (contact, intro, swap) = match value.get("contact") {
+        Some(contact) => (contact.clone(), value.get("intro").cloned(), value.get("swap").cloned()),
+        None => (value, None, None),
     };
     let contact = serde_json::from_value(contact).map_err(|error| format!("invalid contact ticket: {error}"))?;
     let intro = intro
         .filter(|intro| !intro.is_null())
         .and_then(|intro| Introduction::from_value(&intro).ok());
-    Ok(AddLink { contact, intro })
+    // Like `intro`, a malformed token is dropped: the card still adds.
+    let swap = swap
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| crate::intro::is_swap_token(token))
+        .map(str::to_owned);
+    Ok(AddLink { contact, intro, swap })
 }
 
 /// Wraps a contact ticket in a vCard 3.0 card (CRLF line endings).
@@ -180,7 +186,8 @@ pub fn vcard_add_links(text: &str) -> Result<Vec<AddLink>, String> {
             Some(json) => AddLink {
                 contact: serde_json::from_str(&unescape(&json))
                     .map_err(|error| format!("invalid X-IDFON-TICKET: {error}"))?,
-                intro: from_url.and_then(|link| link.intro),
+                intro: from_url.as_ref().and_then(|link| link.intro.clone()),
+                swap: from_url.and_then(|link| link.swap),
             },
             None => match url_json(&lines) {
                 Some(json) => {

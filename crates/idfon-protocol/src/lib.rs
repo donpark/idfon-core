@@ -17,7 +17,7 @@ pub use artifacts::*;
 pub use blocks::*;
 pub use calls::*;
 pub use diag::*;
-pub use intro::{AddLink, IntroducedBy, Introduction, RequestIntroduction};
+pub use intro::{is_swap_token, AddLink, IntroducedBy, Introduction, RequestIntroduction, MAX_SWAP_TOKEN_BYTES};
 
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -110,6 +110,14 @@ pub struct MessageEnvelope {
     /// receivers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduction: Option<String>,
+    /// A swap token from the recipient's own invite or QR code
+    /// (docs/protocol.md "Swap tokens"): the sender added the recipient from
+    /// it, and a token the recipient minted, unused and unexpired, makes the
+    /// sender a contact of theirs without a request. Outside the message
+    /// signature like `introduction`: it is a bearer secret, and the contact
+    /// it adds is the signer. Older receivers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1180,6 +1188,7 @@ mod tests {
             telemetry: Some("correlate".into()),
             context: Some("STT=Apple Built-in; TTS=Apple Built-in".into()),
             introduction: None,
+            swap: None,
         };
         let frame = encode_frame(&message).unwrap();
         assert_eq!(decode_frame::<MessageEnvelope>(&frame).unwrap(), message);

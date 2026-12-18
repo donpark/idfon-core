@@ -66,6 +66,7 @@ fn message(id: &str) -> MessageEnvelope {
         telemetry: None,
         context: None,
         introduction: None,
+        swap: None,
     }
 }
 

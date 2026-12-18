@@ -206,11 +206,50 @@ minutes); `url` overrides the edge (`IDFON_EDGE_URL`). Local only.
 | `contact.link` | `{ identity?, reset?, url? }` | `{ url, slug, expires }` — publishes or refreshes the identity's own card link (`<edge>/<account>/_links/card`; the card as `contact.export` encodes it). The slug stays until `reset: true` replaces it (the old one stops working); the edge drops it 90 days after the last refresh |
 | `contact.link` | `{ identity?, delete: true, url? }` | `{ deleted }` — deletes the own card link (it stops working; the edge forgets it) |
 | `contact.link` | `{ link, url? }` | `{ url, slug, expires }` — a new 30-day short link for an introduction link from `contact.introduce`, made as the identity that signed the token (`identity` is not used); only a token one of your identities signed, for the card it rides with, is accepted |
+| `contact.link` | `{ identity?, invite: true, url? }` | `{ url, slug, expires }` — an invite: a new 7-day short link to the identity's own card for one person (`<edge>/<account>/_links/invite`), whose add link carries a new swap token ("Swap tokens"). The daemon keeps the slug and deletes the link (`_links/invite/delete`) once the token is used. Doesn't go with `link`, `reset` or `delete`; a link the edge doesn't make keeps no token |
 | `contact.resolve` | `{ url }` | `{ link, expires }` — fetches the add link behind `https://idfon.net/c/<slug>` (or the configured edge's origin; no other host, no redirects) and checks it parses; then use `contact.inspect` / `peer.add` as for any add link. A gone link (deleted, replaced, or past 30 days) fails with "This link no longer works. Ask for a new one." |
 
 A card (`ContactTicket`) carries `share: "ask"` when its owner set Ask Before
 Sharing My Card; absent = ok. Your own card carries your `identity.update`
 preference; a peer's card carries the last preference you recorded for them.
+
+#### Swap tokens
+
+Adding someone from your invite or QR code adds you to them too, without a
+message request (idfon-home `docs/contact-sharing-ux.md` 2a; daemon:
+`crates/idfon-daemon/src/swaps.rs`).
+
+- **Minted** by the card's owner, local only: `contact.link { invite: true }`
+  (Share Link: works 7 days, behind a short link) or `contact.export { swap:
+  true }` (the QR code on screen: works 10 minutes; the result adds
+  `expires`, and `ref` is refused). A token is 32 hex characters (16 bytes
+  from the OS CSPRNG). The daemon keeps only its SHA-256, the identity that
+  minted it, how it went out and an invite's slug; at most 64 live tokens per
+  identity (a new one drops the oldest).
+- **Carried** as `swap` in the add link (`{ "contact": …, "swap": "<token>" }`;
+  a malformed one, not 1–64 ASCII letters and digits, is dropped and the card
+  still adds). `peer.add { …, swap }` keeps it for that contact and answers
+  `{ peer, swap: true }`: the caller writes first (the apps send a greeting
+  with `IDFON-FROM/1`). The daemon attaches it as `MessageEnvelope.swap` to
+  every message to that contact until a message from them arrives, the
+  contact is removed, or 7 days pass. Like `introduction`, `swap` is outside
+  the message signature: it is a bearer secret, and whom it adds is the
+  signer.
+- **Used** when a message from someone who isn't a contact of the receiving
+  identity carries a token that identity minted, unused and unexpired, and
+  arrived over the sender's own connection (the authenticated QUIC remote is
+  the endpoint the message claims; not over a room's gossip): the signer
+  becomes a contact of that identity (named as the message's
+  `IDFON-FROM/1` names them, with a short id when the name is taken, else
+  the short id), with `message.send` and `message.receive`, exactly as
+  `request.accept` would; the token is used up; an invite's short link is
+  deleted at the edge in the background. The message then arrives as a
+  contact's (`message.received`), and a `contact.swapped` event says so:
+  `data: { peer, via: "link" | "qr" }`.
+- **Anything else adds nothing**: a used, expired or unknown token, one
+  minted by the other identity, a blocked sender, or a message not over the
+  sender's own connection. The message is held as a contact request (or
+  refused) exactly as it would be without a token.
 
 #### Introductions
 
@@ -438,7 +477,8 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
   same `unauthorized` error an unknown sender used to get, and makes no
   request. The block lasts until `request.unblock` or until they are added as
   a peer (`peer.add`, `request.accept`).
-- Nothing is accepted automatically, introduced or not.
+- Nothing is accepted automatically, introduced or not, except a sender
+  who brings back a swap token this identity minted ("Swap tokens").
 - **Introductions.** When a held message carries an introduction token
   (`MessageEnvelope.introduction`) that is valid for this identity — it
   verifies, its `subject` is this identity, and its `recipient` is `null` or

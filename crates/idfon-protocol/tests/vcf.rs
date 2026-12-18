@@ -135,6 +135,7 @@ fn add_link_value() -> idfon_protocol::AddLink {
     idfon_protocol::AddLink {
         contact: ticket(),
         intro: Some(intro()),
+        swap: None,
     }
 }
 
@@ -159,6 +160,38 @@ fn the_add_link_is_the_contact_and_intro_envelope_in_base64url() {
         URL_SAFE_NO_PAD.encode(serde_json::json!({"contact": ticket(), "intro": 7}).to_string())
     );
     assert_eq!(idfon_protocol::vcf::add_link_from_str(&junk).unwrap().intro, None);
+}
+
+#[test]
+fn a_swap_token_rides_the_add_link_and_a_malformed_one_is_dropped() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let invite = idfon_protocol::AddLink {
+        contact: ticket(),
+        intro: None,
+        swap: Some("0123456789abcdef0123456789abcdef".into()),
+    };
+    let link = idfon_protocol::vcf::add_link(&invite);
+    let payload = link.strip_prefix("idfon://add/").unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    assert_eq!(json["swap"], "0123456789abcdef0123456789abcdef");
+    assert!(json.get("intro").is_none(), "no intro on an invite");
+    assert_eq!(idfon_protocol::vcf::add_link_from_str(&link).unwrap(), invite);
+    // A token that isn't one (too long, not alphanumeric, not a string) is
+    // dropped; the card still adds.
+    for junk in [
+        serde_json::json!("x".repeat(65)),
+        serde_json::json!("a b"),
+        serde_json::json!(""),
+        serde_json::json!(7),
+    ] {
+        let text = format!(
+            "idfon://add/{}",
+            URL_SAFE_NO_PAD.encode(serde_json::json!({"contact": ticket(), "swap": junk}).to_string())
+        );
+        let parsed = idfon_protocol::vcf::add_link_from_str(&text).unwrap();
+        assert_eq!(parsed.swap, None, "{junk} dropped");
+        assert_eq!(parsed.contact, ticket());
+    }
 }
 
 #[test]

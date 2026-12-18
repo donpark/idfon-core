@@ -37,7 +37,8 @@ app "Share Contact Card"                                      ▼
 |---|---|
 | Codec (fold/escape/base64url, the add envelope with `intro`) | `crates/idfon-protocol/src/vcf.rs` (tests: `tests/vcf.rs`) |
 | `contact.export {ref?, direct?}` → `{vcard, link}`, `contact.import {text}` → `{peers}` | daemon (`docs/protocol.md` "Contact exchange"); `peer.add` also accepts `contact_ticket` and names the peer from its `label` |
-| Short links (`https://idfon.net/c/<slug>`): `contact.link` publishes a relay-only card or introduction link to the edge, `contact.resolve` reads one back into its add link | daemon (`docs/protocol.md` "Short links"; idfon-home `docs/public-links.md`) |
+| Short links (`https://idfon.net/c/<slug>`): `contact.link` publishes a relay-only card, introduction or invite link to the edge, `contact.resolve` reads one back into its add link | daemon (`docs/protocol.md` "Short links"; idfon-home `docs/public-links.md`) |
+| Swap tokens: an invite (`contact.link {invite}`) or QR code (`contact.export {swap}`) carries one; adding from it (`peer.add {swap}`) brings it back on the first message, and the owner's daemon adds the sender in return | daemon (`docs/protocol.md` "Swap tokens"; idfon-home `docs/contact-sharing-ux.md` 2a) |
 | CLI `idfon contact export [--peer REF] [--direct] [--out F]` / `idfon contact import [FILE\|-]` | `crates/idfon-cli` |
 | `idfon://add/<base64url>` verb | `IdfonURL` (both apps); iOS `SceneDelegate`, mac `AppDelegate` |
 | My Card (QR + Share + Save to Contacts) | iOS Contacts tab → Add menu → "My Card"; mac sidebar → "My Card…" (exports the named identity's card; `identity: "anonymous"` exports the anonymous one) |

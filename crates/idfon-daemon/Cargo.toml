@@ -19,6 +19,8 @@ axum = "0.8"
 base64 = "0.23"
 blake3 = "1"
 futures-util = "0.3"
+# Swap tokens: 16 bytes from the OS CSPRNG (swaps.rs).
+getrandom = "0.4"
 hex = "0.4"
 iroh-gossip = "0.103"
 iroh = "1.7"

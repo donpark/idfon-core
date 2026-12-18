@@ -209,12 +209,27 @@ pub struct RequestIntroduction {
 
 /// The add-link envelope (`idfon://add/<base64url>`): the card plus what
 /// rides beside it. `capability` and `auth` are the station/protected-contact
-/// members (docs/contact-exchange.md); this build reads `intro`.
+/// members (docs/contact-exchange.md); this build reads `intro` and `swap`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AddLink {
     pub contact: ContactTicket,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intro: Option<Introduction>,
+    /// The card owner's swap token (docs/protocol.md "Swap tokens"): whoever
+    /// adds the card sends it back on their first messages, and the owner's
+    /// daemon adds them in return. Absent on a plain card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<String>,
+}
+
+/// The longest swap token a link or message may carry (a minted one is 32
+/// hex characters).
+pub const MAX_SWAP_TOKEN_BYTES: usize = 64;
+
+/// Whether `token` is shaped like a swap token: 1 to
+/// [`MAX_SWAP_TOKEN_BYTES`] ASCII letters and digits.
+pub fn is_swap_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= MAX_SWAP_TOKEN_BYTES && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// The `share` value of a card, peer or identity: `"ask"` (Ask Contacts Not to Share My
