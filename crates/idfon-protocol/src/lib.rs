@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod blocks;
 pub mod calls;
 pub mod diag;
+pub mod from;
 pub mod intro;
 pub mod live_control;
 pub mod room_call;
