@@ -1982,6 +1982,39 @@ Measure first — everything below needs the same instrumentation to prove out.
     is the lab's noise; an earlier clean 6-seed `wifi-fades` pair passed
     (9106 → 8364 ms).
 
+30. **After a stall: the lowest rung climbs back, playout catches up**
+    (2026-12-17). A real call with one phone at the edge of home Wi-Fi had
+    two-way stalls of ~2 s. The audio gaps matched the network's, but what
+    followed did not heal:
+
+    - One viewer dropped to the lowest rung 8 s in (three short audio
+      dropouts at the start) and watched 360p for 76 of 84 s. On the lowest
+      rung the publisher's rate was capped at twice what that rung sent
+      (item 29), and VideoToolbox sends 55-70% of its 200 kbps, so the cap
+      sat around SlideDown's 250 kbps climb threshold. 4 of 7 drops to the
+      lowest rung on real calls since 12-13 lasted until hang-up. The cap
+      now never goes under 1.375 × the rung's rate (`LOW_CAP_FLOOR`: the
+      climb's `ROOM` plus a margin for the rate's hysteresis), so only the
+      link's push-back keeps a viewer on the lowest rung, as SlideDown's
+      docs assumed. Simulator, `policies 32` (SlideDown rows), before → after:
+      audio starved unchanged within 3% on every link with both encoder
+      models; 720p share unchanged except `cell-wander` with `enc:vt`
+      (79 → 91%). The model's VideoToolbox sends 70%, over the 62.5% where
+      the old cap bound, so the simulator shows little; the unit test feeds
+      55%. Not changed: in that call half the publisher's ticks were held
+      by a viewer queue of 10-30 ms (`held_queue`), the case the queue
+      floor (`floor_share`, off) is for.
+    - Playout's queue shrank only above 400 ms, so after a stall's burst it
+      stood at 200-400 ms until the talker paused (that listener's p90 went
+      from 230 to 400 ms). `CatchUp` (`seam.rs`) now skips quiet 20 ms
+      chunks, spliced over 5 ms, while the queue's low point over each
+      second stands over the target; the record counts them as
+      `caught_up_ms`.
+    - The listen leg's retry waited by the call's attempt count, which never
+      went back down and counted the 30 s refreshes of a silent talker:
+      from the fourth attempt on, every outage waited a full second more.
+      It now waits by failures in a row.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.

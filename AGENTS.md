@@ -258,6 +258,14 @@ same way.
   call lost 3 s of audio, 2026-12-11). Check:
   `a_closed_selected_path_is_not_a_dead_link`, and in a device call's log no
   `subscribe stalled … no_path=true` with `open_paths=Some(n)`, n > 0.
+- Playout catch-up (`idfon-media/src/seam.rs` `CatchUp`): a queue that
+  stands over the jitter target after a stall's burst skips quiet chunks
+  back to it. Skipping too eagerly cuts the jitter buffer a link needs (or
+  speech, if `QUIET_PEAK` rises); not at all, and delay stood at up to
+  400 ms until the talker paused (a real call, 2026-12-17). Check:
+  `a_standing_queue_skips_quiet_audio_back_to_the_target`,
+  `loud_audio_is_never_skipped`, and on a device call's record a
+  `caught_up_ms` that stays small on a clean call.
 - Selected path of a connection (our iroh fork, `ConnectionState::data_path`;
   the fork notes in `Cargo.toml`): a connection that lacks the remote's
   selected path still selects its best open path and sends on it. Upstream a

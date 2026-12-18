@@ -571,7 +571,7 @@ pub(crate) fn note_pause() {
 
 /// Playout trouble the leg's pacing thread saw, folded into the call's record.
 pub(crate) fn note_playout_trouble(trouble: &idfon_media::seam::PlayoutTrouble) {
-    if trouble.starvations.is_empty() && trouble.late_emits == 0 {
+    if trouble.starvations.is_empty() && trouble.late_emits == 0 && trouble.caught_up.is_zero() {
         return;
     }
     with_audio(|audio| {
@@ -579,6 +579,7 @@ pub(crate) fn note_playout_trouble(trouble: &idfon_media::seam::PlayoutTrouble) 
             audio.record_starvation(quiet.as_micros() as u64);
         }
         audio.record_late_emits(trouble.late_emits);
+        audio.record_caught_up(trouble.caught_up.as_micros() as u64);
     });
 }
 

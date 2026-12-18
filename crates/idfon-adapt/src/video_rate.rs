@@ -72,9 +72,14 @@
 //!   still picture would otherwise let it climb on no evidence, and the next
 //!   rung up would open there, as a climb at its configured rate did. On a
 //!   rung configured at or over [`SENT_CAP_FLOOR`] the cap never goes under
-//!   it: a call starts there on no evidence anyway. The lowest rung (200
-//!   kbps) keeps the plain cap, or the top rung would open at 450 kbps
-//!   whatever the link carried while the viewer watched the lowest. Until 2026-12-13 it went down to the floor, and on
+//!   it: a call starts there on no evidence anyway. Under that (the lowest
+//!   rung, 200 kbps) the cap never goes under [`LOW_CAP_FLOOR`] times the
+//!   rung's rate, just past where the viewer climbs off it
+//!   ([`crate::slide_down::ROOM`]), not 450 kbps, or the top rung would open
+//!   there whatever the link carried while the viewer watched the lowest.
+//!   With the plain cap, a phone's lowest rung (VideoToolbox sends 55-70% of
+//!   it) held the rate around the climb's threshold, and viewers stayed on
+//!   it until hang-up (2026-12-17). Until 2026-12-13 it went down to the floor, and on
 //!   phones, where VideoToolbox sends about half its target at low rates,
 //!   twice what was sent was the target itself: on a real call from a phone
 //!   on cellular 118 climbs that should have compounded to 6.6× moved the
@@ -177,6 +182,11 @@ const SENT_CAP: f64 = 2.0;
 /// The least [`SENT_CAP`] caps the target at, on a rung configured this high
 /// or higher ([`Link::rung_bps`]): where a call starts.
 const SENT_CAP_FLOOR: f64 = FIRST_START_BPS as f64;
+/// The least [`SENT_CAP`] caps the target at on a rung configured under
+/// [`SENT_CAP_FLOOR`], as a multiple of that rung's rate: the viewer's climb
+/// threshold ([`crate::slide_down::ROOM`]) and a margin past [`HYSTERESIS`],
+/// so a rate the link does not push back sits where the viewer climbs.
+const LOW_CAP_FLOOR: f64 = crate::slide_down::ROOM * 1.1;
 /// How long a climb may return to the highest target the encoding rung
 /// sent enough to justify, from the last time it did: long enough for a few
 /// camera flips or a still moment, short enough that the path has likely
@@ -673,10 +683,11 @@ impl RateControl {
     /// [`SENT_CAP`] times `video`, what the encoding rung sent, but not under
     /// the cap's floor: [`SENT_CAP_FLOOR`] only for a rung that can send it.
     /// What the lowest sends says nothing of the path above its configured
-    /// rate, and the top rung would open on no evidence.
+    /// rate, and the top rung would open on no evidence; it gets
+    /// [`LOW_CAP_FLOOR`] times its rate, so the viewer can climb off it.
     fn sent_cap(&self, video: u64, rung_bps: Option<u64>) -> f64 {
         let floor = match rung_bps {
-            Some(rung) if (rung as f64) < SENT_CAP_FLOOR => self.floor,
+            Some(rung) if (rung as f64) < SENT_CAP_FLOOR => self.floor.max(rung as f64 * LOW_CAP_FLOOR),
             _ => self.floor.max(SENT_CAP_FLOOR),
         };
         (video as f64 * self.tuning.sent_cap).max(floor)
@@ -1095,6 +1106,44 @@ mod tests {
         let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
         let change = control.sample(t0, top).expect("the cap pulls the target down");
         assert_eq!((change.bps, change.reason), (FIRST_START_BPS, "sent"));
+    }
+
+    /// A phone's lowest rung sends 55-70% of its 200 kbps. Twice that sat
+    /// around the 250 kbps the viewer climbs off it at, so viewers stayed on
+    /// it until hang-up (2026-12-17). On a clean link the rate now holds past
+    /// the climb's threshold; a queue still takes it under.
+    #[test]
+    fn the_lowest_rung_holds_the_rate_past_the_viewers_climb() {
+        let t0 = Instant::now();
+        let lowest = |sent| Link {
+            rung_bps: Some(200_000),
+            ..link(0, sent)
+        };
+        let threshold = (crate::slide_down::ROOM * 200_000.0) as u64;
+        let mut control = RateControl::new(FIRST_START_BPS, FLOOR_BPS, 2_000_000);
+        let mut at = t0;
+        for _ in 0..150 {
+            // The encoder runs at the target, capped at the rung's rate.
+            let sent = control.applied().min(200_000) * 55 / 100;
+            control.sample(at, lowest(sent));
+            at += TICK;
+            if at.duration_since(t0) > Duration::from_secs(2) {
+                // The hysteresis may hold the applied rate a little under
+                // the target, never under the threshold.
+                assert!(control.applied() > threshold, "{}", control.applied());
+            }
+        }
+        // A queue still drops it under the threshold.
+        let change = control
+            .sample(
+                at,
+                Link {
+                    rung_bps: Some(200_000),
+                    ..link(130, 110_000)
+                },
+            )
+            .expect("a queue drops it");
+        assert!(change.bps < threshold, "{change:?}");
     }
 
     /// VideoToolbox sends about half its target at low rates: with the cap at

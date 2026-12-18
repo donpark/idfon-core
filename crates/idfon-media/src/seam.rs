@@ -79,6 +79,9 @@ pub struct PlayoutTrouble {
     /// Chunks handed to the sink more than one chunk late: the pacing thread
     /// woke late, so a sink that keeps one chunk ahead ran dry.
     pub late_emits: u64,
+    /// Quiet audio skipped to bring a standing queue back to the target
+    /// ([`CatchUp`]).
+    pub caught_up: Duration,
 }
 
 /// Where [`PacedPlayback`] hands each paced chunk of interleaved PCM: called
@@ -98,8 +101,9 @@ pub type PcmSink = Box<dyn Fn(&[u8]) + Send + Sync>;
 /// the *worst* recent arrival, not a percentile: a jitter buffer exists to
 /// survive the rare 100–350 ms burst, and a p95 says nothing about it.
 /// `buffered` reports the queue so the caller can trim after a stall. On
-/// overflow the oldest audio drops back to the current target, so latency
-/// cannot ratchet after a burst.
+/// overflow the oldest audio drops back to the current target, and a queue
+/// that stands over the target skips quiet chunks until it is back
+/// ([`CatchUp`]), so latency cannot ratchet after a burst.
 pub struct PacedPlayback {
     input: AudioInput,
     shared: Arc<PacedState>,
@@ -151,12 +155,96 @@ const PLAYOUT_CHUNK: Duration = Duration::from_millis(20);
 /// `PLAYOUT_TARGET` instead of playing it seconds late. Must stay above the
 /// target ceiling or the trim undoes the buffer a burst just earned.
 const PLAYOUT_MAX: Duration = Duration::from_millis(400);
+/// How long the queue's low point is watched before what it stood over the
+/// target is skipped ([`CatchUp`]).
+const CATCH_UP_WINDOW: Duration = Duration::from_secs(1);
+/// A chunk whose every sample is under this (about -40 dBFS) is quiet: a
+/// pause between words, or a room's hiss. Only quiet chunks are skipped.
+const QUIET_PEAK: f32 = 0.01;
+/// A skipped chunk's start crossfades into the next chunk's over this long,
+/// so the splice does not click.
+const SPLICE: Duration = Duration::from_millis(5);
+
+/// Brings a queue that stands over the playout target back down to it.
+///
+/// WARNING: Regression Zone. Until 2026-12-17 only the overflow trim
+/// shrank the queue, and only above [`PLAYOUT_MAX`]: after a stall's burst
+/// it stood anywhere up to 400 ms until the talker's next pause emptied it,
+/// a third of a second of extra delay mid-conversation (a real call's p90
+/// went from 230 to 400 ms). Here the queue's low point over each
+/// [`CATCH_UP_WINDOW`] is what stood: that much over the target is skipped,
+/// a [`QUIET_PEAK`] chunk at a time, spliced over [`SPLICE`]. A burst that
+/// drains within the window skips nothing; speech is never cut; a codec's
+/// packet-sized swing (LiquidCodec: 80 ms) keeps its low point under the
+/// target, which its floor holds. Check: `a_standing_queue_skips_quiet_audio_back_to_the_target`,
+/// `loud_audio_is_never_skipped`, and on a device call's record, a
+/// `caught_up_ms` that stays small on a clean call.
+struct CatchUp {
+    since: std::time::Instant,
+    /// The fewest bytes queued after an emit since `since`.
+    low: usize,
+    /// Bytes still to skip, from the last window.
+    budget: usize,
+}
+
+impl CatchUp {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            since: now,
+            low: usize::MAX,
+            budget: 0,
+        }
+    }
+
+    /// After an emit at `now`, `queued` bytes remain against a target of
+    /// `target` bytes.
+    fn observe(&mut self, now: std::time::Instant, queued: usize, target: usize) {
+        self.low = self.low.min(queued);
+        if now.saturating_duration_since(self.since) >= CATCH_UP_WINDOW {
+            self.budget = self.low.saturating_sub(target);
+            self.low = usize::MAX;
+            self.since = now;
+        }
+    }
+
+    /// Whether to skip the `chunk` bytes just taken: they are `quiet`, the
+    /// budget covers them, and the queue holds the next chunk to play.
+    fn skip(&mut self, quiet: bool, queued: usize, chunk: usize) -> bool {
+        if !quiet || self.budget < chunk || queued < chunk {
+            return false;
+        }
+        self.budget -= chunk;
+        true
+    }
+}
+
+/// Whether every f32 sample of `pcm` is under [`QUIET_PEAK`].
+fn quiet(pcm: &[u8]) -> bool {
+    pcm.as_chunks::<4>()
+        .0
+        .iter()
+        .all(|sample| f32::from_le_bytes(*sample).abs() < QUIET_PEAK)
+}
+
+/// Crossfades the start of `skipped` into the start of `next` over `len`
+/// bytes (whole f32 samples; interleaved channels line up), so playout runs
+/// on from where `skipped` began without a step.
+fn splice(skipped: &[u8], next: &mut [u8], len: usize) {
+    let samples = len.min(skipped.len()).min(next.len()) / 4;
+    for index in 0..samples {
+        let at = index * 4..index * 4 + 4;
+        let weight = (index + 1) as f32 / (samples + 1) as f32;
+        let from = f32::from_le_bytes(skipped[at.clone()].try_into().unwrap_or_default());
+        let into = f32::from_le_bytes(next[at.clone()].try_into().unwrap_or_default());
+        next[at].copy_from_slice(&(from * (1.0 - weight) + into * weight).to_le_bytes());
+    }
+}
 
 /// Recent arrival jitter of [`PacedPlayback::write`] calls: how far each
 /// write's wall-clock spacing drifted from its media spacing. The p95 is the
 /// lead playout needs to stop that jitter from draining the queue dry.
 struct ArrivalJitter {
-    /// Deviation samples in microseconds; the percentile's memory (~2.5 s of
+    /// Deviation samples in microseconds; the target's memory (~10 s of
     /// 20 ms frames).
     samples: std::collections::VecDeque<u64>,
     /// Previous write's arrival and media stamp.
@@ -271,8 +359,11 @@ impl PacedPlayback {
         // epoch then: a starvation once playout resumes, unless a pause began
         // in between.
         let mut dry: Option<(std::time::Instant, u64)> = None;
+        let mut catch_up = CatchUp::new(next);
+        let splice_len = SPLICE.as_millis() as usize * bytes_per_ms;
         // Reused for every chunk.
         let mut data: Vec<u8> = Vec::with_capacity(chunk);
+        let mut skipped: Vec<u8> = Vec::with_capacity(chunk);
         loop {
             let mut queue = shared.queue.lock().unwrap();
             if !started {
@@ -291,6 +382,7 @@ impl PacedPlayback {
                 }
                 // Playout (re)starts now: the old deadline would read as a late emit.
                 next = std::time::Instant::now();
+                catch_up = CatchUp::new(next);
             }
             if shared.done.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
@@ -306,7 +398,23 @@ impl PacedPlayback {
             let take = queue.len().min(chunk);
             data.clear();
             data.extend(queue.drain(..take));
+            let mut caught_up = false;
+            if take == chunk {
+                let target =
+                    (shared.target_us.load(std::sync::atomic::Ordering::Relaxed) as usize * bytes_per_ms) / 1000;
+                catch_up.observe(now, queue.len(), target);
+                if catch_up.skip(quiet(&data), queue.len(), chunk) {
+                    std::mem::swap(&mut data, &mut skipped);
+                    data.clear();
+                    data.extend(queue.drain(..chunk));
+                    splice(&skipped, &mut data, splice_len);
+                    caught_up = true;
+                }
+            }
             drop(queue);
+            if caught_up {
+                shared.trouble.lock().unwrap().caught_up += PLAYOUT_CHUNK;
+            }
             if take < chunk && dry.is_none() && !shared.paused.load(std::sync::atomic::Ordering::Relaxed) {
                 // What is taken still plays; the quiet starts after it.
                 let plays = Duration::from_micros((take * 1_000 / bytes_per_ms.max(1)) as u64);
@@ -698,6 +806,85 @@ mod tests {
                 "the newest audio is what was kept"
             );
         }
+    }
+
+    /// Writes `ms` of `value` (f32 mono, 48 kHz).
+    fn pcm(ms: usize, value: f32) -> Vec<u8> {
+        value.to_le_bytes().iter().copied().cycle().take(ms * 48 * 4).collect()
+    }
+
+    /// Feeds 20 ms of `value` every 20 ms for `seconds` after a 380 ms
+    /// burst, as a stall's backlog lands and the stream runs on at its media
+    /// rate, and returns what the queue held at the end and what was skipped.
+    fn run_after_burst(value: f32, seconds: u64) -> (Duration, Duration) {
+        let burst = Duration::from_millis(380);
+        let mut sink = PacedPlayback::new(f32_mono(), Box::new(|_| {}));
+        sink.write(&pcm(burst.as_millis() as usize, value), 0).unwrap();
+        let start = std::time::Instant::now();
+        let mut written = burst;
+        while start.elapsed() < Duration::from_secs(seconds) {
+            while written < start.elapsed() + burst {
+                sink.write(&pcm(20, value), written.as_micros() as u64).unwrap();
+                written += Duration::from_millis(20);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let buffered = sink.buffered();
+        (buffered, sink.take_trouble().caught_up)
+    }
+
+    /// After a stall's burst the queue stood over the target until the
+    /// talker paused: quiet chunks now bring it back. The burst itself keeps
+    /// the jitter target at its 200 ms ceiling for a while, so that is where
+    /// it lands first.
+    #[test]
+    fn a_standing_queue_skips_quiet_audio_back_to_the_target() {
+        let (buffered, caught_up) = run_after_burst(0.001, 4);
+        assert!(
+            buffered <= Duration::from_millis(260),
+            "buffered = {buffered:?}, caught up {caught_up:?}"
+        );
+        assert!(caught_up >= Duration::from_millis(120), "caught up {caught_up:?}");
+    }
+
+    #[test]
+    fn loud_audio_is_never_skipped() {
+        let (buffered, caught_up) = run_after_burst(0.5, 3);
+        assert_eq!(caught_up, Duration::ZERO);
+        assert!(buffered >= Duration::from_millis(300), "buffered = {buffered:?}");
+    }
+
+    #[test]
+    fn catch_up_skips_what_stood_over_the_target_for_a_window() {
+        let t0 = std::time::Instant::now();
+        let ms = |ms: u64| Duration::from_millis(ms);
+        let (chunk, target) = (20, 60);
+        let mut catch_up = CatchUp::new(t0);
+        // A burst that drains within the window stood nothing.
+        catch_up.observe(t0 + ms(100), 300, target);
+        catch_up.observe(t0 + ms(1_000), 40, target);
+        assert!(!catch_up.skip(true, 100, chunk), "nothing stood");
+        // A queue that stays at 200 over a window stood 140 over the target.
+        catch_up.observe(t0 + ms(1_500), 200, target);
+        catch_up.observe(t0 + ms(2_000), 200, target);
+        assert!(!catch_up.skip(false, 200, chunk), "loud audio stays");
+        let skips = (0..10).filter(|_| catch_up.skip(true, 200, chunk)).count();
+        assert_eq!(skips, 7, "140 over the target, 20 at a time");
+        // The next chunk must be queued.
+        let mut catch_up = CatchUp::new(t0);
+        catch_up.observe(t0 + ms(1_000), 200, target);
+        assert!(!catch_up.skip(true, 10, chunk));
+    }
+
+    #[test]
+    fn a_splice_runs_on_from_the_skipped_chunk() {
+        let skipped: Vec<u8> = [0.4f32; 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut next: Vec<u8> = [-0.4f32; 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        splice(&skipped, &mut next, 4 * 4);
+        let out: Vec<f32> = next.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        assert!(out[0] > 0.2, "starts near the skipped audio: {out:?}");
+        assert!(out.windows(2).take(4).all(|w| w[1] < w[0]), "then fades: {out:?}");
+        assert_eq!(&out[4..], &[-0.4; 4], "and is the next chunk after it");
     }
 
     #[test]

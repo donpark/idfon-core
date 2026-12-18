@@ -39,8 +39,8 @@
 //! into a stream they then call thin. They did that on a 500 kbps link in
 //! the lab, every 20 s (docs/media-adaptation.md item 19). On the lowest
 //! rung the publisher's rate is held to twice what that rung sends, but not
-//! under where a call starts (`crate::video_rate`): under that, the link
-//! pushed it down. Without the rate, neither rule fires.
+//! under [`ROOM`] times the rung's rate and a margin (`crate::video_rate`):
+//! under that, the link pushed it down. Without the rate, neither rule fires.
 //!
 //! Lateness is measured as in `SlideUp`: each frame's receive time minus its
 //! timestamp, less the smallest such difference seen.
@@ -92,10 +92,19 @@ const START_WINDOW: Duration = Duration::from_secs(10);
 const DEEP_THIN: f64 = 0.6;
 /// The publisher's rate over the lowest rung's by this much, for
 /// [`ROOM_FOR`], climbs back: a gap, so a climb does not land on a rate the
-/// top rung drops at. On the lowest rung the rate is held to twice what it
-/// sends but never under 450 kbps, so only the link's push-back keeps it
-/// under this.
-const ROOM: f64 = 1.25;
+/// top rung drops at. On the lowest rung the publisher holds its rate to
+/// twice what it sends but never under this (with a margin for its
+/// hysteresis), so only the link's push-back keeps it under this.
+///
+/// WARNING: Regression Zone. Until 2026-12-17 nothing held the rate up to
+/// this: VideoToolbox sends 55-70% of the lowest rung's 200 kbps, so twice
+/// that sat at 220-280 kbps, around the 250 kbps this asks for, and a
+/// viewer that dropped to the lowest rung stayed there until hang-up (4 of
+/// 7 drops on real calls 12-13..12-17; one viewer watched 360p for 76 s of
+/// an 84 s call after three short audio dropouts at its start). Check:
+/// `video_rate`'s `the_lowest_rung_holds_the_rate_past_the_viewers_climb`,
+/// and the simulator's `links 32 enc:vt` (500k-40ms, policer-600k).
+pub const ROOM: f64 = 1.25;
 const ROOM_FOR: Duration = Duration::from_secs(3);
 /// After a switch, frames still in flight on the old rung run late.
 const SETTLE: Duration = Duration::from_millis(2_500);

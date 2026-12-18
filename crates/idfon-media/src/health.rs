@@ -273,6 +273,10 @@ pub struct AudioStats {
     /// late); a sink holding one chunk ahead ran dry for each.
     #[serde(default)]
     pub late_emits: u64,
+    /// Quiet audio playout skipped to bring a queue that stood over its
+    /// target back down (ms): the delay a stall's burst left, taken back.
+    #[serde(default)]
+    pub caught_up_ms: u64,
     /// Playout depth: audio buffered ahead of the speaker right after each
     /// write, so how long a frame that just arrived waits before it plays
     /// (the device's own output latency comes on top). Median, 90th
@@ -325,6 +329,7 @@ pub struct AudioArrival {
     starved_us: u64,
     longest_starved_us: u64,
     late_emits: u64,
+    caught_up_us: u64,
     playout: [u32; PLAYOUT_BUCKETS],
     playout_max_us: u64,
 }
@@ -356,6 +361,7 @@ impl AudioArrival {
             starved_us: 0,
             longest_starved_us: 0,
             late_emits: 0,
+            caught_up_us: 0,
             playout: [0; PLAYOUT_BUCKETS],
             playout_max_us: 0,
         }
@@ -414,6 +420,11 @@ impl AudioArrival {
     /// The pacing thread handed the sink `count` more chunks late.
     pub fn record_late_emits(&mut self, count: u64) {
         self.late_emits += count;
+    }
+
+    /// Playout skipped `us` of quiet audio to catch up.
+    pub fn record_caught_up(&mut self, us: u64) {
+        self.caught_up_us += us;
     }
 
     /// Counts accrued since a prior snapshot, for a bounded health-check
@@ -497,6 +508,7 @@ impl AudioArrival {
             starved_ms: self.starved_us / 1_000,
             longest_starved_ms: self.longest_starved_us / 1_000,
             late_emits: self.late_emits,
+            caught_up_ms: self.caught_up_us / 1_000,
             playout_p50_ms: self.playout_ms(0.5),
             playout_p90_ms: self.playout_ms(0.9),
             playout_max_ms: self
@@ -1237,6 +1249,7 @@ mod tests {
             keys(&json["audio"]),
             [
                 "arrival_jitter_ms",
+                "caught_up_ms",
                 "concealed_packets",
                 "duration_ms",
                 "frames",
