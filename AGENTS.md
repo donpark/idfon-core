@@ -226,11 +226,13 @@ reach, design the authorization first and add a negative test.
   request only through `admit_by_swap` (swaps.rs): the token must be one the
   receiving identity minted (its own list, by hash), unused and unexpired;
   it is used up; only the message's signer is added; only when the
-  transport's `remote_endpoint_addr` says the authenticated QUIC remote is
-  the endpoint the message claims; never for a blocked sender. Never add a
-  stranger from any other envelope field, accept a token another identity
-  minted, or keep a token after it adds someone. Test:
-  `a_swap_token_adds_the_person_who_brings_it_back_once`.
+  transport's `remote_endpoint_addr` parses to the endpoint the message
+  claims (room gossip carries raw JSON, so `gossip_receive_request` drops
+  that param); never for a blocked sender. Never add a stranger from any
+  other envelope field or param a relayer can write, accept a token another
+  identity minted, or keep a token after it is brought back. Tests:
+  `a_swap_token_adds_the_person_who_brings_it_back_once`,
+  `a_swap_needs_the_senders_own_connection_and_settles_what_waited`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

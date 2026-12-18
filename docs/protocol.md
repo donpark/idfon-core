@@ -237,15 +237,21 @@ message request (idfon-home `docs/contact-sharing-ux.md` 2a; daemon:
   signer.
 - **Used** when a message from someone who isn't a contact of the receiving
   identity carries a token that identity minted, unused and unexpired, and
-  arrived over the sender's own connection (the authenticated QUIC remote is
-  the endpoint the message claims; not over a room's gossip): the signer
+  arrived over the sender's own connection (the transport's address for the
+  authenticated QUIC remote, which must be the endpoint the message claims;
+  room gossip drops it, so a relayed message never swaps): the signer
   becomes a contact of that identity (named as the message's
   `IDFON-FROM/1` names them, with a short id when the name is taken, else
   the short id), with `message.send` and `message.receive`, exactly as
   `request.accept` would; the token is used up; an invite's short link is
-  deleted at the edge in the background. The message then arrives as a
-  contact's (`message.received`), and a `contact.swapped` event says so:
-  `data: { peer, via: "link" | "qr" }`.
+  deleted at the edge it was published to, in the background (kept and
+  retried at every start until the edge answers, or until the link would
+  have expired). The message then arrives as a contact's
+  (`message.received`), and so does anything they wrote before, held in
+  Requests (that request goes). A `contact.swapped` event says so: `data: {
+  peer, via: "link" | "qr" }`.
+- **A contact who brings one back** (they had you already) adds nothing; the
+  token is used up and an invite's link deleted all the same.
 - **Anything else adds nothing**: a used, expired or unknown token, one
   minted by the other identity, a blocked sender, or a message not over the
   sender's own connection. The message is held as a contact request (or

@@ -12,7 +12,12 @@
 //! message names itself (`IDFON-FROM/1`); the token is used up, an invite's
 //! short link is deleted, and the message arrives like any contact's. A
 //! used, expired or unknown token adds nothing: the message is held as a
-//! request, as it would be without one.
+//! request, as it would be without one. A token a contact brings back (they
+//! had you already) is used up too, adding nothing.
+//!
+//! A used invite's short link goes on [`InviteDelete`]s, kept until the edge
+//! confirms the delete or the link would have expired anyway, and retried at
+//! every start (links.rs `delete_used_invites_later`).
 //!
 //! Attacker: a stranger, anyone who knows the endpoint id, sending a message
 //! with a token. Authorization: the token is 128 random bits that only this
@@ -20,8 +25,9 @@
 //! tokens (the identity whose endpoint the message reached), and used once.
 //! It adds only the message's signer (`sender.peer_id`, which the signature
 //! proves), and only when the connection's authenticated QUIC remote is the
-//! endpoint the message claims (the transport's `remote_endpoint_addr`,
-//! never a payload field). A blocked sender stays blocked. Tokens are minted
+//! endpoint the message claims (the transport's `remote_endpoint_addr`, for
+//! that endpoint id; room gossip drops the param, so a relayed message
+//! never carries it). A blocked sender stays blocked. Tokens are minted
 //! only over the local RPCs; no peer reaches those.
 
 use idfon_protocol::{is_swap_token, MessageEnvelope};
@@ -58,6 +64,22 @@ pub(crate) struct SwapToken {
     /// token is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
+    /// The edge the invite was published to (`contact.link`'s `url`; the
+    /// in-process daemon has no edge of its own); `None` is the configured
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
+}
+
+/// A used invite's short link still to delete at the edge (persisted).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InviteDelete {
+    pub identity: String,
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
+    /// When the link would have expired at the edge anyway (unix seconds).
+    pub until: u64,
 }
 
 /// A token from a card we added, attached to our messages to its owner until
@@ -71,12 +93,10 @@ pub(crate) struct PendingSwap {
     pub expires: u64,
 }
 
-/// A token this identity used up: who it added, how it went out, and the
-/// invite's slug to delete at the edge.
+/// A token this identity used up: how it went out.
 #[derive(Debug, Clone)]
 pub(crate) struct Used {
     pub via: String,
-    pub slug: Option<String>,
 }
 
 fn hash(token: &str) -> String {
@@ -93,6 +113,7 @@ fn fresh_token() -> std::io::Result<String> {
 fn prune(state: &mut Store, now: u64) {
     state.swap_tokens.retain(|token| token.expires > now);
     state.pending_swaps.retain(|pending| pending.expires > now);
+    state.invite_deletes.retain(|delete| delete.until > now);
 }
 
 /// Mints a token for `identity` that works for `ttl` seconds → `(token,
@@ -124,12 +145,14 @@ pub(crate) fn mint(state: &mut Store, identity: &str, via: &str, ttl: u64, now: 
         expires,
         via: via.into(),
         slug: None,
+        edge: None,
     });
     Ok((token, expires))
 }
 
-/// The invite's short link was made: keep its slug to delete when used.
-pub(crate) fn set_slug(state: &mut Store, identity: &str, token: &str, slug: &str) {
+/// The invite's short link was made at `edge`: keep its slug to delete when
+/// used.
+pub(crate) fn set_slug(state: &mut Store, identity: &str, token: &str, slug: &str, edge: Option<String>) {
     let hash = hash(token);
     if let Some(minted) = state
         .swap_tokens
@@ -137,6 +160,7 @@ pub(crate) fn set_slug(state: &mut Store, identity: &str, token: &str, slug: &st
         .find(|minted| minted.identity == identity && minted.hash == hash)
     {
         minted.slug = Some(slug.into());
+        minted.edge = edge;
     }
 }
 
@@ -148,8 +172,9 @@ pub(crate) fn forget(state: &mut Store, identity: &str, token: &str) {
         .retain(|minted| !(minted.identity == identity && minted.hash == hash));
 }
 
-/// Uses up `token` if `identity` minted it and it hasn't expired. The caller
-/// saves.
+/// Uses up `token` if `identity` minted it and it hasn't expired; an
+/// invite's short link joins the deletes ([`invite_deletes_due`]). The
+/// caller saves.
 pub(crate) fn take(state: &mut Store, identity: &str, token: &str, now: u64) -> Option<Used> {
     prune(state, now);
     if !is_swap_token(token) {
@@ -161,10 +186,29 @@ pub(crate) fn take(state: &mut Store, identity: &str, token: &str, now: u64) -> 
         .iter()
         .position(|minted| minted.identity == identity && minted.hash == hash)?;
     let used = state.swap_tokens.remove(index);
-    Some(Used {
-        via: used.via,
-        slug: used.slug,
-    })
+    if let Some(slug) = used.slug {
+        state.invite_deletes.push(InviteDelete {
+            identity: identity.into(),
+            slug,
+            edge: used.edge,
+            until: used.expires,
+        });
+    }
+    Some(Used { via: used.via })
+}
+
+/// The used invites' links still to delete at the edge.
+pub(crate) fn invite_deletes_due(state: &mut Store, now: u64) -> Vec<InviteDelete> {
+    prune(state, now);
+    state.invite_deletes.clone()
+}
+
+/// The edge deleted `done` (or no longer had it). True when it was listed
+/// (the caller saves).
+pub(crate) fn invite_deleted(state: &mut Store, done: &InviteDelete) -> bool {
+    let before = state.invite_deletes.len();
+    state.invite_deletes.retain(|delete| delete != done);
+    state.invite_deletes.len() != before
 }
 
 /// The token to attach to a message to `peer_id`, if one is pending.
@@ -288,7 +332,13 @@ mod tests {
             state.swap_tokens.iter().all(|minted| minted.hash != token),
             "only the hash is kept"
         );
-        set_slug(&mut state, "default", &token, "k3x9q2mpz7");
+        set_slug(
+            &mut state,
+            "default",
+            &token,
+            "k3x9q2mpz7",
+            Some("https://edge.example".into()),
+        );
 
         assert!(
             take(&mut state, "anonymous", &token, now).is_none(),
@@ -301,8 +351,20 @@ mod tests {
         assert!(take(&mut state, "default", "not a token!", now).is_none(), "malformed");
         let used = take(&mut state, "default", &token, now + 1).expect("used once");
         assert_eq!(used.via, VIA_LINK);
-        assert_eq!(used.slug.as_deref(), Some("k3x9q2mpz7"));
+        let deletes = invite_deletes_due(&mut state, now + 1);
+        assert_eq!(
+            deletes,
+            vec![InviteDelete {
+                identity: "default".into(),
+                slug: "k3x9q2mpz7".into(),
+                edge: Some("https://edge.example".into()),
+                until: expires,
+            }],
+            "its link is to delete, at the edge it went to"
+        );
         assert!(take(&mut state, "default", &token, now + 2).is_none(), "not twice");
+        assert!(invite_deleted(&mut state, &deletes[0]));
+        assert!(invite_deletes_due(&mut state, now + 2).is_empty());
 
         let (qr, _) = mint(&mut state, "default", VIA_QR, QR_TTL_SECS, now).unwrap();
         assert!(take(&mut state, "default", &qr, now + QR_TTL_SECS).is_none(), "expired");

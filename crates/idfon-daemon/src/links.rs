@@ -321,7 +321,7 @@ async fn publish(
             None => card_publish(&state, transport, &request_identity(request), reset, delete)?,
         }
     };
-    let body = match post(store, base, &plan).await {
+    let body = match post(store, base.clone(), &plan).await {
         Ok(body) => body,
         Err(failure) => {
             if let Some(token) = &minted {
@@ -353,7 +353,7 @@ async fn publish(
             });
         };
         let mut state = store.lock().expect("store mutex poisoned");
-        crate::swaps::set_slug(&mut state, &plan.identity, token, slug);
+        crate::swaps::set_slug(&mut state, &plan.identity, token, slug, base.clone());
         let data_dir = state.data_dir.clone();
         state
             .save(&data_dir)
@@ -365,6 +365,10 @@ async fn publish(
         (None, false) => "card",
     };
     tracing::info!(target: "idfon.daemon", kind, "short link published");
+    if invite {
+        // Online with an edge: a good moment for any used invite still up.
+        delete_used_invites_later(Arc::clone(store));
+    }
     Ok(serde_json::json!({"url": short, "slug": body["slug"], "expires": body["expires"]}))
 }
 
@@ -389,19 +393,40 @@ async fn post(store: &Arc<Mutex<Store>>, base: Option<String>, plan: &Publish) -
     Ok(body)
 }
 
-/// An invite was used (swaps.rs): delete its short link at the edge, in the
-/// background. A failure only leaves the link to expire; its token is
-/// already used up, so it adds no one.
-pub(crate) fn delete_invite_later(store: Arc<Mutex<Store>>, identity: String, slug: String) {
+/// Deletes the used invites' short links at the edge in the background
+/// (swaps.rs `InviteDelete`): each stays listed until the edge answers, or
+/// until it would have expired there anyway. Runs after a swap, after an
+/// invite is published and at every start.
+pub(crate) fn delete_used_invites_later(store: Arc<Mutex<Store>>) {
+    let due = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        crate::swaps::invite_deletes_due(&mut state, crate::introductions::epoch_now())
+    };
+    if due.is_empty() {
+        return;
+    }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!(target: "idfon.daemon", "no runtime to delete the used invite's link");
+        tracing::warn!(target: "idfon.daemon", "no runtime to delete used invites' links");
         return;
     };
-    runtime.spawn(async move {
-        if let Err(failure) = delete_invite(&store, &identity, &slug, crate::edge_config().0).await {
-            tracing::warn!(target: "idfon.daemon", error = %failure.message, "could not delete the used invite's link");
+    runtime.spawn(delete_used_invites(store, due));
+}
+
+async fn delete_used_invites(store: Arc<Mutex<Store>>, due: Vec<crate::swaps::InviteDelete>) {
+    for delete in due {
+        let base = delete.edge.clone().or_else(|| crate::edge_config().0);
+        match delete_invite(&store, &delete.identity, &delete.slug, base).await {
+            Ok(()) => {
+                let mut state = store.lock().expect("store mutex poisoned");
+                if crate::swaps::invite_deleted(&mut state, &delete) {
+                    state.save_or_warn();
+                }
+            }
+            Err(failure) => {
+                tracing::warn!(target: "idfon.daemon", error = %failure.message, "could not delete a used invite's link; tried again later");
+            }
         }
-    });
+    }
 }
 
 async fn delete_invite(
@@ -876,20 +901,58 @@ mod tests {
         assert!(node.store.lock().unwrap().swap_tokens.is_empty());
     }
 
-    /// A used invite's link is deleted as the identity that made it.
+    /// A used invite's link is deleted at the edge it was published to (the
+    /// in-process daemon names its edge per call), as the identity that made
+    /// it. Until the edge answers, it stays listed (and saved) for the next
+    /// try.
     #[tokio::test]
-    async fn a_used_invite_is_deleted_at_the_edge() {
+    async fn a_used_invite_is_deleted_at_the_edge_it_went_to() {
         let node = Node::new("invite-delete");
         let (base, seen) = edge(published).await;
         let account = node.public_key("default");
-        delete_invite(&node.store, "default", "k3x9q2mpz7", Some(base))
-            .await
-            .map_err(|failure| failure.message)
+        let published = node.link(Some(base.clone()), serde_json::json!({"invite": true})).await;
+        assert!(published.ok, "{published:?}");
+        let token = idfon_protocol::vcf::add_link_from_str(seen.lock().unwrap()[0].3["link"].as_str().unwrap())
+            .unwrap()
+            .swap
             .unwrap();
-        let (path, ticket, _, body) = seen.lock().unwrap()[0].clone();
+        let now = crate::introductions::epoch_now();
+        {
+            let mut state = node.store.lock().unwrap();
+            crate::swaps::take(&mut state, "default", &token, now).unwrap();
+            state.save_or_warn();
+        }
+        let due = crate::swaps::invite_deletes_due(&mut node.store.lock().unwrap(), now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].edge.as_deref(), Some(base.as_str()), "the edge it went to");
+        assert_eq!(
+            crate::Store::load(&node.store.lock().unwrap().data_dir)
+                .unwrap()
+                .invite_deletes,
+            due,
+            "kept for a retry"
+        );
+
+        // An edge that can't be reached: still listed.
+        let unreachable = crate::swaps::InviteDelete {
+            edge: Some("http://127.0.0.1:9".into()),
+            ..due[0].clone()
+        };
+        node.store.lock().unwrap().invite_deletes = vec![unreachable.clone()];
+        delete_used_invites(Arc::clone(&node.store), vec![unreachable]).await;
+        assert_eq!(node.store.lock().unwrap().invite_deletes.len(), 1);
+
+        node.store.lock().unwrap().invite_deletes = due.clone();
+        delete_used_invites(Arc::clone(&node.store), due).await;
+        let (path, ticket, _, body) = seen.lock().unwrap()[1].clone();
         assert_eq!(path, format!("/{account}/_links/invite/delete"));
         assert_statement(&ticket, &account);
         assert_eq!(body, serde_json::json!({"slug": "k3x9q2mpz7"}));
+        assert!(node.store.lock().unwrap().invite_deletes.is_empty(), "done");
+        assert!(crate::Store::load(&node.store.lock().unwrap().data_dir)
+            .unwrap()
+            .invite_deletes
+            .is_empty());
     }
 
     /// Linkability: the anonymous identity's card link names only that

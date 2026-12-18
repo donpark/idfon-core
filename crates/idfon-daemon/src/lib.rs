@@ -406,6 +406,9 @@ struct Store {
     /// until a message from them arrives.
     #[serde(default)]
     pending_swaps: Vec<swaps::PendingSwap>,
+    /// Used invites' short links the edge hasn't confirmed deleting.
+    #[serde(default)]
+    invite_deletes: Vec<swaps::InviteDelete>,
     /// Endpoint ids this daemon admitted at the relay's auth service
     /// (`relay_auth`); revocation is the set difference against live
     /// peers/identities (idfon-edge/docs/relay-auth.md §6).
@@ -638,6 +641,7 @@ impl Store {
                     pending_introductions: Vec::new(),
                     swap_tokens: Vec::new(),
                     pending_swaps: Vec::new(),
+                    invite_deletes: Vec::new(),
                     relay_admitted: Vec::new(),
                     mcp_discovery: Vec::new(),
                     mcp_command: None,
@@ -1331,6 +1335,8 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         }
     }
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
+    // Used invites whose links the edge didn't delete last run (swaps.rs).
+    links::delete_used_invites_later(Arc::clone(&store));
     // Relay auto-enrollment (idfon-edge/docs/relay-auth.md §6): keeps every identity and
     // peer device endpoint admitted at the relay's auth service. No-op unless
     // IDFON_RELAY_ENROLL_URL is set.
@@ -4277,6 +4283,23 @@ fn room_matches(room: &idfon_protocol::Room, room_ref: &str) -> bool {
 /// Join a room's gossip topic and feed received signed envelopes through the
 /// ordinary message receiver. A missing/unjoined topic is intentionally not an
 /// error: room.send falls back to direct fan-out.
+/// A room message as `message.receive` takes it, for `identity`. The
+/// content is whatever a room member published, so what only the transport
+/// may say goes: `remote_endpoint_addr` claims the sender's own connection
+/// (contact requests, swap tokens).
+fn gossip_receive_request(content: &[u8], identity: &str) -> Option<Request> {
+    let mut params = serde_json::from_slice::<serde_json::Value>(content).ok()?;
+    let object = params.as_object_mut()?;
+    object.remove(REMOTE_ADDR_PARAM);
+    object.insert("identity".into(), serde_json::Value::String(identity.into()));
+    Some(Request {
+        version: PROTOCOL_VERSION,
+        id: format!("gossip-{}", now()),
+        method: "message.receive".into(),
+        params,
+    })
+}
+
 async fn join_gossip_room(
     identity: String,
     room_id: String,
@@ -4326,18 +4349,8 @@ async fn join_gossip_room(
             let GossipEvent::Received(message) = event else {
                 continue;
             };
-            let Ok(mut params) = serde_json::from_slice::<serde_json::Value>(&message.content) else {
+            let Some(request) = gossip_receive_request(&message.content, &identity) else {
                 continue;
-            };
-            let Some(object) = params.as_object_mut() else {
-                continue;
-            };
-            object.insert("identity".into(), serde_json::Value::String(identity.clone()));
-            let request = Request {
-                version: PROTOCOL_VERSION,
-                id: format!("gossip-{}", now()),
-                method: "message.receive".into(),
-                params,
             };
             let _ = receive_message(&request, &store);
         }
@@ -5575,27 +5588,8 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             );
         }
     }
-    // Split identities (#56): a peer record may be keyed on either the
-    // sender's identity key (`sender.peer_id` — what everything downstream is
-    // attributed to) or its iroh endpoint id (`sender.endpoint_id`), because
-    // pairing by endpoint ref records the latter while messages always sign
-    // with the former. Attribution and grants stay keyed on the
-    // signature-verified signer, so accepting either key only widens "is a
-    // known record" — never whose conversation a message lands in.
-    //
-    // An exact signer match is sufficient on its own: the signature is the
-    // authentication, and the endpoint claim is routing metadata that can lag
-    // reality (a lost endpoint key silently falls back to the identity key, so
-    // the claim no longer matches the record's known endpoint — the fourth
-    // #56 bite, which cost a wake-on-call E2E leg). The endpoint conjunct
-    // remains for the endpoint-keyed match, where it is the only binding.
-    let known_peer = state.peers.iter().any(|peer| {
-        peer.identity == receiving_identity
-            && (peer.id == envelope.sender.peer_id
-                || (!envelope.sender.endpoint_id.is_empty()
-                    && peer.id == envelope.sender.endpoint_id
-                    && peer.knows_endpoint(&envelope.sender.endpoint_id)))
-    });
+    // Split identities (#56): either key counts (`is_known_sender`).
+    let known_peer = is_known_sender(&state, &receiving_identity, &envelope);
     // A verified ticket (issuer = this identity, unexpired, unrevoked,
     // subject-bound, contains message.receive) is the sender's standing
     // authorization: it satisfies the gate even when the grant has not been
@@ -5609,6 +5603,11 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             envelope.conversation.as_deref(),
         );
     drop(state);
+    if known_peer && envelope.swap.is_some() {
+        // A contact who added our card again from an invite or QR code:
+        // nothing to add, but the token is spent, so a copy adds no one.
+        use_up_swap(store, &receiving_identity, &envelope);
+    }
     if !known_peer {
         // They added us from our invite or QR code and brought its token
         // back: now a contact, the message arrives as one (swaps.rs).
@@ -5942,15 +5941,23 @@ fn admit_by_swap(
         return false;
     };
     let sender = &envelope.sender.peer_id;
+    let mut state = store.lock().expect("store mutex poisoned");
+    // Added since the caller looked (their messages come on parallel
+    // streams, each with the token): receive this one as a contact's.
+    if is_known_sender(&state, identity, envelope) {
+        return true;
+    }
     // Set by the transport only when the QUIC remote is the claimed
-    // endpoint; a message relayed any other way (a room's gossip) can't swap.
-    let Some(remote_addr) =
-        request_text(&request.params, REMOTE_ADDR_PARAM).filter(|addr| addr.len() <= MAX_REQUEST_ADDR_BYTES)
-    else {
+    // endpoint, and dropped from room gossip; the id check is a second
+    // guard against a relayed copy.
+    let Some(remote_addr) = request_text(&request.params, REMOTE_ADDR_PARAM).filter(|addr| {
+        addr.len() <= MAX_REQUEST_ADDR_BYTES
+            && serde_json::from_str::<EndpointAddr>(addr)
+                .is_ok_and(|parsed| parsed.id.to_string() == envelope.sender.endpoint_id)
+    }) else {
         tracing::info!(target: "idfon.daemon", identity = %identity, sender = %sender, "swap token ignored: not over the sender's own connection");
         return false;
     };
-    let mut state = store.lock().expect("store mutex poisoned");
     if state
         .blocked_senders
         .iter()
@@ -5963,6 +5970,13 @@ fn admit_by_swap(
         return false;
     };
     let name = swaps::contact_name(&state, identity, envelope);
+    // What they wrote before they had our card waits in Requests: it is a
+    // contact's now.
+    let held = state
+        .contact_requests
+        .iter()
+        .position(|held| held.identity == identity && &held.peer_id == sender)
+        .map(|index| state.contact_requests.remove(index));
     let peer = admit_contact(
         &mut state,
         identity,
@@ -5971,10 +5985,16 @@ fn admit_by_swap(
             endpoint_id: &envelope.sender.endpoint_id,
             endpoint_addr: Some(remote_addr),
             name,
-            introduced_by: None,
+            introduced_by: held
+                .as_ref()
+                .and_then(|held| held.introduction.as_ref())
+                .map(idfon_protocol::IntroducedBy::from),
             conversation: None,
         },
     );
+    if let Some(held) = &held {
+        deliver_held(&mut state, held, None);
+    }
     push_event(
         &mut state,
         identity,
@@ -5982,16 +6002,53 @@ fn admit_by_swap(
         "contact.swapped",
         serde_json::json!({"peer": peer, "via": used.via}),
     );
-    let data_dir = state.data_dir.clone();
-    if let Err(error) = state.save(&data_dir) {
-        tracing::warn!(target: "idfon.daemon", error = %error, "could not persist the swap");
-    }
+    state.save_or_warn();
     drop(state);
     tracing::info!(target: "idfon.daemon", identity = %identity, peer = %peer.id, via = %used.via, "contact added by swap token");
-    if let Some(slug) = used.slug {
-        links::delete_invite_later(Arc::clone(store), identity.into(), slug);
-    }
+    links::delete_used_invites_later(Arc::clone(store));
     true
+}
+
+/// A contact brought back a token `identity` minted: it is used up (and an
+/// invite's link deleted) without adding anyone.
+fn use_up_swap(store: &Arc<Mutex<Store>>, identity: &str, envelope: &idfon_protocol::MessageEnvelope) {
+    let Some(token) = envelope.swap.as_deref() else {
+        return;
+    };
+    let mut state = store.lock().expect("store mutex poisoned");
+    if swaps::take(&mut state, identity, token, introductions::epoch_now()).is_none() {
+        return;
+    }
+    state.save_or_warn();
+    drop(state);
+    tracing::info!(target: "idfon.daemon", identity = %identity, sender = %envelope.sender.peer_id, "swap token used up by a contact");
+    links::delete_used_invites_later(Arc::clone(store));
+}
+
+/// Whether `envelope`'s sender is a peer of `identity`.
+///
+/// Split identities (#56): a peer record may be keyed on either the
+/// sender's identity key (`sender.peer_id` — what everything downstream is
+/// attributed to) or its iroh endpoint id (`sender.endpoint_id`), because
+/// pairing by endpoint ref records the latter while messages always sign
+/// with the former. Attribution and grants stay keyed on the
+/// signature-verified signer, so accepting either key only widens "is a
+/// known record" — never whose conversation a message lands in.
+///
+/// An exact signer match is sufficient on its own: the signature is the
+/// authentication, and the endpoint claim is routing metadata that can lag
+/// reality (a lost endpoint key silently falls back to the identity key, so
+/// the claim no longer matches the record's known endpoint — the fourth
+/// #56 bite, which cost a wake-on-call E2E leg). The endpoint conjunct
+/// remains for the endpoint-keyed match, where it is the only binding.
+fn is_known_sender(state: &Store, identity: &str, envelope: &idfon_protocol::MessageEnvelope) -> bool {
+    state.peers.iter().any(|peer| {
+        peer.identity == identity
+            && (peer.id == envelope.sender.peer_id
+                || (!envelope.sender.endpoint_id.is_empty()
+                    && peer.id == envelope.sender.endpoint_id
+                    && peer.knows_endpoint(&envelope.sender.endpoint_id)))
+    })
 }
 
 /// A verified message from a sender who isn't a peer: hold plain text as a
@@ -6302,6 +6359,51 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
 /// `request.accept` — make the sender a peer, grant `message.send` and
 /// `message.receive` (scoped to `conversation` when given), then deliver the
 /// held messages the grant covers as ordinary `message.received` events.
+/// A held request's messages as received from a contact now (its sender was
+/// just admitted). Held messages outside `conversation`, when one is given,
+/// stay undelivered: the sender is admitted to that conversation only.
+fn deliver_held(state: &mut Store, held: &idfon_protocol::ContactRequest, conversation: Option<&str>) {
+    let identity = &held.identity;
+    for message in held
+        .messages
+        .iter()
+        .filter(|message| conversation.is_none() || message.conversation.as_deref() == conversation)
+    {
+        if state.received.iter().any(|known| {
+            &known.identity == identity
+                && known.peer_id == held.peer_id
+                && known.idempotency_key == message.idempotency_key
+                && known.conversation == message.conversation
+        }) {
+            continue;
+        }
+        // Into the receive path's duplicate index; the signature was
+        // verified when the message was held.
+        state.received.push(ReceivedKey::new(
+            identity,
+            &held.peer_id,
+            &message.idempotency_key,
+            message.conversation.as_deref(),
+            &message.message_id,
+            &message.text,
+        ));
+        state.trim_history();
+        push_event(
+            state,
+            identity,
+            format!("evt_{}", message.message_id),
+            "message.received",
+            serde_json::json!({
+                "message_id": message.message_id,
+                "peer_id": held.peer_id,
+                "conversation": message.conversation,
+                "idempotency_key": message.idempotency_key,
+                "text": message.text,
+            }),
+        );
+    }
+}
+
 fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let invalid = |message: &str| {
         error_response(
@@ -6363,46 +6465,7 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             conversation: conversation.clone(),
         },
     );
-    // Held messages outside an accepted conversation stay undelivered: the
-    // sender is admitted to that conversation only.
-    for message in held
-        .messages
-        .iter()
-        .filter(|message| conversation.is_none() || message.conversation == conversation)
-    {
-        if state.received.iter().any(|known| {
-            known.identity == identity
-                && known.peer_id == held.peer_id
-                && known.idempotency_key == message.idempotency_key
-                && known.conversation == message.conversation
-        }) {
-            continue;
-        }
-        // Into the receive path's duplicate index; the signature was
-        // verified when the message was held.
-        state.received.push(ReceivedKey::new(
-            &identity,
-            &held.peer_id,
-            &message.idempotency_key,
-            message.conversation.as_deref(),
-            &message.message_id,
-            &message.text,
-        ));
-        state.trim_history();
-        push_event(
-            &mut state,
-            &identity,
-            format!("evt_{}", message.message_id),
-            "message.received",
-            serde_json::json!({
-                "message_id": message.message_id,
-                "peer_id": held.peer_id,
-                "conversation": message.conversation,
-                "idempotency_key": message.idempotency_key,
-                "text": message.text,
-            }),
-        );
-    }
+    deliver_held(&mut state, &held, conversation.as_deref());
     state.contact_requests.remove(index);
     tracing::info!(target: "idfon.daemon", identity = %identity, request_id = %request_id, peer = %peer.id, conversation = ?conversation, "contact request accepted");
     let data_dir = state.data_dir.clone();
@@ -15841,6 +15904,178 @@ mod tests {
             .unwrap()
             .iter()
             .any(|request| request["peer_id"] == eve.peer_id.as_str()));
+    }
+
+    /// A token adds no one from a copy of a message: not when the connection
+    /// address names another endpoint, not over room gossip (which drops
+    /// the param). Over Jane's own connection it adds her, and what she
+    /// wrote before (held in Requests) arrives in her chat. A message from
+    /// someone who is a contact by then arrives as theirs, and a token a
+    /// contact brings back is used up without adding anyone.
+    #[test]
+    fn a_swap_needs_the_senders_own_connection_and_settles_what_waited() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let don = IntroNode::new("settle-don");
+        let jane = IntroNode::new("settle-jane");
+        let kim = IntroNode::new("settle-kim");
+        let address_of = |node: &IntroNode| {
+            let endpoint: iroh::EndpointId = node.endpoint.parse().unwrap();
+            serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap()
+        };
+        // Jane's next send as `message.receive` params for Don, with
+        // `address` as the connection's.
+        let next_from_jane = |address: Option<String>| -> (idfon_protocol::MessageEnvelope, serde_json::Value) {
+            for _ in 0..200 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if let Some((_, envelope)) = jane.fake.take_sent_to().into_iter().next() {
+                    let mut params = serde_json::to_value(&envelope).unwrap();
+                    params["identity"] = "default".into();
+                    if let Some(address) = address {
+                        params[REMOTE_ADDR_PARAM] = address.into();
+                    }
+                    return (envelope, params);
+                }
+            }
+            panic!("nothing sent");
+        };
+        let send = |text: &str, key: &str| {
+            jane.rpc(
+                "message.send",
+                serde_json::json!({"to": don.peer_id, "text": text, "idempotency_key": key, "retries": 0}),
+            );
+        };
+        let tokens = || don.store.lock().unwrap().swap_tokens.len();
+
+        // Jane had Don's plain card and wrote first: held.
+        let card = don.rpc("contact.export", serde_json::json!({}))["link"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let card = idfon_protocol::vcf::add_link_from_str(&card).unwrap();
+        jane.rpc(
+            "peer.add",
+            serde_json::json!({"contact_ticket": card.contact, "name": "Don"}),
+        );
+        jane.rpc(
+            "access.grant",
+            serde_json::json!({"identity": "default", "subject": don.peer_id, "capability": "message.send"}),
+        );
+        send("hello, it's Jane", "j0");
+        let (_, params) = next_from_jane(Some(address_of(&jane)));
+        assert!(don.call("message.receive", params).ok);
+        assert_eq!(
+            don.rpc("request.list", serde_json::json!({}))["requests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Then she scans his code.
+        let qr = don.rpc("contact.export", serde_json::json!({"swap": true}))["link"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let token = idfon_protocol::vcf::add_link_from_str(&qr).unwrap().swap.unwrap();
+        swaps::set_pending(
+            &mut jane.store.lock().unwrap(),
+            "default",
+            &don.peer_id,
+            &token,
+            introductions::epoch_now(),
+        );
+
+        // A connection address for another endpoint: held, token kept.
+        send(&greeting("Jane"), "j1");
+        let (_, params) = next_from_jane(Some(address_of(&kim)));
+        assert!(don.call("message.receive", params).ok);
+        assert!(don
+            .store
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .all(|peer| peer.id != jane.peer_id));
+        assert_eq!(tokens(), 1);
+
+        // Room gossip with the param added by whoever published it: dropped.
+        send(&greeting("Jane"), "j2");
+        let (_, params) = next_from_jane(Some(address_of(&jane)));
+        let request = gossip_receive_request(&serde_json::to_vec(&params).unwrap(), "default").unwrap();
+        assert!(request.params.get(REMOTE_ADDR_PARAM).is_none());
+        assert!(receive_message(&request, &don.store).ok);
+        assert!(don
+            .store
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .all(|peer| peer.id != jane.peer_id));
+        assert_eq!(tokens(), 1);
+
+        // Over her own connection: added, and what waited is in her chat.
+        send(&greeting("Jane"), "j3");
+        let (_, params) = next_from_jane(Some(address_of(&jane)));
+        assert!(don.call("message.receive", params).ok);
+        assert_eq!(don.peer(&jane.peer_id).name, "Jane");
+        assert_eq!(tokens(), 0);
+        assert!(
+            don.rpc("request.list", serde_json::json!({}))["requests"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "her request is settled"
+        );
+        let texts: Vec<String> = don.rpc("event.list", serde_json::json!({"type": "message.received"}))["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["data"]["peer_id"] == jane.peer_id.as_str())
+            .map(|event| event["data"]["text"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(texts.iter().any(|text| text == "hello, it's Jane"), "{texts:?}");
+
+        // A message that saw her as a stranger, checked after she was
+        // added (parallel streams): received as hers, nothing taken.
+        swaps::set_pending(
+            &mut jane.store.lock().unwrap(),
+            "default",
+            &don.peer_id,
+            &"f".repeat(32),
+            introductions::epoch_now(),
+        );
+        send("and another", "j4");
+        let (envelope, params) = next_from_jane(Some(address_of(&jane)));
+        assert!(admit_by_swap(
+            &rpc("message.receive", params),
+            &don.store,
+            "default",
+            &envelope
+        ));
+
+        // A contact who adds his card again from a new code: used up, no
+        // second contact.
+        let again = don.rpc("contact.export", serde_json::json!({"swap": true}))["link"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let again = idfon_protocol::vcf::add_link_from_str(&again).unwrap().swap.unwrap();
+        assert_eq!(tokens(), 1);
+        swaps::set_pending(
+            &mut jane.store.lock().unwrap(),
+            "default",
+            &don.peer_id,
+            &again,
+            introductions::epoch_now(),
+        );
+        let peers = don.store.lock().unwrap().peers.len();
+        send("me again", "j5");
+        let (_, params) = next_from_jane(Some(address_of(&jane)));
+        assert!(don.call("message.receive", params).ok);
+        assert_eq!(tokens(), 0, "spent");
+        assert_eq!(don.store.lock().unwrap().peers.len(), peers);
     }
 
     fn rpc(method: &str, params: serde_json::Value) -> Request {
