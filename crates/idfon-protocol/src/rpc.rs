@@ -225,6 +225,11 @@ methods! {
         /// Contact ticket from a vCard.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub contact_ticket: Option<ContactCard>,
+        /// The swap token an invite or QR code's add link carries: kept and
+        /// attached to messages to them, so they add you back (the result
+        /// says `swap: true`; docs/protocol.md "Swap tokens").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub swap: Option<String>,
     }
     "peer.update" => PeerUpdate {
         #[serde(rename = "ref", alias = "peer")]
@@ -315,6 +320,10 @@ methods! {
         /// As for `contact.ticket`; applies to our own card only.
         #[serde(default, skip_serializing_if = "is_false")]
         pub direct: bool,
+        /// Our own card's QR code: its link carries a swap token that works
+        /// once, for 10 minutes (docs/protocol.md "Swap tokens").
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub swap: bool,
     }
     // Introductions (docs/protocol.md "Introductions").
     "contact.introduce" => ContactIntroduce {
@@ -655,6 +664,31 @@ mod tests {
         );
         assert_eq!(request.method, "peer.add");
         assert_eq!(request.params, serde_json::json!({"ref": "alice"}));
+    }
+
+    #[test]
+    fn swap_params_go_on_the_wire_only_when_set() {
+        let add = Request::call(
+            "t",
+            &PeerAdd {
+                peer: Some("don".into()),
+                swap: Some("0123abcd".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(add.params, serde_json::json!({"ref": "don", "swap": "0123abcd"}));
+        let code = Request::call(
+            "t",
+            &ContactExport {
+                swap: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code.params, serde_json::json!({"swap": true}));
+        assert_eq!(
+            Request::call("t", &ContactExport::default()).params,
+            serde_json::json!({})
+        );
     }
 
     #[test]
