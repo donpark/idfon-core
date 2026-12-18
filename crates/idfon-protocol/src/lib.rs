@@ -318,7 +318,7 @@ pub struct Identity {
     /// contact, never by this flag (idfon-home docs/identity-cards.md
     /// "Identity follows the card").
     pub active: bool,
-    /// `"ask"`: ask before sharing my card (advisory; your card carries it).
+    /// `"ask"`: Ask Contacts Not to Share My Card (advisory; your card carries it).
     /// Absent = ok.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
@@ -523,8 +523,8 @@ pub struct Peer {
     /// that carried one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduced_by: Option<IntroducedBy>,
-    /// This contact's sharing preference: `"ask"` (ask before sharing their
-    /// card), from their card or `IDFON-SHARE/1`. Absent = ok.
+    /// This contact's sharing preference: `"ask"` (they asked people not to
+    /// share their card), from their card or `IDFON-SHARE/1`. Absent = ok.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
     /// Their message doorbell key (base64 X-Wing public key), from their
@@ -810,8 +810,8 @@ pub struct ContactTicket {
     pub device_class: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
-    /// `"ask"`: the card's owner asked to be asked before their card is
-    /// shared (advisory). Absent = ok.
+    /// `"ask"`: the card's owner asked people not to share their card
+    /// (advisory). Absent = ok.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
 }

@@ -15122,7 +15122,7 @@ mod tests {
             )
             .contains("themselves"));
 
-        // Stella asked to be asked (her IDFON-SHARE/1, recorded by the app).
+        // Stella asked people not to share her card (her IDFON-SHARE/1, recorded by the app).
         assert!(don
             .error("peer.update", serde_json::json!({"ref": "Stella", "share": "maybe"}))
             .contains("share must be"));

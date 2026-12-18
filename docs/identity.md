@@ -146,9 +146,9 @@ card plus a token signed by you, naming who introduced whom to whom
 protocol.md, "Introductions"; the notices in chat-envelopes.md). The person
 introduced sees "introduced by Don" on your recipient's contact request.
 
-- **Ask Before Sharing My Card** is `identity.update { share: "ask" }`. Your
+- **Ask Contacts Not to Share My Card** is `identity.update { share: "ask" }`. Your
   card carries it and `IDFON-SHARE/1` tells your contacts. It is advisory: a
-  sharer's app asks first, and nothing can enforce it.
+  sharer's app reminds them first, and nothing can enforce it.
 - **An introduction grants, adds or accepts nothing.** `peer.add` and
   `request.accept` stay a person's decision; a held request with an
   introduction is still only a request.
@@ -174,7 +174,7 @@ introduced sees "introduced by Don" on your recipient's contact request.
   the identity's endpoint has run once.
 - `identity.rename { name }` changes your name, which your named card shows;
   the anonymous identity's name can't change. `identity.update { share }` sets
-  Ask Before Sharing My Card (`"ask"` | `"ok"`).
+  Ask Contacts Not to Share My Card (`"ask"` | `"ok"`).
 - `identity.create` and `identity.delete` are refused: the pair is fixed.
   `identity.use` is gone (requests route by contact).
 - `daemon.status` reports `default` as `identity`.

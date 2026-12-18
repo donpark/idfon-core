@@ -217,8 +217,8 @@ pub struct AddLink {
     pub intro: Option<Introduction>,
 }
 
-/// The `share` value of a card, peer or identity: `"ask"` (ask before sharing
-/// my card) or absent (ok).
+/// The `share` value of a card, peer or identity: `"ask"` (Ask Contacts Not to Share My
+/// Card) or absent (ok).
 pub const SHARE_ASK: &str = "ask";
 /// The explicit "ok" spelling RPCs accept and report.
 pub const SHARE_OK: &str = "ok";

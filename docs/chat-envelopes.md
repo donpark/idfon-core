@@ -405,12 +405,12 @@ IDFON-SHARE/1
 share=ask
 ```
 
-`share=ask` (Ask Before Sharing My Card) or `share=ok`. Sent to every contact
+`share=ask` (Ask Contacts Not to Share My Card) or `share=ok`. Sent to every contact
 when it changes and once to new contacts. Durable (outbox). The receiver
 records it with `peer.update { ref, share }` (`Peer.share`). Your card
 carries it too (`share: "ask"` in the contact ticket, absent = ok, set with
 `identity.update { share }`) for people who add you later. It is advisory:
-a sharer's app asks "Stella asked to be asked before her card is shared.
+a sharer's app reminds them "Stella asked people not to share their card.
 Share anyway?", and nothing enforces it. The daemon does not interpret the
 envelope. Agents drop it.
 
