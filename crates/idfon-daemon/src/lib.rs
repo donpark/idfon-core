@@ -3097,8 +3097,8 @@ impl Prefer {
 /// `Backend`'s `async fn` is not object-safe.
 enum GatewayBackend {
     Direct(IrohBackend),
-    Edge(EdgeBackend),
-    Auto(FallbackBackend<IrohBackend, EdgeBackend>),
+    Edge(EdgeToDevice),
+    Auto(FallbackBackend<IrohBackend, EdgeToDevice>),
 }
 
 impl Backend for GatewayBackend {
@@ -3125,22 +3125,71 @@ fn edge_config() -> (Option<String>, Vec<(String, String)>) {
     (base, headers)
 }
 
+/// The edge leg. The edge dials the ref in the URL as an endpoint, and a
+/// contact's account key is not one (docs/multi-device.md §5): a ref naming
+/// a contact of `identity` goes to the edge as its device's endpoint id
+/// ([`device_ref`]); any other ref as given.
+struct EdgeToDevice {
+    edge: EdgeBackend,
+    store: Arc<Mutex<Store>>,
+    identity: String,
+}
+
+impl Backend for EdgeToDevice {
+    async fn fetch(&self, caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
+        let device = {
+            let state = self.store.lock().expect("store mutex poisoned");
+            device_ref(&state, Some(&self.identity), account)
+        };
+        self.edge.fetch(caller, &device, path).await
+    }
+}
+
+/// The endpoint id an edge URL names for `reference`: the device of one of
+/// your identities (by account key or handle) or of a contact (by id, name,
+/// alias or endpoint; of `identity` when given), else `reference` itself.
+fn device_ref(state: &Store, identity: Option<&str>, reference: &str) -> String {
+    let own = state.identities.iter().find(|own| {
+        own.public_key
+            .as_deref()
+            .is_some_and(|key| key.eq_ignore_ascii_case(reference) || idfon_core::account_alias(key) == reference)
+    });
+    own.and_then(|own| own.endpoint_id.clone())
+        .or_else(|| {
+            state
+                .peers
+                .iter()
+                .filter(|peer| identity.is_none_or(|identity| peer.identity == identity))
+                .find(|peer| peer_matches(peer, reference))
+                .and_then(|peer| peer.endpoint_id.clone())
+        })
+        .unwrap_or_else(|| reference.to_owned())
+}
+
 /// Builds the gateway backend for `prefer`. `Edge` without `IDFON_EDGE_URL` is
 /// an operator error; `Auto` degrades to direct.
-fn gateway_backend(direct: IrohBackend, prefer: Prefer) -> Result<GatewayBackend, String> {
+fn gateway_backend(
+    direct: IrohBackend,
+    prefer: Prefer,
+    store: Arc<Mutex<Store>>,
+    identity: &str,
+) -> Result<GatewayBackend, String> {
     let (base, headers) = edge_config();
+    let edge = |base: String| -> Result<EdgeToDevice, String> {
+        Ok(EdgeToDevice {
+            edge: EdgeBackend::new(base, headers.clone()).map_err(|error| error.to_string())?,
+            store: store.clone(),
+            identity: identity.to_owned(),
+        })
+    };
     match prefer {
         Prefer::Direct => Ok(GatewayBackend::Direct(direct)),
         Prefer::Edge => {
             let base = base.ok_or("--prefer edge requires IDFON_EDGE_URL")?;
-            let edge = EdgeBackend::new(base, headers).map_err(|error| error.to_string())?;
-            Ok(GatewayBackend::Edge(edge))
+            Ok(GatewayBackend::Edge(edge(base)?))
         }
         Prefer::Auto => match base {
-            Some(base) => {
-                let edge = EdgeBackend::new(base, headers).map_err(|error| error.to_string())?;
-                Ok(GatewayBackend::Auto(FallbackBackend::new(direct, edge)))
-            }
+            Some(base) => Ok(GatewayBackend::Auto(FallbackBackend::new(direct, edge(base)?))),
             None => Ok(GatewayBackend::Direct(direct)),
         },
     }
@@ -3192,12 +3241,12 @@ async fn start_gateway(
     let direct = IrohBackend::new(
         transport,
         PeerStoreResolver {
-            store,
+            store: store.clone(),
             identity: identity.to_owned(),
         },
     )
     .map_err(io::Error::other)?;
-    let backend = gateway_backend(direct, prefer).map_err(io::Error::other)?;
+    let backend = gateway_backend(direct, prefer, store, identity).map_err(io::Error::other)?;
     let token = idfon_core::IdentityKey::generate().encode();
     let handle = idfon_gateway::serve(
         GatewayConfig {
@@ -3356,22 +3405,7 @@ fn gateway_stop(request: &Request, identity: &str) -> Response {
 /// given.
 fn web_url(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let reference = request_text(&request.params, "ref").unwrap_or_default();
-    let reference = {
-        let state = store.lock().expect("store mutex poisoned");
-        state
-            .identities
-            .iter()
-            .find(|identity| identity.public_key.as_deref() == Some(reference.as_str()))
-            .and_then(|identity| identity.endpoint_id.clone())
-            .or_else(|| {
-                state
-                    .peers
-                    .iter()
-                    .find(|peer| peer_matches(peer, &reference))
-                    .and_then(|peer| peer.endpoint_id.clone())
-            })
-            .unwrap_or(reference)
-    };
+    let reference = device_ref(&store.lock().expect("store mutex poisoned"), None, &reference);
     let path = request_text(&request.params, "path").unwrap_or_default();
     match edge_url(edge_config().0, &reference, &path) {
         Ok(url) => success(request, serde_json::json!({"url": url})),
@@ -14263,6 +14297,38 @@ mod tests {
         assert!(result["clients"].is_u64());
         assert_eq!(result["build"]["stale"], false);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The edge dials the ref in a URL as an endpoint: an account key is
+    /// never one, so `web.url` and the gateway's edge leg name the device.
+    #[test]
+    fn edge_urls_name_a_device_never_an_account() {
+        let dir = temp_dir("device-ref");
+        let mut state = Store::load(&dir).unwrap();
+        let account = state.identity_key(DEFAULT_IDENTITY).unwrap().peer_id();
+        let endpoint = state.endpoint_key(DEFAULT_IDENTITY).unwrap().peer_id();
+        state
+            .identities
+            .iter_mut()
+            .find(|identity| identity.id == DEFAULT_IDENTITY)
+            .unwrap()
+            .endpoint_id = Some(endpoint.clone());
+        assert_eq!(device_ref(&state, None, &account), endpoint);
+        assert_eq!(device_ref(&state, None, &idfon_core::account_alias(&account)), endpoint);
+        let ana_account = idfon_core::IdentityKey::generate().peer_id();
+        let ana_phone = idfon_core::IdentityKey::generate().peer_id();
+        let mut ana = test_peer(&ana_account, DEFAULT_IDENTITY, "Ana");
+        ana.endpoint_id = Some(ana_phone.clone());
+        state.peers.push(ana);
+        assert_eq!(device_ref(&state, Some(DEFAULT_IDENTITY), &ana_account), ana_phone);
+        assert_eq!(device_ref(&state, Some(DEFAULT_IDENTITY), "Ana"), ana_phone);
+        assert_eq!(
+            device_ref(&state, Some(ANONYMOUS_IDENTITY), "Ana"),
+            "Ana",
+            "another identity's contact is not looked up"
+        );
+        let stranger = idfon_core::IdentityKey::generate().peer_id();
+        assert_eq!(device_ref(&state, None, &stranger), stranger);
     }
 
     #[test]

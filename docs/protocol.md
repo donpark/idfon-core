@@ -139,6 +139,11 @@ or an agent holder). Your own accounts and ids that are not keys take any
 endpoint. A newer set, from a card or a message, replaces the contact's
 endpoints.
 
+The edge dials the ref in a URL as an endpoint, and an account key is not
+one: `web.url` and the gateway's edge leg (`--prefer edge`/`auto`) put a
+contact or one of your identities (by id, handle, name or alias) into the
+URL as its device's endpoint id; any other ref goes in as given.
+
 `ring_score` (integer `0..=100`) is how urgent/important **this device's**
 calls to that peer are: the sender's default, sent with every call (invite
 `score=` line, edge ring `score`). It is **optional**: absent means unset, and
