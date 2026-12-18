@@ -48,7 +48,7 @@ strip = "symbols"
 #   media's path, less its MTU probes. Built with `crypto-aws-lc-rs`, the provider
 #   idfon-core installs, and `openh264` (idfon-media/Cargo.toml).
 # - iroh + noq: donpark/iroh branch idfon-1.7-21eba9a on iroh v1.7.0, and donpark/noq
-#   branch idfon-1.7-192aa48 on noq v1.7.0 (2026-12-11).
+#   branch idfon-1.7-d7a1a35 on noq main d7a1a35 (2026-12-18).
 #   Nat traversal gate: an endpoint with hooks keeps strangers on the relay until it
 #   allows direct paths (n0-computer/iroh#3535; idfon-home docs/ip-exposure.md).
 #   Without hooks, behaves as 1.7.0. Used by the `relay-gate` feature of idfon-core.
@@ -88,9 +88,9 @@ iroh = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870
 iroh-base = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
 iroh-dns = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
 iroh-relay = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
-noq = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
-noq-proto = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
-noq-udp = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
+noq = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
+noq-proto = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
+noq-udp = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
 netwatch = { git = "https://github.com/donpark/net-tools", rev = "759bc5c5bd966e7c3d8eeb5ac428e07ca8be3a65" }
 
 [patch."https://github.com/moq-dev/moq"]
