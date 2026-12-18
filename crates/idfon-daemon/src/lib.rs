@@ -4291,6 +4291,7 @@ fn gossip_receive_request(content: &[u8], identity: &str) -> Option<Request> {
     let mut params = serde_json::from_slice::<serde_json::Value>(content).ok()?;
     let object = params.as_object_mut()?;
     object.remove(REMOTE_ADDR_PARAM);
+    object.remove(&format!("{REMOTE_ADDR_PARAM}_bytes"));
     object.insert("identity".into(), serde_json::Value::String(identity.into()));
     Some(Request {
         version: PROTOCOL_VERSION,
@@ -5851,6 +5852,16 @@ fn oversized_field(envelope: &idfon_protocol::MessageEnvelope) -> Option<&'stati
 /// Param the transport receiver adds to `message.receive`: the sender's dial
 /// address as the connection saw it (JSON text). Kept with a contact request.
 const REMOTE_ADDR_PARAM: &str = "remote_endpoint_addr";
+
+/// The transport's address for the connection a message came over: only the
+/// string form the transport writes, never `request_text`'s `_bytes`
+/// fallback, which room gossip could carry.
+fn transport_remote_addr(params: &serde_json::Value) -> Option<String> {
+    params
+        .get(REMOTE_ADDR_PARAM)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
 /// Contact-request bounds (docs/protocol.md "Contact requests"): pending
 /// senders per identity (the oldest is dropped), messages held per sender,
 /// and bytes per held text.
@@ -5950,7 +5961,7 @@ fn admit_by_swap(
     // Set by the transport only when the QUIC remote is the claimed
     // endpoint, and dropped from room gossip; the id check is a second
     // guard against a relayed copy.
-    let Some(remote_addr) = request_text(&request.params, REMOTE_ADDR_PARAM).filter(|addr| {
+    let Some(remote_addr) = transport_remote_addr(&request.params).filter(|addr| {
         addr.len() <= MAX_REQUEST_ADDR_BYTES
             && serde_json::from_str::<EndpointAddr>(addr)
                 .is_ok_and(|parsed| parsed.id.to_string() == envelope.sender.endpoint_id)
@@ -6167,7 +6178,7 @@ fn hold_contact_request(
     }
     // Only an address for the signed endpoint claim: room gossip hands raw
     // JSON to `message.receive`, so a relayer could add this param.
-    if let Some(address) = request_text(&request.params, REMOTE_ADDR_PARAM).filter(|address| {
+    if let Some(address) = transport_remote_addr(&request.params).filter(|address| {
         address.len() <= MAX_REQUEST_ADDR_BYTES
             && serde_json::from_str::<EndpointAddr>(address)
                 .is_ok_and(|parsed| parsed.id.to_string() == envelope.sender.endpoint_id)
@@ -16014,6 +16025,23 @@ mod tests {
             .iter()
             .all(|peer| peer.id != jane.peer_id));
         assert_eq!(tokens(), 1);
+
+        // Or as the `_bytes` form other params may take: not the transport's.
+        send(&greeting("Jane"), "j2b");
+        let (_, mut params) = next_from_jane(None);
+        let spelled: Vec<u32> = address_of(&jane).chars().map(u32::from).collect();
+        params[format!("{REMOTE_ADDR_PARAM}_bytes")] = serde_json::json!(spelled);
+        assert!(don.call("message.receive", params.clone()).ok);
+        assert!(don
+            .store
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .all(|peer| peer.id != jane.peer_id));
+        assert_eq!(tokens(), 1);
+        let request = gossip_receive_request(&serde_json::to_vec(&params).unwrap(), "default").unwrap();
+        assert!(request.params.get(format!("{REMOTE_ADDR_PARAM}_bytes")).is_none());
 
         // Over her own connection: added, and what waited is in her chat.
         send(&greeting("Jane"), "j3");
