@@ -118,11 +118,13 @@ a Mac and an iPhone online together — which for this user is always — you ge
 exactly the relay/Pkarr conflict and split-brain QUIC handshakes. Never copy a
 transport key. Linking a device **issues a new device key**, always.
 
-**Status:** the account/endpoint key split is implemented. New identities use a
-dedicated `endpoint-<id>.key` for transport and the identity key for account
-signing. Existing endpoint bindings remain stable. Account-addressed peers,
-device metadata, sender delivery policy, standard contact tickets, and
-endpoint-aware calls are implemented.
+**Status (2026-12-18):** implemented, with signed device sets (§5). Every
+identity's key only signs; each device runs its own `endpoint-<id>.key`. The
+2026-09-16 split covered new identities only and fell back to the identity
+key for older ones; the 2026-11-24 "one identity" change then stopped making
+endpoint keys at all, so until 2026-12-18 every endpoint ran its identity
+key. Account-addressed peers, device metadata, sender delivery policy,
+standard contact tickets, and endpoint-aware calls are implemented.
 
 ### Account-addressed peers
 
@@ -148,6 +150,84 @@ room fan-out (`docs/chatrooms.md`) is the closest existing machinery.
 A peer's device set is carried in the standard contact/device ticket and peer
 record, distributed over the existing Iroh channel when a device is added or
 updated. No DNS, WebFinger, or directory service is required by the prototype.
+
+## 5. Signed device sets (2026-12-18)
+
+The identity key signs the list of endpoints it runs on; contacts dial only
+what it signed. Code: `idfon_core::devices` (the token), idfon-daemon
+`devices.rs` (keys, own sets, contacts' sets).
+
+**Keys.** `identity-<id>.key` signs messages, cards, tickets and sets, and
+never runs an endpoint. `endpoint-<id>.key` is this device's transport key.
+Loading the store makes it when missing (a new install, a profile carried by
+Transfer to New iPhone, which leaves it behind, an identity from before this
+change) and replaces one that holds the identity key. It is never copied.
+
+**The token.** `d1.` then unpadded base64url of `version (u64 BE) ‖ count
+(u8) ‖ endpoint ids (32 bytes each) ‖ Ed25519 signature`. The signature
+covers `idfon-device-set/1\n ‖ account key ‖ version ‖ count ‖ endpoints`,
+so it can't be taken for any other signature by the same key. One to eight
+endpoints, no repeats, never the account key. One device: 143 characters.
+The account id is not in the token; the reader knows whose it should be
+(the card's `account_id`, the message's signer) and verifies against that.
+
+**Versions.** Seconds since the epoch, or one past the previous version when
+the clock hasn't passed it. A contact keeps the highest version it has
+verified; an older set changes nothing, so an old set can't be replayed. A
+restored or transferred identity outranks the old phone without knowing its
+number.
+
+**Where sets travel.** The identity record (its own set, this device first,
+then devices enrolled on its own account's record); every card
+(`ContactTicket.device_set`); every direct message and every room message
+but call controls (`MessageEnvelope.device_set`, outside the message
+signature like `trace`: it carries its own); the contact record
+(`Peer.device_set`, the newest verified); a held contact request.
+
+**Rules.**
+
+1. A contact's endpoints come only from the newest set its account signed.
+   A card, `peer.add`, `peer.update` or `peer.device.*` naming an endpoint
+   no such set names is refused. A rename never trips this: only edits that
+   name endpoints are checked.
+2. A contact with no set is a single-key node (the edge, an agent holder, a
+   build from before this change): its only endpoint is its account key.
+   Once a set from that account has been seen, the account key is never an
+   endpoint again, so a copy of an old key can't come back.
+3. A direct message is taken only from an endpoint the signer's newest set
+   names (the stored one or the one it brings); the transport says which
+   endpoint the connection authenticated. Room gossip is relayed by members
+   and skips this check; its `sender.endpoint_id` claim counts only when a
+   set backs it.
+4. A newer verified set moves every record of the account: the primary
+   endpoint stays if still named, else the device that brought the set,
+   else the set's first. Devices no longer named are dropped.
+5. Own accounts (a record of one of this store's identities) and virtual ids
+   (an MCP server's `--account-id`, not a key) take endpoints as given: the
+   first is what this device signs, the second can't sign a message.
+6. A request naming a contact by one of its endpoint ids acts on the
+   contact's account (`endpoint_refs_to_accounts`): grants, tickets and
+   sessions are keyed on accounts.
+
+**What it buys.** No device can be cloned by copying files: the endpoint key
+stays behind, and a copy of the identity key alone dials nothing. A forged
+card (Ana's account, Mallory's endpoint) is refused, and a signed message
+can't be replayed from another endpoint. A new phone moves contacts as soon
+as it talks to them.
+
+**What it doesn't.** The identity key is still on the device, since it signs
+every message, so a thief who can open idfon can sign a newer set. Dropping
+a lost phone protects only when the thief can't use the app. Contacts learn
+a moved device from its next message (presence pings included); one that
+messages first waits in their outbox until then. An explicit announcement
+(a daemon-only control that agent holders ignore) is a follow-up.
+
+**Migration.** An identity from before this change gets an endpoint key on
+first start, so its endpoint id changes. Contacts holding its old card dial
+the old id, where nothing listens now. Two upgraded devices can't reach each
+other until one has the other's new card, so test contacts exchange cards
+again and agents are paired again. Single-key nodes (edge, holders) are
+unchanged.
 
 ## 6. Sender durability and state sync (implemented)
 
@@ -223,7 +303,8 @@ bound concurrently). Guarded by the
 
 ## 12. Sequencing and status
 
-1. Account/endpoint identity split — **implemented**.
+1. Account/endpoint identity split — **implemented** (signed device sets,
+   2026-12-18, §5).
 2. Account-addressed peers and device operations — **implemented**.
 3. Sender delivery policy — **implemented**.
 4. Conversation authorization and deduplication — **implemented**.
@@ -240,6 +321,8 @@ bound concurrently). Guarded by the
 - A transport key is single-host and is **never copied**. Linking a device
   issues a new key.
 - The account key is never bound to an Iroh `Endpoint`.
+- A contact's endpoints come only from the newest device set its account key
+  signed (§5).
 - Every account needs at least one recoverable device, or its loss is
   accepted.
 - iOS is an **intermittent recipient**: anything that must arrive has to

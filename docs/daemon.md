@@ -118,15 +118,13 @@ anyway — and `identity.use` binds a not-yet-bound identity on demand, wiring
 its receiver, MCP relay, gossip, and rooms at that point. Daemon traces confirm
 concurrent delivery for two identities in one daemon.
 
-**Identity key vs endpoint key (2026-09-16).** A transport key must never run
-on two live endpoints, so the identity key is being split from the endpoint
-key: identities created since the split get a dedicated `endpoint-<id>.key`,
-and the identity key (`identity-<id>.key`) becomes a signing-only *account* key
-that signs envelopes and grants while the endpoint presents its own id —
-`PeerAuth` already carries `peer_id` and `endpoint_id` separately. Identities
-created before the split fall back to the identity key for both roles, so their
-endpoint id — and every peer record pointing at it — is unchanged. See
-`docs/multi-device.md`.
+**Identity key vs endpoint key.** The identity key (`identity-<id>.key`)
+only signs: envelopes, cards, grants and the identity's device set. Each
+device runs its own endpoint key (`endpoint-<id>.key`), which loading the
+store makes when missing and which is never copied (Transfer to New iPhone
+leaves it behind). The identity's signed device set names this device's
+endpoint, so contacts can check a card or a message against it. See
+`docs/multi-device.md` §5.
 
 Client responsibilities under this model:
 

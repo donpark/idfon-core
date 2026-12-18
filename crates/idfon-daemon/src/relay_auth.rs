@@ -523,6 +523,7 @@ mod tests {
 
     fn identity(id: &str, name: &str, endpoint: &str) -> Identity {
         Identity {
+            device_set: None,
             id: id.into(),
             name: name.into(),
             endpoint_id: Some(endpoint.into()),
@@ -536,6 +537,7 @@ mod tests {
 
     fn peer(id: &str, name: &str, endpoint: &str, devices: Vec<(&str, Option<&str>)>) -> Peer {
         Peer {
+            device_set: None,
             doorbell_key: None,
             id: id.into(),
             identity: "default".into(),

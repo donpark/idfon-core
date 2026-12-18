@@ -230,6 +230,10 @@ methods! {
         /// says `swap: true`; docs/protocol.md "Swap tokens").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub swap: Option<String>,
+        /// The contact's signed device set (a `d1.` token): required with an
+        /// `endpoint_id` other than `id` (docs/multi-device.md §5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub device_set: Option<String>,
     }
     "peer.update" => PeerUpdate {
         #[serde(rename = "ref", alias = "peer")]
@@ -256,6 +260,9 @@ methods! {
         /// The contact's sharing preference (`IDFON-SHARE/1`): `"ask"` or `"ok"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub share: Option<String>,
+        /// A newer signed device set for the contact (a `d1.` token).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub device_set: Option<String>,
     }
     "peer.remove" => PeerRemove {
         #[serde(rename = "ref", alias = "peer")]

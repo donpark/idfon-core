@@ -674,6 +674,7 @@ mod tests {
             state.identities[0].name = "Don".into();
             fake.set_endpoint_ticket("default", full_addr(endpoint).into_bytes());
             state.identities.push(idfon_protocol::Identity {
+                device_set: None,
                 id: "work".into(),
                 name: "Don at Work".into(),
                 endpoint_id: None,
@@ -1245,6 +1246,7 @@ mod tests {
     async fn resolve_returns_the_add_link_and_validates_it() {
         fn answer(path: &str) -> (u16, serde_json::Value) {
             let card = idfon_protocol::ContactTicket {
+                device_set: None,
                 version: 1,
                 account_id: "a".repeat(64),
                 endpoint_id: "b".repeat(64),

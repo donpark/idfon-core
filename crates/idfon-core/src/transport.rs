@@ -1232,6 +1232,7 @@ mod tests {
                     .await
             });
             let message = MessageEnvelope {
+                device_set: None,
                 message_id: "msg-iroh".into(),
                 sender: PeerAuth {
                     peer_id: "peer".into(),
@@ -1290,6 +1291,7 @@ mod tests {
                     .await
             });
             let message = MessageEnvelope {
+                device_set: None,
                 message_id: "msg-rejected".into(),
                 sender: PeerAuth {
                     peer_id: "peer".into(),
@@ -1321,6 +1323,7 @@ mod tests {
 
     fn text_message(id: &str) -> MessageEnvelope {
         MessageEnvelope {
+            device_set: None,
             message_id: id.into(),
             sender: PeerAuth {
                 peer_id: "peer".into(),
@@ -1655,6 +1658,7 @@ mod tests {
     fn fake_transport_records_authenticated_messages() {
         let transport = FakeTransport::default();
         let message = MessageEnvelope {
+            device_set: None,
             message_id: "msg-1".into(),
             sender: PeerAuth {
                 peer_id: "peer".into(),

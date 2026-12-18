@@ -26,6 +26,7 @@ macro_rules! info_unless {
 mod blob;
 pub mod blob_serve;
 mod build_info;
+mod devices;
 mod diag_views;
 mod doorbell;
 mod introductions;
@@ -343,17 +344,14 @@ fn write_key_file(path: &Path, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The transport (endpoint) key for an identity (see `Store::endpoint_key`):
-/// a dedicated `endpoint-<id>.key` when the account/endpoint split created
-/// one, the identity key otherwise.
+/// This device's endpoint (transport) key for an identity (see
+/// `Store::endpoint_key`): `endpoint-<id>.key`, which loading the store
+/// makes when missing (`devices::ensure_endpoint_key`). Never the identity
+/// key.
 fn endpoint_key_in(data_dir: &Path, identity_id: &str) -> io::Result<idfon_core::IdentityKey> {
-    let path = data_dir.join(format!("endpoint-{identity_id}.key"));
-    match std::fs::read_to_string(&path) {
-        Ok(value) => idfon_core::IdentityKey::decode(value.trim())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid endpoint key")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => identity_key_in(data_dir, identity_id),
-        Err(error) => Err(error),
-    }
+    let value = std::fs::read_to_string(data_dir.join(format!("endpoint-{identity_id}.key")))?;
+    idfon_core::IdentityKey::decode(value.trim())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid endpoint key"))
 }
 
 /// The anonymous identity's name: "Anonymous (3f9a2c)", the first six
@@ -619,6 +617,7 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let store = Self {
                     identities: vec![Identity {
+                        device_set: None,
                         id: DEFAULT_IDENTITY.into(),
                         name: "Default".into(),
                         endpoint_id: None,
@@ -730,6 +729,7 @@ impl Store {
             self.identities.insert(
                 0,
                 Identity {
+                    device_set: None,
                     id: DEFAULT_IDENTITY.into(),
                     name: "Default".into(),
                     endpoint_id: None,
@@ -744,6 +744,7 @@ impl Store {
         self.collapse_other_identities();
         if !self.identities.iter().any(|identity| identity.id == ANONYMOUS_IDENTITY) {
             self.identities.push(Identity {
+                device_set: None,
                 id: ANONYMOUS_IDENTITY.into(),
                 name: String::new(),
                 endpoint_id: None,
@@ -873,6 +874,7 @@ impl Store {
     fn ensure_identity_keys(&mut self, data_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
         let mut generated = false;
+        let mut keys = Vec::with_capacity(self.identities.len());
         for identity in &mut self.identities {
             let path = data_dir.join(format!("identity-{}.key", identity.id));
             let key = match std::fs::read_to_string(&path) {
@@ -903,6 +905,14 @@ impl Store {
                 Err(error) => return Err(error),
             };
             identity.public_key = Some(key.peer_id());
+            let (endpoint, made) = devices::ensure_endpoint_key(data_dir, &identity.id, &key)?;
+            generated |= made;
+            keys.push((key, endpoint.peer_id()));
+        }
+        // Each identity signs the devices it runs on, this one first.
+        for (index, (key, endpoint)) in keys.iter().enumerate() {
+            let endpoints = devices::own_endpoints(&self.peers, &self.identities[index], endpoint);
+            devices::refresh_own_set(&mut self.identities[index], key, &endpoints);
         }
         // Backfill the derived account handle for peers stored before it existed.
         for peer in &mut self.peers {
@@ -915,11 +925,23 @@ impl Store {
         identity_key_in(&self.data_dir, identity_id)
     }
 
-    /// The transport (endpoint) key for an identity. Identities created since
-    /// the account/endpoint split get a dedicated `endpoint-<id>.key` so the
-    /// identity key stays signing-only; identities created before it fall back
-    /// to the identity key, because switching their endpoint id would break
-    /// every peer record that already points at it.
+    /// Signs each identity's device set again when its own devices changed
+    /// (one enrolled on or dropped from its own account's record here).
+    fn refresh_own_sets(&mut self) {
+        for index in 0..self.identities.len() {
+            let id = self.identities[index].id.clone();
+            let (Ok(key), Ok(endpoint)) = (self.identity_key(&id), self.endpoint_key(&id)) else {
+                continue;
+            };
+            let endpoints = devices::own_endpoints(&self.peers, &self.identities[index], &endpoint.peer_id());
+            devices::refresh_own_set(&mut self.identities[index], &key, &endpoints);
+        }
+    }
+
+    /// This device's endpoint (transport) key for an identity: its own
+    /// `endpoint-<id>.key`, never copied and never the identity key, which
+    /// only signs (docs/multi-device.md §5). The identity's device set
+    /// names it.
     fn endpoint_key(&self, identity_id: &str) -> io::Result<idfon_core::IdentityKey> {
         endpoint_key_in(&self.data_dir, identity_id)
     }
@@ -1524,7 +1546,55 @@ fn prepare_request(request: &mut Request, store: &Arc<Mutex<Store>>) -> Result<(
     idfon_protocol::rpc::normalize_request(request);
     let state = store.lock().expect("store mutex poisoned");
     qualified_refs(request, &state)?;
-    Ok(route_identity(request, &state)?)
+    route_identity(request, &state)?;
+    endpoint_refs_to_accounts(request, &state);
+    Ok(())
+}
+
+/// A contact named by one of its endpoint ids is that contact's account:
+/// grants, tickets and sessions are keyed on accounts, and a device's
+/// endpoint changes with the device (docs/multi-device.md §5). Replaces a
+/// contact param that names no contact by id, name or alias but is one
+/// contact's endpoint, among the request's identity's contacts.
+fn endpoint_refs_to_accounts(request: &mut Request, state: &Store) {
+    // `web.url` names a device: the edge dials its host as an endpoint.
+    if request.method == "web.url" {
+        return;
+    }
+    let identity = request_text(&request.params, "identity");
+    let account_of = |reference: &str| -> Option<String> {
+        let candidates = || {
+            state
+                .peers
+                .iter()
+                .filter(|peer| identity.as_deref().is_none_or(|identity| peer.identity == identity))
+        };
+        if candidates().any(|peer| {
+            peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference)
+        }) {
+            return None;
+        }
+        let mut owners = candidates()
+            .filter(|peer| peer.knows_endpoint(reference))
+            .map(|peer| &peer.id);
+        let owner = owners.next()?;
+        owners.all(|other| other == owner).then(|| owner.clone())
+    };
+    let Some(params) = request.params.as_object_mut() else {
+        return;
+    };
+    for key in CONTACT_REF_PARAMS {
+        if let Some(account) = params.get(key).and_then(serde_json::Value::as_str).and_then(account_of) {
+            params.insert(key.into(), serde_json::Value::String(account));
+        }
+    }
+    if let Some(members) = params.get_mut("members").and_then(serde_json::Value::as_array_mut) {
+        for member in members {
+            if let Some(account) = member.as_str().and_then(account_of) {
+                *member = serde_json::Value::String(account);
+            }
+        }
+    }
 }
 
 /// Why [`prepare_request`] can't route a request.
@@ -1906,7 +1976,7 @@ async fn handle_request(
         return encode_json(&gateway_stop(&request, &identity)).map_err(io::Error::other);
     }
     if request.method == "web.url" {
-        return encode_json(&web_url(&request)).map_err(io::Error::other);
+        return encode_json(&web_url(&request, store)).map_err(io::Error::other);
     }
     if request.method == "file.publish" {
         return encode_json(&files_publish(&request).await).map_err(io::Error::other);
@@ -2026,6 +2096,11 @@ async fn serve_sync(
 /// when `None`). State sync is between the user's own devices: every contact
 /// can sign a batch with their own key, and a batch can grant capabilities
 /// and rewrite or remove peers.
+/// Whether `account_id` is one of this store's own identities' keys.
+fn is_own_account(state: &Store, account_id: &str) -> bool {
+    own_account(state, None, account_id)
+}
+
 fn own_account(state: &Store, identity: Option<&str>, account_id: &str) -> bool {
     state.identities.iter().any(|item| {
         identity.is_none_or(|identity| item.id == identity) && item.public_key.as_deref() == Some(account_id)
@@ -2293,19 +2368,16 @@ fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Opt
     };
     // A peer first; else a room's id or name resumes what waits for each of
     // its members (a durable `room.send` queues one send per member).
-    let targets: Option<Vec<String>> =
-        request_text(&request.params, "target").map(|target| {
-            let state = store.lock().expect("store mutex poisoned");
-            if let Some(peer) = state.peers.iter().find(|peer| {
-                peer.id == target || peer.name == target || peer.aliases.iter().any(|alias| alias == &target)
-            }) {
-                return vec![peer.id.clone()];
-            }
-            match state.rooms.iter().find(|room| room_matches(room, &target)) {
-                Some(room) => room.members.clone(),
-                None => vec![target],
-            }
-        });
+    let targets: Option<Vec<String>> = request_text(&request.params, "target").map(|target| {
+        let state = store.lock().expect("store mutex poisoned");
+        if let Some(peer) = state.peers.iter().find(|peer| peer_matches(peer, &target)) {
+            return vec![peer.id.clone()];
+        }
+        match state.rooms.iter().find(|room| room_matches(room, &target)) {
+            Some(room) => room.members.clone(),
+            None => vec![target],
+        }
+    });
     let resumed = match targets {
         Some(targets) => targets
             .iter()
@@ -2343,6 +2415,7 @@ fn spawn_receiver(
                     let mut params = serde_json::to_value(message)
                         .map_err(|error| idfon_core::transport::TransportError::Failed(error.to_string()))?;
                     params["identity"] = serde_json::Value::String(identity.clone());
+                    params[REMOTE_ID_PARAM] = serde_json::Value::String(remote.id.to_string());
                     if let Some(remote_addr) = remote_addr {
                         params[REMOTE_ADDR_PARAM] = serde_json::Value::String(remote_addr);
                     }
@@ -2739,6 +2812,7 @@ fn contact_ticket_value(
     let endpoint_addr = String::from_utf8(transport?.endpoint_ticket_for(identity_id)?).ok()?;
     let endpoint_addr = card_address(endpoint_addr, direct);
     Some(idfon_protocol::ContactTicket {
+        device_set: identity.device_set.clone(),
         version: 1,
         account_id: identity.public_key.clone()?,
         endpoint_id,
@@ -2757,6 +2831,7 @@ fn contact_ticket_value(
 /// to share.
 fn peer_card(peer: &idfon_protocol::Peer) -> Option<idfon_protocol::ContactTicket> {
     Some(idfon_protocol::ContactTicket {
+        device_set: peer.device_set.clone(),
         version: 1,
         account_id: peer.id.clone(),
         endpoint_id: peer.endpoint_id.clone()?,
@@ -3022,8 +3097,8 @@ impl Prefer {
 /// `Backend`'s `async fn` is not object-safe.
 enum GatewayBackend {
     Direct(IrohBackend),
-    Edge(EdgeBackend),
-    Auto(FallbackBackend<IrohBackend, EdgeBackend>),
+    Edge(EdgeToDevice),
+    Auto(FallbackBackend<IrohBackend, EdgeToDevice>),
 }
 
 impl Backend for GatewayBackend {
@@ -3050,22 +3125,71 @@ fn edge_config() -> (Option<String>, Vec<(String, String)>) {
     (base, headers)
 }
 
+/// The edge leg. The edge dials the ref in the URL as an endpoint, and a
+/// contact's account key is not one (docs/multi-device.md §5): a ref naming
+/// a contact of `identity` goes to the edge as its device's endpoint id
+/// ([`device_ref`]); any other ref as given.
+struct EdgeToDevice {
+    edge: EdgeBackend,
+    store: Arc<Mutex<Store>>,
+    identity: String,
+}
+
+impl Backend for EdgeToDevice {
+    async fn fetch(&self, caller: &Caller, account: &str, path: &str) -> Result<Resource, GatewayError> {
+        let device = {
+            let state = self.store.lock().expect("store mutex poisoned");
+            device_ref(&state, Some(&self.identity), account)
+        };
+        self.edge.fetch(caller, &device, path).await
+    }
+}
+
+/// The endpoint id an edge URL names for `reference`: the device of one of
+/// your identities (by account key or handle) or of a contact (by id, name,
+/// alias or endpoint; of `identity` when given), else `reference` itself.
+fn device_ref(state: &Store, identity: Option<&str>, reference: &str) -> String {
+    let own = state.identities.iter().find(|own| {
+        own.public_key
+            .as_deref()
+            .is_some_and(|key| key.eq_ignore_ascii_case(reference) || idfon_core::account_alias(key) == reference)
+    });
+    own.and_then(|own| own.endpoint_id.clone())
+        .or_else(|| {
+            state
+                .peers
+                .iter()
+                .filter(|peer| identity.is_none_or(|identity| peer.identity == identity))
+                .find(|peer| peer_matches(peer, reference))
+                .and_then(|peer| peer.endpoint_id.clone())
+        })
+        .unwrap_or_else(|| reference.to_owned())
+}
+
 /// Builds the gateway backend for `prefer`. `Edge` without `IDFON_EDGE_URL` is
 /// an operator error; `Auto` degrades to direct.
-fn gateway_backend(direct: IrohBackend, prefer: Prefer) -> Result<GatewayBackend, String> {
+fn gateway_backend(
+    direct: IrohBackend,
+    prefer: Prefer,
+    store: Arc<Mutex<Store>>,
+    identity: &str,
+) -> Result<GatewayBackend, String> {
     let (base, headers) = edge_config();
+    let edge = |base: String| -> Result<EdgeToDevice, String> {
+        Ok(EdgeToDevice {
+            edge: EdgeBackend::new(base, headers.clone()).map_err(|error| error.to_string())?,
+            store: store.clone(),
+            identity: identity.to_owned(),
+        })
+    };
     match prefer {
         Prefer::Direct => Ok(GatewayBackend::Direct(direct)),
         Prefer::Edge => {
             let base = base.ok_or("--prefer edge requires IDFON_EDGE_URL")?;
-            let edge = EdgeBackend::new(base, headers).map_err(|error| error.to_string())?;
-            Ok(GatewayBackend::Edge(edge))
+            Ok(GatewayBackend::Edge(edge(base)?))
         }
         Prefer::Auto => match base {
-            Some(base) => {
-                let edge = EdgeBackend::new(base, headers).map_err(|error| error.to_string())?;
-                Ok(GatewayBackend::Auto(FallbackBackend::new(direct, edge)))
-            }
+            Some(base) => Ok(GatewayBackend::Auto(FallbackBackend::new(direct, edge(base)?))),
             None => Ok(GatewayBackend::Direct(direct)),
         },
     }
@@ -3117,12 +3241,12 @@ async fn start_gateway(
     let direct = IrohBackend::new(
         transport,
         PeerStoreResolver {
-            store,
+            store: store.clone(),
             identity: identity.to_owned(),
         },
     )
     .map_err(io::Error::other)?;
-    let backend = gateway_backend(direct, prefer).map_err(io::Error::other)?;
+    let backend = gateway_backend(direct, prefer, store, identity).map_err(io::Error::other)?;
     let token = idfon_core::IdentityKey::generate().encode();
     let handle = idfon_gateway::serve(
         GatewayConfig {
@@ -3275,9 +3399,13 @@ fn gateway_stop(request: &Request, identity: &str) -> Response {
 }
 
 /// `web.url { ref, path }` — the public edge URL for a resource, or an error
-/// when no edge is configured (`IDFON_EDGE_URL`).
-fn web_url(request: &Request) -> Response {
+/// when no edge is configured (`IDFON_EDGE_URL`). The edge dials the URL's
+/// host as an endpoint, so a contact (or one of your identities) named by
+/// id, name or alias goes in as its device's endpoint id; any other ref as
+/// given.
+fn web_url(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let reference = request_text(&request.params, "ref").unwrap_or_default();
+    let reference = device_ref(&store.lock().expect("store mutex poisoned"), None, &reference);
     let path = request_text(&request.params, "path").unwrap_or_default();
     match edge_url(edge_config().0, &reference, &path) {
         Ok(url) => success(request, serde_json::json!({"url": url})),
@@ -4210,16 +4338,14 @@ fn find_peer<'a>(
     }
 }
 
-/// Resolve a peer ref (id, name, or alias) to a peer id. Unknown refs are kept
-/// verbatim so a peer id that is not yet in the peer list still works.
+/// Resolve a peer ref (id, name, alias, or one of its endpoint ids) to a
+/// peer id. Unknown refs are kept verbatim so a peer id that is not yet in
+/// the peer list still works.
 fn resolve_peer_id(state: &Store, identity_id: &str, peer_ref: &str) -> String {
     state
         .peers
         .iter()
-        .find(|peer| {
-            peer.identity == identity_id
-                && (peer.id == peer_ref || peer.name == peer_ref || peer.aliases.iter().any(|alias| alias == peer_ref))
-        })
+        .find(|peer| peer.identity == identity_id && peer_matches(peer, peer_ref))
         .map(|peer| peer.id.clone())
         .unwrap_or_else(|| peer_ref.to_owned())
 }
@@ -4285,13 +4411,15 @@ fn room_matches(room: &idfon_protocol::Room, room_ref: &str) -> bool {
 /// error: room.send falls back to direct fan-out.
 /// A room message as `message.receive` takes it, for `identity`. The
 /// content is whatever a room member published, so what only the transport
-/// may say goes: `remote_endpoint_addr` claims the sender's own connection
-/// (contact requests, swap tokens).
+/// may say goes: `remote_endpoint_addr` and `remote_endpoint_id` claim the
+/// sender's own connection (contact requests, swap tokens, device checks).
 fn gossip_receive_request(content: &[u8], identity: &str) -> Option<Request> {
     let mut params = serde_json::from_slice::<serde_json::Value>(content).ok()?;
     let object = params.as_object_mut()?;
-    object.remove(REMOTE_ADDR_PARAM);
-    object.remove(&format!("{REMOTE_ADDR_PARAM}_bytes"));
+    for param in [REMOTE_ADDR_PARAM, REMOTE_ID_PARAM] {
+        object.remove(param);
+        object.remove(&format!("{param}_bytes"));
+    }
     object.insert("identity".into(), serde_json::Value::String(identity.into()));
     Some(Request {
         version: PROTOCOL_VERSION,
@@ -4445,6 +4573,9 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
         .ok()?;
         // A room call control joins no flow worth tracing: no trace id.
         if !time_bound {
+            // Members learn this identity's devices from its room messages
+            // too; a call control's refreshes are left lean.
+            envelope.device_set = identity.device_set.clone();
             envelope.trace = Some(idfon_core::new_traceparent());
             envelope.telemetry = Some(idfon_telemetry::mode().to_string());
         }
@@ -5038,10 +5169,11 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             false,
         );
     }
-    let peer = match state.peers.iter().find(|peer| {
-        peer.identity == identity.id
-            && (peer.id == to || peer.name == to || peer.aliases.iter().any(|alias| alias == &to))
-    }) {
+    let peer = match state
+        .peers
+        .iter()
+        .find(|peer| peer.identity == identity.id && peer_matches(peer, &to))
+    {
         Some(peer) => peer.clone(),
         None => {
             tracing::warn!(target: "idfon.daemon", identity = %identity.id, target_peer = %to, "message send peer lookup failed");
@@ -5192,6 +5324,9 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     // room call control (time-bound) gets none unless the caller gave one:
     // its refreshes join nothing.
     envelope.trace = request_text(&request.params, "trace").or_else(|| (!time_bound).then(idfon_core::new_traceparent));
+    // This identity's devices, signed: the receiver takes a message only from
+    // an endpoint its sender's set names, and learns a new phone from it.
+    envelope.device_set = identity.device_set.clone();
     // Advertise this process's telemetry participation alongside the trace.
     envelope.telemetry = envelope.trace.is_some().then(|| idfon_telemetry::mode().to_string());
     // Caller-pushed per-turn context (e.g. the active per-contact speech
@@ -5546,7 +5681,61 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     }
-    let state = store.lock().expect("store mutex poisoned");
+    // The sender's devices, when the message brings them: a set its account
+    // key signed. A set that doesn't verify is refused like a bad signature.
+    let sender_set = match envelope.device_set.as_deref() {
+        Some(token) => match idfon_core::devices::DeviceSet::decode(&envelope.sender.peer_id, token) {
+            Ok(set) => Some(set),
+            Err(error) => {
+                tracing::warn!(target: "idfon.daemon", message_id = %envelope.message_id, sender = %envelope.sender.peer_id, error = %error, "message receive rejected: invalid device set");
+                return error_response(
+                    request.id.clone(),
+                    &request.method,
+                    ErrorCode::Unauthorized,
+                    format!("invalid device set: {error}"),
+                    false,
+                );
+            }
+        },
+        None => None,
+    };
+    let remote = transport_remote_id(&request.params);
+    let mut state = store.lock().expect("store mutex poisoned");
+    // Straight from its sender: the connection's endpoint must be one the
+    // signer's newest set names (or its own key, for a single-key node). A
+    // signed message replayed from another endpoint, or from a device the
+    // account has since dropped, is refused.
+    if let Some(remote) = &remote {
+        if !devices::vouches(&state.peers, &envelope.sender.peer_id, sender_set.as_ref(), remote) {
+            tracing::warn!(target: "idfon.daemon", message_id = %envelope.message_id, sender = %envelope.sender.peer_id, remote = %remote, "message receive rejected: not one of the sender's devices");
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::Unauthorized,
+                "the sending endpoint is not one of the sender's devices".into(),
+                false,
+            );
+        }
+    }
+    // A newer set moves every record of the account to its devices.
+    if let Some(set) = &sender_set {
+        let address = transport_remote_addr(&request.params);
+        if devices::adopt(
+            &mut state.peers,
+            set,
+            remote.as_deref().map(|remote| (remote, address.as_deref())),
+        ) {
+            tracing::info!(target: "idfon.daemon", sender = %envelope.sender.peer_id, version = set.version(), "contact's devices updated from their signed set");
+            state.save_or_warn();
+        }
+    }
+    // The sender's endpoint as far as this message proves it: the
+    // connection's, or a claim its signed devices back (room gossip).
+    let sender_endpoint = remote.clone().or_else(|| {
+        let claim = &envelope.sender.endpoint_id;
+        (!claim.is_empty() && devices::vouches(&state.peers, &envelope.sender.peer_id, sender_set.as_ref(), claim))
+            .then(|| claim.clone())
+    });
     let receiving_identity = request_identity(request);
     let time_bound = is_time_bound_envelope(&envelope);
     info_unless!(time_bound, target: "idfon.daemon", identity = %receiving_identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, sender_endpoint = %envelope.sender.endpoint_id, trace = ?envelope.trace, telemetry = ?envelope.telemetry, "message receive authenticated");
@@ -5590,7 +5779,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
     }
     // Split identities (#56): either key counts (`is_known_sender`).
-    let known_peer = is_known_sender(&state, &receiving_identity, &envelope);
+    let known_peer = is_known_sender(&state, &receiving_identity, &envelope, sender_endpoint.as_deref());
     // A verified ticket (issuer = this identity, unexpired, unrevoked,
     // subject-bound, contains message.receive) is the sender's standing
     // authorization: it satisfies the gate even when the grant has not been
@@ -5794,7 +5983,9 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         // `message_id` (per recipient), a room send carries one base key to
         // every member, so apps use it to name a message (reactions, edits,
         // receipts: docs/chat-envelopes.md).
-        data: serde_json::json!({"message_id": envelope.message_id, "peer_id": envelope.sender.peer_id, "conversation": envelope.conversation, "idempotency_key": envelope.idempotency_key, "text": match &envelope.content { idfon_protocol::MessageContent::Text { text } => text }}),
+        // `endpoint_id`: the sender's device (its endpoint), when the message
+        // proves it; what a call's media admits (`media_live_admit`).
+        data: serde_json::json!({"message_id": envelope.message_id, "peer_id": envelope.sender.peer_id, "endpoint_id": sender_endpoint, "conversation": envelope.conversation, "idempotency_key": envelope.idempotency_key, "text": match &envelope.content { idfon_protocol::MessageContent::Text { text } => text }}),
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
@@ -5843,6 +6034,7 @@ fn oversized_field(envelope: &idfon_protocol::MessageEnvelope) -> Option<&'stati
         ("trace", envelope.trace.as_deref()),
         ("telemetry", envelope.telemetry.as_deref()),
         ("swap", envelope.swap.as_deref()),
+        ("device_set", envelope.device_set.as_deref()),
     ]
     .into_iter()
     .find(|(_, value)| value.is_some_and(|value| value.len() > MAX_MESSAGE_FIELD_BYTES))
@@ -5852,6 +6044,21 @@ fn oversized_field(envelope: &idfon_protocol::MessageEnvelope) -> Option<&'stati
 /// Param the transport receiver adds to `message.receive`: the sender's dial
 /// address as the connection saw it (JSON text). Kept with a contact request.
 const REMOTE_ADDR_PARAM: &str = "remote_endpoint_addr";
+
+/// Param the transport receiver adds to `message.receive`: the endpoint id
+/// the connection authenticated. A direct message is taken only from an
+/// endpoint its signer's device set names (`devices::vouches`); room gossip
+/// carries no such param (`gossip_receive_request` strips it).
+const REMOTE_ID_PARAM: &str = "remote_endpoint_id";
+
+/// The endpoint the connection a message came over authenticated, when it
+/// came straight from its sender.
+fn transport_remote_id(params: &serde_json::Value) -> Option<String> {
+    params
+        .get(REMOTE_ID_PARAM)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
 
 /// The transport's address for the connection a message came over: only the
 /// string form the transport writes, never `request_text`'s `_bytes`
@@ -5955,7 +6162,12 @@ fn admit_by_swap(
     let mut state = store.lock().expect("store mutex poisoned");
     // Added since the caller looked (their messages come on parallel
     // streams, each with the token): receive this one as a contact's.
-    if is_known_sender(&state, identity, envelope) {
+    if is_known_sender(
+        &state,
+        identity,
+        envelope,
+        transport_remote_id(&request.params).as_deref(),
+    ) {
         return true;
     }
     // Set by the transport only when the QUIC remote is the claimed
@@ -5995,6 +6207,7 @@ fn admit_by_swap(
             peer_id: sender,
             endpoint_id: &envelope.sender.endpoint_id,
             endpoint_addr: Some(remote_addr),
+            device_set: envelope.device_set.clone(),
             name,
             introduced_by: held
                 .as_ref()
@@ -6047,18 +6260,19 @@ fn use_up_swap(store: &Arc<Mutex<Store>>, identity: &str, envelope: &idfon_proto
 /// known record" — never whose conversation a message lands in.
 ///
 /// An exact signer match is sufficient on its own: the signature is the
-/// authentication, and the endpoint claim is routing metadata that can lag
-/// reality (a lost endpoint key silently falls back to the identity key, so
-/// the claim no longer matches the record's known endpoint — the fourth
-/// #56 bite, which cost a wake-on-call E2E leg). The endpoint conjunct
-/// remains for the endpoint-keyed match, where it is the only binding.
-fn is_known_sender(state: &Store, identity: &str, envelope: &idfon_protocol::MessageEnvelope) -> bool {
+/// authentication. The endpoint-keyed match needs `sender_endpoint`: the
+/// sender's endpoint as the message proves it (the connection's, or a claim
+/// the signer's device set backs), never the bare claim in the payload.
+fn is_known_sender(
+    state: &Store,
+    identity: &str,
+    envelope: &idfon_protocol::MessageEnvelope,
+    sender_endpoint: Option<&str>,
+) -> bool {
     state.peers.iter().any(|peer| {
         peer.identity == identity
             && (peer.id == envelope.sender.peer_id
-                || (!envelope.sender.endpoint_id.is_empty()
-                    && peer.id == envelope.sender.endpoint_id
-                    && peer.knows_endpoint(&envelope.sender.endpoint_id)))
+                || sender_endpoint.is_some_and(|endpoint| peer.id == endpoint && peer.knows_endpoint(endpoint)))
     })
 }
 
@@ -6163,6 +6377,7 @@ fn hold_contact_request(
                 received_at: received_at.clone(),
                 messages: Vec::new(),
                 introduction: None,
+                device_set: None,
             });
             request_id
         }
@@ -6175,6 +6390,21 @@ fn hold_contact_request(
     // The latest claim and address win: they are what a reply should dial.
     if !envelope.sender.endpoint_id.is_empty() {
         held.endpoint_id = envelope.sender.endpoint_id.clone();
+    }
+    // The newest of their sets (each verified on receipt).
+    if let Some(set) = envelope
+        .device_set
+        .as_deref()
+        .and_then(|token| idfon_core::devices::DeviceSet::decode(sender, token).ok())
+    {
+        let held_version = held
+            .device_set
+            .as_deref()
+            .and_then(|token| idfon_core::devices::DeviceSet::decode(sender, token).ok())
+            .map(|held| held.version());
+        if held_version.is_none_or(|version| set.version() > version) {
+            held.device_set = Some(set.encode());
+        }
     }
     // Only an address for the signed endpoint claim: room gossip hands raw
     // JSON to `message.receive`, so a relayer could add this param.
@@ -6276,6 +6506,9 @@ struct Admitted<'a> {
     endpoint_id: &'a str,
     /// The connection's view of their address (JSON text), if any.
     endpoint_addr: Option<String>,
+    /// Their signed device set (a `d1.` token), if their messages brought
+    /// one: a new record dials what it names.
+    device_set: Option<String>,
     /// Used only for a new record; the caller made sure it's free.
     name: String,
     introduced_by: Option<idfon_protocol::IntroducedBy>,
@@ -6304,6 +6537,7 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
                     .and_then(|id| serde_json::to_string(&EndpointAddr::new(id)).ok())
             });
             let mut peer = idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: who.peer_id.into(),
                 identity: identity.into(),
@@ -6321,6 +6555,24 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
                 introduced_by: who.introduced_by,
                 share: None,
             };
+            // Their endpoints come from their signed set; with none, only
+            // their account key (a single-key node) is one.
+            match who
+                .device_set
+                .as_deref()
+                .and_then(|token| idfon_core::devices::DeviceSet::decode(who.peer_id, token).ok())
+            {
+                Some(set) => devices::apply(
+                    &mut peer,
+                    &set,
+                    (!who.endpoint_id.is_empty()).then_some((who.endpoint_id, who.endpoint_addr.as_deref())),
+                ),
+                None if who.endpoint_id != who.peer_id => {
+                    peer.endpoint_id = None;
+                    peer.endpoint_addr = None;
+                }
+                None => {}
+            }
             ensure_account_alias(&mut peer);
             state.peers.push(peer.clone());
             record_state_event(state, identity, "peer.created", serde_json::json!({"peer": peer}));
@@ -6469,6 +6721,7 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             peer_id: &held.peer_id,
             endpoint_id: &held.endpoint_id,
             endpoint_addr: held.endpoint_addr.clone(),
+            device_set: held.device_set.clone(),
             name,
             // Accepting a request that carried an introduction keeps it on
             // the new contact.
@@ -7966,6 +8219,7 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         );
     }
     let mut peer = idfon_protocol::Peer {
+        device_set: None,
         doorbell_key: None,
         id,
         identity,
@@ -8045,6 +8299,21 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         peer.instant_call = instant_call;
     }
     ensure_account_alias(&mut peer);
+    // A contact's endpoints come only from its signed device set (§5 of
+    // docs/multi-device.md): a card naming an endpoint its account didn't
+    // sign, Mallory's endpoint under Ana's account, is refused.
+    let offered = request_text(&request.params, "device_set")
+        .or_else(|| device_ticket.as_ref().and_then(|ticket| ticket.device_set.clone()));
+    let own_account = is_own_account(&state, &peer.id);
+    if let Err(message) = devices::settle_local(&state.peers, &mut peer, offered.as_deref(), own_account) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            message,
+            false,
+        );
+    }
     // Your own anonymous card under the named identity (or the other way
     // round) would pair the two below: refuse it.
     let own = state.identities.iter().find(|candidate| {
@@ -8071,6 +8340,9 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         .peers
         .retain(|candidate| !(candidate.identity == peer.identity && candidate.id == peer.id));
     state.peers.push(peer.clone());
+    if own_account {
+        state.refresh_own_sets();
+    }
     record_state_event(
         &mut state,
         &peer.identity,
@@ -8102,6 +8374,7 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             .cloned()
         {
             let reciprocal = idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: source.public_key.clone().unwrap_or_default(),
                 identity: remote.id.clone(),
@@ -8418,10 +8691,12 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(peer) = state.peers.iter_mut().find(|peer| {
-        peer.identity == identity
-            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference))
-    }) else {
+    // Edited on a copy: a refused edit leaves the record as it was.
+    let Some(index) = state
+        .peers
+        .iter()
+        .position(|peer| peer.identity == identity && peer_matches(peer, reference))
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -8430,6 +8705,8 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
+    let mut edited = state.peers[index].clone();
+    let peer = &mut edited;
     // The contact's sharing preference, from their `IDFON-SHARE/1`.
     if let Some(value) = request_text(&request.params, "share") {
         match idfon_protocol::intro::parse_share(&value) {
@@ -8527,8 +8804,34 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     if let Some(ring_score) = ring_score {
         peer.ring_score = ring_score;
     }
+    // Endpoints only from the contact's signed device set (`device_set`
+    // brings a newer one, as a card does). Checked when this edit names
+    // endpoints: a rename never fails on an old record.
+    let own_account = is_own_account(&state, &peer.id);
+    let offered = request_text(&request.params, "device_set");
+    let names_endpoints = ["endpoint_id", "devices", "device_set"]
+        .iter()
+        .any(|param| request.params.get(*param).is_some_and(|value| !value.is_null()));
+    let settled = if names_endpoints {
+        devices::settle_local(&state.peers, peer, offered.as_deref(), own_account)
+    } else {
+        Ok(())
+    };
+    if let Err(message) = settled {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            message,
+            false,
+        );
+    }
     ensure_account_alias(peer);
     let updated = peer.clone();
+    state.peers[index] = edited;
+    if own_account {
+        state.refresh_own_sets();
+    }
     record_state_event(
         &mut state,
         &updated.identity,
@@ -8620,10 +8923,11 @@ fn peer_device_add(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
     };
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(peer) = state.peers.iter_mut().find(|peer| {
-        peer.identity == identity
-            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == &reference))
-    }) else {
+    let Some(index) = state
+        .peers
+        .iter()
+        .position(|peer| peer.identity == identity && peer_matches(peer, &reference))
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -8632,6 +8936,18 @@ fn peer_device_add(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
+    // A contact's endpoints come only from its signed device set.
+    let own_account = is_own_account(&state, &state.peers[index].id);
+    if !devices::endpoint_signed(&state.peers, &state.peers[index], &device.endpoint_id, own_account) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "endpoint is not one of the contact's signed devices".into(),
+            false,
+        );
+    }
+    let peer = &mut state.peers[index];
     if peer.knows_endpoint(&device.endpoint_id) {
         return error_response(
             request.id.clone(),
@@ -8643,6 +8959,9 @@ fn peer_device_add(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     }
     peer.devices.push(device);
     let updated = peer.clone();
+    if is_own_account(&state, &updated.id) {
+        state.refresh_own_sets();
+    }
     record_state_event(
         &mut state,
         &updated.identity,
@@ -8695,10 +9014,11 @@ fn peer_device_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         }
     };
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(peer) = state.peers.iter_mut().find(|peer| {
-        peer.identity == identity
-            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == &reference))
-    }) else {
+    let Some(index) = state
+        .peers
+        .iter()
+        .position(|peer| peer.identity == identity && peer_matches(peer, &reference))
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -8707,6 +9027,18 @@ fn peer_device_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
             false,
         );
     };
+    // A contact's endpoints come only from its signed device set.
+    let own_account = is_own_account(&state, &state.peers[index].id);
+    if !devices::endpoint_signed(&state.peers, &state.peers[index], &replacement.endpoint_id, own_account) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "endpoint is not one of the contact's signed devices".into(),
+            false,
+        );
+    }
+    let peer = &mut state.peers[index];
     let Some(device) = peer.devices.iter_mut().find(|device| device.endpoint_id == endpoint_id) else {
         return error_response(
             request.id.clone(),
@@ -8718,6 +9050,9 @@ fn peer_device_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     };
     *device = replacement;
     let updated = peer.clone();
+    if is_own_account(&state, &updated.id) {
+        state.refresh_own_sets();
+    }
     record_state_event(
         &mut state,
         &updated.identity,
@@ -8758,10 +9093,11 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     };
     let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(peer) = state.peers.iter_mut().find(|peer| {
-        peer.identity == identity
-            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == &reference))
-    }) else {
+    let Some(peer) = state
+        .peers
+        .iter_mut()
+        .find(|peer| peer.identity == identity && peer_matches(peer, &reference))
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -8782,6 +9118,9 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         );
     }
     let updated = peer.clone();
+    if is_own_account(&state, &updated.id) {
+        state.refresh_own_sets();
+    }
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
         return error_response(
@@ -10171,6 +10510,7 @@ mod tests {
 
     fn test_peer(id: &str, identity: &str, name: &str) -> idfon_protocol::Peer {
         idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: id.into(),
             identity: identity.into(),
@@ -10294,6 +10634,7 @@ mod tests {
         store.identities[0].name = "Personal".into();
         for name in ["Work", "Private"] {
             store.identities.push(Identity {
+                device_set: None,
                 id: name.into(),
                 name: name.into(),
                 endpoint_id: None,
@@ -10481,6 +10822,7 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: "p1".into(),
                 identity: "default".into(),
@@ -10720,6 +11062,7 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             state.identities.push(Identity {
+                device_set: None,
                 id: "default".into(),
                 name: "default".into(),
                 endpoint_id: None,
@@ -10732,6 +11075,7 @@ mod tests {
             let data_dir = state.data_dir.clone();
             state.ensure_identity_keys(&data_dir).unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: peer_id.clone(),
                 identity: "default".into(),
@@ -10864,6 +11208,7 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             let mut peer = idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: account_id.into(),
                 identity: "default".into(),
@@ -10990,6 +11335,7 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: "caller".into(),
                 identity: "default".into(),
@@ -11124,6 +11470,7 @@ mod tests {
         {
             let mut state = producer_store.lock().unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: "consumer".into(),
                 identity: "e2e".into(),
@@ -11189,6 +11536,7 @@ mod tests {
         {
             let mut state = consumer_store.lock().unwrap();
             let mut peer = idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: account_id.into(),
                 identity: "default".into(),
@@ -11332,6 +11680,7 @@ mod tests {
         let peer_id = key.peer_id();
         let mut state = store.lock().unwrap();
         state.peers.push(idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: peer_id.clone(),
             identity: "default".into(),
@@ -11429,10 +11778,206 @@ mod tests {
         }
     }
 
-    /// The test sender's endpoint id (derived from its key, as on a device
-    /// without a separate endpoint key).
+    /// The test sender's endpoint id (derived from its key: a single-key
+    /// node, such as an agent holder, whose key is its endpoint).
     fn endpoint_of(key: &idfon_core::IdentityKey) -> iroh::EndpointId {
         iroh::SecretKey::from_bytes(&key.to_bytes()).public()
+    }
+
+    /// `key`'s signed device set naming `endpoints` (a `d1.` token).
+    fn device_set(key: &idfon_core::IdentityKey, endpoints: &[String]) -> String {
+        idfon_core::devices::DeviceSet::sign(key, idfon_core::devices::next_version(None), endpoints)
+            .unwrap()
+            .encode()
+    }
+
+    /// A message `key` signed as sent from `endpoint`, as the transport
+    /// hands it over from a connection with `remote`, bringing `set`.
+    fn from_device(
+        key: &idfon_core::IdentityKey,
+        endpoint: &str,
+        remote: &str,
+        set: Option<&str>,
+        message_id: &str,
+    ) -> Request {
+        let mut message = idfon_core::sign_message(
+            key,
+            endpoint,
+            message_id,
+            idfon_protocol::MessageContent::Text { text: "hi".into() },
+            message_id,
+            None,
+        )
+        .unwrap();
+        message.device_set = set.map(str::to_owned);
+        let mut params = serde_json::to_value(&message).unwrap();
+        params["identity"] = "default".into();
+        params[REMOTE_ID_PARAM] = remote.into();
+        Request {
+            version: PROTOCOL_VERSION,
+            id: message_id.into(),
+            method: "message.receive".into(),
+            params,
+        }
+    }
+
+    fn chat_grant(store: &Arc<Mutex<Store>>, subject: &str) {
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageReceive,
+            identity: "default".into(),
+            subject: subject.into(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+    }
+
+    /// Security invariant (AGENTS.md "A contact's endpoints come only from
+    /// its signed device set"): a direct message counts only from an
+    /// endpoint its signer's newest set names; a newer set moves the
+    /// contact; an older one, a replay from another endpoint, a forged set
+    /// and the bare account key (once a set is known) are refused.
+    #[test]
+    fn a_contact_speaks_only_from_the_devices_its_key_signed() {
+        let dir = temp_dir("device-set-receive");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ana = idfon_core::IdentityKey::generate();
+        let mallory = idfon_core::IdentityKey::generate();
+        let endpoint = || idfon_core::IdentityKey::generate().peer_id();
+        let (phone, new_phone, mallory_endpoint) = (endpoint(), endpoint(), endpoint());
+        let sign = |key: &idfon_core::IdentityKey, version: u64, endpoints: &[String]| {
+            idfon_core::devices::DeviceSet::sign(key, version, endpoints)
+                .unwrap()
+                .encode()
+        };
+        let first = sign(&ana, 100, std::slice::from_ref(&phone));
+        let added = rpc_call(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": ana.peer_id(), "name": "Ana", "endpoint_id": phone, "device_set": first}),
+        );
+        assert!(added.ok, "{added:?}");
+        chat_grant(&store, &ana.peer_id());
+        let receive = |request: Request| dispatch(request, &store);
+
+        let delivered = receive(from_device(&ana, &phone, &phone, Some(&first), "m1"));
+        assert!(delivered.ok, "{delivered:?}");
+        let received = events_of(&store, "message.received");
+        assert_eq!(
+            received.last().unwrap()["endpoint_id"],
+            phone.as_str(),
+            "the event names her device"
+        );
+
+        for (name, request) in [
+            (
+                "replayed from another endpoint",
+                from_device(&ana, &phone, &mallory_endpoint, Some(&first), "m2"),
+            ),
+            (
+                "an endpoint she never signed",
+                from_device(&ana, &mallory_endpoint, &mallory_endpoint, None, "m3"),
+            ),
+            (
+                "her bare account key, once a set is known",
+                from_device(&ana, &ana.peer_id(), &ana.peer_id(), None, "m4"),
+            ),
+            (
+                "a set Mallory signed",
+                from_device(
+                    &ana,
+                    &mallory_endpoint,
+                    &mallory_endpoint,
+                    Some(&sign(&mallory, 200, std::slice::from_ref(&mallory_endpoint))),
+                    "m5",
+                ),
+            ),
+        ] {
+            assert!(!receive(request).ok, "{name}: refused");
+        }
+
+        // Her new phone, with a newer set: delivered, and Ana moves there.
+        let second = sign(&ana, 101, std::slice::from_ref(&new_phone));
+        assert!(receive(from_device(&ana, &new_phone, &new_phone, Some(&second), "m6")).ok);
+        let record = store
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .find(|peer| peer.id == ana.peer_id())
+            .cloned()
+            .unwrap();
+        assert_eq!(record.endpoint_id.as_deref(), Some(new_phone.as_str()));
+        assert!(!record.knows_endpoint(&phone));
+        // The old phone, with its older set: cut off.
+        assert!(!receive(from_device(&ana, &phone, &phone, Some(&first), "m7")).ok);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Security invariant: a card (or a `peer.add`) naming an endpoint its
+    /// account didn't sign is refused, so no one can point Ana's messages
+    /// at Mallory's endpoint. A card's set comes back out with it.
+    #[test]
+    fn a_card_naming_an_endpoint_its_account_did_not_sign_is_refused() {
+        let dir = temp_dir("device-set-card");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ana = idfon_core::IdentityKey::generate();
+        let mallory = idfon_core::IdentityKey::generate();
+        let phone = idfon_core::IdentityKey::generate().peer_id();
+        let mallory_endpoint = idfon_core::IdentityKey::generate().peer_id();
+        let card = |endpoint: &str, set: Option<String>| {
+            let address = EndpointAddr::new(endpoint.parse().unwrap());
+            serde_json::to_value(idfon_protocol::ContactTicket {
+                version: 1,
+                account_id: ana.peer_id(),
+                endpoint_id: endpoint.into(),
+                endpoint_addr: serde_json::to_string(&address).unwrap(),
+                label: Some("Ana".into()),
+                device_class: None,
+                capabilities: Vec::new(),
+                share: None,
+                device_set: set,
+            })
+            .unwrap()
+        };
+        let ana_set = device_set(&ana, std::slice::from_ref(&phone));
+        let mallory_set = device_set(&mallory, std::slice::from_ref(&mallory_endpoint));
+        for (name, ticket) in [
+            (
+                "Ana's set, Mallory's endpoint",
+                card(&mallory_endpoint, Some(ana_set.clone())),
+            ),
+            ("a set Mallory signed", card(&mallory_endpoint, Some(mallory_set))),
+            ("no set", card(&mallory_endpoint, None)),
+            ("her endpoint, no set", card(&phone, None)),
+        ] {
+            let response = rpc_call(&store, "peer.add", serde_json::json!({"contact_ticket": ticket}));
+            assert!(!response.ok, "{name}: refused");
+        }
+        assert!(store.lock().unwrap().peers.is_empty());
+        let added = rpc_call(
+            &store,
+            "peer.add",
+            serde_json::json!({"contact_ticket": card(&phone, Some(ana_set.clone()))}),
+        );
+        assert!(added.ok, "{added:?}");
+        assert_eq!(result_of(&added)["peer"]["device_set"], ana_set.as_str());
+        // Edits keep to her signed devices.
+        let moved = rpc_call(
+            &store,
+            "peer.update",
+            serde_json::json!({"ref": "Ana", "endpoint_id": mallory_endpoint}),
+        );
+        assert!(!moved.ok, "an edit can't point her at Mallory");
+        let renamed = rpc_call(
+            &store,
+            "peer.update",
+            serde_json::json!({"ref": "Ana", "name": "Ana B"}),
+        );
+        assert!(renamed.ok, "{renamed:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn rpc_call(store: &Arc<Mutex<Store>>, method: &str, params: serde_json::Value) -> Response {
@@ -11883,6 +12428,7 @@ mod tests {
         let sender_id = sender_key.peer_id();
         // Cross-daemon pairing: peer exists, but no grants at all.
         store.lock().unwrap().peers.push(idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: sender_id.clone(),
             identity: "default".into(),
@@ -11962,27 +12508,13 @@ mod tests {
         let sender_key = idfon_core::IdentityKey::generate();
         let receiver_key = store.lock().unwrap().identity_key("default").unwrap();
         let sender_id = sender_key.peer_id();
+        let endpoint = idfon_core::IdentityKey::generate().peer_id();
         // Pairing by endpoint ref keys the record on the endpoint id (#56):
-        // it can never match `sender.peer_id`, only the signer's claimed
-        // endpoint — the split-identity pairing that died at the gate.
-        store.lock().unwrap().peers.push(idfon_protocol::Peer {
-            doorbell_key: None,
-            id: "endpoint-a".into(),
-            identity: "default".into(),
-            name: "MacApp".into(),
-            endpoint_id: Some("endpoint-a".into()),
-            endpoint_addr: None,
-            devices: Vec::new(),
-            aliases: Vec::new(),
-            ring_score: None,
-            call_mode: None,
-            pinned: false,
-            instant_call: false,
-            tags: Vec::new(),
-            visibility: None,
-            introduced_by: None,
-            share: None,
-        });
+        // it can never match `sender.peer_id`, only the sender's endpoint,
+        // and only one its signed device set names.
+        let mut record = test_peer(&endpoint, "default", "MacApp");
+        record.endpoint_id = Some(endpoint.clone());
+        store.lock().unwrap().peers.push(record);
         let ticket = idfon_core::TicketSpec {
             subject: None,
             capabilities: vec![idfon_protocol::Capability::MessageReceive],
@@ -11992,9 +12524,9 @@ mod tests {
         }
         .issue(&receiver_key)
         .unwrap();
-        let message = idfon_core::sign_message_with_ticket(
+        let mut message = idfon_core::sign_message_with_ticket(
             &sender_key,
-            "endpoint-a",
+            endpoint.as_str(),
             "msg-split",
             idfon_protocol::MessageContent::Text { text: "hello".into() },
             "key-split",
@@ -12002,6 +12534,7 @@ mod tests {
             Some(ticket),
         )
         .unwrap();
+        message.device_set = Some(device_set(&sender_key, std::slice::from_ref(&endpoint)));
         let response = dispatch(
             Request {
                 version: PROTOCOL_VERSION,
@@ -12021,13 +12554,14 @@ mod tests {
                 && grant.subject == sender_id
                 && grant.capability == idfon_protocol::Capability::MessageSend
         }));
+        assert!(store.lock().unwrap().contact_requests.is_empty());
 
-        // A stranger claiming the same endpoint gains nothing without a
-        // ticket or grant of their own.
+        // A stranger claiming the same endpoint, with no set of theirs naming
+        // it, is not MacApp: their message waits as a contact request.
         let stranger_key = idfon_core::IdentityKey::generate();
         let stranger = idfon_core::sign_message(
             &stranger_key,
-            "endpoint-a",
+            endpoint.as_str(),
             "msg-spoof",
             idfon_protocol::MessageContent::Text { text: "spoof".into() },
             "key-spoof",
@@ -12043,7 +12577,17 @@ mod tests {
             },
             &store,
         );
-        assert!(!response.ok, "an unvouched signer must not pass on the endpoint claim");
+        assert!(response.ok, "held as a request");
+        let state = store.lock().unwrap();
+        assert!(
+            state
+                .contact_requests
+                .iter()
+                .any(|held| held.peer_id == stranger_key.peer_id()),
+            "an unvouched signer must not pass on the endpoint claim"
+        );
+        assert!(!state.grants.iter().any(|grant| grant.subject == stranger_key.peer_id()));
+        drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -12060,6 +12604,7 @@ mod tests {
         let receiver_key = store.lock().unwrap().identity_key("default").unwrap();
         let sender_id = sender_key.peer_id();
         store.lock().unwrap().peers.push(idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: sender_id.clone(),
             identity: "default".into(),
@@ -12121,6 +12666,7 @@ mod tests {
         let sender_id = sender_key.peer_id();
         let mut state = store.lock().unwrap();
         state.peers.push(idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: sender_id.clone(),
             identity: "default".into(),
@@ -12228,6 +12774,7 @@ mod tests {
         let peer_id = key.peer_id();
         let mut state = store.lock().unwrap();
         state.peers.push(idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: peer_id.clone(),
             identity: "default".into(),
@@ -12651,6 +13198,7 @@ mod tests {
         {
             let mut state = Store::load(&dir).unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: "peer-1".into(),
                 identity: "default".into(),
@@ -12923,6 +13471,7 @@ mod tests {
                 ("p-none", None),
             ] {
                 store.peers.push(idfon_protocol::Peer {
+                    device_set: None,
                     doorbell_key: None,
                     id: id.into(),
                     identity: "default".into(),
@@ -12975,6 +13524,7 @@ mod tests {
             state.identities[0].endpoint_id = Some("self-endpoint".into());
             let identity = state.identities[0].clone();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: identity.public_key.clone().unwrap(),
                 identity: identity.id,
@@ -13159,6 +13709,7 @@ mod tests {
         let dir = temp_dir("events-merge");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let peer = idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: "alice".into(),
             identity: "default".into(),
@@ -13186,6 +13737,7 @@ mod tests {
         };
         let key = idfon_core::IdentityKey::generate();
         store.lock().unwrap().identities.push(Identity {
+            device_set: None,
             id: "default".into(),
             name: "default".into(),
             endpoint_id: None,
@@ -13304,6 +13856,7 @@ mod tests {
         let mut state = Store::load(&dir).unwrap();
         let own = idfon_core::IdentityKey::generate().peer_id();
         state.identities.push(Identity {
+            device_set: None,
             id: "default".into(),
             name: "default".into(),
             endpoint_id: None,
@@ -13314,6 +13867,7 @@ mod tests {
             handed_out: false,
         });
         let peer = |id: &str, endpoint: &str| idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: id.into(),
             identity: "default".into(),
@@ -13745,14 +14299,72 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The edge dials the ref in a URL as an endpoint: an account key is
+    /// never one, so `web.url` and the gateway's edge leg name the device.
     #[test]
-    fn the_identity_predating_the_split_keeps_one_key() {
-        let dir = temp_dir("endpoint-key");
-        let state = Store::load(&dir).unwrap();
+    fn edge_urls_name_a_device_never_an_account() {
+        let dir = temp_dir("device-ref");
+        let mut state = Store::load(&dir).unwrap();
+        let account = state.identity_key(DEFAULT_IDENTITY).unwrap().peer_id();
+        let endpoint = state.endpoint_key(DEFAULT_IDENTITY).unwrap().peer_id();
+        state
+            .identities
+            .iter_mut()
+            .find(|identity| identity.id == DEFAULT_IDENTITY)
+            .unwrap()
+            .endpoint_id = Some(endpoint.clone());
+        assert_eq!(device_ref(&state, None, &account), endpoint);
+        assert_eq!(device_ref(&state, None, &idfon_core::account_alias(&account)), endpoint);
+        let ana_account = idfon_core::IdentityKey::generate().peer_id();
+        let ana_phone = idfon_core::IdentityKey::generate().peer_id();
+        let mut ana = test_peer(&ana_account, DEFAULT_IDENTITY, "Ana");
+        ana.endpoint_id = Some(ana_phone.clone());
+        state.peers.push(ana);
+        assert_eq!(device_ref(&state, Some(DEFAULT_IDENTITY), &ana_account), ana_phone);
+        assert_eq!(device_ref(&state, Some(DEFAULT_IDENTITY), "Ana"), ana_phone);
         assert_eq!(
-            state.identity_key("default").unwrap().peer_id(),
-            state.endpoint_key("default").unwrap().peer_id()
+            device_ref(&state, Some(ANONYMOUS_IDENTITY), "Ana"),
+            "Ana",
+            "another identity's contact is not looked up"
         );
+        let stranger = idfon_core::IdentityKey::generate().peer_id();
+        assert_eq!(device_ref(&state, None, &stranger), stranger);
+    }
+
+    #[test]
+    fn every_identity_runs_its_own_endpoint_key_and_signs_it() {
+        let dir = temp_dir("endpoint-key");
+        let read = |state: &Store, id: &str| {
+            let identity = state.identities.iter().find(|identity| identity.id == id).unwrap();
+            let account = state.identity_key(id).unwrap().peer_id();
+            let endpoint = state.endpoint_key(id).unwrap().peer_id();
+            assert_ne!(account, endpoint, "the identity key never runs an endpoint");
+            let set =
+                idfon_core::devices::DeviceSet::decode(&account, identity.device_set.as_deref().unwrap()).unwrap();
+            assert_eq!(set.endpoints(), std::slice::from_ref(&endpoint));
+            (endpoint, set.version())
+        };
+        let state = Store::load(&dir).unwrap();
+        let (endpoint, version) = read(&state, DEFAULT_IDENTITY);
+        read(&state, ANONYMOUS_IDENTITY);
+        drop(state);
+        // Loading again signs nothing new.
+        assert_eq!(
+            read(&Store::load(&dir).unwrap(), DEFAULT_IDENTITY),
+            (endpoint.clone(), version)
+        );
+        // A profile without its endpoint key (Transfer to New iPhone leaves
+        // it behind): a new key, in a newer set.
+        std::fs::remove_file(dir.join("endpoint-default.key")).unwrap();
+        let (moved, newer) = read(&Store::load(&dir).unwrap(), DEFAULT_IDENTITY);
+        assert_ne!(moved, endpoint);
+        assert!(newer > version);
+        // The identity key in the endpoint file (the old fallback) is replaced.
+        let identity_secret = std::fs::read_to_string(dir.join("identity-default.key")).unwrap();
+        std::fs::write(dir.join("endpoint-default.key"), identity_secret).unwrap();
+        let (replaced, latest) = read(&Store::load(&dir).unwrap(), DEFAULT_IDENTITY);
+        assert_ne!(replaced, moved);
+        assert!(latest > newer);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -13812,6 +14424,7 @@ mod tests {
         let dir = temp_dir("resolve");
         let mut store = Store::load(&dir).unwrap();
         store.peers.push(idfon_protocol::Peer {
+            device_set: None,
             doorbell_key: None,
             id: "peer-1".into(),
             identity: "default".into(),
@@ -13853,6 +14466,7 @@ mod tests {
         let mut store = Store::load(&dir).unwrap();
         for id in ["peer-1", "peer-2"] {
             store.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: id.into(),
                 identity: "default".into(),
@@ -14045,6 +14659,7 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: "peer-b".into(),
                 identity: "default".into(),
@@ -14148,6 +14763,7 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: bob.clone(),
                 identity: "default".into(),
@@ -14287,6 +14903,7 @@ mod tests {
         {
             let mut state = store.lock().unwrap();
             state.peers.push(idfon_protocol::Peer {
+                device_set: None,
                 doorbell_key: None,
                 id: bob.clone(),
                 identity: "default".into(),
@@ -14909,6 +15526,7 @@ mod tests {
             for other in nodes.iter().filter(|o| o.peer_id != me.peer_id) {
                 let endpoint: iroh::EndpointId = other.endpoint.parse().unwrap();
                 state.peers.push(idfon_protocol::Peer {
+                    device_set: None,
                     doorbell_key: None,
                     id: other.peer_id.clone(),
                     identity: "default".into(),
@@ -15338,6 +15956,8 @@ mod tests {
             let mut peer = test_peer(&other.peer_id, "default", name);
             peer.endpoint_id = Some(other.endpoint.clone());
             peer.endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
+            // As their card brings it: the set their key signed.
+            peer.device_set = other.store.lock().unwrap().identities[0].device_set.clone();
             self.store.lock().unwrap().peers.push(peer);
         }
 
@@ -16270,6 +16890,7 @@ mod tests {
                     "name": "Stella",
                     "endpoint_id": phone.endpoint().id().to_string(),
                     "endpoint_addr": serde_json::to_string(&phone.endpoint().addr()).unwrap(),
+                    "device_set": device_set(&stella, &[phone.endpoint().id().to_string()]),
                 }),
             ),
             &store,

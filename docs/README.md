@@ -31,7 +31,7 @@ kept because it records decisions; **design** = not all implemented.
 | Doc | Covers |
 | --- | --- |
 | `idfon-gateway.md` | `idfon://` addressing, loopback gateway, HTTP/3 provider |
-| `multi-device.md` | one account across devices (design) |
+| `multi-device.md` | one account across devices; signed device sets: the identity key signs, each device runs its own endpoint key (§5) |
 | `relay-config.md` | relay selection at runtime — parameter (flags / app launch args / FFI / `IDFON_RELAY_*`) > configuration (app Relay settings, `~/.idfon/relay.conf`), no default (bind fails); our relays only (no n0 relays or DNS); several regional relays with no lookup service (IPv6 required); who honors it and why the vendored libs must be re-staged (as-built) | configuring a relay, adding a relay region, changing relay without a binary rebuild, precedence questions |
 | `config.md` | where idfon keeps things (home, daemon data, socket, `config.toml`), profiles, every setting and its env var, the `/tmp` data migration, `idfon config path`/`show` (as-built) | finding a file, adding a setting, running a second daemon, or debugging "wrong identity" |
 | `chatrooms.md` | rooms, direct fan-out, gossip |
