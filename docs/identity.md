@@ -169,13 +169,15 @@ introduced sees "introduced by Don" on your recipient's contact request.
 ## Identity methods
 
 - `identity.list` → `{ identities: [{ id, name, endpoint_id, public_key,
-  device_set, active, share?, anonymous?, handed_out?, handle }] }`:
+  device_set, devices_announced, active, share?, anonymous?, handed_out?,
+  handle }] }`:
   `default` first (`active: true`), then `anonymous` (`anonymous: true`,
   `handed_out` once its card went out; both flags are left out when false).
   `public_key` is the account key, which signs and is the id contacts
   store; `endpoint_id` is this device's endpoint key, a different key
   (`null` until the identity's endpoint has run once); `device_set` is the
-  account's signed list of its endpoints (`docs/multi-device.md` §5).
+  account's signed list of its endpoints (`docs/multi-device.md` §5), and
+  `devices_announced` the version of it contacts were last told.
 - `identity.rename { name }` changes your name, which your named card shows;
   the anonymous identity's name can't change. `identity.update { share }` sets
   Ask Contacts Not to Share My Card (`"ask"` | `"ok"`).

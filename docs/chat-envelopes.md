@@ -104,6 +104,19 @@ attempt and never queued. The receiver shows someone as online for a few
 minutes after their last `online`, or after any message from them. A
 contact who just came online may get an `online` back, so both see each other.
 
+### Moved device — `IDFON-DEVICES/1`
+
+```
+IDFON-DEVICES/1
+```
+
+Sent by the daemon, never by an app: the sender's devices changed (a new
+phone after Transfer to New iPhone). The envelope's signed `device_set` is
+the news, so the body is just the name. The receiving daemon takes the set
+in (`docs/multi-device.md` §5) and drops the message, so apps never see it.
+Durable, once per set, to every contact holding a set (not to agent
+holders, which drop it anyway).
+
 ### Profile photo — `IDFON-PROFILE/1`
 
 ```

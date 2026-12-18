@@ -90,6 +90,48 @@ pub(crate) fn refresh_own_set(identity: &mut Identity, key: &IdentityKey, endpoi
     }
 }
 
+/// The message that tells a contact this identity's devices changed. Its
+/// envelope's signed set is the whole news, so it carries nothing else. The
+/// receiving daemon takes the set in and drops the message: no event, no
+/// chat row, no contact request (agent holders drop it too).
+pub(crate) const ANNOUNCEMENT: &str = "IDFON-DEVICES/1";
+
+/// Whether `text` is an [`ANNOUNCEMENT`].
+pub(crate) fn is_announcement(text: &str) -> bool {
+    text.lines().next().map(str::trim_end) == Some(ANNOUNCEMENT)
+}
+
+/// The version of `identity`'s own set.
+pub(crate) fn own_version(identity: &Identity) -> Option<u64> {
+    let account = identity.public_key.as_deref()?;
+    DeviceSet::decode(account, identity.device_set.as_deref()?)
+        .ok()
+        .map(|set| set.version())
+}
+
+/// The version of `identity`'s set its contacts still have to be told,
+/// if newer than the one they were.
+pub(crate) fn unannounced(identity: &Identity) -> Option<u64> {
+    own_version(identity).filter(|version| identity.devices_announced.is_none_or(|told| *version > told))
+}
+
+/// The contacts of `identity` to tell about a new set: those this device
+/// holds a signed set for, which take sets in. Single-key nodes (agent
+/// holders, the edge) and virtual ids keep no set, and its own account's
+/// records are its own devices.
+pub(crate) fn announce_to(peers: &[Peer], identity: &Identity) -> Vec<String> {
+    let own = identity.public_key.as_deref().unwrap_or_default();
+    let mut accounts: Vec<String> = peers
+        .iter()
+        .filter(|peer| peer.identity == identity.id && !peer.id.eq_ignore_ascii_case(own))
+        .filter(|peer| is_account_key(&peer.id) && peer_set(peer).is_some())
+        .map(|peer| peer.id.clone())
+        .collect();
+    accounts.sort();
+    accounts.dedup();
+    accounts
+}
+
 /// `peer`'s stored set, verified against its account id.
 pub(crate) fn peer_set(peer: &Peer) -> Option<DeviceSet> {
     DeviceSet::decode(&peer.id, peer.device_set.as_deref()?).ok()
@@ -394,6 +436,51 @@ mod tests {
             !vouches(&peers, &account.peer_id(), None, &account.peer_id()),
             "a copy of the account key can't come back as an endpoint"
         );
+    }
+
+    /// Only contacts that keep sets hear of a new one: never an agent
+    /// holder or the edge (single-key), a virtual id, another identity's
+    /// contact, or this account's own devices. Each set is told once.
+    #[test]
+    fn a_new_set_is_announced_once_to_contacts_that_keep_sets() {
+        let me = IdentityKey::generate();
+        let mut identity = Identity {
+            id: "default".into(),
+            public_key: Some(me.peer_id()),
+            ..serde_json::from_value(serde_json::json!({"id": "default", "name": "Me", "active": true})).unwrap()
+        };
+        assert_eq!(unannounced(&identity), None, "no set, nothing to tell");
+        assert!(refresh_own_set(&mut identity, &me, &[endpoint()]));
+        let version = own_version(&identity).unwrap();
+        assert_eq!(unannounced(&identity), Some(version));
+        identity.devices_announced = Some(version);
+        assert_eq!(unannounced(&identity), None);
+        assert!(refresh_own_set(&mut identity, &me, &[endpoint()]));
+        assert!(unannounced(&identity) > Some(version), "a newer set is news again");
+
+        let signed = |account: &IdentityKey| {
+            let mut contact = peer(&account.peer_id());
+            let device = endpoint();
+            apply(&mut contact, &DeviceSet::sign(account, 1, &[device]).unwrap(), None);
+            contact
+        };
+        let ana = IdentityKey::generate();
+        let holder = peer(&IdentityKey::generate().peer_id());
+        let virtual_id = peer("mcp-like");
+        let mut elsewhere = signed(&IdentityKey::generate());
+        elsewhere.identity = "anonymous".into();
+        let mut own = peer(&me.peer_id());
+        own.device_set = identity.device_set.clone();
+        let peers = [signed(&ana), signed(&ana), holder, virtual_id, elsewhere, own];
+        assert_eq!(announce_to(&peers, &identity), vec![ana.peer_id()]);
+    }
+
+    #[test]
+    fn announcements_are_known_by_their_first_line() {
+        assert!(is_announcement(ANNOUNCEMENT));
+        assert!(is_announcement("IDFON-DEVICES/1\n"));
+        assert!(!is_announcement("IDFON-DEVICES/2"));
+        assert!(!is_announcement("hello IDFON-DEVICES/1"));
     }
 
     #[test]
