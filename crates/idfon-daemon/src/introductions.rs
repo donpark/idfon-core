@@ -205,6 +205,7 @@ pub(crate) fn contact_introduce(request: &Request, store: &Arc<Mutex<Store>>) ->
     let link = AddLink {
         contact: card,
         intro: Some(intro.clone()),
+        swap: None,
     };
     success(
         request,

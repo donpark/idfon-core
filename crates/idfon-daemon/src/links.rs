@@ -5,7 +5,9 @@
 //! public there, and they go stale anyway (endpoint id + relay URL don't).
 //!
 //! `contact.link` publishes (or replaces, or deletes) an identity's own card
-//! link, or makes a short link for an introduction from `contact.introduce`.
+//! link, makes a short link for an introduction from `contact.introduce`, or
+//! makes an invite: a new short link for one person whose add link carries a
+//! swap token (swaps.rs), deleted once it is used.
 //! `contact.resolve` reads a short link back into its add link, from
 //! `https://idfon.net` or the configured edge only.
 //!
@@ -40,6 +42,8 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 const CARD_PATH: &str = "/_links/card";
 const CARD_DELETE_PATH: &str = "/_links/card/delete";
 const INTRO_PATH: &str = "/_links/intro";
+const INVITE_PATH: &str = "/_links/invite";
+const INVITE_DELETE_PATH: &str = "/_links/invite/delete";
 /// The apps show this sentence as is (IdfonShared `ShortLink.gone`).
 const EXPIRED: &str = "This link no longer works. Ask for a new one.";
 
@@ -190,6 +194,49 @@ fn intro_publish(state: &Store, text: &str) -> Result<Publish, Failure> {
     })
 }
 
+/// The invite request: the identity's card, relay-only, with a fresh swap
+/// token (swaps.rs, 7 days) → the plan and the token. Minted last, so a
+/// card that can't be published leaves no token behind.
+fn invite_publish(
+    state: &mut Store,
+    transport: Option<&Arc<TransportMode>>,
+    identity: &str,
+) -> Result<(Publish, String), Failure> {
+    let identity = state
+        .find_identity(identity)
+        .ok_or_else(|| Failure::invalid("unknown identity"))?
+        .clone();
+    let account = identity
+        .public_key
+        .clone()
+        .ok_or_else(|| Failure::internal("identity has no key"))?;
+    let mut card = crate::contact_ticket_value(state, transport, &identity.id, false)
+        .ok_or_else(|| Failure::invalid("identity has no bound endpoint"))?;
+    card.endpoint_addr = relay_only(&card.endpoint_addr, no_relay_yet)?;
+    let (token, _) = crate::swaps::mint(
+        state,
+        &identity.id,
+        crate::swaps::VIA_LINK,
+        crate::swaps::INVITE_TTL_SECS,
+        crate::introductions::epoch_now(),
+    )
+    .map_err(|error| Failure::internal(format!("minting the swap token: {error}")))?;
+    let link = idfon_protocol::AddLink {
+        contact: card,
+        intro: None,
+        swap: Some(token.clone()),
+    };
+    Ok((
+        Publish {
+            identity: identity.id.clone(),
+            account,
+            path: INVITE_PATH,
+            body: serde_json::json!({"link": idfon_protocol::vcf::add_link(&link)}),
+        },
+        token,
+    ))
+}
+
 fn flag(request: &Request, name: &str) -> bool {
     request
         .params
@@ -206,6 +253,10 @@ fn flag(request: &Request, name: &str) -> bool {
 /// - `link` (an introduction link from `contact.introduce`): a new short
 ///   link for it, made as the identity that is the token's introducer
 ///   (`identity` is not used) → `{url, slug, expires}`.
+/// - `invite: true`: a new short link to the identity's card for one person
+///   → `{url, slug, expires}` (7 days). Its add link carries a swap token:
+///   the first person who adds the card from it is added back without a
+///   request, and the link is then deleted (swaps.rs).
 ///
 /// `url` overrides the edge (`IDFON_EDGE_URL`), as for `peer.doorbell`.
 pub async fn link_request(
@@ -235,7 +286,7 @@ async fn publish(
     transport: Option<&Arc<TransportMode>>,
     base: Option<String>,
 ) -> Result<serde_json::Value, Failure> {
-    let (reset, delete) = (flag(request, "reset"), flag(request, "delete"));
+    let (reset, delete, invite) = (flag(request, "reset"), flag(request, "delete"), flag(request, "invite"));
     if reset && delete {
         return Err(Failure::invalid("reset and delete don't go together"));
     }
@@ -245,19 +296,85 @@ async fn publish(
             "reset and delete are for your own card's link; an introduction gets a new link every time",
         ));
     }
+    if invite && (link.is_some() || reset || delete) {
+        return Err(Failure::invalid(
+            "an invite is a new link to your own card every time: leave out link, reset and delete",
+        ));
+    }
     if link.is_none() && !delete {
-        // Our own card goes public: its identity's endpoint must run (the
+        // Our own card goes out: its identity's endpoint must run (the
         // anonymous one starts on first hand-out).
         crate::hand_out_card(store, transport, &request_identity(request))
             .map_err(|error| Failure::internal(format!("starting the identity's endpoint: {error}")))?;
     }
+    // The swap token an invite carries: dropped if its link isn't made.
+    let mut minted = None;
     let plan = {
-        let state = store.lock().expect("store mutex poisoned");
+        let mut state = store.lock().expect("store mutex poisoned");
         match &link {
             Some(text) => intro_publish(&state, text)?,
+            None if invite => {
+                let (plan, token) = invite_publish(&mut state, transport, &request_identity(request))?;
+                minted = Some(token);
+                plan
+            }
             None => card_publish(&state, transport, &request_identity(request), reset, delete)?,
         }
     };
+    let body = match post(store, base.clone(), &plan).await {
+        Ok(body) => body,
+        Err(failure) => {
+            if let Some(token) = &minted {
+                crate::swaps::forget(&mut store.lock().expect("store mutex poisoned"), &plan.identity, token);
+            }
+            return Err(failure);
+        }
+    };
+    if plan.path == CARD_DELETE_PATH {
+        return Ok(serde_json::json!({"deleted": body["deleted"].as_bool().unwrap_or(false)}));
+    }
+    let Some(short) = body["url"].as_str() else {
+        if let Some(token) = &minted {
+            crate::swaps::forget(&mut store.lock().expect("store mutex poisoned"), &plan.identity, token);
+        }
+        return Err(Failure {
+            code: ErrorCode::PeerOffline,
+            message: "the edge answered without a link".into(),
+            retryable: true,
+        });
+    };
+    if let Some(token) = &minted {
+        let Some(slug) = body["slug"].as_str() else {
+            crate::swaps::forget(&mut store.lock().expect("store mutex poisoned"), &plan.identity, token);
+            return Err(Failure {
+                code: ErrorCode::PeerOffline,
+                message: "the edge answered without a slug".into(),
+                retryable: true,
+            });
+        };
+        let mut state = store.lock().expect("store mutex poisoned");
+        crate::swaps::set_slug(&mut state, &plan.identity, token, slug, base.clone());
+        let data_dir = state.data_dir.clone();
+        state
+            .save(&data_dir)
+            .map_err(|error| Failure::internal(format!("saving the invite: {error}")))?;
+    }
+    let kind = match (&link, invite) {
+        (Some(_), _) => "intro",
+        (None, true) => "invite",
+        (None, false) => "card",
+    };
+    tracing::info!(target: "idfon.daemon", kind, "short link published");
+    if invite {
+        // Online with an edge: a good moment for any used invite still up.
+        delete_used_invites_later(Arc::clone(store));
+    }
+    Ok(serde_json::json!({"url": short, "slug": body["slug"], "expires": body["expires"]}))
+}
+
+/// One `POST` of `plan` to the edge, with the identity's statement → the
+/// answer's JSON.
+async fn post(store: &Arc<Mutex<Store>>, base: Option<String>, plan: &Publish) -> Result<serde_json::Value, Failure> {
     let url = crate::edge_url(base, &plan.account, plan.path).map_err(Failure::invalid)?;
     let ticket = statement(store, &plan.identity)?;
     let response = client()?
@@ -273,19 +390,66 @@ async fn publish(
     if !status.is_success() {
         return Err(refused(status, &body, "the link"));
     }
-    if plan.path == CARD_DELETE_PATH {
-        return Ok(serde_json::json!({"deleted": body["deleted"].as_bool().unwrap_or(false)}));
-    }
-    let Some(short) = body["url"].as_str() else {
-        return Err(Failure {
-            code: ErrorCode::PeerOffline,
-            message: "the edge answered without a link".into(),
-            retryable: true,
-        });
+    Ok(body)
+}
+
+/// Deletes the used invites' short links at the edge in the background
+/// (swaps.rs `InviteDelete`): each stays listed until the edge answers, or
+/// until it would have expired there anyway. Runs after a swap, after an
+/// invite is published and at every start.
+pub(crate) fn delete_used_invites_later(store: Arc<Mutex<Store>>) {
+    let due = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        crate::swaps::invite_deletes_due(&mut state, crate::introductions::epoch_now())
     };
-    let kind = if link.is_some() { "intro" } else { "card" };
-    tracing::info!(target: "idfon.daemon", kind, "short link published");
-    Ok(serde_json::json!({"url": short, "slug": body["slug"], "expires": body["expires"]}))
+    if due.is_empty() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!(target: "idfon.daemon", "no runtime to delete used invites' links");
+        return;
+    };
+    runtime.spawn(delete_used_invites(store, due));
+}
+
+async fn delete_used_invites(store: Arc<Mutex<Store>>, due: Vec<crate::swaps::InviteDelete>) {
+    for delete in due {
+        let base = delete.edge.clone().or_else(|| crate::edge_config().0);
+        match delete_invite(&store, &delete.identity, &delete.slug, base).await {
+            Ok(()) => {
+                let mut state = store.lock().expect("store mutex poisoned");
+                if crate::swaps::invite_deleted(&mut state, &delete) {
+                    state.save_or_warn();
+                }
+            }
+            Err(failure) => {
+                tracing::warn!(target: "idfon.daemon", error = %failure.message, "could not delete a used invite's link; tried again later");
+            }
+        }
+    }
+}
+
+async fn delete_invite(
+    store: &Arc<Mutex<Store>>,
+    identity: &str,
+    slug: &str,
+    base: Option<String>,
+) -> Result<(), Failure> {
+    let account = store
+        .lock()
+        .expect("store mutex poisoned")
+        .find_identity(identity)
+        .and_then(|identity| identity.public_key.clone())
+        .ok_or_else(|| Failure::internal("identity has no key"))?;
+    let plan = Publish {
+        identity: identity.into(),
+        account,
+        path: INVITE_DELETE_PATH,
+        body: serde_json::json!({"slug": slug}),
+    };
+    post(store, base, &plan).await?;
+    tracing::info!(target: "idfon.daemon", "used invite's link deleted");
+    Ok(())
 }
 
 /// The identity's own statement for the edge (no subject, `link.publish`,
@@ -661,6 +825,134 @@ mod tests {
             expires <= now() + STATEMENT_TTL_SECS && expires > now(),
             "within ten minutes, not {expires}"
         );
+    }
+
+    /// An invite is a new relay-only link to the identity's own card for
+    /// one person, carrying a swap token the daemon keeps (hashed, with the
+    /// slug the edge gave) to add back whoever brings it; it doesn't go with
+    /// reset, delete or an introduction link.
+    #[tokio::test]
+    async fn an_invite_is_a_new_relay_only_link_with_a_swap_token() {
+        let node = Node::new("invite");
+        let (base, seen) = edge(published).await;
+        let account = node.public_key("default");
+
+        let result = ok(node
+            .link(
+                Some(base.clone()),
+                serde_json::json!({"identity": "default", "invite": true}),
+            )
+            .await);
+        assert_eq!(result["url"], "https://idfon.net/c/k3x9q2mpz7");
+        let (path, ticket, _, body) = seen.lock().unwrap()[0].clone();
+        assert_eq!(path, format!("/{account}/_links/invite"));
+        assert_statement(&ticket, &account);
+        let link = idfon_protocol::vcf::add_link_from_str(body["link"].as_str().unwrap()).unwrap();
+        assert!(link.intro.is_none());
+        assert_eq!(link.contact.account_id, account);
+        assert_relay_only(&link.contact.endpoint_addr);
+        let token = link.swap.expect("the invite carries a swap token");
+        {
+            let state = node.store.lock().unwrap();
+            assert_eq!(state.swap_tokens.len(), 1);
+            let kept = &state.swap_tokens[0];
+            assert_eq!(kept.identity, "default");
+            assert_eq!(kept.slug.as_deref(), Some("k3x9q2mpz7"));
+            assert_eq!(kept.via, crate::swaps::VIA_LINK);
+            assert_ne!(kept.hash, token, "only the hash is kept");
+        }
+        assert_eq!(Store::load(&node.dir).unwrap().swap_tokens.len(), 1, "saved");
+
+        // Each invite is a new token.
+        ok(node
+            .link(
+                Some(base.clone()),
+                serde_json::json!({"identity": "default", "invite": true}),
+            )
+            .await);
+        let second = seen.lock().unwrap()[1].3["link"].as_str().unwrap().to_owned();
+        assert_ne!(
+            idfon_protocol::vcf::add_link_from_str(&second).unwrap().swap.unwrap(),
+            token
+        );
+
+        for params in [
+            serde_json::json!({"invite": true, "reset": true}),
+            serde_json::json!({"invite": true, "delete": true}),
+            serde_json::json!({"invite": true, "link": node.introduce_stella()}),
+        ] {
+            let error = failed(node.link(Some(base.clone()), params).await);
+            assert!(error.message.contains("leave out"), "{}", error.message);
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2, "nothing sent for a bad request");
+    }
+
+    /// An invite the edge doesn't make leaves no token behind.
+    #[tokio::test]
+    async fn a_failed_invite_keeps_no_token() {
+        let node = Node::new("invite-failed");
+        let (broken, _) = edge(|_| (500, serde_json::json!({}))).await;
+        failed(node.link(Some(broken), serde_json::json!({"invite": true})).await);
+        assert!(node.store.lock().unwrap().swap_tokens.is_empty());
+        let (empty, _) = edge(|_| (200, serde_json::json!({}))).await;
+        failed(node.link(Some(empty), serde_json::json!({"invite": true})).await);
+        assert!(node.store.lock().unwrap().swap_tokens.is_empty());
+        failed(node.link(None, serde_json::json!({"invite": true})).await);
+        assert!(node.store.lock().unwrap().swap_tokens.is_empty());
+    }
+
+    /// A used invite's link is deleted at the edge it was published to (the
+    /// in-process daemon names its edge per call), as the identity that made
+    /// it. Until the edge answers, it stays listed (and saved) for the next
+    /// try.
+    #[tokio::test]
+    async fn a_used_invite_is_deleted_at_the_edge_it_went_to() {
+        let node = Node::new("invite-delete");
+        let (base, seen) = edge(published).await;
+        let account = node.public_key("default");
+        let published = node.link(Some(base.clone()), serde_json::json!({"invite": true})).await;
+        assert!(published.ok, "{published:?}");
+        let token = idfon_protocol::vcf::add_link_from_str(seen.lock().unwrap()[0].3["link"].as_str().unwrap())
+            .unwrap()
+            .swap
+            .unwrap();
+        let now = crate::introductions::epoch_now();
+        {
+            let mut state = node.store.lock().unwrap();
+            crate::swaps::take(&mut state, "default", &token, now).unwrap();
+            state.save_or_warn();
+        }
+        let due = crate::swaps::invite_deletes_due(&mut node.store.lock().unwrap(), now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].edge.as_deref(), Some(base.as_str()), "the edge it went to");
+        assert_eq!(
+            crate::Store::load(&node.store.lock().unwrap().data_dir)
+                .unwrap()
+                .invite_deletes,
+            due,
+            "kept for a retry"
+        );
+
+        // An edge that can't be reached: still listed.
+        let unreachable = crate::swaps::InviteDelete {
+            edge: Some("http://127.0.0.1:9".into()),
+            ..due[0].clone()
+        };
+        node.store.lock().unwrap().invite_deletes = vec![unreachable.clone()];
+        delete_used_invites(Arc::clone(&node.store), vec![unreachable]).await;
+        assert_eq!(node.store.lock().unwrap().invite_deletes.len(), 1);
+
+        node.store.lock().unwrap().invite_deletes = due.clone();
+        delete_used_invites(Arc::clone(&node.store), due).await;
+        let (path, ticket, _, body) = seen.lock().unwrap()[1].clone();
+        assert_eq!(path, format!("/{account}/_links/invite/delete"));
+        assert_statement(&ticket, &account);
+        assert_eq!(body, serde_json::json!({"slug": "k3x9q2mpz7"}));
+        assert!(node.store.lock().unwrap().invite_deletes.is_empty(), "done");
+        assert!(crate::Store::load(&node.store.lock().unwrap().data_dir)
+            .unwrap()
+            .invite_deletes
+            .is_empty());
     }
 
     /// Linkability: the anonymous identity's card link names only that

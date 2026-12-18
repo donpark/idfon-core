@@ -191,6 +191,7 @@ pub fn sign_message_with_ticket(
         telemetry: None,
         context: None,
         introduction: None,
+        swap: None,
     };
     let signature = key.sign(&auth_bytes(&unsigned)?);
     Ok(MessageEnvelope {

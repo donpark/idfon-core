@@ -1246,6 +1246,7 @@ mod tests {
                 telemetry: None,
                 context: None,
                 introduction: None,
+                swap: None,
             };
             let ack = sender.send(&receiver.endpoint().addr(), &message).await.unwrap();
             assert_eq!(ack.message_id, message.message_id);
@@ -1303,6 +1304,7 @@ mod tests {
                 telemetry: None,
                 context: None,
                 introduction: None,
+                swap: None,
             };
             let error = sender.send(&receiver.endpoint().addr(), &message).await.unwrap_err();
             let TransportError::Rejected(error) = error else {
@@ -1333,6 +1335,7 @@ mod tests {
             telemetry: None,
             context: None,
             introduction: None,
+            swap: None,
         }
     }
 
@@ -1666,6 +1669,7 @@ mod tests {
             telemetry: None,
             context: None,
             introduction: None,
+            swap: None,
         };
         let target = EndpointAddr::from_parts(
             "0000000000000000000000000000000000000000000000000000000000000000"
