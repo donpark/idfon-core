@@ -227,7 +227,8 @@ identity whose set is newer than the one its contacts were told
 set for. It goes in the outbox (`durable`), so a contact offline now hears
 it on a later retry, and each set is told once. The receiving daemon takes
 the set in and drops the message: no event, no chat row, no contact request,
-and no doorbell (the apps ring only for their own sends). Agent holders and
+and no doorbell (the apps ring only for their own sends). A sender you
+blocked gets the refusal their messages get. Agent holders and
 the edge hold no set, so they aren't sent it, and holders drop it if they
 get one. What it tells a contact hidden from your presence: that your
 devices changed, and roughly when. Your next message to them would tell
