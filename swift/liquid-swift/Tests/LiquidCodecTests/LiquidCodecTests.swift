@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -177,6 +178,96 @@ final class LiquidRemoveTests: XCTestCase {
         } catch {}
         XCTAssertFalse(LiquidModelStore.isInstalled(at: dir))
     }
+}
+
+/// The guards that let the apps download the pack without asking: never cellular or Low Data Mode, never into a
+/// nearly full volume, never into a backup.
+final class LiquidDownloadGuardTests: XCTestCase {
+    private func tempRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("liquid-guard-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    /// A pack of the three model files, served from memory by `PackStub` through a session like the store's own.
+    private func stubSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PackStub.self]
+        return URLSession(configuration: configuration)
+    }
+
+    func testFetchesNeverUseCellularOrLowDataMode() {
+        let configuration = LiquidModelStore.session.configuration
+        XCTAssertFalse(configuration.allowsExpensiveNetworkAccess)
+        XCTAssertFalse(configuration.allowsConstrainedNetworkAccess)
+    }
+
+    func testRoomMeansTheReserveStaysFree() {
+        let room = LiquidModelStore.hasRoom(available:needed:keeping:)
+        XCTAssertTrue(room(3_000, 1_000, 2_000))
+        XCTAssertFalse(room(2_999, 1_000, 2_000))
+        XCTAssertTrue(room(nil, 1_000, 2_000), "unknown capacity does not stop a download")
+    }
+
+    /// The installed pack, and the staged tree before it, are excluded from backups.
+    func testAnInstalledPackIsExcludedFromBackups() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        try await LiquidModelStore.install(from: PackStub.base, to: dir, session: stubSession(), minimumFree: 0)
+        XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+        let values = try dir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+    }
+
+    /// Without room for the pack plus the reserve, nothing is fetched or staged.
+    func testNoRoomFetchesNothing() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        do {
+            try await LiquidModelStore.install(from: PackStub.base, to: dir, session: stubSession(), minimumFree: .max / 2)
+            XCTFail("an install without room must fail")
+        } catch let failure as LiquidModelStore.Failure {
+            XCTAssertTrue(failure.message.contains("free space"), failure.message)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+}
+
+/// Serves a tiny pack: `pack.json` and each file by its SHA-256.
+final class PackStub: URLProtocol {
+    static let base = URL(string: "https://pack.stub/liquidcodec/")!
+    private static let blobs: [String: Data] = Dictionary(
+        uniqueKeysWithValues: LiquidModelStore.files.map { ($0, Data("stub \($0)".utf8)) })
+    private static func sha(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    private static var manifest: Data {
+        let files = blobs.sorted { $0.key < $1.key }.map { name, data in
+            LiquidModelStore.Manifest.File(path: name, size: data.count, sha256: sha(data))
+        }
+        return try! JSONEncoder().encode(LiquidModelStore.Manifest(built: 1, files: files))
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == base.host }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        let body: Data?
+        if url.lastPathComponent == "pack.json" {
+            body = Self.manifest
+        } else {
+            body = Self.blobs.values.first { Self.sha($0) == url.lastPathComponent }
+        }
+        let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body ?? Data())
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 final class StateLog: @unchecked Sendable {
