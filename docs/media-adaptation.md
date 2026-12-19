@@ -663,13 +663,19 @@ actions:
   tips can ride the outbox tools like any agent output).
 - **Output**: verdict + tips + **action buttons** that map 1:1 to policy
   degradations: Turn off video, Turn off stereo (mono halves the audio
-  bitrate), Lower video quality, Relay only. Each button calls the same
+  bitrate), Lower video quality. (Relay only was dropped 2026-12-19: round
+  trips cannot say where a queue sits, and it most often sits at an end's
+  own Wi-Fi or radio, which a relayed path crosses too.) Each button calls the same
   profile/policy seam as the automatic rules (B2.4), so a health check
   teaches the user what the auto-policy would do anyway, and every automatic
   change can be shown with its reverse button.
-- **Tips are rules first**: thresholds over the quality record (uplink loss
-  → suggest video off; RTT queueing → suggest relay; stereo + weak link →
-  mono; jitter → the jitter-buffer note). An agent layer can narrate the
+- **Tips are rules first**: thresholds over the quality record (loss or
+  dropouts on the far leg while it gets our video → suggest our video off;
+  stereo + weak link → mono; jitter → the jitter-buffer note). A leg measures
+  its own downlink, and our camera only crosses the far one, so the local
+  leg never asks to turn our video off (2026-12-19: a call to a phone on
+  cellular with its camera off did, and turning it off changed nothing).
+  RTT queueing makes a leg fair and suggests nothing. An agent layer can narrate the
   same rules in words; it should not invent new remedies.
 - **Seam: tracing is shared, presentation is per app.** The shared layer
   owns the pure health-check tracing feature only: the probe, the merge of
