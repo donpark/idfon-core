@@ -52,7 +52,7 @@ multiple identities run concurrently:
   retrying operation queue, and outlives clients (`docs/daemon.md`).
 
 **Consequence:** iOS and macOS each run their own daemon, with their own
-`identity-default.key` and `state.json`. Same name, different keys, unrelated
+`identity-default.key` and `state.db`. Same name, different keys, unrelated
 state. "Alice on Mac" and "Alice on iPhone" are two unrelated peers to everyone,
 including Alice. That is *not* multi-device; it is two devices that share an
 owner.

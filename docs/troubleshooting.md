@@ -442,7 +442,8 @@ the phone is the only witness.
 - Check: pull the app prefs
   (`devicectl device copy from … --source Library/Preferences/com.idfon.ios.plist`)
   and read `idfon.capabilityTickets` — every holder contact needs an entry whose
-  `subject` matches the phone's current peer id (`state.json` → `identities[0]`).
+  `subject` matches the phone's current peer id (`identities[0]` in the daemon
+  store: `sqlite3 state.db 'SELECT json FROM state' | jq '.identities[0]'`).
   A missing entry also changes the call plan: with no ticket the app treats the
   peer as human and logs `call: plan classic (audio/video)` instead of the
   holder's advertised mode (`onDevice (client cascade)` etc.).

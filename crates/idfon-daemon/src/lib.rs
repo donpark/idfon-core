@@ -554,6 +554,71 @@ fn is_finished(operation: &idfon_protocol::Operation) -> bool {
     matches!(operation.status, Delivered | RemoteAck | Failed | Expired | Cancelled)
 }
 
+/// Each data dir's state database, kept open between saves. A connection
+/// opened per save was also closed per save, and the last connection's close
+/// checkpoints the WAL into the database and deletes it: every save wrote
+/// the whole store twice and ran the open's pragmas again. The data dir's
+/// lock (`DataLock`) keeps other daemons out of it.
+static STATE_DBS: OnceLock<Mutex<KeptDbs>> = OnceLock::new();
+
+/// Each data dir's connection and the database file it opened.
+type KeptDbs = HashMap<PathBuf, (rusqlite::Connection, Option<FileId>)>;
+
+/// A file's device and inode.
+type FileId = (u64, u64);
+
+/// Most connections [`STATE_DBS`] keeps; past it, all close.
+const STATE_DBS_KEPT: usize = 4;
+
+/// The database file's device and inode, or None when it is not there.
+fn state_db_file(data_dir: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(data_dir.join("state.db"))
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        data_dir.join("state.db").exists().then_some((0, 0))
+    }
+}
+
+/// Runs `write` on `data_dir`'s kept connection, opening it first, or again
+/// when the database file was removed or replaced since (a stale connection
+/// would write to the old file). A failed write drops the connection, so the
+/// next save opens a fresh one.
+fn with_state_db<T>(
+    data_dir: &Path,
+    write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> io::Result<T> {
+    let mut dbs = STATE_DBS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let file = state_db_file(data_dir);
+    let stale = dbs
+        .get(data_dir)
+        .is_none_or(|(_, opened)| file.is_none() || *opened != file);
+    if stale {
+        dbs.remove(data_dir);
+        // A daemon has one data dir; tests use many, and each kept
+        // connection holds three files open.
+        if dbs.len() >= STATE_DBS_KEPT {
+            dbs.clear();
+        }
+        let connection = Store::db(data_dir)?;
+        dbs.insert(data_dir.to_path_buf(), (connection, state_db_file(data_dir)));
+    }
+    let (connection, _) = dbs.get(data_dir).expect("inserted above");
+    let result = write(connection);
+    if result.is_err() {
+        dbs.remove(data_dir);
+    }
+    result.map_err(io::Error::other)
+}
+
 impl Store {
     fn db(data_dir: &Path) -> io::Result<rusqlite::Connection> {
         std::fs::create_dir_all(data_dir)?;
@@ -597,6 +662,11 @@ impl Store {
                 .map_err(io::Error::other)?;
             if let Some(snapshot) = snapshot {
                 let mut store: Self = serde_json::from_str(&snapshot).map_err(io::Error::other)?;
+                // Builds before 2026-12-19 also wrote a pretty `state.json`
+                // on every save; saves no longer do, so an old one only goes
+                // stale. Read the store with
+                // `sqlite3 state.db 'SELECT json FROM state' | jq`.
+                let _ = std::fs::remove_file(data_dir.join("state.json"));
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
                 store.ensure_call_mode_auto(data_dir)?;
@@ -979,18 +1049,13 @@ impl Store {
         self.refresh_direct_gates();
         self.refresh_known_remotes();
         let snapshot = serde_json::to_string(self).map_err(io::Error::other)?;
-        let connection = Self::db(data_dir)?;
-        connection
-            .execute(
+        with_state_db(data_dir, |connection| {
+            connection.execute(
                 "INSERT INTO state (id, json) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
                 rusqlite::params![snapshot],
             )
-            .map_err(io::Error::other)?;
-        // Keep the JSON snapshot as a human-readable export during migration.
-        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let temporary = data_dir.join("state.json.tmp");
-        std::fs::write(&temporary, bytes)?;
-        std::fs::rename(temporary, data_dir.join("state.json"))
+        })
+        .map(|_| ())
     }
 
     /// [`Self::save`] to the store's own data dir, for callers that go on
@@ -10220,6 +10285,18 @@ mod tests {
         assert!(response.ok);
     }
 
+    /// Stands in for a full disk: `dir`'s state database refuses every
+    /// write, and reads still work.
+    fn refuse_writes(dir: &Path) {
+        Store::db(dir)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER full_insert BEFORE INSERT ON state BEGIN SELECT RAISE(FAIL, 'disk full'); END;
+                 CREATE TRIGGER full_update BEFORE UPDATE ON state BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+            )
+            .unwrap();
+    }
+
     /// A full disk fails every save. Loading only re-saves what it read or
     /// derived, so it goes on; it stops only when a new key cannot be
     /// recorded.
@@ -10229,15 +10306,14 @@ mod tests {
         let mut state = Store::load(&dir).unwrap();
         state.peers.push(test_peer("alice", "default", "Alice"));
         state.save(&dir).unwrap();
-        // Stands in for the full disk: the save's export cannot be written.
-        std::fs::create_dir(dir.join("state.json.tmp")).unwrap();
+        refuse_writes(&dir);
         assert!(state.save(&dir).is_err(), "saves fail now");
         let reloaded = Store::load(&dir).expect("the daemon still starts");
         assert_eq!(reloaded.peers.len(), 1, "with what it had");
 
         // A first launch makes keys: their public halves must be saved.
         let fresh = temp_dir("load-save-fails-fresh");
-        std::fs::create_dir_all(fresh.join("state.json.tmp")).unwrap();
+        refuse_writes(&fresh);
         assert!(Store::load(&fresh).is_err());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(fresh);
@@ -10252,14 +10328,18 @@ mod tests {
         let mut state = Store::load(&dir).unwrap();
         state.peers.push(test_peer("alice", "default", "Alice"));
         state.save(&dir).unwrap();
+        // What builds before 2026-12-19 wrote beside the database.
+        let export = serde_json::to_vec_pretty(&state).unwrap();
         drop(state);
         for suffix in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(dir.join(format!("state.db{suffix}")));
         }
         let garbage = b"not a database ".repeat(128);
         std::fs::write(dir.join("state.db"), &garbage).unwrap();
-        for export in [true, false] {
-            if !export {
+        for export_there in [true, false] {
+            if export_there {
+                std::fs::write(dir.join("state.json"), &export).unwrap();
+            } else {
                 std::fs::remove_file(dir.join("state.json")).unwrap();
             }
             let error = Store::load(&dir).expect_err("no store to save over the real one");
@@ -14650,16 +14730,50 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Saves write the database only (no `state.json` export on every
+    /// save), and the next load finds what they wrote.
     #[test]
-    fn embedded_sqlite_snapshot_survives_json_removal() {
+    fn saves_write_only_the_database() {
         let dir = temp_dir("sqlite-snapshot");
-        let store = Store::load(&dir).unwrap();
+        let mut store = Store::load(&dir).unwrap();
+        store.peers.push(test_peer("alice", "default", "Alice"));
+        store.save(&dir).unwrap();
         store.save(&dir).unwrap();
         assert!(dir.join("state.db").is_file());
-        std::fs::remove_file(dir.join("state.json")).unwrap();
+        assert!(!dir.join("state.json").exists());
         let restored = Store::load(&dir).unwrap();
         assert_eq!(restored.identities.len(), 2); // named + anonymous
         assert_eq!(restored.identities[0].id, "default");
+        assert_eq!(restored.peers.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An older build's `state.json` export goes stale once saves stop
+    /// writing it: loading from the database removes it.
+    #[test]
+    fn loading_removes_an_old_json_export() {
+        let dir = temp_dir("old-export");
+        let store = Store::load(&dir).unwrap();
+        store.save(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+        Store::load(&dir).unwrap();
+        assert!(!dir.join("state.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The kept connection follows the file: a database removed or replaced
+    /// between saves gets the next save, not the old file's open handle.
+    #[test]
+    fn a_replaced_database_gets_the_next_save() {
+        let dir = temp_dir("replaced-db");
+        let mut store = Store::load(&dir).unwrap();
+        store.save(&dir).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("state.db{suffix}")));
+        }
+        store.peers.push(test_peer("alice", "default", "Alice"));
+        store.save(&dir).unwrap();
+        assert_eq!(Store::load(&dir).unwrap().peers.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -14670,7 +14784,7 @@ mod tests {
         assert_eq!(store.identities.len(), 2); // named + anonymous
         assert_eq!(store.identities[0].id, "default");
         assert!(store.identities[0].public_key.is_some());
-        assert!(dir.join("state.json").is_file());
+        assert!(dir.join("state.db").is_file());
         assert!(dir.join("identity-default.key").is_file());
 
         let reloaded = Store::load(&dir).unwrap();

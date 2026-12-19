@@ -77,6 +77,12 @@ startup stops only when going on would lose or replace something
 - **A save that fails does not stop it.** Loading re-saves what it read and
   what it derives (migrations, endpoint ids); on a full disk those saves are
   logged and skipped. Only a newly made key must be saved.
+- **The state lives in `state.db`**: one row of JSON, in WAL mode, on one
+  connection kept open between saves (`with_state_db`). Read it with
+  `sqlite3 state.db 'SELECT json FROM state' | jq`. Builds before
+  2026-12-19 also wrote a pretty `state.json` on every save; loading from
+  the database removes it, and a profile with no database still loads
+  from it.
 - **A database that cannot be opened stops it.** `state.db` that exists but
   does not open is an error, never "no state yet": a fresh store, or the
   older JSON export, would be saved over the real state later.
