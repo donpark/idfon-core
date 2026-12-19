@@ -248,7 +248,8 @@ pub fn media_live_member_video(call: u64) -> char_p::Box {
     crate::util::c_text(serde_json::Value::Object(map).to_string())
 }
 
-/// How many video tiles this viewer may show now: 0 to 2. It drops a tile
+/// How many remote video tiles this viewer may show now: 0 or 1
+/// (`MAX_TILES`). It drops a tile
 /// at a time when this viewer's downlink is in trouble (audio running dry
 /// from every member, late video on every tile, or a link estimate short of
 /// the tiles), and adds one back after 10 s clean. Audio is never touched.

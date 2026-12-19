@@ -2,7 +2,7 @@
 //! `docs/group-video-tiles.md` §5.7).
 //!
 //! The tile count is the first thing to give way. Each tile keeps one level
-//! and one size; under pressure the row goes from two tiles to one, then to
+//! and one size; under pressure the count goes down a tile at a time, to
 //! none, where only the speaking line is left. One fewer tile frees a tile's
 //! rate at once, with no level switch and no keyframe, and the tile left
 //! keeps its picture. Audio is never touched.
@@ -34,8 +34,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// The most tiles a viewer shows (`MAX_TILES`; 1 is an acceptable setting).
-pub const MAX_TILES: usize = 2;
+/// The most remote tiles a viewer shows: one, the current speaker's (Don,
+/// 2026-12-19; the plan's two cost a tile's rate more per viewer, and its
+/// full call screen was dropped). [`TileBudget`] works for more.
+pub const MAX_TILES: usize = 1;
 /// Video trouble on every tile this long drops one.
 pub const TROUBLE_FOR: Duration = Duration::from_secs(2);
 /// The wait after a drop before the next one.
@@ -304,9 +306,23 @@ mod tests {
     }
 
     #[test]
-    fn it_starts_at_the_most_and_holds_while_clean() {
+    fn the_default_is_one_tile_down_to_none_and_back() {
         let t0 = Instant::now();
         let mut budget = TileBudget::new(MAX_TILES, t0);
+        assert_eq!(budget.budget(), 1);
+        let change = budget.audio_dry_everywhere(t0).expect("a drop");
+        assert_eq!((change.from, change.to), (1, 0));
+        let change = budget.tick(t0 + secs(10.0), 0, false, false).expect("an add");
+        assert_eq!((change.from, change.to), (0, 1));
+        assert_eq!(budget.tick(t0 + secs(30.0), 1, false, false), None, "one is the most");
+    }
+
+    // The rest run the budget at two tiles: it works for more than the one
+    // the app shows.
+    #[test]
+    fn it_starts_at_the_most_and_holds_while_clean() {
+        let t0 = Instant::now();
+        let mut budget = TileBudget::new(2, t0);
         assert_eq!(budget.budget(), 2);
         for n in 0..100 {
             assert_eq!(budget.tick(t0 + secs(n as f64 * 0.25), 2, false, false), None);
@@ -317,7 +333,7 @@ mod tests {
     #[test]
     fn audio_dry_everywhere_drops_one_tile_at_once_then_waits() {
         let t0 = Instant::now();
-        let mut budget = TileBudget::new(MAX_TILES, t0);
+        let mut budget = TileBudget::new(2, t0);
         let change = budget.audio_dry_everywhere(t0 + secs(1.0)).expect("a drop");
         assert_eq!((change.from, change.to, change.reason), (2, 1, Reason::AudioDry));
         assert_eq!(budget.audio_dry_everywhere(t0 + secs(2.0)), None, "settling");
@@ -333,7 +349,7 @@ mod tests {
     #[test]
     fn video_trouble_on_every_tile_drops_after_two_seconds() {
         let t0 = Instant::now();
-        let mut budget = TileBudget::new(MAX_TILES, t0);
+        let mut budget = TileBudget::new(2, t0);
         assert_eq!(budget.tick(t0, 2, true, false), None);
         assert_eq!(budget.tick(t0 + secs(1.9), 2, true, false), None);
         let change = budget.tick(t0 + secs(2.0), 2, true, false).expect("a drop");
@@ -349,7 +365,7 @@ mod tests {
     #[test]
     fn trouble_with_no_tile_shown_moves_nothing() {
         let t0 = Instant::now();
-        let mut budget = TileBudget::new(MAX_TILES, t0);
+        let mut budget = TileBudget::new(2, t0);
         assert_eq!(budget.tick(t0, 0, true, false), None);
         assert_eq!(budget.tick(t0 + secs(5.0), 0, true, false), None);
         assert_eq!(budget.budget(), 2);
@@ -358,7 +374,7 @@ mod tests {
     #[test]
     fn a_tile_comes_back_after_ten_clean_seconds() {
         let t0 = Instant::now();
-        let mut budget = TileBudget::new(MAX_TILES, t0);
+        let mut budget = TileBudget::new(2, t0);
         budget.audio_dry_everywhere(t0).expect("a drop");
         assert_eq!(budget.tick(t0 + secs(9.9), 1, false, false), None);
         let change = budget.tick(t0 + secs(10.0), 1, false, false).expect("an add");
@@ -368,7 +384,7 @@ mod tests {
     #[test]
     fn trouble_of_one_members_own_delays_an_add() {
         let t0 = Instant::now();
-        let mut budget = TileBudget::new(MAX_TILES, t0);
+        let mut budget = TileBudget::new(2, t0);
         budget.audio_dry_everywhere(t0).expect("a drop");
         assert_eq!(budget.tick(t0 + secs(9.0), 1, false, true), None, "a tile stalled");
         assert_eq!(
@@ -382,7 +398,7 @@ mod tests {
     #[test]
     fn a_failed_add_holds_thirty_seconds_and_doubles() {
         let t0 = Instant::now();
-        let mut budget = TileBudget::new(MAX_TILES, t0);
+        let mut budget = TileBudget::new(2, t0);
         budget.audio_dry_everywhere(t0).expect("a drop");
         let added = t0 + secs(10.0);
         budget.tick(added, 1, false, false).expect("an add");
