@@ -246,18 +246,19 @@ Media is the app's: it subscribes to and drops members from that roster and
 mixes them (`iroh-c-ffi/src/mixer.rs`); 1:1 calls bypass the mixer. A call holds
 at most 12 members, chosen deterministically by (join time, peer id).
 
-**Room video — at most two tiles** (idfon-home `docs/group-video-tiles.md`).
+**Room video — one remote tile** (idfon-home `docs/group-video-tiles.md`).
 The app marks the call a room (`media_call_set_room`) and publishes with
 video; the camera starts off. Each member publishes a two-level ladder
 (`tile` 360x640 at 150 kbps, `medium` 720x1280 at 700 kbps, encoded only
 while someone watches it) and says whether its camera is on in a `camera`
 track (`camera.rs`). The app reads every member's video
 (`media_live_member_video`: on, off, paused or relayed) and how many tiles
-this viewer may show (`media_live_tile_budget`, 0–2, from audio running dry
-and late video; `tiles.rs`, idfon-adapt `tile_budget.rs`), and watches up to
-two members as tiles (`media_video_watch`, `media_video_unwatch`,
-`media_video_watch_focus` for the full screen view, `media_video_watch_lead`
-for the call record). A watch plays only over a direct path or a private
+this viewer may show (`media_live_tile_budget`, 0 or 1, from audio running dry
+and late video; `tiles.rs`, idfon-adapt `tile_budget.rs`), and watches the
+current speaker as a tile (`media_video_watch`, `media_video_unwatch`,
+`media_video_watch_lead` for the call record; at most two watches, one kept a
+few seconds for a quick return). `media_video_watch_focus` lifts a watch to
+the focus level; the app shows no full screen view now, so nothing calls it. A watch plays only over a direct path or a private
 relay: over a shared free relay it stops and the member reads `relayed`.
 `media_video_camera_wanted` lets the app stop a camera nobody has watched
 for 60 s. A watch whose track or session ends starts again on its own (1, 2,

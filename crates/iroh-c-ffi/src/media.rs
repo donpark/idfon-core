@@ -5041,7 +5041,7 @@ mod tests {
         assert_eq!(heard(crate::camera::Camera::On), Some(crate::camera::Camera::On));
         let read: serde_json::Value = serde_json::from_str(&video()).expect("json");
         assert_eq!(read[&ticket_text], "on", "a direct path: {read}");
-        assert_eq!(crate::tiles::media_live_tile_budget(call.handle), 2);
+        assert_eq!(crate::tiles::media_live_tile_budget(call.handle), 1);
     }
 
     /// The health card's source of truth (docs/media-adaptation.md §C1): two
