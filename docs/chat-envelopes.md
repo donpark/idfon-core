@@ -1,11 +1,11 @@
 # Chat envelopes
 
 The small messages the apps exchange around a conversation: typing, read
-receipts, reactions, edits, unsends, link previews, presence, profile photos, doorbell keys, "free to
-talk?" knocks, cards, group invites, mentions, introduction notices and
-sharing preferences. Each one is a whole message by itself (never mixed with
-text), except a mention and a link preview, which ride after the text they
-belong to. They are
+receipts, reactions, edits, unsends, link previews, presence, profile photos
+and their checks, doorbell keys, "free to talk?" knocks, cards, group
+invites, mentions, introduction notices and sharing preferences. Each one
+is a whole message by itself (never mixed with text), except a mention and a
+link preview, which ride after the text they belong to. They are
 sent with `message.send`, or `room.send` in a group. They are `IDFON-*/1` text envelopes like the others (`reply-blocks.md`):
 a first line naming the envelope, then `key=value` lines. A client that does not
 know one shows it as text, so an app that sends them must also read them.
@@ -124,10 +124,36 @@ IDFON-PROFILE/1
 photo=<base64 of a small square JPEG>
 ```
 
-Your photo, sent to the contacts allowed to see it
-(`visibility.audience { aspect: "photo" }`) when it changes, when they become
-allowed, and once to new contacts. An empty `photo=` removes it: it's sent to
-anyone who had it and no longer may. Durable (outbox).
+Your photo, sent only to answer a check (`IDFON-PROFILE-CHECK/1`, below)
+from a contact whose copy is out of date. An empty `photo=` removes it. Sent at
+once, while both are up; not durable (never queued in the outbox).
+
+### Profile photo check — `IDFON-PROFILE-CHECK/1`
+
+```
+IDFON-PROFILE-CHECK/1
+have=<version of the copy held, or empty for none>
+```
+
+Photos are pulled, not pushed. An app asks a contact for their photo only
+when both are known to be up: a message from them just arrived, one to them
+was just delivered, or a call with them just connected. It asks at most once
+an hour per contact, and only people (not agents, not people known only
+through a group). `have` is the version of the copy it holds: the first 8
+bytes of the JPEG's SHA-256, in lowercase hex; any other value is refused.
+
+The owner answers only when that copy is out of date:
+
+- The asker may see the photo (`visibility.audience { aspect: "photo" }`)
+  and there is one: the photo, unless `have` is already its version.
+- Otherwise (the asker may not see it, or there is no photo): an empty
+  photo if `have` names a copy, else nothing.
+
+So a new photo reaches a contact the next time they are in touch, a contact
+who loses sight of it is told at their next check, and nothing waits in an
+outbox. A deleted contact's photo is dropped; adding them again checks at
+once. Checks in the launch replay or older than two minutes are not
+answered. Not durable. Agents drop both envelopes.
 
 ### Doorbell key — `IDFON-DOORBELL/2`
 
