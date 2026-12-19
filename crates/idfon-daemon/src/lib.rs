@@ -35,6 +35,7 @@ mod live;
 mod markdown;
 mod mcp;
 mod peer_path;
+mod records;
 mod relay_auth;
 mod room_calls;
 mod swaps;
@@ -60,6 +61,7 @@ use idfon_protocol::{
 use iroh::endpoint::Connection;
 use iroh::EndpointAddr;
 use iroh_gossip::{Event as GossipEvent, GossipSender};
+use records::{Records, Row};
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -366,17 +368,20 @@ fn anonymous_name(public_key: &str) -> String {
 struct Store {
     identities: Vec<Identity>,
     peers: Vec<idfon_protocol::Peer>,
-    #[serde(default)]
-    operations: Vec<idfon_protocol::Operation>,
-    #[serde(default)]
-    events: Vec<idfon_protocol::Event>,
+    /// The three large collections are saved a row per record (`records` in
+    /// `state.db`, see `records.rs`), never in the `state` row's JSON; stores
+    /// from before 2026-12-19 still load them from it.
+    #[serde(default, skip_serializing)]
+    operations: Records<idfon_protocol::Operation>,
+    #[serde(default, skip_serializing)]
+    events: Records<idfon_protocol::Event>,
     /// The receive path's duplicate index, newest last, capped by
     /// `trim_history`. Older stores kept whole envelopes under `messages`;
     /// that field is dropped on the next save.
     #[serde(default)]
     received: Vec<ReceivedKey>,
-    #[serde(default)]
-    grants: Vec<idfon_protocol::CapabilityGrant>,
+    #[serde(default, skip_serializing)]
+    grants: Records<idfon_protocol::CapabilityGrant>,
     /// Local rooms (topic id + member list); see `docs/chatrooms.md`.
     #[serde(default)]
     rooms: Vec<idfon_protocol::Room>,
@@ -463,6 +468,36 @@ struct Store {
     /// The transports whose known remotes every save refreshes.
     #[serde(skip)]
     known_remotes: Option<KnownRemoteLists>,
+    /// What the last save (or the load) left in the database.
+    #[serde(skip)]
+    persisted: Mutex<Option<Persisted>>,
+}
+
+/// What a store's last save wrote, or its load read: the base of the next
+/// save's diff. Good for the database it names only while that database's
+/// `meta` row still carries `generation` (each save bumps it), so a second
+/// store saving to the same data dir, or a replaced file, makes the next
+/// save write everything again rather than a diff against stale rows.
+struct Persisted {
+    data_dir: PathBuf,
+    db_id: i64,
+    generation: i64,
+    next_seq: i64,
+    /// The `state` row: the store without the record collections.
+    state: String,
+    operations: Vec<Row<idfon_protocol::Operation>>,
+    events: Vec<Row<idfon_protocol::Event>>,
+    grants: Vec<Row<idfon_protocol::CapabilityGrant>>,
+}
+
+impl std::fmt::Debug for Persisted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Persisted")
+            .field("db_id", &self.db_id)
+            .field("generation", &self.generation)
+            .field("rows", &(self.operations.len() + self.events.len() + self.grants.len()))
+            .finish()
+    }
 }
 
 /// The transport manager whose endpoints read known remotes' messages in a
@@ -619,6 +654,81 @@ fn with_state_db<T>(
     result.map_err(io::Error::other)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rows this thread's saves wrote or deleted (records, state, meta).
+    static ROWS_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `rows` toward [`ROWS_WRITTEN`] in tests.
+fn count_rows(rows: usize) {
+    #[cfg(test)]
+    ROWS_WRITTEN.with(|written| written.set(written.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
+/// A database's id for [`Persisted`]: random, so another data dir's database
+/// never passes for this one.
+fn new_db_id() -> i64 {
+    getrandom::u64().map_or_else(|_| now_secs() as i64, |id| (id >> 1) as i64)
+}
+
+/// One collection's rows, in order; `next_seq` ends past the largest.
+fn read_rows<T: serde::de::DeserializeOwned>(
+    connection: &rusqlite::Connection,
+    collection: &str,
+    next_seq: &mut i64,
+) -> io::Result<Vec<Row<T>>> {
+    let mut statement = connection
+        .prepare_cached("SELECT seq, json FROM records WHERE collection = ?1 ORDER BY seq")
+        .map_err(io::Error::other)?;
+    let rows = statement
+        .query_map([collection], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(io::Error::other)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, json) = row.map_err(io::Error::other)?;
+        let record: T = serde_json::from_str(&json).map_err(io::Error::other)?;
+        *next_seq = (*next_seq).max(seq + 1);
+        out.push((seq, Arc::new(record)));
+    }
+    Ok(out)
+}
+
+/// Writes what changed in one collection since `rows` (see
+/// [`records::diff`]); returns its rows after the write.
+fn write_rows<T: Clone + serde::Serialize>(
+    transaction: &rusqlite::Transaction<'_>,
+    collection: &str,
+    rows: &[Row<T>],
+    records: &Records<T>,
+    next_seq: &mut i64,
+) -> rusqlite::Result<Vec<Row<T>>> {
+    let diff = records::diff(rows, records.shared(), next_seq);
+    count_rows(diff.delete.len() + diff.write.len());
+    if !diff.delete.is_empty() {
+        let mut delete = transaction.prepare_cached("DELETE FROM records WHERE collection = ?1 AND seq = ?2")?;
+        for seq in &diff.delete {
+            delete.execute(rusqlite::params![collection, seq])?;
+        }
+    }
+    if !diff.write.is_empty() {
+        let mut write = transaction.prepare_cached(
+            "INSERT INTO records (collection, seq, json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(collection, seq) DO UPDATE SET json = excluded.json",
+        )?;
+        for (seq, record) in &diff.write {
+            let json = serde_json::to_string(&**record)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            write.execute(rusqlite::params![collection, seq, json])?;
+        }
+    }
+    Ok(diff.rows)
+}
+
 impl Store {
     fn db(data_dir: &Path) -> io::Result<rusqlite::Connection> {
         std::fs::create_dir_all(data_dir)?;
@@ -631,10 +741,56 @@ impl Store {
             .map_err(io::Error::other)?;
         connection
             .execute_batch(
-                "CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS records (collection TEXT NOT NULL, seq INTEGER NOT NULL,
+                     json TEXT NOT NULL, PRIMARY KEY (collection, seq)) WITHOUT ROWID;
+                 CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK (id = 1),
+                     db_id INTEGER NOT NULL, generation INTEGER NOT NULL);",
             )
             .map_err(io::Error::other)?;
         Ok(connection)
+    }
+
+    /// The store `connection` holds: the `state` row, and, once a save has
+    /// written them (a `meta` row says so), the record collections from
+    /// their rows. None when nothing was saved yet.
+    fn read(connection: &rusqlite::Connection, data_dir: &Path) -> io::Result<Option<Self>> {
+        let Some(state) = connection
+            .query_row("SELECT json FROM state WHERE id = 1", [], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        let mut store: Self = serde_json::from_str(&state).map_err(io::Error::other)?;
+        let meta = connection
+            .query_row("SELECT db_id, generation FROM meta WHERE id = 1", [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()
+            .map_err(io::Error::other)?;
+        // Without one, the collections came from the `state` row's JSON (a
+        // store from before 2026-12-19): the first save writes their rows.
+        if let Some((db_id, generation)) = meta {
+            let mut next_seq = 1;
+            let operations = read_rows(connection, "operations", &mut next_seq)?;
+            let events = read_rows(connection, "events", &mut next_seq)?;
+            let grants = read_rows(connection, "grants", &mut next_seq)?;
+            store.operations = Records::from_rows(&operations);
+            store.events = Records::from_rows(&events);
+            store.grants = Records::from_rows(&grants);
+            store.persisted = Mutex::new(Some(Persisted {
+                data_dir: data_dir.to_path_buf(),
+                db_id,
+                generation,
+                next_seq,
+                state,
+                operations,
+                events,
+                grants,
+            }));
+        }
+        Ok(Some(store))
     }
 
     fn load(data_dir: &Path) -> io::Result<Self> {
@@ -656,16 +812,10 @@ impl Store {
             Err(_) => None,
         };
         if let Some(connection) = connection {
-            let snapshot = connection
-                .query_row("SELECT json FROM state WHERE id = 1", [], |row| row.get::<_, String>(0))
-                .optional()
-                .map_err(io::Error::other)?;
-            if let Some(snapshot) = snapshot {
-                let mut store: Self = serde_json::from_str(&snapshot).map_err(io::Error::other)?;
+            if let Some(mut store) = Self::read(&connection, data_dir)? {
                 // Builds before 2026-12-19 also wrote a pretty `state.json`
                 // on every save; saves no longer do, so an old one only goes
-                // stale. Read the store with
-                // `sqlite3 state.db 'SELECT json FROM state' | jq`.
+                // stale (docs/daemon.md says how to read the database).
                 let _ = std::fs::remove_file(data_dir.join("state.json"));
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
@@ -699,10 +849,10 @@ impl Store {
                         handed_out: false,
                     }],
                     peers: Vec::new(),
-                    operations: Vec::new(),
-                    events: Vec::new(),
+                    operations: Records::default(),
+                    events: Records::default(),
                     received: Vec::new(),
-                    grants: Vec::new(),
+                    grants: Records::default(),
                     rooms: Vec::new(),
                     policies: Vec::new(),
                     revoked_tickets: Vec::new(),
@@ -729,6 +879,7 @@ impl Store {
                     #[cfg(feature = "relay-gate")]
                     direct_gates: None,
                     known_remotes: None,
+                    persisted: Mutex::new(None),
                 };
                 let mut store = store;
                 store.ensure_identity_pair(data_dir)?;
@@ -889,7 +1040,7 @@ impl Store {
                 }
                 self.peers.push(peer);
             }
-            for grant in &mut self.grants {
+            for mut grant in self.grants.iter_mut() {
                 if &grant.identity == id {
                     grant.identity = "default".into();
                 }
@@ -907,12 +1058,12 @@ impl Store {
                     room.identity = "default".into();
                 }
             }
-            for event in &mut self.events {
+            for mut event in self.events.iter_mut() {
                 if &event.identity == id {
                     event.identity = "default".into();
                 }
             }
-            for operation in &mut self.operations {
+            for mut operation in self.operations.iter_mut() {
                 if &operation.identity == id {
                     operation.identity = "default".into();
                 }
@@ -1048,14 +1199,79 @@ impl Store {
         #[cfg(feature = "relay-gate")]
         self.refresh_direct_gates();
         self.refresh_known_remotes();
-        let snapshot = serde_json::to_string(self).map_err(io::Error::other)?;
-        with_state_db(data_dir, |connection| {
-            connection.execute(
-                "INSERT INTO state (id, json) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
-                rusqlite::params![snapshot],
-            )
-        })
-        .map(|_| ())
+        // Without the record collections (`skip_serializing`): those go a
+        // row per record, and only the ones that changed.
+        let state = serde_json::to_string(self).map_err(io::Error::other)?;
+        let mut persisted = self.persisted.lock().unwrap_or_else(|poison| poison.into_inner());
+        let saved = with_state_db(data_dir, |connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let meta = transaction
+                .query_row("SELECT db_id, generation FROM meta WHERE id = 1", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .optional()?;
+            // The base of the diff, if it still is what this database holds.
+            let base = persisted
+                .as_ref()
+                .filter(|last| last.data_dir == data_dir && meta == Some((last.db_id, last.generation)));
+            let (db_id, generation) = meta.unwrap_or_else(|| (new_db_id(), 0));
+            let mut next_seq = match base {
+                Some(last) => last.next_seq,
+                None => {
+                    transaction.execute("DELETE FROM records", [])?;
+                    1
+                }
+            };
+            let operations = write_rows(
+                &transaction,
+                "operations",
+                base.map_or(&[][..], |last| &last.operations),
+                &self.operations,
+                &mut next_seq,
+            )?;
+            let events = write_rows(
+                &transaction,
+                "events",
+                base.map_or(&[][..], |last| &last.events),
+                &self.events,
+                &mut next_seq,
+            )?;
+            let grants = write_rows(
+                &transaction,
+                "grants",
+                base.map_or(&[][..], |last| &last.grants),
+                &self.grants,
+                &mut next_seq,
+            )?;
+            if base.is_none_or(|last| last.state != state) {
+                count_rows(1);
+                transaction.execute(
+                    "INSERT INTO state (id, json) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+                    rusqlite::params![state],
+                )?;
+            }
+            count_rows(1);
+            transaction.execute(
+                "INSERT INTO meta (id, db_id, generation) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET db_id = excluded.db_id, generation = excluded.generation",
+                rusqlite::params![db_id, generation + 1],
+            )?;
+            transaction.commit()?;
+            Ok(Persisted {
+                data_dir: data_dir.to_path_buf(),
+                db_id,
+                generation: generation + 1,
+                next_seq,
+                state,
+                operations,
+                events,
+                grants,
+            })
+        })?;
+        // Only after the commit: a failed save leaves the base as the
+        // database still is.
+        *persisted = Some(saved);
+        Ok(())
     }
 
     /// [`Self::save`] to the store's own data dir, for callers that go on
@@ -2219,7 +2435,7 @@ fn merge_synced_events(state: &mut Store, identity: &str, events: &[idfon_protoc
     }
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
-        state.events.drain(..excess);
+        state.events.remove_range(..excess);
     }
     Ok(added)
 }
@@ -5646,7 +5862,7 @@ fn is_send_operation(operation: &idfon_protocol::Operation, operation_id: &str, 
 /// are `op_in_` now), and a store written before still holds both: the
 /// received one answered, so a queued message showed as delivered and its
 /// cancel missed it (the resume then sent a message the user deleted).
-fn operation_index(operations: &[idfon_protocol::Operation], id: &str, identity: Option<&str>) -> Option<usize> {
+fn operation_index(operations: &Records<idfon_protocol::Operation>, id: &str, identity: Option<&str>) -> Option<usize> {
     let named = |operation: &idfon_protocol::Operation| {
         operation.operation_id == id && identity.is_none_or(|identity| operation.identity == identity)
     };
@@ -5668,8 +5884,8 @@ fn operation_cancel(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let mut state = store.lock().expect("store mutex poisoned");
     let identity = request_text(&request.params, "identity");
-    let Some(operation) =
-        operation_index(&state.operations, id, identity.as_deref()).map(|index| &mut state.operations[index])
+    let Some(mut operation) =
+        operation_index(&state.operations, id, identity.as_deref()).and_then(|index| state.operations.get_mut(index))
     else {
         return error_response(
             request.id.clone(),
@@ -5728,7 +5944,7 @@ fn set_operation_status(
     identity: &str,
     status: idfon_protocol::OperationStatus,
 ) {
-    let Some(operation) = state
+    let Some(mut operation) = state
         .operations
         .iter_mut()
         .find(|operation| is_send_operation(operation, operation_id, identity))
@@ -5762,7 +5978,7 @@ fn set_operation_status(
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
-        state.events.drain(..excess);
+        state.events.remove_range(..excess);
     }
 }
 
@@ -6148,7 +6364,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
-        state.events.drain(..excess);
+        state.events.remove_range(..excess);
     }
     // Their doorbell key (`IDFON-DOORBELL/2`): kept for `peer.doorbell`.
     doorbell::on_received(&mut state, &receiving_identity, &envelope.sender.peer_id, text);
@@ -6297,7 +6513,7 @@ fn push_event(state: &mut Store, identity: &str, event_id: String, event_type: &
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
-        state.events.drain(..excess);
+        state.events.remove_range(..excess);
     }
 }
 
@@ -7306,7 +7522,7 @@ fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let mut state = store.lock().expect("store mutex poisoned");
     let mut changed = false;
-    for grant in &mut state.grants {
+    for mut grant in state.grants.iter_mut() {
         if grant.identity == identity
             && grant.subject == subject
             && grant.capability == value
@@ -9901,7 +10117,10 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
         }
     }
     let identity = request_text(&request.params, "identity");
-    let retained = &state.events[state.events.len().saturating_sub(EVENT_RETENTION)..];
+    let retained = state
+        .events
+        .iter()
+        .skip(state.events.len().saturating_sub(EVENT_RETENTION));
     let matches = |event: &&idfon_protocol::Event| {
         identity.as_deref().is_none_or(|value| event.identity == value)
             && after.is_none_or(|cursor| event.cursor.as_str() > cursor)
@@ -9916,9 +10135,9 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
     // `events.last()`, which is only correct in this order.
     let forward = after.is_some() || limit.is_some();
     let mut candidates: Box<dyn Iterator<Item = &idfon_protocol::Event>> = if forward {
-        Box::new(retained.iter().filter(matches))
+        Box::new(retained.filter(matches))
     } else {
-        Box::new(retained.iter().rev().filter(matches))
+        Box::new(retained.rev().filter(matches))
     };
     let mut events = Vec::new();
     let mut bytes = 0;
@@ -9976,7 +10195,7 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn next_event_number(events: &[idfon_protocol::Event]) -> u64 {
+fn next_event_number(events: &Records<idfon_protocol::Event>) -> u64 {
     events
         .last()
         .and_then(|event| event.cursor.strip_prefix("cur_"))
@@ -9997,7 +10216,7 @@ fn record_state_event(state: &mut Store, identity: &str, event_type: &str, data:
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
-        state.events.drain(..excess);
+        state.events.remove_range(..excess);
     }
 }
 
@@ -10288,13 +10507,17 @@ mod tests {
     /// Stands in for a full disk: `dir`'s state database refuses every
     /// write, and reads still work.
     fn refuse_writes(dir: &Path) {
-        Store::db(dir)
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER full_insert BEFORE INSERT ON state BEGIN SELECT RAISE(FAIL, 'disk full'); END;
-                 CREATE TRIGGER full_update BEFORE UPDATE ON state BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
-            )
-            .unwrap();
+        let connection = Store::db(dir).unwrap();
+        for table in ["state", "records", "meta"] {
+            for change in ["INSERT", "UPDATE", "DELETE"] {
+                connection
+                    .execute_batch(&format!(
+                        "CREATE TRIGGER full_{table}_{change} BEFORE {change} ON {table}
+                         BEGIN SELECT RAISE(FAIL, 'disk full'); END;"
+                    ))
+                    .unwrap();
+            }
+        }
     }
 
     /// A full disk fails every save. Loading only re-saves what it read or
@@ -10630,7 +10853,7 @@ mod tests {
         let deliver = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let mut state = worker.lock().unwrap();
-            state.operations[0].status = idfon_protocol::OperationStatus::Delivered;
+            state.operations.get_mut(0).unwrap().status = idfon_protocol::OperationStatus::Delivered;
         });
         let status = wait(serde_json::json!({"operation_id": "op_wait", "timeout_ms": 10_000}));
         deliver.join().unwrap();
@@ -11180,7 +11403,7 @@ mod tests {
                 revoked_at: None,
             });
         assert!(ticket_authorizes(&state, &delegated_raw, "/fs/x"));
-        for grant in &mut state.store.lock().unwrap().grants {
+        for mut grant in state.store.lock().unwrap().grants.iter_mut() {
             if grant.subject == delegate_id {
                 grant.revoked_at = Some(now());
             }
@@ -11791,10 +12014,10 @@ mod tests {
             identity: "default".into(),
             data: serde_json::json!({}),
         };
-        let mut events: Vec<_> = (1..=EVENT_RETENTION as u64).map(event).collect();
+        let mut events: Records<_> = (1..=EVENT_RETENTION as u64).map(event).collect();
         assert_eq!(next_event_number(&events), EVENT_RETENTION as u64 + 1);
         events.push(event(EVENT_RETENTION as u64 + 1));
-        events.drain(..1);
+        events.remove_range(..1);
         assert_eq!(events.len(), EVENT_RETENTION);
         assert_eq!(next_event_number(&events), EVENT_RETENTION as u64 + 2);
     }
@@ -14008,7 +14231,8 @@ mod tests {
                 timestamp: now(),
                 identity: "default".into(),
                 data: serde_json::json!({"peer_id": "alice"}),
-            }];
+            }]
+            .into();
         }
         let filtered = dispatch(
             Request {
@@ -14727,6 +14951,220 @@ mod tests {
         std::fs::write(dir.join("state.lock"), "999999999\n").unwrap();
         let lock = DataLock::acquire(&dir).unwrap();
         drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn record_operation(id: &str) -> idfon_protocol::Operation {
+        idfon_protocol::Operation {
+            identity: "default".into(),
+            operation_id: id.into(),
+            method: "message.send".into(),
+            status: idfon_protocol::OperationStatus::Queued,
+            target: None,
+            request_fingerprint: None,
+            created_at: now(),
+            updated_at: now(),
+            idempotency_key: None,
+            message_id: None,
+            outbound: None,
+            delivery: None,
+            durable: true,
+        }
+    }
+
+    fn record_grant(subject: &str) -> idfon_protocol::CapabilityGrant {
+        idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: "default".into(),
+            subject: subject.into(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        }
+    }
+
+    /// The record collections as a value, to compare a store with its
+    /// reload.
+    fn record_view(store: &Store) -> serde_json::Value {
+        serde_json::json!({
+            "operations": store.operations,
+            "events": store.events,
+            "grants": store.grants,
+        })
+    }
+
+    /// Rows `save` writes or deletes (records, the state row and the meta
+    /// row).
+    fn rows_written(store: &Store, dir: &Path) -> u64 {
+        let before = ROWS_WRITTEN.with(std::cell::Cell::get);
+        store.save(dir).unwrap();
+        ROWS_WRITTEN.with(std::cell::Cell::get) - before
+    }
+
+    /// A save writes the records that changed, not the store: an append is
+    /// one row, a status change one, the event log's trim-and-append two,
+    /// plus the meta row's generation.
+    #[test]
+    fn saves_write_only_the_records_that_changed() {
+        let dir = temp_dir("record-rows");
+        let mut store = Store::load(&dir).unwrap();
+        for n in 0..300 {
+            store.operations.push(record_operation(&format!("op_{n}")));
+            store.grants.push(record_grant(&format!("peer_{n}")));
+            record_state_event(&mut store, "default", "test.event", serde_json::json!({"n": n}));
+        }
+        store.save(&dir).unwrap();
+        assert_eq!(rows_written(&store, &dir), 1, "nothing changed: the meta row");
+
+        store.operations.push(record_operation("op_new"));
+        assert_eq!(rows_written(&store, &dir), 2);
+
+        let mut operation = store
+            .operations
+            .iter_mut()
+            .find(|operation| operation.operation_id == "op_7")
+            .unwrap();
+        operation.status = idfon_protocol::OperationStatus::Delivered;
+        record_state_event(&mut store, "default", "operation.state_changed", serde_json::json!({}));
+        // the status change, the event it records, the meta row
+        assert_eq!(rows_written(&store, &dir), 3);
+
+        let before = store.events.len();
+        for n in 0..EVENT_RETENTION {
+            record_state_event(&mut store, "default", "test.fill", serde_json::json!({"n": n}));
+        }
+        store.save(&dir).unwrap();
+        assert_eq!(store.events.len(), EVENT_RETENTION);
+        assert!(before < EVENT_RETENTION);
+        record_state_event(&mut store, "default", "test.more", serde_json::json!({}));
+        assert_eq!(
+            rows_written(&store, &dir),
+            3,
+            "the oldest event deleted, the new one written"
+        );
+
+        let reloaded = Store::load(&dir).unwrap();
+        assert_eq!(record_view(&reloaded), record_view(&store));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whatever happens to the collections between saves, the reload has
+    /// them as they were, in order; the next save after a reload diffs
+    /// against what was read.
+    #[test]
+    fn record_rows_load_back_in_order() {
+        let dir = temp_dir("record-order");
+        let mut store = Store::load(&dir).unwrap();
+        for n in 0..40 {
+            store.operations.push(record_operation(&format!("op_{n}")));
+        }
+        store.save(&dir).unwrap();
+        store
+            .operations
+            .retain(|operation| !operation.operation_id.ends_with('3'));
+        store.operations.insert(5, record_operation("op_inserted"));
+        store.operations.remove_range(..2);
+        store.operations.get_mut(10).unwrap().status = idfon_protocol::OperationStatus::Failed;
+        store.grants.push(record_grant("someone"));
+        store.save(&dir).unwrap();
+        let mut reloaded = Store::load(&dir).unwrap();
+        assert_eq!(record_view(&reloaded), record_view(&store));
+
+        reloaded.operations.push(record_operation("op_after_reload"));
+        assert_eq!(rows_written(&reloaded, &dir), 2, "a diff against the rows it read");
+        assert_eq!(record_view(&Store::load(&dir).unwrap()), record_view(&reloaded));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A store from before record rows kept its collections in the `state`
+    /// row's JSON: it loads from there, and its first save moves them to
+    /// rows.
+    #[test]
+    fn a_store_from_before_record_rows_moves_to_them() {
+        let dir = temp_dir("record-migrate");
+        let mut store = Store::load(&dir).unwrap();
+        store.operations.push(record_operation("op_old"));
+        store.grants.push(record_grant("old_peer"));
+        record_state_event(&mut store, "default", "test.old", serde_json::json!({}));
+        let mut old = serde_json::to_value(&store).unwrap();
+        old["operations"] = serde_json::to_value(&store.operations).unwrap();
+        old["events"] = serde_json::to_value(&store.events).unwrap();
+        old["grants"] = serde_json::to_value(&store.grants).unwrap();
+        let view = record_view(&store);
+        drop(store);
+        let connection = Store::db(&dir).unwrap();
+        connection
+            .execute_batch("DELETE FROM records; DELETE FROM meta; DELETE FROM state;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO state (id, json) VALUES (1, ?1)",
+                rusqlite::params![old.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let loaded = Store::load(&dir).unwrap();
+        assert_eq!(record_view(&loaded), view);
+        loaded.save(&dir).unwrap();
+        let connection = Store::db(&dir).unwrap();
+        let rows: i64 = connection
+            .query_row("SELECT count(*) FROM records", [], |row| row.get(0))
+            .unwrap();
+        let state: String = connection
+            .query_row("SELECT json FROM state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 3);
+        assert!(!state.contains("op_old"), "the state row no longer carries the records");
+        assert_eq!(record_view(&Store::load(&dir).unwrap()), view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two stores on one data dir (tests, a reload beside a live store): a
+    /// save whose base another save replaced writes everything rather than a
+    /// diff against rows that are gone; the last save is what loads.
+    #[test]
+    fn a_save_never_diffs_against_another_stores_rows() {
+        let dir = temp_dir("record-two-stores");
+        let mut first = Store::load(&dir).unwrap();
+        first.operations.push(record_operation("op_shared"));
+        first.save(&dir).unwrap();
+        let mut second = Store::load(&dir).unwrap();
+        second.operations.push(record_operation("op_second"));
+        second.operations.push(record_operation("op_second_too"));
+        second.save(&dir).unwrap();
+        first.operations.push(record_operation("op_first"));
+        first.operations.get_mut(0).unwrap().status = idfon_protocol::OperationStatus::Failed;
+        first.save(&dir).unwrap();
+        assert_eq!(record_view(&Store::load(&dir).unwrap()), record_view(&first));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save that failed leaves its base as the database still is, so the
+    /// next save writes what the failed one did not.
+    #[test]
+    fn the_save_after_a_failed_one_writes_what_it_missed() {
+        let dir = temp_dir("record-failed");
+        let mut store = Store::load(&dir).unwrap();
+        store.operations.push(record_operation("op_1"));
+        store.save(&dir).unwrap();
+        refuse_writes(&dir);
+        store.operations.push(record_operation("op_2"));
+        store.operations.get_mut(0).unwrap().status = idfon_protocol::OperationStatus::Delivered;
+        assert!(store.save(&dir).is_err());
+        let connection = Store::db(&dir).unwrap();
+        for table in ["state", "records", "meta"] {
+            for change in ["INSERT", "UPDATE", "DELETE"] {
+                connection
+                    .execute_batch(&format!("DROP TRIGGER full_{table}_{change};"))
+                    .unwrap();
+            }
+        }
+        drop(connection);
+        store.save(&dir).unwrap();
+        assert_eq!(record_view(&Store::load(&dir).unwrap()), record_view(&store));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15588,7 +16026,7 @@ mod tests {
             let mut queued = ours_like(&state, &operation_id);
             queued.operation_id = "op_msg_9".into();
             queued.status = idfon_protocol::OperationStatus::Queued;
-            state.operations = vec![old, queued];
+            state.operations = vec![old, queued].into();
         }
         assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
         settle();

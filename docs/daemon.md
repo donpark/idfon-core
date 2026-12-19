@@ -77,12 +77,20 @@ startup stops only when going on would lose or replace something
 - **A save that fails does not stop it.** Loading re-saves what it read and
   what it derives (migrations, endpoint ids); on a full disk those saves are
   logged and skipped. Only a newly made key must be saved.
-- **The state lives in `state.db`**: one row of JSON, in WAL mode, on one
-  connection kept open between saves (`with_state_db`). Read it with
-  `sqlite3 state.db 'SELECT json FROM state' | jq`. Builds before
-  2026-12-19 also wrote a pretty `state.json` on every save; loading from
-  the database removes it, and a profile with no database still loads
-  from it.
+- **The state lives in `state.db`**, in WAL mode, on one connection kept
+  open between saves (`with_state_db`): the `state` row holds the store as
+  JSON except operations, events and grants, which are a row each in
+  `records`, in order by `seq` (`records.rs`). A save writes only the
+  records that changed: it walks the collections against what the last
+  save wrote, comparing pointers (records are shared `Arc`s, copied on
+  write), and the `meta` row's generation tells it when another save
+  replaced that base, so it writes everything instead. Read it with
+  `sqlite3 state.db 'SELECT json FROM state' | jq` and
+  `sqlite3 state.db "SELECT json FROM records WHERE collection = 'operations' ORDER BY seq"`.
+  Stores from before 2026-12-19 kept everything in the `state` row and
+  load from it (their first save writes the rows); builds before then
+  also wrote a pretty `state.json` on every save, which loading from the
+  database removes, and a profile with no database still loads from it.
 - **A database that cannot be opened stops it.** `state.db` that exists but
   does not open is an error, never "no state yet": a fresh store, or the
   older JSON export, would be saved over the real state later.
