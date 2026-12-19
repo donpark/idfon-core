@@ -480,31 +480,121 @@ async fn write_cache(root: &Path, ticket: &BlobTicket, bytes: &[u8], output: &Pa
         tokio::fs::rename(&tmp, output).await
     }
     .await;
-    if write.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
+    match write {
+        Ok(()) => record_written(output),
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
     }
     write
 }
 
+/// A cache file as it stands on disk: a rewrite changes its modification
+/// time, a rename into place its inode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    inode: u64,
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(meta);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            inode,
+        }
+    }
+}
+
+/// Cache files known to hold their blob's bytes, each with the stamp it had
+/// then. `blob.get` reads a blob in 400 KB chunks and every chunk checks the
+/// cache: when each check hashed the whole file, reading a blob cost its size
+/// squared (100 MB: 12 s of hashing instead of under 0.1 s).
+static VERIFIED: OnceLock<std::sync::Mutex<HashMap<PathBuf, Stamp>>> = OnceLock::new();
+
+/// Past this many files the record starts over; a forgotten file costs one hash.
+const VERIFIED_LIMIT: usize = 4096;
+
+/// A file changed this recently can change again without a new stamp (some
+/// file systems keep coarse times), so a hash of it is not recorded yet.
+const SETTLED_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn verified() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Stamp>> {
+    VERIFIED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn record_verified(path: &Path, stamp: Stamp) {
+    let mut verified = verified();
+    if verified.len() >= VERIFIED_LIMIT {
+        verified.clear();
+    }
+    verified.insert(path.to_path_buf(), stamp);
+}
+
+/// Records `path`, just renamed into place from bytes the blob store verified
+/// (or our own store's), as holding its blob.
+fn record_written(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        record_verified(path, Stamp::of(&meta));
+    }
+}
+
 /// True only for a cache file whose bytes hash to the blob's hash. Exports can
 /// be interrupted, and older builds wrote the target non-atomically, so the
-/// file's presence alone proves nothing.
+/// file's presence alone proves nothing. Each version of a file is hashed
+/// once: one recorded as written or as matching, and unchanged since, matches
+/// without being read.
 fn cache_matches(path: &Path, hash: iroh_blobs::Hash) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let stamp = Stamp::of(&meta);
+    if verified().get(path) == Some(&stamp) {
+        return true;
+    }
+    #[cfg(test)]
+    HASHED.with(|count| count.set(count.get() + 1));
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
-    loop {
+    let matches = loop {
         match file.read(&mut buf) {
-            Ok(0) => return hasher.finalize().as_bytes() == hash.as_bytes(),
+            Ok(0) => break hasher.finalize().as_bytes() == hash.as_bytes(),
             Ok(n) => {
                 hasher.update(&buf[..n]);
             }
-            Err(_) => return false,
+            Err(_) => break false,
         }
+    };
+    if !matches {
+        verified().remove(path);
+    } else if meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= SETTLED_AFTER)
+    {
+        record_verified(path, stamp);
     }
+    matches
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whole-file hashes `cache_matches` ran on this thread.
+    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Waits until a direct IP path is selected, or `limit` elapses. The relay
@@ -599,6 +689,7 @@ async fn fetch_with(
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(error.into());
         }
+        record_written(output);
         drop(conn);
         Ok::<PathBuf, anyhow::Error>(output.to_path_buf())
     }
@@ -1114,6 +1205,64 @@ mod tests {
         let path = root.join(format!("{hash}.blob"));
         std::fs::write(&path, data).unwrap();
         assert!(cache_matches(&path, hash));
+        std::fs::write(&path, b"cache m3").unwrap();
+        assert!(!cache_matches(&path, hash));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `blob.get` checks the cache once per 400 KB chunk: a file the daemon
+    /// wrote is not hashed again for each one (that made reading a blob
+    /// quadratic in its size), and a file renamed over it is.
+    #[test]
+    fn cache_hashes_a_written_file_once() {
+        let root = std::env::temp_dir().join(format!("idfon-blob-cache-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = vec![7u8; 1 << 20];
+        let hash = iroh_blobs::Hash::new(&data);
+        let id = iroh::SecretKey::generate().public();
+        let ticket = BlobTicket::new(iroh::EndpointAddr::new(id), hash, BlobFormat::Raw);
+        let path = root.join(format!("{hash}.blob"));
+        runtime().block_on(write_cache(&root, &ticket, &data, &path)).unwrap();
+        let hashed = || HASHED.with(std::cell::Cell::get);
+        let before = hashed();
+        for _ in 0..50 {
+            assert!(cache_matches(&path, hash));
+        }
+        assert_eq!(hashed(), before, "a file the daemon wrote is not hashed again");
+        let mut tampered = data.clone();
+        tampered[0] ^= 1;
+        let replacement = root.join("replacement");
+        std::fs::write(&replacement, &tampered).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(!cache_matches(&path, hash));
+        assert_eq!(hashed(), before + 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file found to match is hashed once it has settled; rewritten in
+    /// place (same length, new modification time) it is hashed again and
+    /// refused.
+    #[test]
+    fn cache_remembers_a_settled_match_until_rewritten() {
+        let root = std::env::temp_dir().join(format!("idfon-blob-cache-settled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let data = b"cache me";
+        let hash = iroh_blobs::Hash::new(data);
+        let path = root.join(format!("{hash}.blob"));
+        std::fs::write(&path, data).unwrap();
+        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        let hashed = || HASHED.with(std::cell::Cell::get);
+        let before = hashed();
+        assert!(cache_matches(&path, hash));
+        assert!(cache_matches(&path, hash));
+        assert_eq!(hashed(), before + 1, "a settled match is hashed once");
         std::fs::write(&path, b"cache m3").unwrap();
         assert!(!cache_matches(&path, hash));
         let _ = std::fs::remove_dir_all(&root);
