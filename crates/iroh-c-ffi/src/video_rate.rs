@@ -7,6 +7,10 @@
 //! its configured rate: each viewer picks its own rung, and one encoding
 //! cannot follow two paths.
 //!
+//! A room's publication is not followed this way, whatever its viewer count:
+//! its upload guard ([`idfon_adapt::upload_guard`], [`drive_room`]) owns the
+//! rate, from what most viewers report of our video.
+//!
 //! WARNING: Regression Zone. See the controller's module docs for the check.
 
 use std::collections::HashMap;
@@ -21,9 +25,14 @@ use moq_net::bandwidth::Rate;
 static DRIVERS: Mutex<Option<HashMap<u64, tokio::task::JoinHandle<()>>>> = Mutex::new(None);
 
 /// Start following call `call`'s viewer with the encoders of `rungs` (name and
-/// configured bitrate, lowest first), replacing any driver the call has.
-pub(crate) fn start(call: u64, rungs: Vec<(String, u64)>) {
-    let task = crate::util::TOKIO_EXECUTOR.spawn(drive(call, rungs));
+/// configured bitrate, lowest first), replacing any driver the call has; for
+/// a room, start its upload guard.
+pub(crate) fn start(call: u64, rungs: Vec<(String, u64)>, room: bool) {
+    let task = if room {
+        crate::util::TOKIO_EXECUTOR.spawn(drive_room(call, rungs))
+    } else {
+        crate::util::TOKIO_EXECUTOR.spawn(drive(call, rungs))
+    };
     let previous = DRIVERS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -180,6 +189,93 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
         );
         retune(&broadcast, &rungs, Some(change.bps));
         tell(call, Some(change.bps));
+    }
+}
+
+/// A room's video rate: the upload guard reads what each viewer reports of
+/// our video and sets the tile level's rate, whether the focus level is
+/// offered (when not, it encodes at the tile rate), and whether our video is
+/// held back (the camera track then says `paused`). One encoding feeds
+/// every viewer, so one late viewer moves nothing: most must agree.
+async fn drive_room(call: u64, rungs: Vec<(String, u64)>) {
+    use idfon_adapt::upload_guard::{UploadGuard, Viewers};
+    let tile = rungs
+        .iter()
+        .find(|(name, _)| name == crate::media::TILE_RUNG)
+        .map_or(FLOOR_BPS, |(_, bps)| *bps);
+    let mut guard = UploadGuard::new(tile, Instant::now());
+    let mut applied = None;
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some((node, broadcast, members)) = crate::media::call_publication(call) else {
+            if crate::media::lookup(call).is_none() {
+                return;
+            }
+            continue;
+        };
+        let Some(media_call) = crate::media::lookup(call) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut viewers: Vec<_> = node
+            .sessions()
+            .get()
+            .iter()
+            .map(|session| session.peer())
+            .filter(|peer| members.contains(peer))
+            .collect();
+        viewers.sort();
+        viewers.dedup();
+        let queues: Vec<_> = viewers
+            .iter()
+            .map(|viewer| media_call.forward.queue_to(viewer, now))
+            .collect();
+        let focus_pulled = broadcast
+            .stats()
+            .renditions
+            .get(crate::media::FOCUS_RUNG)
+            .is_some_and(|rendition| rendition.bitrate.is_some());
+        let change = guard.tick(
+            now,
+            Viewers {
+                queues: &queues,
+                focus_pulled,
+            },
+        );
+        let state = guard.state();
+        if applied != Some(state) {
+            applied = Some(state);
+            for (name, configured) in &rungs {
+                let bps = if name == crate::media::TILE_RUNG || !state.focus {
+                    state.tile_bps
+                } else {
+                    *configured
+                };
+                if let Err(err) = broadcast.set_video_bitrate(name, Rate::from_bps(bps.min(*configured))) {
+                    tracing::debug!(target: "idfon.media", rung = %name, error = %err, "video retune refused");
+                }
+            }
+            media_call.hold_video(state.paused);
+        }
+        if let Some(change) = change {
+            tracing::info!(
+                target: "quality",
+                call,
+                tile_kbps = change.to.tile_bps / 1000,
+                focus = change.to.focus,
+                paused = change.to.paused,
+                viewers = viewers.len(),
+                late = queues
+                    .iter()
+                    .flatten()
+                    .filter(|queue| **queue >= idfon_adapt::upload_guard::OVERUSE)
+                    .count(),
+                reason = change.reason.as_str(),
+                "upload guard"
+            );
+        }
     }
 }
 

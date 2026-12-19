@@ -244,8 +244,29 @@ is for diagnostics only, so no event carries it. The refreshes themselves log
 at debug and carry no trace id.
 Media is the app's: it subscribes to and drops members from that roster and
 mixes them (`iroh-c-ffi/src/mixer.rs`); 1:1 calls bypass the mixer. A call holds
-at most 12 members, chosen deterministically by (join time, peer id). Group
-video is not built. Room detection is unchanged: a *room* is decided **by
+at most 12 members, chosen deterministically by (join time, peer id).
+
+**Room video — at most two tiles** (idfon-home `docs/group-video-tiles.md`).
+The app marks the call a room (`media_call_set_room`) and publishes with
+video; the camera starts off. Each member publishes a two-level ladder
+(`tile` 360x640 at 150 kbps, `medium` 720x1280 at 700 kbps, encoded only
+while someone watches it) and says whether its camera is on in a `camera`
+track (`camera.rs`). The app reads every member's video
+(`media_live_member_video`: on, off, paused or relayed) and how many tiles
+this viewer may show (`media_live_tile_budget`, 0–2, from audio running dry
+and late video; `tiles.rs`, idfon-adapt `tile_budget.rs`), and watches up to
+two members as tiles (`media_video_watch`, `media_video_unwatch`,
+`media_video_watch_focus` for the full screen view, `media_video_watch_lead`
+for the call record). A watch plays only over a direct path or a private
+relay: over a shared free relay it stops and the member reads `relayed`.
+`media_video_camera_wanted` lets the app stop a camera nobody has watched
+for 60 s. A watch whose track or session ends starts again on its own (1, 2,
+4 … 30 s). The room's send rate belongs to its upload guard (idfon-adapt
+`upload_guard.rs`, driven from `video_rate.rs`): when most viewers report
+our video late, it withdraws the focus level, lowers the tile rate toward
+100 kbps, then holds our video back (the camera track says `paused`), and
+recovers in reverse after 10 s clean. Audio is never touched for video. Room
+detection is unchanged: a *room* is decided **by
 membership** (two or more distinct senders in a `conversation`), not by
 `conversation` being set — a threaded 1:1 also sets one. Testing:
 `group-call-testing.md` in idfon-home.

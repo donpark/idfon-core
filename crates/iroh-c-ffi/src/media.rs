@@ -46,8 +46,8 @@ use n0_future::{boxed::BoxStream, stream::unfold};
 use safer_ffi::prelude::*;
 
 use idfon_media::seam::{
-    audio_frames, video_frames, AudioCapture, AudioInput, AudioPlayback, DeviceAudioCapture, FileAudioCapture,
-    PacedPlayback,
+    audio_frames, video_frames_with_demand, AudioCapture, AudioInput, AudioPlayback, DeviceAudioCapture,
+    FileAudioCapture, PacedPlayback,
 };
 
 use crate::util::tokio_executor;
@@ -590,10 +590,15 @@ pub(crate) struct MediaCall {
     audio_preference: Mutex<Option<String>>,
     /// The codec of the audio track being decoded, for the call's status line.
     incoming_codec: Mutex<Option<String>>,
-    /// Members added with `media_live_add_member` (group call, G0). Their legs
-    /// skip the A/V anchor (group video is later work, and one anchor serves
-    /// one picture).
+    /// Members added with `media_live_add_member` (group call, G0). Each
+    /// leg anchors its own A/V clock (`LegLink::clock`), not the call's: one
+    /// anchor serves one picture.
     group_peers: Mutex<HashSet<EndpointId>>,
+    /// A room's group call (`media_call_set_room`): it publishes the group
+    /// ladder ([`group_video_rungs`]) and watches members as tiles.
+    room: AtomicBool,
+    /// The tile budget: how many tiles this viewer shows (crate::tiles).
+    pub(crate) tiles: crate::tiles::Tiles,
     /// The audio playout clock the call's video presents against (crate::av).
     pub(crate) av: crate::av::Clock,
     /// Times the call's audio playout ran dry outside a declared pause, bumped
@@ -669,7 +674,24 @@ struct Capture {
     /// (capture ahead) since the publish.
     underruns: AtomicU64,
     overflows: AtomicU64,
+    /// Whether an encoder wants camera frames now: someone watches one of
+    /// the call's video rungs (a rung nobody watches is not encoded). `None`
+    /// without a video publication.
+    demand: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    /// When the camera was last wanted: watched, or switched on. The camera
+    /// may stop [`CAMERA_IDLE`] after it (`media_video_camera_wanted`).
+    wanted_at: Mutex<Option<std::time::Instant>>,
+    /// A room's upload guard holds our video back (crate::video_rate): the
+    /// camera stays on, no frame reaches the encoder, and the camera track
+    /// says `paused`.
+    held: AtomicBool,
 }
+
+/// How long a camera that is on but that nobody watches keeps running
+/// before `media_video_camera_wanted` lets the app stop it: a room open all
+/// day must not capture for nobody (idfon-home docs/group-video-tiles.md
+/// §5.5). A new watcher then waits for the camera to start (~0.5 s).
+const CAMERA_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Capture {
     fn new() -> Self {
@@ -686,7 +708,35 @@ impl Capture {
             video_pts: Mutex::new(VideoPtsClock::default()),
             underruns: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
+            demand: Mutex::new(None),
+            wanted_at: Mutex::new(None),
+            held: AtomicBool::new(false),
         }
+    }
+
+    /// Someone watches one of the call's video rungs now.
+    fn watched(&self) -> bool {
+        lock(&self.demand).as_ref().is_some_and(|demand| *demand.borrow())
+    }
+
+    /// The camera should run for this call: it sends video, and someone
+    /// watches it now or did within [`CAMERA_IDLE`] (or it was switched on
+    /// that recently).
+    fn camera_wanted(&self, now: std::time::Instant) -> bool {
+        if !self.sending_video() {
+            return false;
+        }
+        let mut wanted_at = lock(&self.wanted_at);
+        if self.watched() {
+            *wanted_at = Some(now);
+            return true;
+        }
+        wanted_at.is_some_and(|at| now.saturating_duration_since(at) < CAMERA_IDLE)
+    }
+
+    /// The camera was switched on: it counts as wanted from now.
+    fn camera_switched_on(&self) {
+        *lock(&self.wanted_at) = Some(std::time::Instant::now());
     }
 
     /// The mic reaches the wire: focused, and not muted.
@@ -697,6 +747,17 @@ impl Capture {
     /// The camera reaches the wire: focused, and on.
     fn sending_video(&self) -> bool {
         self.focused.load(Ordering::Relaxed) && self.video_enabled.load(Ordering::Relaxed)
+    }
+
+    /// The upload guard holds our video back (or lets it go again).
+    fn hold_video(&self, held: bool) {
+        if self.held.swap(held, Ordering::Relaxed) != held && held {
+            self.discard_parked_frame();
+        }
+    }
+
+    fn video_held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
     }
 
     fn audio_queue(&self) -> Arc<Mutex<VecDeque<f32>>> {
@@ -774,6 +835,8 @@ impl MediaCall {
             audio_preference: Mutex::new(None),
             incoming_codec: Mutex::new(None),
             group_peers: Mutex::new(HashSet::new()),
+            room: AtomicBool::new(false),
+            tiles: crate::tiles::Tiles::new(),
             av: crate::av::Clock::new(),
             audio_dry: Arc::new(AtomicU64::new(0)),
             forward: crate::forward::Forward::default(),
@@ -828,6 +891,40 @@ impl MediaCall {
 
     pub(crate) fn is_group_peer(&self, peer: &EndpointId) -> bool {
         lock(&self.group_peers).contains(peer)
+    }
+
+    /// Whether this is a room's group call (`media_call_set_room`).
+    pub(crate) fn is_room(&self) -> bool {
+        self.room.load(Ordering::Relaxed)
+    }
+
+    /// `peer`'s listen leg, if the call plays them.
+    pub(crate) fn leg(&self, peer: &EndpointId) -> Option<Arc<LegLink>> {
+        self.state().subscribers.get(peer).map(|leg| leg.link.clone())
+    }
+
+    /// Every listen leg's link, by peer.
+    pub(crate) fn legs(&self) -> Vec<(EndpointId, Arc<LegLink>)> {
+        self.state()
+            .subscribers
+            .iter()
+            .map(|(peer, leg)| (*peer, leg.link.clone()))
+            .collect()
+    }
+
+    /// The room's upload guard holds our video back, or lets it go
+    /// (crate::video_rate).
+    pub(crate) fn hold_video(&self, held: bool) {
+        self.capture.hold_video(held);
+    }
+
+    /// What our camera is, for the camera track (crate::camera).
+    pub(crate) fn camera_state(&self) -> crate::camera::Camera {
+        match (self.capture.sending_video(), self.capture.video_held()) {
+            (true, false) => crate::camera::Camera::On,
+            (true, true) => crate::camera::Camera::Paused,
+            (false, _) => crate::camera::Camera::Off,
+        }
     }
 }
 
@@ -926,7 +1023,7 @@ pub fn media_call_close(call: u64) {
         return;
     };
     call.closed.store(true, Ordering::Relaxed);
-    crate::video::stop(&call);
+    crate::video::stop_all(&call);
     stop_live(&call);
     unsubscribe(&call);
     lock(&call.warm_plane).take();
@@ -952,6 +1049,48 @@ pub fn media_call_set_focus(call: u64, focused: u8) -> u8 {
         tracing::info!(target: "idfon.media", call = call.id, focused, "media call focus");
     }
     0
+}
+
+/// Mark `call` as a room's group call (1) or not (0). Set it right after
+/// `media_call_open`, before the call publishes: a room publishes the group
+/// ladder (the tile level and a focus level, `group_video_rungs`), joins
+/// with its camera off (`media_live_set_video_enabled` turns it on), and
+/// watches members as tiles (`media_video_watch`). Returns 0, or 1 for an
+/// unknown call.
+#[ffi_export]
+pub fn media_call_set_room(call: u64, room: u8) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    call.room.store(room != 0, Ordering::Relaxed);
+    0
+}
+
+/// Whether the camera should run: 1 while a 1:1 call sends video, or a
+/// room's call sends video that someone watches, or watched (or switched it
+/// on) within the last minute; 0 otherwise. A room's camera can stay on all
+/// day while nobody shows it:
+/// the app polls this with the levels and stops the camera at 0 (the call's
+/// camera state stays on), starting it again at 1, which a new watcher
+/// waits about half a second for. Cheap.
+#[ffi_export]
+pub fn media_video_camera_wanted() -> u8 {
+    let now = std::time::Instant::now();
+    u8::from(every_call().iter().any(|call| {
+        if call.is_room() {
+            call.capture.camera_wanted(now)
+        } else {
+            call.capture.sending_video()
+        }
+    }))
+}
+
+/// Ask for the remote switches now (the HEVC switch, `crate::switches`), so
+/// a publish with video soon after does not wait for the first answer: the
+/// app calls it when a room screen opens. Cheap; returns at once.
+#[ffi_export]
+pub fn media_switches_refresh() {
+    crate::switches::refresh();
 }
 
 // --- The media plane --------------------------------------------------------
@@ -1044,6 +1183,8 @@ struct Publication {
     reporter: tokio::task::JoinHandle<()>,
     /// Publishes our marks (crate::ink).
     ink: tokio::task::JoinHandle<()>,
+    /// Publishes what our camera is (crate::camera).
+    camera: tokio::task::JoinHandle<()>,
     ticket: String,
     /// The plane it is published on, kept up while the call publishes.
     plane: Arc<MediaPlane>,
@@ -1059,6 +1200,7 @@ impl Drop for Publication {
     fn drop(&mut self) {
         self.reporter.abort();
         self.ink.abort();
+        self.camera.abort();
         if let Some(broadcast) = self.broadcast.take() {
             // Closing (and dropping) a broadcast spawns its teardown, which
             // needs a Tokio context; the shells call in from bare threads.
@@ -1191,12 +1333,33 @@ const LEG_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Whether one leg's member answers: down since a monotonic time (ms since
 /// [`mono_ms`]'s epoch, 0 while up), and whether that down spell was reported.
-#[derive(Debug)]
 pub(crate) struct LegLink {
     /// The member's broadcast ticket, as the room roster carries it.
-    ticket: String,
+    pub(crate) ticket: String,
     down_since_ms: AtomicU64,
     reported: AtomicBool,
+    /// A group member's own audio playout clock, which a watch of their
+    /// video presents against (crate::av). A 1:1 leg anchors the call's.
+    pub(crate) clock: Arc<crate::av::Clock>,
+    /// Times a group member's playout ran dry outside a declared pause: one
+    /// member's bad uplink pauses only that member's tile, while every
+    /// member running dry at once is this viewer's downlink (crate::tiles).
+    /// A 1:1 leg counts into the call's `audio_dry`.
+    pub(crate) audio_dry: Arc<AtomicU64>,
+    /// The connection the leg's last subscription rode: whether its selected
+    /// path is our free relay decides whether a watch of this member's video
+    /// may run (crate::video, decision 1 of idfon-home docs/group-video-tiles.md).
+    pub(crate) conn: Mutex<Option<iroh::endpoint::Connection>>,
+    /// What the member's publisher last said of its camera (crate::camera).
+    pub(crate) camera: crate::camera::Heard,
+}
+
+impl std::fmt::Debug for LegLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegLink")
+            .field("ticket", &self.ticket)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LegLink {
@@ -1206,6 +1369,10 @@ impl LegLink {
             ticket,
             down_since_ms: AtomicU64::new(mono_ms().max(1)),
             reported: AtomicBool::new(false),
+            clock: Arc::new(crate::av::Clock::new()),
+            audio_dry: Arc::new(AtomicU64::new(0)),
+            conn: Mutex::new(None),
+            camera: crate::camera::Heard::default(),
         }
     }
 
@@ -1453,7 +1620,9 @@ fn audio_stream(
     ))
 }
 
-/// The call's camera pump: the newest parked frame, while the call sends video.
+/// The call's camera pump: the newest parked frame, while the call sends video
+/// and someone watches it. A frame parked while nobody watches is dropped
+/// unconverted: the encoders idle then, and so does this.
 fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
     Box::pin(unfold(capture, |capture| async move {
         loop {
@@ -1464,6 +1633,9 @@ fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
             let Some((width, height, pixels, pts)) = capture.video_queue.lock().ok()?.take() else {
                 continue;
             };
+            if !capture.watched() {
+                continue;
+            }
             VIDEO_FRAMES_CONSUMED.fetch_add(1, Ordering::Relaxed);
             let size = Size { width, height };
             let surface = Surface::rgba(&pixels, size).ok()?;
@@ -1505,7 +1677,9 @@ fn shell_video_source(capture: Arc<Capture>) -> VideoSource {
         size: camera_shaped(720, 1_280),
         rate: moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate"),
     };
-    video_frames(format, video_stream(capture))
+    let (source, demand) = video_frames_with_demand(format, video_stream(capture.clone()));
+    *lock(&capture.demand) = Some(demand);
+    source
 }
 
 /// Bundled fallback: decoded audio to the platform output device via moq.
@@ -1613,6 +1787,41 @@ fn live_video_rungs_shaped(codec: VideoCodec, landscape: bool) -> Vec<VideoRendi
     ]
 }
 
+/// The tile level: what a group call's member sends each viewer who shows
+/// them as a tile. From a VMAF sweep scored at a tile's display size (about
+/// 592x1052 px, half a portrait phone; `scripts/video-ladder/sweep.py
+/// --display 592x1052`, 2026-12-19): at 150 kbps 360x640 scored 58 (H.264)
+/// and 61 (HEVC), at 200 kbps 65 and 68. 150 keeps each viewer's copy a
+/// quarter smaller, and the mesh multiplies it by every viewer (idfon-home
+/// docs/group-video-tiles.md §8). 360x640 for both codecs: HEVC's 480x854
+/// scored about the same with a worse worst frame, and costs more to code.
+pub(crate) const TILE_BPS: u64 = 150_000;
+/// The tile level's name in a group call's catalog.
+pub(crate) const TILE_RUNG: &str = "tile";
+/// The level a viewer pulls for a member opened full screen.
+pub(crate) const FOCUS_RUNG: &str = "medium";
+
+/// A room publication's ladder: the tile level and one focus level for a
+/// member opened full screen. No `high`: a group call never sends 2 Mbps to
+/// each viewer. The 1:1 ladder is apart ([`live_video_rungs`]), so the tile
+/// level never reaches a 1:1 call's rung policy.
+fn group_video_rungs() -> Vec<VideoRendition> {
+    group_video_rungs_for(live_video_codec(), CAMERA_LANDSCAPE.load(Ordering::Relaxed))
+}
+
+fn group_video_rungs_for(codec: VideoCodec, landscape: bool) -> Vec<VideoRendition> {
+    let rung = |name: &str, width: u32, height: u32, bps: u64| {
+        let mut rendition = VideoRendition::new(name).with_size(shaped(width, height, landscape));
+        rendition.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(bps));
+        rendition.config.codec = codec;
+        rendition
+    };
+    vec![
+        rung(TILE_RUNG, 360, 640, TILE_BPS),
+        rung(FOCUS_RUNG, 720, 1_280, 700_000),
+    ]
+}
+
 /// The codec the ladder encodes with: HEVC while the remote switch allows it
 /// (`crate::switches`: HEVC is patent-pooled, so it must be possible to turn
 /// it off in builds people do not update) and this device can open an HEVC
@@ -1716,13 +1925,14 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         tracing::info!(target: "idfon.media", "live broadcast creation begin");
         // Members only (see `CallState::audience`), not `layout.publish`'s
         // `Audience::Granted`, which the layout's policy grants to every peer.
-        let (_publication, (broadcast, reports, ink)) = plane.node.publish_with(
+        let (_publication, (broadcast, reports, ink, camera)) = plane.node.publish_with(
             layout.path(plane.node.id(), &call.broadcast_name)?,
             iroh_live::Audience::Peers(audience),
             |producer| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
                 let reports = crate::forward::create_track(producer)?;
                 let ink = crate::ink::create_track(producer)?;
-                Ok((LocalBroadcast::try_from(producer.clone())?, reports, ink))
+                let camera = crate::camera::create_track(producer)?;
+                Ok((LocalBroadcast::try_from(producer.clone())?, reports, ink, camera))
             },
         )?;
         tracing::info!(target: "idfon.media", "live broadcast created");
@@ -1751,18 +1961,28 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             }
         }
         if video {
-            capture.video_enabled.store(true, Ordering::Relaxed);
+            // A room joins with its camera off (the camera button turns it
+            // on); a 1:1 call publishes with it on.
+            let room = call.is_room();
+            capture.video_enabled.store(!room, Ordering::Relaxed);
+            if !room {
+                capture.camera_switched_on();
+            }
             // The codec is fixed for the publication, so the first call after
             // launch waits briefly for the switch rather than settle for H.264.
+            // The app asks for it early (`media_switches_refresh`) when a room
+            // screen opens, so a room's join does not wait here.
             crate::switches::first_answer(std::time::Duration::from_millis(500)).await;
-            let rungs = live_video_rungs();
+            let rungs = if room { group_video_rungs() } else { live_video_rungs() };
             let rates = rungs
                 .iter()
                 .filter_map(|rung| Some((rung.name.clone(), rung.config.bitrate?.as_bps())))
                 .collect();
             broadcast.set_video(shell_video_source(capture.clone()), VideoEncoding::ladder(rungs))?;
-            // Each rung's bitrate follows the viewer's link (crate::video_rate).
-            crate::video_rate::start(call.id, rates);
+            // Each rung's bitrate follows the viewer's link, or in a room
+            // the upload guard (crate::video_rate).
+            capture.hold_video(false);
+            crate::video_rate::start(call.id, rates, room);
         }
         set_video_rotation(&broadcast, VIDEO_ROTATION.load(Ordering::Relaxed));
         tracing::info!(target: "idfon.media", "live track setup complete; creating ticket");
@@ -1774,6 +1994,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             broadcast: Some(broadcast),
             reporter: crate::forward::spawn_reporter(call.id, reports),
             ink: crate::ink::spawn_publisher(call.id, ink),
+            camera: crate::camera::spawn_publisher(call.id, camera),
             ticket: ticket.clone(),
             plane,
         });
@@ -1972,6 +2193,8 @@ pub fn media_live_set_video_enabled(call: u64, enabled: u8) -> u8 {
     call.capture.video_enabled.store(enabled != 0, Ordering::Relaxed);
     if enabled == 0 {
         call.capture.discard_parked_frame();
+    } else {
+        call.capture.camera_switched_on();
     }
     eprintln!(
         "[media] call {} video enabled={} pushed={} consumed={}",
@@ -2760,6 +2983,9 @@ async fn subscribe_decode_once(
         let peer_conn = subscription
             .session()
             .map(|peer_session| peer_session.connection().clone());
+        if let (Some(link), Some(conn)) = (&leg.link, peer_conn.as_ref()) {
+            *lock(&link.conn) = Some(conn.clone());
+        }
         // Path events, logged for triage only (a call's audio gaps line up
         // against them); they decide nothing, see [`link_dead`].
         let attempt_alive = Arc::new(());
@@ -2806,6 +3032,11 @@ async fn subscribe_decode_once(
         let _reports = crate::forward::spawn_reader(call.id, ticket.peer(), session.node.id(), &subscription);
         // What the peer draws in the call (crate::ink); ends with it too.
         let _ink = crate::ink::spawn_reader(call.id, ticket.peer(), &subscription);
+        // What the peer says of its camera (crate::camera); ends with it too.
+        let _camera = leg
+            .link
+            .clone()
+            .map(|link| crate::camera::spawn_reader(call.id, link, &subscription));
         let signals = crate::health::signals_of(&subscription);
         // Health checks sample this session's downlink (docs/media-adaptation.md §B2.2).
         if let Some(conn) = peer_conn.as_ref() {
@@ -2954,7 +3185,13 @@ async fn subscribe_decode_once(
                 if let Some(floor) = playout_floor {
                     paced.set_target_floor(floor);
                 }
-                paced.count_dry_into(call.audio_dry.clone());
+                // A group member's playout counts into its own leg's
+                // counter (one member's uplink pauses only their tile).
+                let dry = match (&leg.link, call.is_group_peer(&ticket.peer())) {
+                    (Some(link), true) => link.audio_dry.clone(),
+                    _ => call.audio_dry.clone(),
+                };
+                paced.count_dry_into(dry);
                 playout_handle = Some(paced.handle());
                 Box::new(paced)
             }
@@ -2973,10 +3210,21 @@ async fn subscribe_decode_once(
             }
         };
         // A/V sync: video presents against the audio playout clock (av.rs).
-        // Only the 1:1 leg drives it; group members skip it.
-        let anchors_video = !call.is_group_peer(&ticket.peer());
-        if anchors_video {
-            call.av.reset();
+        // The 1:1 leg drives the call's clock; a group member's leg drives
+        // its own, which a watch of that member's video presents against.
+        let group_leg = call.is_group_peer(&ticket.peer());
+        let av_clock: Option<Arc<crate::av::Clock>> = group_leg
+            .then(|| leg.link.as_ref().map(|link| link.clock.clone()))
+            .flatten();
+        let anchors_video = !group_leg || av_clock.is_some();
+        let av = |pts_us: u64, delay: std::time::Duration| match av_clock.as_ref() {
+            Some(clock) => clock.anchor_audio(pts_us, delay),
+            None => call.av.anchor_audio(pts_us, delay),
+        };
+        match av_clock.as_ref() {
+            Some(clock) => clock.reset(),
+            None if anchors_video => call.av.reset(),
+            None => {}
         }
         // Match PacedPlayback's target so startup buffering is one hold, not
         // a second delay before the jitter buffer can start draining.
@@ -3310,7 +3558,7 @@ async fn subscribe_decode_once(
                 // What is buffered ends with this frame: its end plays once
                 // the buffer drains.
                 if anchors_video {
-                    call.av.anchor_audio((pts_us + pts_gap_us) as u64, playback.buffered());
+                    av((pts_us + pts_gap_us) as u64, playback.buffered());
                 }
                 startup.clear();
                 started = true;
@@ -3340,7 +3588,7 @@ async fn subscribe_decode_once(
                 // start of the write would be one frame early, since the
                 // buffer includes it (video waited ~20 ms too long).
                 if anchors_video {
-                    call.av.anchor_audio((pts_us + pts_gap_us) as u64, playback.buffered());
+                    av((pts_us + pts_gap_us) as u64, playback.buffered());
                 }
             }
             // Audio has reached the sink: the call is audible again.
@@ -3500,6 +3748,7 @@ fn drain_legs(call: &MediaCall) {
         stop_subscriber(leg);
     }
     lock(&call.group_peers).clear();
+    crate::video::unwatch_all(call);
 }
 
 /// Drop the mixer and the bundled playback engine once no call listens.
@@ -3585,6 +3834,7 @@ pub fn media_live_remove_member(call: u64, peer: char_p::Ref<'_>) -> u8 {
     };
     stop_subscriber(leg);
     lock(&call.group_peers).remove(&peer);
+    crate::video::unwatch(&call, &peer);
     tracing::info!(target: "idfon.media", call = call.id, peer = %peer.fmt_short(), "group member removed");
     release_mixer_if_idle();
     0
@@ -3676,9 +3926,11 @@ pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, he
         return;
     }
     VIDEO_FRAMES_PUSHED.fetch_add(1, Ordering::Relaxed);
+    // Only calls someone watches: a camera on in a room nobody shows costs
+    // no copy here, and the pump would drop the frame anyway.
     let targets: Vec<Arc<Capture>> = calls()
         .values()
-        .filter(|call| call.capture.sending_video())
+        .filter(|call| call.capture.sending_video() && !call.capture.video_held() && call.capture.watched())
         .map(|call| call.capture.clone())
         .collect();
     let Some((last, rest)) = targets.split_last() else {
@@ -3835,7 +4087,7 @@ fn rebuild_audio_track(call: &MediaCall) -> bool {
 #[ffi_export]
 pub fn media_emergency_stop() {
     for call in every_call() {
-        crate::video::stop(&call);
+        crate::video::stop_all(&call);
         stop_live(&call);
         unsubscribe(&call);
     }
@@ -4740,6 +4992,56 @@ mod tests {
             "",
             "nothing new"
         );
+    }
+
+    /// A member's camera word reaches a listener of its call (idfon-home
+    /// docs/group-video-tiles.md §5.3): off at first, on once the switch is
+    /// on, and `media_live_member_video` names it by the member's ticket.
+    #[test]
+    fn a_members_camera_reaches_a_listener_of_the_call() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+
+        let ticket_text = call.publish(AudioCodec::Opus, 48_000, 1);
+        let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
+        let member = ticket.peer();
+        assert_eq!(super::media_call_set_room(call.handle, 1), 0);
+        assert_eq!(super::media_call_set_room(0, 1), 1, "unknown call");
+        assert_eq!(
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&call),
+                ticket,
+                Some(publisher_addr(call.handle))
+            ),
+            0,
+            "subscribe"
+        );
+        let heard = |want: crate::camera::Camera| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+            loop {
+                let now = call.call.leg(&member).and_then(|leg| leg.camera.get());
+                if now == Some(want) || std::time::Instant::now() > deadline {
+                    break now;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        };
+        assert_eq!(heard(crate::camera::Camera::Off), Some(crate::camera::Camera::Off));
+        let video = || crate::tiles::media_live_member_video(call.handle).to_str().to_owned();
+        let read: serde_json::Value = serde_json::from_str(&video()).expect("json");
+        assert_eq!(read[&ticket_text], "off", "{read}");
+
+        assert_eq!(super::media_live_set_video_enabled(call.handle, 1), 0);
+        assert_eq!(heard(crate::camera::Camera::On), Some(crate::camera::Camera::On));
+        let read: serde_json::Value = serde_json::from_str(&video()).expect("json");
+        assert_eq!(read[&ticket_text], "on", "a direct path: {read}");
+        assert_eq!(crate::tiles::media_live_tile_budget(call.handle), 2);
     }
 
     /// The health card's source of truth (docs/media-adaptation.md §C1): two

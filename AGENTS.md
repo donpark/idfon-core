@@ -222,6 +222,15 @@ reach, design the authorization first and add a negative test.
   a phone draws at 60 Hz. Tests: `a_value_keeps_only_strokes_within_bounds`,
   `too_many_strokes_or_points_lose_the_earliest`,
   `marks_reach_a_listener_of_the_call`.
+- **A call peer's camera word is one of three before the app sees it.**
+  The `camera` track (`crates/iroh-c-ffi/src/camera.rs`) rides the call
+  broadcast, so only call members read it, and every value from a peer is
+  refused past 64 bytes before parsing and passes `camera::clean`: exactly
+  `on`, `off` or `paused`, anything else reads as unknown (no watch). Don't
+  widen the value into free text or let it name anything the app acts on
+  beyond showing a tile. Tests: `a_peers_camera_state_is_one_of_three_words`,
+  `the_reader_refuses_a_value_past_the_bound`,
+  `a_members_camera_reaches_a_listener_of_the_call`.
 - **Only a swap token this identity minted adds a stranger, once.** A
   message from someone who isn't a contact becomes a contact without a
   request only through `admit_by_swap` (swaps.rs): the token must be one the

@@ -44,7 +44,7 @@ moq-mux = { git = "https://github.com/moq-dev/moq", rev = "333b92575f" }
 idfon-core = { path = "../idfon-core" }
 idfon-protocol = { path = "../idfon-protocol" }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 # Voice messages as Ogg Opus (src/voice_message.rs), and the Opus

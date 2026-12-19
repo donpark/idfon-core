@@ -607,7 +607,18 @@ pub fn s16_to_f32(data: &[u8]) -> bytes::Bytes {
 /// A frame-stream video source (shell push). `format` is the size and cadence
 /// the shell will push; frames of another size are scaled.
 pub fn video_frames(format: VideoFormat, frames: BoxStream<VideoFrame>) -> VideoSource {
+    video_frames_with_demand(format, frames).0
+}
+
+/// [`video_frames`], and whether an encoder wants the frames now: true while
+/// someone watches one of the rungs the source feeds (a rung nobody watches
+/// is not encoded), so a camera can idle while nobody watches.
+pub fn video_frames_with_demand(
+    format: VideoFormat,
+    frames: BoxStream<VideoFrame>,
+) -> (VideoSource, tokio::sync::watch::Receiver<bool>) {
     let (sender, source) = VideoSource::push(format);
+    let demand = sender.demand();
     tokio::spawn(async move {
         let mut frames = frames;
         while let Some(frame) = frames.next().await {
@@ -616,7 +627,7 @@ pub fn video_frames(format: VideoFormat, frames: BoxStream<VideoFrame>) -> Video
             }
         }
     });
-    source
+    (source, demand)
 }
 
 /// Bundled fallback: a decoded audio file (WAV/MP3) as a capture source.
