@@ -134,13 +134,21 @@ pub struct Context {
 
 /// An action that improves the call on a weak link. The same actions the
 /// automatic policy degrades along: a button and the policy call one seam.
+///
+/// No "relay only" (until 2026-12-19 a round trip that queued suggested
+/// one): a leg's round trips cannot say where the queue sits, and it most
+/// often sits at either end's own link (Wi-Fi, a cell's radio), which a
+/// relayed path crosses too. On 2026-12-19 a phone on cellular in a parking
+/// garage had round trips of 50-730 ms on one direct path; the relay would
+/// have added its own distance to the same radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// Turn off this side's camera.
     TurnOffVideo,
     TurnOffStereo,
+    /// Lower this side's video quality.
     LowerVideo,
-    RelayOnly,
 }
 
 /// One suggestion, with the measurement that motivates it.
@@ -804,18 +812,32 @@ impl Report {
                 verdict = worse;
             }
 
-            // Not for mic gaps: the mic's audio engine, not the network, makes
-            // them, and less video would not fill them.
-            if context.video_on
+            // Video tips come from the far leg alone, and only while it gets
+            // this side's video. A leg measures its own downlink: its audio
+            // shares the way only with the video going the same way, and the
+            // video actions turn off or lower this side's camera, which only
+            // the far leg receives. Until 2026-12-19 any weak leg on a call
+            // with video asked for it: on a call to a phone on cellular whose
+            // camera was off, the local leg got about 1 kbps (audio alone),
+            // starved on that phone's uplink, and told its user to turn off
+            // his own video, which went the other way. They did, and the
+            // audio kept breaking up. The local leg's incoming video is the
+            // far side's to lower, and its rung already drops on dry audio.
+            // Not for mic gaps: the mic's audio engine, not the network,
+            // makes them, and less video would not fill them.
+            let gets_our_video = who == "remote" && context.video_on && leg.video_frames_received > 0;
+            if gets_our_video
                 && (leg.loss_pct_mean >= LOSS_VIDEO_OFF_PCT
                     || starving(leg)
                     || leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_CRITICAL_KBPS))
             {
                 tips.push(Tip {
                     action: Action::TurnOffVideo,
-                    reason: format!("{who} leg: video carries the most bytes; the audio would stop breaking up"),
+                    reason: format!(
+                        "{who} leg: your video carries the most bytes there; their audio would stop breaking up"
+                    ),
                 });
-            } else if context.video_on && leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_LOW_KBPS) {
+            } else if gets_our_video && leg.goodput_kbps_mean.is_some_and(|k| k < GOODPUT_LOW_KBPS) {
                 tips.push(Tip {
                     action: Action::LowerVideo,
                     reason: format!(
@@ -829,15 +851,6 @@ impl Report {
                     reason: format!(
                         "{who} leg: mono halves the audio bitrate and turns on loss recovery (FEC); loss is {:.1}%",
                         leg.loss_pct_mean
-                    ),
-                });
-            }
-            if queues(leg) {
-                tips.push(Tip {
-                    action: Action::RelayOnly,
-                    reason: format!(
-                        "{who} leg: round trip queues from {} ms to {} ms; a different path (relay) may be cleaner",
-                        leg.rtt_ms_min, leg.rtt_ms_max
                     ),
                 });
             }
@@ -886,6 +899,8 @@ fn often(count: u64, window_ms: u64) -> bool {
     count >= DROPOUTS_POOR && per_min >= DROPOUTS_POOR_PER_MIN
 }
 
+/// The round trip queued: fair at worst. No tip: the round trips cannot say
+/// where the queue sits ([`Action`]).
 fn queues(leg: &Leg) -> bool {
     leg.rtt_ms_max >= QUEUE_MIN_MS && leg.rtt_ms_max >= leg.rtt_ms_min.max(1) * QUEUE_RATIO
 }
@@ -926,17 +941,93 @@ mod tests {
         assert!(report.tips.is_empty());
     }
 
+    const VIDEO: Context = Context {
+        video_on: true,
+        stereo: false,
+    };
+
+    /// A far leg that presented this side's video over the window.
+    fn watching(leg: Leg) -> Leg {
+        Leg {
+            video_frames_received: 900,
+            ..leg
+        }
+    }
+
     #[test]
-    fn loss_on_a_video_call_suggests_dropping_video() {
-        let leg = Leg::fold(&[sample(60, 4.0)], 0);
-        let report = Report::one_sided(
-            leg,
-            Context {
-                video_on: true,
-                stereo: false,
-            },
-        );
+    fn loss_where_our_video_goes_suggests_dropping_video() {
+        let local = Leg::fold(&[sample(25, 0.0)], 0);
+        let report = Report::merged(local.clone(), watching(Leg::fold(&[sample(60, 4.0)], 0)), VIDEO);
         assert_eq!(report.verdict, Verdict::Fair);
+        assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
+
+        // The same loss on our own downlink: our camera does not cross it.
+        let report = Report::one_sided(watching(Leg::fold(&[sample(60, 4.0)], 0)), VIDEO);
+        assert_eq!(report.verdict, Verdict::Fair);
+        assert!(report.tips.is_empty(), "{:?}", report.tips);
+    }
+
+    /// 2026-12-19: she called from her car in a parking garage on cellular,
+    /// camera off; his phone was on home Wi-Fi with its camera on. His leg
+    /// got about 1 kbps (her audio alone), heard nine dropouts in 51 s from
+    /// her uplink's 50-730 ms round trips, and told him to turn off his
+    /// video and to try the relay. They turned the video off and the audio
+    /// kept breaking up.
+    #[test]
+    fn a_starving_leg_without_our_video_gives_no_video_or_relay_tip() {
+        let garage = Leg {
+            audio_starvations: 9,
+            window_ms: 51_320,
+            ..Leg::fold(
+                &[
+                    Sample {
+                        goodput_kbps: Some(1),
+                        ..sample(48, 0.0)
+                    },
+                    Sample {
+                        goodput_kbps: Some(1),
+                        ..sample(730, 4.8)
+                    },
+                ],
+                0,
+            )
+        };
+        let report = Report::one_sided(garage.clone(), VIDEO);
+        assert_eq!(report.verdict, Verdict::Poor);
+        assert!(report.tips.is_empty(), "{:?}", report.tips);
+
+        // Her leg got his video and was fine: still nothing he could do.
+        let fine = watching(Leg::fold(&[sample(60, 0.0)], 0));
+        let report = Report::merged(garage.clone(), fine, VIDEO);
+        assert_eq!(report.verdict, Verdict::Poor);
+        assert!(report.tips.is_empty(), "{:?}", report.tips);
+
+        // Had her leg starved on his video, turning it off would help her.
+        let report = Report::merged(garage.clone(), watching(garage.clone()), VIDEO);
+        let tips: Vec<_> = report.tips.iter().map(|t| t.action).collect();
+        assert_eq!(tips, vec![Action::TurnOffVideo], "{:?}", report.tips);
+        assert!(report.tips[0].reason.starts_with("remote leg"));
+
+        // A far leg that got none of his video (his camera was off, or it
+        // never arrived) asks for none of it.
+        let report = Report::merged(garage.clone(), garage, VIDEO);
+        assert!(report.tips.is_empty(), "{:?}", report.tips);
+    }
+
+    /// A far leg on audio alone measures a few kbps: no reason to lower video
+    /// it does not get.
+    #[test]
+    fn low_goodput_without_our_video_is_no_tip() {
+        let audio_only = Leg::fold(
+            &[Sample {
+                goodput_kbps: Some(2),
+                ..sample(30, 0.0)
+            }],
+            0,
+        );
+        let local = Leg::fold(&[sample(25, 0.0)], 0);
+        assert!(Report::merged(local.clone(), audio_only.clone(), VIDEO).tips.is_empty());
+        let report = Report::merged(local, watching(audio_only), VIDEO);
         assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
     }
 
@@ -954,10 +1045,11 @@ mod tests {
     }
 
     #[test]
-    fn queueing_suggests_a_different_path() {
+    fn queueing_reads_fair_with_no_tip() {
         let leg = Leg::fold(&[sample(20, 0.0), sample(200, 0.0)], 0);
         let report = Report::one_sided(leg, Context::default());
-        assert!(report.tips.iter().any(|t| t.action == Action::RelayOnly));
+        assert_eq!(report.verdict, Verdict::Fair);
+        assert!(report.tips.is_empty(), "{:?}", report.tips);
     }
 
     /// Padding inside a frame (the mic's bursts landing just after a tick)
@@ -1055,19 +1147,19 @@ mod tests {
         };
         assert!(Report::one_sided(jittery.clone(), video).tips.is_empty());
 
-        let one = Leg {
+        let one = watching(Leg {
             audio_starvations: 1,
             ..jittery.clone()
-        };
-        let report = Report::one_sided(one, video);
+        });
+        let report = Report::merged(jittery.clone(), one, video);
         assert_eq!(report.verdict, Verdict::Fair);
         assert!(report.tips.is_empty(), "one dropout is no reason to turn the video off");
 
-        let three = Leg {
+        let three = watching(Leg {
             audio_starvations: 3,
-            ..jittery
-        };
-        let report = Report::one_sided(three, video);
+            ..jittery.clone()
+        });
+        let report = Report::merged(jittery, three, video);
         assert_eq!(report.verdict, Verdict::Poor);
         assert!(report.tips.iter().any(|t| t.action == Action::TurnOffVideo));
     }
@@ -1098,9 +1190,9 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_check_takes_the_worse_leg_and_tips_from_both() {
+    fn a_merged_check_takes_the_worse_leg_and_tips_from_the_far_one() {
         let local = Leg::fold(&[sample(25, 0.0)], 0);
-        let remote = Leg::fold(&[sample(60, 4.0)], 0);
+        let remote = watching(Leg::fold(&[sample(60, 4.0)], 0));
         let report = Report::merged(
             local,
             remote,
