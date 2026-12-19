@@ -450,7 +450,7 @@ as told only once the send is delivered, and one still waiting in the
 outbox isn't sent again. A durable send fails when the receiver refuses it
 for good (you aren't their contact yet, or they blocked you) or the contact
 was gone when it retried; that value isn't sent again until it changes or
-something arrives from them, which says they take it now. One that
+a 1:1 message arrives from them, which says they take it now. One that
 expired, was cancelled or that the daemon no longer knows may have landed
 or not, so the current value goes again at the app's next pass. When the
 value changes while a send is still waiting, the app cancels that send
