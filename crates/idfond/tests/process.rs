@@ -97,7 +97,7 @@ fn two_independent_daemons_start_with_distinct_iroh_identities() {
 
     stop(&mut first);
     stop(&mut second);
-    assert!(first_data.join("state.json").is_file());
-    assert!(second_data.join("state.json").is_file());
+    assert!(first_data.join("state.db").is_file());
+    assert!(second_data.join("state.db").is_file());
     fs::remove_dir_all(root).unwrap();
 }
