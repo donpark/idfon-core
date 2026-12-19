@@ -1,15 +1,23 @@
 //! Current decoded-video FFI bridge: each call's incoming video.
 //!
-//! A call (crate::media::MediaCall) watches at most one peer video
-//! (`media_video_start`) and hands its frames to the call's own renderer
-//! (`media_video_set_render_cb`). Health reads the process-wide counters
-//! below: frames presented and the newest frame any call presented.
+//! A 1:1 call (crate::media::MediaCall) watches one peer video
+//! (`media_video_start`). A room's group call watches several members at
+//! once, one watch per member shown as a tile (`media_video_watch`, idfon-home
+//! `docs/group-video-tiles.md` §5.1). Both hand their frames to the call's
+//! own renderer (`media_video_set_render_cb`), a member watch with its own
+//! `ctx`. A member watch has its own status, error, A/V clock (its member's
+//! audio leg) and trouble meter (crate::tiles); it plays the tile level only
+//! (§5.2), or the focus level while the app shows that member full screen,
+//! and only while the path to that member is direct or a private relay
+//! (§5.6). Health reads the process-wide counters below: frames presented
+//! and the newest frame the call health follows presented (a 1:1 watch, or
+//! the lead member watch).
 
 use iroh_live::media::{Catalog, Player, PlayerConfig, RenditionMode, SubscriptionExt as _, IMMEDIATE_LATENCY};
 use iroh_live::{BroadcastTicket, Reach};
 use safer_ffi::prelude::*;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,9 +30,11 @@ use moq_video::Frame as VideoFrame;
 
 use crate::media::{lookup, MediaCall, STALE_HANDLE};
 use idfon_adapt::slide_down::SlideDown;
+use idfon_adapt::tile_budget::WatchTrouble;
 use idfon_adapt::video_rate::RateMemory;
 use idfon_adapt::video_rung::{Rung, SlideUp, Step};
 use idfon_adapt::LinkSample;
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
 static VIDEO_FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +61,50 @@ pub(crate) struct CallVideo {
     settled_rung: Mutex<Option<String>>,
     /// The rate our video went out at (`media_video_settled_start`).
     sent: Mutex<RateMemory>,
+    /// A group call's member watches, by member (`media_video_watch`).
+    members: Mutex<BTreeMap<EndpointId, Arc<MemberWatch>>>,
+}
+
+/// Member watches a call runs at most: the tiles shown, and as many kept
+/// a few seconds for a quick return (docs/group-video-tiles.md §3.1).
+pub(crate) const MAX_WATCHES: usize = 2 * idfon_adapt::tile_budget::MAX_TILES;
+
+/// One group member's video, shown as a tile.
+pub(crate) struct MemberWatch {
+    pub(crate) peer: EndpointId,
+    stop: Arc<AtomicBool>,
+    info: Mutex<VideoInfo>,
+    error: Mutex<String>,
+    /// The app shows this member full screen: the focus level may play.
+    focus: AtomicBool,
+    /// Health follows this watch (the ring holder's, or the newest).
+    lead: AtomicBool,
+    /// Held back now: the path to the member is our free relay (§5.6).
+    pub(crate) relayed: AtomicBool,
+    /// Whether its frames run late or skip (crate::tiles).
+    pub(crate) trouble: Mutex<WatchTrouble>,
+    /// When the app started it.
+    since: Instant,
+}
+
+impl MemberWatch {
+    fn set_error(&self, message: impl Into<String>) {
+        *lock(&self.error) = message.into();
+    }
+
+    /// How long since the last frame reached the tile, if one ever did.
+    pub(crate) fn frame_age(&self, now: Instant) -> Option<Duration> {
+        lock(&self.info)
+            .last_frame_at
+            .map(|at| now.saturating_duration_since(at))
+    }
+
+    /// Frames reached the tile within the last two seconds.
+    pub(crate) fn showing(&self) -> bool {
+        lock(&self.info)
+            .last_frame_at
+            .is_some_and(|at| at.elapsed() < FRAME_IDLE)
+    }
 }
 
 /// Where a call's video settled, and where the next call with the same
@@ -75,7 +129,18 @@ impl CallVideo {
             start: Mutex::new(Start { rung: None, bps: None }),
             settled_rung: Mutex::new(None),
             sent: Mutex::new(RateMemory::new()),
+            members: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The call's member watches.
+    pub(crate) fn member_watches(&self) -> Vec<Arc<MemberWatch>> {
+        lock(&self.members).values().cloned().collect()
+    }
+
+    /// `peer`'s member watch, if one runs.
+    pub(crate) fn member_watch(&self, peer: &EndpointId) -> Option<Arc<MemberWatch>> {
+        lock(&self.members).get(peer).cloned()
     }
 
     /// The rate the last call settled at, to start ours from (crate::video_rate).
@@ -209,9 +274,9 @@ pub(crate) fn last_frame_age_ms() -> Option<u64> {
         .map(|last| last.elapsed().as_millis() as u64)
 }
 
-fn present(render: &CallbackRender, video: &CallVideo, frame: &VideoFrame, turns: u32) {
+fn present(render: &CallbackRender, target: &Target<'_>, frame: &VideoFrame, turns: u32) {
     render.present(frame, turns);
-    record_presented_frame(video, (frame.surface.width(), frame.surface.height()));
+    record_presented_frame(target, (frame.surface.width(), frame.surface.height()));
 }
 
 /// The clockwise quarter turns the publisher asks players to give its video
@@ -270,10 +335,12 @@ fn turn_rgba(pixels: &[u8], width: u32, height: u32, turns: u32) -> (Vec<u8>, u3
     (out.into_flattened(), width, height)
 }
 
-fn record_presented_frame(video: &CallVideo, size: (u32, u32)) {
-    lock(&video.info).frame(size);
+fn record_presented_frame(target: &Target<'_>, size: (u32, u32)) {
+    lock(target.info()).frame(size);
     VIDEO_FRAMES_PRESENTED.fetch_add(1, Ordering::Relaxed);
-    *lock(&VIDEO_LAST_FRAME_AT) = Some(Instant::now());
+    if target.health() {
+        *lock(&VIDEO_LAST_FRAME_AT) = Some(Instant::now());
+    }
 }
 
 /// Stored as `usize` so the function pointer survives a static `Mutex`.
@@ -333,6 +400,13 @@ pub fn media_video_start(call: u64, ticket: char_p::Ref<'_>) -> char_p::Box {
     };
     stop(&call);
     call.video.set_error(""); // a stale error from the previous watch must not fail this one
+                              // A room's members are watched as tiles (`media_video_watch`), each held
+                              // to the free-relay rule; a whole-call watch would bypass it.
+    if call.is_room() {
+        call.video
+            .set_error("a room's call watches members with media_video_watch");
+        return not_started();
+    }
     let Some((ctx, cb)) = *lock(&call.video.render) else {
         call.video
             .set_error("no video renderer: call media_video_set_render_cb first");
@@ -359,7 +433,7 @@ pub fn media_video_start(call: u64, ticket: char_p::Ref<'_>) -> char_p::Box {
     // the plane's node and this subscription share one reactor.
     let runtime = crate::util::TOKIO_EXECUTOR.handle().clone();
     std::thread::spawn(move || {
-        runtime.block_on(video_loop(call, ticket, render, stop));
+        runtime.block_on(video_loop(call, ticket, render, stop, None));
     });
     "ok".to_owned().try_into().unwrap()
 }
@@ -419,8 +493,8 @@ pub fn media_video_stop(call: u64) {
     }
 }
 
-/// Stop `call`'s video watch: its loop sees the flag within [`STOP_POLL`],
-/// clears the picture, and lets the plane go.
+/// Stop `call`'s 1:1 video watch: its loop sees the flag within
+/// [`STOP_POLL`], clears the picture, and lets the plane go.
 pub(crate) fn stop(call: &MediaCall) {
     *lock(&VIDEO_RENDITION) = None;
     *lock(&VIDEO_LAST_FRAME_AT) = None;
@@ -428,6 +502,213 @@ pub(crate) fn stop(call: &MediaCall) {
     if let Some(watch) = lock(&call.video.watch).take() {
         watch.store(true, Ordering::Relaxed);
     }
+}
+
+/// Stop every watch of `call`: the 1:1 one and each member's.
+pub(crate) fn stop_all(call: &MediaCall) {
+    stop(call);
+    unwatch_all(call);
+}
+
+/// A member named by its broadcast ticket (as the room roster carries it)
+/// or its endpoint id (hex).
+fn member_peer(text: &str) -> Option<EndpointId> {
+    text.parse::<BroadcastTicket>()
+        .map(|ticket| ticket.peer())
+        .ok()
+        .or_else(|| text.parse::<EndpointId>().ok())
+}
+
+/// Watch one member of a room's group call as a tile: its decoded frames go
+/// to the call's renderer (`media_video_set_render_cb`) with `ctx` in place
+/// of the renderer's own, so the app can tell the tiles apart. `ctx` is an
+/// id the app maps to a tile, not a pointer, and a fresh one per watch:
+/// frames (and the clearing call, `len == 0`) can land up to half a second
+/// after the app let the watch go, and must not reach a newer watch. A watch
+/// whose track or session ends starts again on its own (1, 2, 4 … 30 s). Replaces a watch of
+/// the same member. The watch plays the tile level only
+/// (`media_video_watch_focus` lifts it to the focus level), presents against
+/// that member's own audio, and waits without video while the path to the
+/// member is our free relay (`media_live_member_video` says `relayed`).
+/// Returns a non-empty string when it starts; empty when it does not
+/// (unknown call, no renderer, a bad ticket, or already [`MAX_WATCHES`]
+/// other members watched), and `media_video_last_error(call)` says why.
+/// Stop it with `media_video_unwatch`; closing the call stops them all.
+#[ffi_export]
+pub fn media_video_watch(call: u64, ticket: char_p::Ref<'_>, ctx: u64) -> char_p::Box {
+    let not_started = || -> char_p::Box { String::new().try_into().unwrap() };
+    let Some(call) = lookup(call) else {
+        return not_started();
+    };
+    if !call.is_room() {
+        call.video.set_error("not a room's call: media_call_set_room first");
+        return not_started();
+    }
+    let Some((_, cb)) = *lock(&call.video.render) else {
+        call.video
+            .set_error("no video renderer: call media_video_set_render_cb first");
+        return not_started();
+    };
+    let ticket = match ticket.to_str().parse::<BroadcastTicket>() {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            call.video.set_error(format!("ticket parse failed: {error}"));
+            return not_started();
+        }
+    };
+    let peer = ticket.peer();
+    let watch = Arc::new(MemberWatch {
+        peer,
+        stop: Arc::new(AtomicBool::new(false)),
+        info: Mutex::new(VideoInfo::new()),
+        error: Mutex::new(String::new()),
+        focus: AtomicBool::new(false),
+        lead: AtomicBool::new(true),
+        relayed: AtomicBool::new(false),
+        trouble: Mutex::new(WatchTrouble::new(Instant::now())),
+        since: Instant::now(),
+    });
+    {
+        let mut members = lock(&call.video.members);
+        if call.closed() {
+            return not_started();
+        }
+        if !members.contains_key(&peer) && members.len() >= MAX_WATCHES {
+            call.video
+                .set_error(format!("too many member watches: {MAX_WATCHES} at most"));
+            return not_started();
+        }
+        // The newest watch leads health until the app names another.
+        for other in members.values() {
+            other.lead.store(false, Ordering::Relaxed);
+        }
+        if let Some(replaced) = members.insert(peer, watch.clone()) {
+            replaced.stop.store(true, Ordering::Relaxed);
+        }
+    }
+    tracing::info!(target: "idfon.media", call = call.id, peer = %peer.fmt_short(), "member watch start");
+    let render = CallbackRender { ctx: ctx as usize, cb };
+    let stop = watch.stop.clone();
+    let runtime = crate::util::TOKIO_EXECUTOR.handle().clone();
+    std::thread::spawn(move || {
+        runtime.block_on(video_loop(call, ticket, render, stop, Some(watch)));
+    });
+    "ok".to_owned().try_into().unwrap()
+}
+
+/// Stop the watch of one member (its broadcast ticket or endpoint id).
+/// Returns 0, or 1 for an unknown call or a member not watched.
+#[ffi_export]
+pub fn media_video_unwatch(call: u64, peer: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    let Some(peer) = member_peer(peer.to_str()) else {
+        return 1;
+    };
+    u8::from(!unwatch(&call, &peer))
+}
+
+/// Stop the watch of `peer`, if any: the app let it go, or the member left
+/// the call (`media_live_remove_member`). A lead watch hands health to the
+/// newest watch left. Whether there was one.
+pub(crate) fn unwatch(call: &MediaCall, peer: &EndpointId) -> bool {
+    let mut members = lock(&call.video.members);
+    let Some(watch) = members.remove(peer) else {
+        return false;
+    };
+    watch.stop.store(true, Ordering::Relaxed);
+    if watch.lead.load(Ordering::Relaxed) {
+        *lock(&VIDEO_RENDITION) = None;
+        *lock(&VIDEO_LAST_FRAME_AT) = None;
+        if let Some(next) = members.values().max_by_key(|watch| watch.since) {
+            next.lead.store(true, Ordering::Relaxed);
+        }
+    }
+    tracing::info!(target: "idfon.media", call = call.id, peer = %peer.fmt_short(), "member watch stop");
+    true
+}
+
+/// Stop every member watch: the call's legs were all dropped
+/// (`media_live_unsubscribe`, a 1:1 subscribe). The 1:1 watch is not one.
+pub(crate) fn unwatch_all(call: &MediaCall) {
+    for watch in std::mem::take(&mut *lock(&call.video.members)).into_values() {
+        watch.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The app shows one watched member full screen (1) or as a tile again (0):
+/// full screen lets the watch play the focus level, a tile the tile level
+/// only (docs/group-video-tiles.md §5.2). Returns 0, or 1 for an unknown
+/// call or a member not watched.
+#[ffi_export]
+pub fn media_video_watch_focus(call: u64, peer: char_p::Ref<'_>, focus: u8) -> u8 {
+    let Some(watch) =
+        lookup(call).and_then(|call| member_peer(peer.to_str()).and_then(|p| call.video.member_watch(&p)))
+    else {
+        return 1;
+    };
+    watch.focus.store(focus != 0, Ordering::Relaxed);
+    0
+}
+
+/// What one member watch plays now, for a tile's status and for tests:
+/// JSON `{"rendition", "codec", "width", "height", "fps", "hardware",
+/// "relayed"}` while frames arrive (`hardware`: decoded by the platform's
+/// codec, not OpenH264), `{"relayed": bool}` otherwise, with `"error"` when
+/// the last run failed (it retries on its own). Empty for an unknown call or
+/// a member not watched.
+#[ffi_export]
+pub fn media_video_watch_info(call: u64, peer: char_p::Ref<'_>) -> char_p::Box {
+    let Some(watch) =
+        lookup(call).and_then(|call| member_peer(peer.to_str()).and_then(|p| call.video.member_watch(&p)))
+    else {
+        return crate::util::c_text(String::new());
+    };
+    let relayed = watch.relayed.load(Ordering::Relaxed);
+    let info = lock(&watch.info);
+    let live = info.last_frame_at.is_some_and(|at| at.elapsed() < FRAME_IDLE);
+    let value = match (live, info.size) {
+        (true, Some((width, height))) => serde_json::json!({
+            "rendition": info.rendition,
+            "codec": info.codec.as_deref().and_then(codec_name),
+            "width": width,
+            "height": height,
+            "fps": info.fps.map(|fps| (fps * 10.0).round() / 10.0),
+            "hardware": info.decoder.as_deref().map(|name| name != "openh264"),
+            "relayed": relayed,
+        }),
+        _ => {
+            let error = lock(&watch.error).clone();
+            if error.is_empty() {
+                serde_json::json!({ "relayed": relayed })
+            } else {
+                serde_json::json!({ "relayed": relayed, "error": error })
+            }
+        }
+    };
+    crate::util::c_text(value.to_string())
+}
+
+/// Health (the call record, `pnpm call-logs`) follows this member's watch:
+/// the app names the ring holder's tile. Without it, the newest watch.
+/// Returns 0, or 1 for an unknown call or a member not watched.
+#[ffi_export]
+pub fn media_video_watch_lead(call: u64, peer: char_p::Ref<'_>) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    let Some(peer) = member_peer(peer.to_str()) else {
+        return 1;
+    };
+    let members = lock(&call.video.members);
+    if !members.contains_key(&peer) {
+        return 1;
+    }
+    for (id, watch) in members.iter() {
+        watch.lead.store(*id == peer, Ordering::Relaxed);
+    }
+    0
 }
 
 /// The shell's in-memory renderer: decoded RGBA frames go straight to its
@@ -471,14 +752,172 @@ impl CallbackRender {
     }
 }
 
-async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: CallbackRender, stop: Arc<AtomicBool>) {
+/// What a watch shows into: the call's 1:1 video, or one member's tile.
+enum Target<'a> {
+    OneToOne(&'a CallVideo),
+    Member(&'a MemberWatch),
+}
+
+impl Target<'_> {
+    fn info(&self) -> &Mutex<VideoInfo> {
+        match self {
+            Target::OneToOne(video) => &video.info,
+            Target::Member(watch) => &watch.info,
+        }
+    }
+
+    fn set_error(&self, message: impl Into<String>) {
+        match self {
+            Target::OneToOne(video) => video.set_error(message),
+            Target::Member(watch) => watch.set_error(message),
+        }
+    }
+
+    /// Health follows this watch: the 1:1 one, or the lead member watch.
+    fn health(&self) -> bool {
+        match self {
+            Target::OneToOne(_) => true,
+            Target::Member(watch) => watch.lead.load(Ordering::Relaxed),
+        }
+    }
+
+    fn member(&self) -> Option<&MemberWatch> {
+        match self {
+            Target::OneToOne(_) => None,
+            Target::Member(watch) => Some(watch),
+        }
+    }
+}
+
+/// Whether two reads of a member's leg are the same link.
+fn same_leg(a: &Option<Arc<crate::media::LegLink>>, b: &Option<Arc<crate::media::LegLink>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// How one player run of a watch ended.
+enum Ended {
+    /// The watch was stopped, or the track or session ended.
+    Done,
+    /// The path to the member turned to our free relay: the watch waits
+    /// for a direct path (decision 1, docs/group-video-tiles.md §5.6).
+    Relayed,
+}
+
+/// Whether a group member's video may ride `conn`'s selected path: a direct
+/// path, or a relay that is not one of the shared free ones
+/// (`idfon_core::affinity::shared_relays`). On the free tier, video between
+/// members who reach each other only through our relay would not fit its
+/// 1 Mbit/s per client and would multiply relay egress, so they get the
+/// speaking line instead; a paid relay (another URL) carries it. No selected
+/// path yet reads as not allowed. Their audio keeps the relay.
+///
+/// Known gap: this reads the viewer's selected path, and each side picks its
+/// own. While the publisher's still rides the relay after the viewer's went
+/// direct (or the other way), some video can cross the relay; nothing on the
+/// publisher's side enforces the rule yet (Fable 5.2 review, 2026-12-19).
+pub(crate) fn group_video_allowed(conn: &iroh::endpoint::Connection) -> bool {
+    group_path(conn) == GroupPath::Allowed
+}
+
+/// What `conn`'s selected path means for group video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupPath {
+    /// Direct, or a relay that is not a shared free one.
+    Allowed,
+    /// One of the shared free relays: the member reads `relayed`.
+    FreeRelay,
+    /// No path selected yet.
+    None,
+}
+
+pub(crate) fn group_path(conn: &iroh::endpoint::Connection) -> GroupPath {
+    let paths = conn.paths();
+    let Some(selected) = paths.iter().find(|path| path.is_selected()) else {
+        return GroupPath::None;
+    };
+    if idfon_core::affinity::Paths::direct_or_private_relay().allows(&selected) {
+        GroupPath::Allowed
+    } else {
+        GroupPath::FreeRelay
+    }
+}
+
+/// A member watch with no session to its member this long starts over
+/// with a fresh subscribe.
+const NO_SESSION_FOR: Duration = Duration::from_secs(10);
+/// A member watch that ended (its track or session, or a failed start)
+/// starts again after this, doubling up to [`RETRY_MAX`]; a run that showed
+/// frames resets it (docs/group-video-tiles.md §7.3).
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How often a member watch reads its path for the relay rule.
+const PATH_CHECK: Duration = Duration::from_millis(500);
+
+async fn video_loop(
+    call: Arc<MediaCall>,
+    ticket: BroadcastTicket,
+    render: CallbackRender,
+    stop: Arc<AtomicBool>,
+    member: Option<Arc<MemberWatch>>,
+) {
+    let Some(watch) = member else {
+        watch_run(&call, &ticket, &render, &stop, Target::OneToOne(&call.video)).await;
+        return;
+    };
+    // A member watch keeps trying while the app holds it: its member's audio
+    // leg treats a lost track or session as passing, and so does the tile.
+    let mut wait = RETRY_FIRST;
+    loop {
+        let shown = lock(&watch.info).last_frame_at;
+        watch_run(&call, &ticket, &render, &stop, Target::Member(&watch)).await;
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if lock(&watch.info).last_frame_at != shown {
+            wait = RETRY_FIRST;
+        }
+        tracing::info!(
+            target: "quality",
+            call = call.id,
+            retry_ms = wait.as_millis() as u64,
+            error = %lock(&watch.error),
+            "tile watch ended: retrying"
+        );
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::time::sleep(STOP_POLL).await;
+        }
+        wait = (wait * 2).min(RETRY_MAX);
+    }
+}
+
+/// One watch, from the subscribe until it ends.
+async fn watch_run(
+    call: &Arc<MediaCall>,
+    ticket: &BroadcastTicket,
+    render: &CallbackRender,
+    stop: &Arc<AtomicBool>,
+    target: Target<'_>,
+) {
+    let member = target.member();
     // The shared media plane's node: the audio leg's subscription already
     // holds a session to this peer, so the video subscription rides it. The
     // loop holds the plane until it ends.
     let session = match crate::media::plane(&call.identity()).await {
         Ok(session) => session,
         Err(error) => {
-            call.video.set_error(format!("live init failed: {error:#}"));
+            target.set_error(format!("live init failed: {error:#}"));
+            if member.is_some() {
+                render.clear();
+            }
             return;
         }
     };
@@ -492,7 +931,10 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
         subscription = subscribe => match subscription {
             Ok(subscription) => subscription,
             Err(error) => {
-                call.video.set_error(format!("video subscribe failed: {error}"));
+                target.set_error(format!("video subscribe failed: {error}"));
+                if member.is_some() {
+                    render.clear();
+                }
                 return;
             }
         },
@@ -521,6 +963,143 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
         }
         let _ = tokio::time::timeout(STOP_POLL, catalog.changed()).await;
     }
+    loop {
+        if let Some(watch) = target.member() {
+            // Decision 1: no group video over the free relay. Wait, holding
+            // no player (so the member sends this viewer nothing), until the
+            // path is direct again.
+            let mut no_session_since: Option<Instant> = None;
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    render.clear();
+                    return;
+                }
+                let path = subscription.session().map(|session| group_path(session.connection()));
+                let relayed = path == Some(GroupPath::FreeRelay);
+                if watch.relayed.swap(relayed, Ordering::Relaxed) != relayed {
+                    tracing::info!(target: "quality", call = call.id, relayed, "tile path");
+                }
+                if path == Some(GroupPath::Allowed) {
+                    break;
+                }
+                // No session at all is not the relay: after a while, start
+                // over (a redial may have left this subscription behind).
+                if path.is_none() {
+                    let since = *no_session_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= NO_SESSION_FOR {
+                        watch.set_error("no session to the member");
+                        render.clear();
+                        return;
+                    }
+                } else {
+                    no_session_since = None;
+                }
+                tokio::time::sleep(PATH_CHECK).await;
+            }
+        }
+        match play(
+            call,
+            ticket,
+            render,
+            stop,
+            &target,
+            &subscription,
+            &remote,
+            &mut catalog,
+            &session,
+        )
+        .await
+        {
+            Ended::Relayed => {
+                render.clear();
+                continue;
+            }
+            Ended::Done => break,
+        }
+    }
+    // Track ended or the session stopped: nothing is live any more.
+    render.clear();
+    drop(subscription);
+}
+
+/// The rungs a member watch may play: the tile level, and the focus level
+/// while the app shows the member full screen (docs/group-video-tiles.md
+/// §5.2). Cut before the rung policy sees the ladder, so SlideUp neither
+/// starts nor climbs above it. A publisher without the group ladder (no
+/// `tile` rung) gives its lowest rung as the tile, and the one above it as
+/// the focus level.
+fn member_ladder(rungs: Vec<Rung>, focus: bool) -> Vec<Rung> {
+    let mut rungs = rungs;
+    rungs.sort_by(|a, b| (a.bitrate, &a.name).cmp(&(b.bitrate, &b.name)));
+    let tile = rungs
+        .iter()
+        .position(|rung| rung.name == crate::media::TILE_RUNG)
+        .or((!rungs.is_empty()).then_some(0));
+    let Some(tile) = tile else {
+        return Vec::new();
+    };
+    let focus_rung = focus
+        .then(|| {
+            rungs
+                .iter()
+                .position(|rung| rung.name == crate::media::FOCUS_RUNG)
+                .or((tile + 1 < rungs.len()).then_some(tile + 1))
+        })
+        .flatten();
+    let mut cut = vec![rungs[tile].clone()];
+    if let Some(focus) = focus_rung.filter(|focus| *focus != tile) {
+        cut.push(rungs[focus].clone());
+    }
+    cut
+}
+
+/// The ladder a watch's rung policy gets: the catalog's whole ladder for a
+/// 1:1 watch, the cut one for a member watch.
+fn watch_ladder(target: &Target<'_>, catalog: &Option<Arc<Catalog>>) -> Vec<Rung> {
+    match target.member() {
+        None => ladder(catalog),
+        Some(watch) => member_ladder(ladder(catalog), watch.focus.load(Ordering::Relaxed)),
+    }
+}
+
+/// One player run of a watch: pinned to a rung, presenting frames against
+/// the audio clock, until it is stopped, the track ends, or (a member watch)
+/// the path turns to our free relay.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one run's borrowed state; a struct would only rename it"
+)]
+async fn play(
+    call: &Arc<MediaCall>,
+    ticket: &BroadcastTicket,
+    render: &CallbackRender,
+    stop: &Arc<AtomicBool>,
+    target: &Target<'_>,
+    subscription: &iroh_live::Subscription,
+    remote: &iroh_live::media::RemoteBroadcast,
+    catalog: &mut tokio::sync::watch::Receiver<Option<Arc<Catalog>>>,
+    plane: &crate::media::MediaPlane,
+) -> Ended {
+    // A member's video presents against that member's own audio clock and
+    // drops a climb when that member's audio runs dry (`LegLink`); a 1:1
+    // watch uses the call's. A member's leg is read again on every tick: a
+    // leg added after the watch, or removed and added again, is a new link.
+    let mut leg = target.member().and_then(|watch| call.leg(&watch.peer));
+    let unanchored = crate::av::Clock::new();
+    let no_dry = AtomicU64::new(0);
+    let member = target.member().is_some();
+    let decide = |leg: &Option<Arc<crate::media::LegLink>>, pts_us: u64| match (member, leg) {
+        (false, _) => call.av.decide(pts_us),
+        (true, Some(leg)) => leg.clock.decide(pts_us),
+        (true, None) => unanchored.decide(pts_us),
+    };
+    let dry_of = |leg: &Option<Arc<crate::media::LegLink>>| -> u64 {
+        match (member, leg) {
+            (false, _) => call.audio_dry.load(Ordering::Relaxed),
+            (true, Some(leg)) => leg.audio_dry.load(Ordering::Relaxed),
+            (true, None) => no_dry.load(Ordering::Relaxed),
+        }
+    };
     // WARNING: Regression Zone. The player stays pinned (never
     // `RenditionMode::Auto`): upstream's automatic choice trusts the delivery
     // estimate, which read ~5 Mbps on a link carrying ~650 kbps, and it held
@@ -531,13 +1110,20 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
     // to. Audio stays with the audio leg; video presents on arrival here and
     // against the audio playout clock below (av.rs). The last call's settled
     // rung (`media_video_set_start`) steers a group call's start only: a 1:1
-    // call opens the top rung whatever the last one settled on.
+    // call opens the top rung whatever the last one settled on. A member
+    // watch (a room's tile) gets its ladder cut at the tile level, or the
+    // focus level while shown full screen (`member_ladder`), and keeps no
+    // settled rung: time held by the cut is not a rung the link chose.
     let link = subscription.serving_link().map(|link| link_sample(&link.sample));
-    let hint = lock(&call.video.start).rung.clone();
-    let one_to_one = !call.is_group_peer(&ticket.peer());
+    let hint = match target {
+        Target::OneToOne(video) => lock(&video.start).rung.clone(),
+        Target::Member(_) => None,
+    };
+    let one_to_one = target.member().is_none() && !call.is_group_peer(&ticket.peer());
+    let mut focus = target.member().map(|watch| watch.focus.load(Ordering::Relaxed));
     let mut abr = Abr::new(
         one_to_one,
-        ladder(&catalog.borrow_and_update()),
+        watch_ladder(target, &catalog.borrow_and_update()),
         Instant::now(),
         link.as_ref(),
         hint.as_deref(),
@@ -547,6 +1133,7 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
         call = call.id,
         rung = abr.target_name(),
         reason = abr.start_reason(),
+        tile = target.member().is_some(),
         "video rung start"
     );
     let config = PlayerConfig::default()
@@ -555,23 +1142,30 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
     let player = match remote.play(config) {
         Ok(player) => player,
         Err(error) => {
-            call.video.set_error(format!("video player failed: {error}"));
-            return;
+            target.set_error(format!("video player failed: {error}"));
+            return Ended::Done;
         }
     };
     let status = player.status();
     // Admission must measure the video leg's actual delivery, not only audio
     // goodput; attach this subscription after the audio leg so it is sampled.
-    if let Some(peer_session) = subscription.session() {
-        crate::health::attach_video(
-            call.id,
-            &session.endpoint,
-            peer_session.connection(),
-            crate::health::signals_of(&subscription),
-        );
+    let attach_health = || {
+        if let Some(peer_session) = subscription.session() {
+            crate::health::attach_video(
+                call.id,
+                &plane.endpoint,
+                peer_session.connection(),
+                crate::health::signals_of(subscription),
+            );
+        }
+    };
+    let mut health_attached = target.health();
+    if health_attached {
+        attach_health();
     }
     let mut frames = player.video_frames();
     let mut stop_poll = tokio::time::interval(STOP_POLL);
+    let mut path_checked = Instant::now();
     // WARNING: Regression Zone. Never await anything in this loop except
     // through the select below. `VideoFrames::next` is a latest-frame slot: a
     // loop that slept on one frame (the A/V wait) lost the frames behind it,
@@ -579,7 +1173,7 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
     // 2026-12-02). Early frames wait in `early` while the loop keeps reading.
     // Check with `scripts/video-pair.sh`: 30 fps on both sides.
     let mut early: VecDeque<(Arc<VideoFrame>, Instant)> = VecDeque::new();
-    let mut audio_dry_seen = call.audio_dry.load(Ordering::Relaxed);
+    let mut audio_dry_seen = dry_of(&leg);
     let mut last_frame_at = Instant::now();
     let mut cleared = false;
     while !stop.load(Ordering::Relaxed) {
@@ -597,11 +1191,37 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
                     render.clear();
                     cleared = true;
                 }
+                if let Some(watch) = target.member() {
+                    if now.duration_since(path_checked) >= PATH_CHECK {
+                        path_checked = now;
+                        let allowed = subscription
+                            .session()
+                            .is_some_and(|session| group_video_allowed(session.connection()));
+                        if !allowed {
+                            // The wait loop says whether it is the relay.
+                            return Ended::Relayed;
+                        }
+                    }
+                    // The app opened or closed this member full screen: cut
+                    // the ladder again and start over on it.
+                    let wants_focus = watch.focus.load(Ordering::Relaxed);
+                    if focus != Some(wants_focus) {
+                        focus = Some(wants_focus);
+                        let link = player.stats().network.as_ref().map(link_sample);
+                        abr = Abr::new(false, watch_ladder(target, &catalog.borrow()), now, link.as_ref(), None);
+                        tracing::info!(target: "quality", call = call.id, focus = wants_focus, rung = abr.target_name(), "tile focus");
+                        player.set_rendition(RenditionMode::Pinned(abr.target_name().to_owned()));
+                    }
+                    if target.health() && !health_attached {
+                        attach_health();
+                    }
+                    health_attached = target.health();
+                }
                 if catalog.has_changed().unwrap_or(false) {
                     let link = player.stats().network.as_ref().map(link_sample);
                     let next = Abr::new(
                         one_to_one,
-                        ladder(&catalog.borrow_and_update()),
+                        watch_ladder(target, &catalog.borrow_and_update()),
                         now,
                         link.as_ref(),
                         hint.as_deref(),
@@ -613,9 +1233,16 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
                     }
                 }
                 abr.set_playing(status.borrow().rendition.as_deref(), now);
+                if let Some(watch) = target.member() {
+                    let now_leg = call.leg(&watch.peer);
+                    if !same_leg(&leg, &now_leg) {
+                        leg = now_leg;
+                        audio_dry_seen = dry_of(&leg);
+                    }
+                }
                 // Voice first: audio that ran dry undoes a climb on trial
                 // (SlideUp) or, repeated, drops the top rung (SlideDown).
-                let audio_dry = call.audio_dry.load(Ordering::Relaxed);
+                let audio_dry = dry_of(&leg);
                 if audio_dry != audio_dry_seen {
                     audio_dry_seen = audio_dry;
                     if let Some(step) = abr.audio_dry(now) {
@@ -628,10 +1255,12 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
                 if let Some(step) = abr.tick(now, network.as_ref(), sending) {
                     pin(&player, &abr, step, call.id);
                 }
-                if let Some(settled) = abr.settled_name() {
-                    let mut kept = lock(&call.video.settled_rung);
-                    if kept.as_deref() != Some(settled) {
-                        *kept = Some(settled.to_owned());
+                if let Target::OneToOne(video) = target {
+                    if let Some(settled) = abr.settled_name() {
+                        let mut kept = lock(&video.settled_rung);
+                        if kept.as_deref() != Some(settled) {
+                            *kept = Some(settled.to_owned());
+                        }
                     }
                 }
                 continue;
@@ -645,7 +1274,7 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
                 }
                 if let Some((frame, _)) = due {
                     let turns = quarter_turns(&catalog.borrow());
-                    present(&render, &call.video, &frame, turns);
+                    present(render, target, &frame, turns);
                 }
                 continue;
             }
@@ -661,10 +1290,12 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
             let status = status.borrow();
             (status.rendition.clone(), status.decoder.clone())
         };
-        *lock(&VIDEO_RENDITION) = rendition.clone();
+        if target.health() {
+            *lock(&VIDEO_RENDITION) = rendition.clone();
+        }
         abr.set_playing(rendition.as_deref(), last_frame_at);
         {
-            let mut info = lock(&call.video.info);
+            let mut info = lock(target.info());
             if info.rendition != rendition {
                 let config = rendition.as_ref().and_then(|name| {
                     remote
@@ -677,9 +1308,17 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
                 info.codec = config.map(|config| config.codec.to_string());
                 info.rendition = rendition;
             }
+            if info.decoder != decoder {
+                if let Some(name) = decoder.as_deref() {
+                    tracing::info!(target: "quality", call = call.id, decoder = name, tile = target.member().is_some(), "video decoder");
+                }
+            }
             info.decoder = decoder;
         }
         let pts_us = frame.timestamp.as_micros().unwrap_or(0) as u64;
+        if let Some(watch) = target.member() {
+            lock(&watch.trouble).frame(last_frame_at, pts_us);
+        }
         if let Some(wait) = call.forward.record(ticket.peer(), last_frame_at, pts_us) {
             let sender_bps = call.forward.sending_from(&ticket.peer(), last_frame_at);
             crate::health::note_frame_wait(call.id, wait, sender_bps);
@@ -689,12 +1328,12 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
         }
         // Present against the audio playout clock: hold an early frame up to
         // 250 ms, show a late one now (av.rs). No audio leg = present on arrival.
-        match call.av.decide(pts_us) {
+        match decide(&leg, pts_us) {
             crate::av::Decision::Present => {
                 // Anything still held is older than this frame.
                 early.clear();
                 let turns = quarter_turns(&catalog.borrow());
-                present(&render, &call.video, &frame, turns);
+                present(render, target, &frame, turns);
             }
             crate::av::Decision::Wait(due) => {
                 early.push_back((frame, due));
@@ -704,10 +1343,8 @@ async fn video_loop(call: Arc<MediaCall>, ticket: BroadcastTicket, render: Callb
             }
         }
     }
-    // Track ended or the session stopped: nothing is live any more.
-    render.clear();
     drop(player);
-    drop(subscription);
+    Ended::Done
 }
 
 /// The transport's link sample, for the adaptation policy.

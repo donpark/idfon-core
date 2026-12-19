@@ -1,6 +1,7 @@
 pub mod abr;
 mod audio_rendition;
 mod av;
+mod camera;
 #[cfg(unix)]
 pub mod client;
 pub mod daemon;
@@ -11,6 +12,7 @@ pub mod liquid;
 pub mod media;
 mod mixer;
 mod switches;
+pub mod tiles;
 pub mod util;
 pub mod video;
 mod video_rate;

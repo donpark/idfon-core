@@ -276,6 +276,8 @@ struct CallSampler {
     video_rate: Mutex<Option<idfon_adapt::video_rate::RateStats>>,
     /// How late each incoming video frame arrived, by its sender's rate.
     frame_waits: Mutex<idfon_adapt::forward_delay::FrameWaits>,
+    /// A group call's tile budget changes (crate::tiles).
+    tiles: Mutex<Vec<idfon_media::health::TileStep>>,
     video_seen: std::sync::Arc<AtomicBool>,
     underruns_at_start: u64,
     mic_gaps_at_start: (u64, u64),
@@ -441,6 +443,7 @@ fn start_call_sampling() {
         liquid: Mutex::new((CodecClock::new(), CodecClock::new())),
         video_rate: Mutex::new(None),
         frame_waits: Mutex::new(Default::default()),
+        tiles: Mutex::new(Vec::new()),
         video_seen,
         underruns_at_start: crate::media::underruns(),
         mic_gaps_at_start: crate::media::mic_gaps(),
@@ -481,6 +484,29 @@ pub(crate) fn note_frame_wait(call: u64, wait: Duration, sender_bps: Option<u64>
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .record(wait, sender_bps);
+    }
+}
+
+/// Call `call`'s tile budget went `from` → `to` for `reason` with `showing`
+/// tile watches up, for the record (crate::tiles). Kept to the first 256
+/// changes. No-op unless `call` is the call health follows and it is
+/// sampling.
+pub(crate) fn note_tiles(call: u64, from: usize, to: usize, reason: &str, showing: usize) {
+    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) != call {
+        return;
+    }
+    let sampler = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(sampler) = sampler.as_ref() {
+        let mut tiles = sampler.tiles.lock().unwrap_or_else(|poison| poison.into_inner());
+        if tiles.len() < 256 {
+            tiles.push(idfon_media::health::TileStep {
+                at_ms: sampler.started.elapsed().as_millis() as u64,
+                from: from as u8,
+                to: to as u8,
+                reason: reason.to_owned(),
+                showing: showing as u8,
+            });
+        }
     }
 }
 
@@ -672,6 +698,7 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
         liquid: liquid_timing(call),
         video_rate: video_rate(call),
         frame_waits: frame_waits(call),
+        tiles: call.tiles.lock().unwrap_or_else(|poison| poison.into_inner()).clone(),
     }
 }
 

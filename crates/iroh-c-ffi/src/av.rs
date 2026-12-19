@@ -55,6 +55,15 @@ impl Clock {
         });
     }
 
+    /// Audio played through this clock within `span`: its leg's audio
+    /// flows (a member in a declared pause, or muted, does not anchor).
+    pub(crate) fn heard_within(&self, span: Duration) -> bool {
+        let now = Instant::now();
+        self.slot()
+            .as_ref()
+            .is_some_and(|anchor| anchor.audio_due + span >= now)
+    }
+
     /// Decide when a video frame stamped `pts_us` should present.
     ///
     /// WARNING: Regression Zone. A caller must not sleep on a

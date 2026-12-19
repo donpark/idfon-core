@@ -18,6 +18,8 @@ pub mod link;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod slide_down;
+pub mod tile_budget;
+pub mod upload_guard;
 pub mod video_rate;
 pub mod video_rung;
 

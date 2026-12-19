@@ -1,7 +1,10 @@
 import json, collections, sys
-metric = sys.argv[1] if len(sys.argv) > 1 else "tv"
-codec = sys.argv[2] if len(sys.argv) > 2 else "h264"
-rows = [r for r in map(json.loads, open("results.jsonl")) if r.get("codec", "h264") == codec]
+# best.py [tv|phone] [h264|hevc] [--results results-592x1052.jsonl]
+args = [a for a in sys.argv[1:] if not a.startswith("--results")]
+results = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--results=")), "results.jsonl")
+metric = args[0] if len(args) > 0 else "tv"
+codec = args[1] if len(args) > 1 else "h264"
+rows = [r for r in map(json.loads, open(results)) if r.get("codec", "h264") == codec]
 clips = ["desk-a", "phone", "desk-b"]
 by = collections.defaultdict(list)
 for r in rows:

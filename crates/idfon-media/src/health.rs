@@ -652,6 +652,24 @@ pub struct CallRecord {
     /// uplink's grant wait, 2026-12-13).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub frame_waits: BTreeMap<String, Vec<u32>>,
+    /// A group call's tile budget over the call (idfon-home
+    /// `docs/group-video-tiles.md` §5.7): each change, when and why, and how
+    /// many tiles were up then. Empty for a 1:1 call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiles: Vec<TileStep>,
+}
+
+/// One change of a group call's tile budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileStep {
+    /// Since sampling started.
+    pub at_ms: u64,
+    pub from: u8,
+    pub to: u8,
+    /// `audio dry`, `video late`, `estimate` or `clean`.
+    pub reason: String,
+    /// Tile watches running when it changed.
+    pub showing: u8,
 }
 
 /// What this side's outgoing video rate did over a call, tick by tick
@@ -1302,6 +1320,13 @@ mod tests {
             liquid: Some(LiquidTiming::default()),
             video_rate: Some(VideoRateRecord::default()),
             frame_waits: BTreeMap::from([("250-400k".into(), vec![0; 23])]),
+            tiles: vec![TileStep {
+                at_ms: 3,
+                from: 2,
+                to: 1,
+                reason: "audio dry".into(),
+                showing: 2,
+            }],
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(
@@ -1317,10 +1342,12 @@ mod tests {
                 "report",
                 "started_ms",
                 "tags",
+                "tiles",
                 "timeline",
                 "video_rate"
             ]
         );
+        assert_eq!(keys(&json["tiles"][0]), ["at_ms", "from", "reason", "showing", "to"]);
         assert_eq!(
             keys(&json["liquid"]["decode"]),
             ["frames", "max_ms", "mean_ms", "over_20ms", "over_80ms"]
