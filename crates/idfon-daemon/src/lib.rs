@@ -771,7 +771,11 @@ impl Store {
             .map_err(io::Error::other)?;
         // Without one, the collections came from the `state` row's JSON (a
         // store from before 2026-12-19): the first save writes their rows.
-        if let Some((db_id, generation)) = meta {
+        // With one but records in the JSON anyway, a build from before then
+        // saved over this database after a newer one: its records are the
+        // newer ones, and the rows are stale (the first save rewrites them).
+        let older_build_saved = !(store.operations.is_empty() && store.events.is_empty() && store.grants.is_empty());
+        if let Some((db_id, generation)) = meta.filter(|_| !older_build_saved) {
             let mut next_seq = 1;
             let operations = read_rows(connection, "operations", &mut next_seq)?;
             let events = read_rows(connection, "events", &mut next_seq)?;
@@ -812,7 +816,11 @@ impl Store {
             Err(_) => None,
         };
         if let Some(connection) = connection {
-            if let Some(mut store) = Self::read(&connection, data_dir)? {
+            // One read transaction: the state row, meta and rows of one save.
+            let read = connection.unchecked_transaction().map_err(io::Error::other)?;
+            let store = Self::read(&read, data_dir)?;
+            drop(read);
+            if let Some(mut store) = store {
                 // Builds before 2026-12-19 also wrote a pretty `state.json`
                 // on every save; saves no longer do, so an old one only goes
                 // stale (docs/daemon.md says how to read the database).
@@ -15118,6 +15126,35 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 3);
         assert!(!state.contains("op_old"), "the state row no longer carries the records");
+        assert_eq!(record_view(&Store::load(&dir).unwrap()), view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A build from before record rows, run on a database a newer build
+    /// moved to them, saves its records in the `state` row again: the next
+    /// newer load takes those, not the rows it left behind.
+    #[test]
+    fn records_an_older_build_saved_win_over_stale_rows() {
+        let dir = temp_dir("record-older-build");
+        let mut store = Store::load(&dir).unwrap();
+        store.operations.push(record_operation("op_before"));
+        store.save(&dir).unwrap();
+        // What the older build loads (no records in the JSON) and then saves.
+        store.operations.push(record_operation("op_older_build"));
+        let mut older = serde_json::to_value(&store).unwrap();
+        older["operations"] = serde_json::to_value(&store.operations).unwrap();
+        let view = record_view(&store);
+        drop(store);
+        Store::db(&dir)
+            .unwrap()
+            .execute(
+                "UPDATE state SET json = ?1 WHERE id = 1",
+                rusqlite::params![older.to_string()],
+            )
+            .unwrap();
+        let loaded = Store::load(&dir).unwrap();
+        assert_eq!(record_view(&loaded), view);
+        loaded.save(&dir).unwrap();
         assert_eq!(record_view(&Store::load(&dir).unwrap()), view);
         std::fs::remove_dir_all(dir).unwrap();
     }

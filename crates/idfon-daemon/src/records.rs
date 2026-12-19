@@ -66,7 +66,6 @@ impl<T: Clone> Records<T> {
         self.0.retain(|record| keep(record));
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
