@@ -446,9 +446,13 @@ share=ask
 
 `share=ask` (Ask Contacts Not to Share My Card) or `share=ok`. Sent to every contact
 when it changes and once to new contacts. Durable (outbox). A contact counts
-as told only once the send is delivered: one that failed, expired or was
-cancelled goes again at the app's next pass, one still waiting in the
-outbox doesn't. The receiver
+as told only once the send is delivered, and one still waiting in the
+outbox isn't sent again. A send the receiver refused for good (the only way
+a durable send fails) isn't repeated until the value changes. One that
+expired, was cancelled or that the daemon no longer knows may have landed
+or not, so the current value goes again at the app's next pass. When the
+value changes while a send is still waiting, the app cancels that send
+first: two queued sends can land in either order. The receiver
 records it with `peer.update { ref, share }` (`Peer.share`). Your card
 carries it too (`share: "ask"` in the contact ticket, absent = ok, set with
 `identity.update { share }`) for people who add you later. It is advisory:
