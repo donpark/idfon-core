@@ -17,6 +17,22 @@ public enum LiquidModelStore {
             .appendingPathComponent("LiquidCodec", isDirectory: true)
     }
 
+    /// The session every fetch uses: never over an expensive network (cellular, a hotspot) or a constrained one (Low
+    /// Data Mode). A download that starts on Wi-Fi fails when Wi-Fi drops instead of going on over cellular, and a
+    /// refresh never spends cellular data. The apps download the pack without asking (idfon-home
+    /// docs/liquidcodec.md, 2026-12-19), so this is enforced here, not only by their path check before they start.
+    public static let session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.allowsExpensiveNetworkAccess = false
+        configuration.allowsConstrainedNetworkAccess = false
+        return URLSession(configuration: configuration)
+    }()
+
+    /// What must stay free after a download, in bytes: the pack is never worth filling a device, so an install
+    /// without room for the pack plus this much fails, and the app tries again later. 2 GB, the level below which
+    /// the iOS app already reclaims its other model store.
+    public static let minimumFreeAfter: Int64 = 2_000_000_000
+
     public static func isInstalled(at directory: URL = defaultDirectory) -> Bool {
         files.allSatisfy { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
     }
@@ -42,14 +58,19 @@ public enum LiquidModelStore {
     /// a failed fetch never leaves a half pack where `LiquidModels` would load it. Offline with a complete install
     /// is not an error. `progress` gets the fraction of bytes in hand (0...1). Cancelling the calling task stops it
     /// between files or mid-fetch; what it fetched stays staged for the next attempt, or for `remove`.
+    ///
+    /// Fetches go through `session` (never cellular or Low Data Mode). A pack that would leave less than
+    /// `minimumFree` bytes free on the volume is not fetched (`Failure`). The staged tree, and so the installed
+    /// one, is excluded from backups: the pack downloads again on any device.
     public static func install(
         from base: URL = defaultPackURL, to directory: URL = defaultDirectory,
+        session: URLSession = LiquidModelStore.session, minimumFree: Int64 = minimumFreeAfter,
         progress: @Sendable (Double) -> Void = { _ in }
     ) async throws {
         let fm = FileManager.default
         let want: Manifest
         do {
-            let (data, response) = try await URLSession.shared.data(from: base.appendingPathComponent("pack.json"))
+            let (data, response) = try await session.data(from: base.appendingPathComponent("pack.json"))
             try check(response, "pack.json")
             want = try JSONDecoder().decode(Manifest.self, from: data)
         } catch {
@@ -61,16 +82,22 @@ public enum LiquidModelStore {
             return
         }
 
+        let needed = Int64(want.totalBytes)
+        guard hasRoom(available: availableCapacity(near: directory), needed: needed, keeping: minimumFree) else {
+            throw Failure(message: "not enough free space for the \(needed / 1_000_000) MB pack")
+        }
+
         let staging = directory.deletingLastPathComponent()
             .appendingPathComponent("\(directory.lastPathComponent).partial-\(want.built)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        excludeFromBackup(staging)
         var done = 0
         for file in want.files {
             try Task.checkCancellation()
             let dest = staging.appendingPathComponent(file.path)
             // A staged file from an interrupted attempt counts when it verifies.
             if !(try matches(dest, file)) {
-                let (tmp, response) = try await URLSession.shared.download(
+                let (tmp, response) = try await session.download(
                     from: base.appendingPathComponent("sha256/\(file.sha256)"))
                 try check(response, file.path)
                 try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -92,7 +119,36 @@ public enum LiquidModelStore {
             .appendingPathComponent("\(directory.lastPathComponent).old-\(UUID().uuidString)", isDirectory: true)
         if fm.fileExists(atPath: directory.path) { try fm.moveItem(at: directory, to: retired) }
         try fm.moveItem(at: staging, to: directory)
+        excludeFromBackup(directory)
         try? fm.removeItem(at: retired)
+    }
+
+    /// Whether `needed` more bytes leave at least `reserve` free. An unknown capacity does not stop a download.
+    public static func hasRoom(available: Int64?, needed: Int64, keeping reserve: Int64) -> Bool {
+        guard let available else { return true }
+        return available - needed >= reserve
+    }
+
+    /// Free space for data that is not essential (`volumeAvailableCapacityForOpportunisticUsage`) on the volume
+    /// that holds `url`, asked of its nearest existing ancestor (Application Support may not exist yet).
+    static func availableCapacity(near url: URL) -> Int64? {
+        var probe = url
+        while !FileManager.default.fileExists(atPath: probe.path) {
+            let parent = probe.deletingLastPathComponent()
+            if parent.path == probe.path { return nil }
+            probe = parent
+        }
+        return (try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForOpportunisticUsageKey]))?
+            .volumeAvailableCapacityForOpportunisticUsage
+    }
+
+    /// Out of iCloud and computer backups (iOS) and Time Machine (mac). The flag moves with the directory, so the
+    /// staged tree's carries over to the installed one; it is set again after the swap all the same.
+    static func excludeFromBackup(_ url: URL) {
+        var url = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
     }
 
     /// Delete the pack at `directory` and what an install leaves beside it (a staged `.partial-*` tree from an
