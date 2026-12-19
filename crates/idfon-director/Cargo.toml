@@ -13,7 +13,7 @@ default = []
 afm = ["dep:fm-rs"]
 
 [dependencies]
-yoagent = { version = "0.27", features = ["decision"] }
+yoagent = { version = "0.28", features = ["decision"] }
 idfon-protocol = { path = "../idfon-protocol" }
 blake3 = "1"
 serde = { version = "1", features = ["derive"] }
@@ -22,4 +22,4 @@ tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 async-trait = "0.1"
 tokio-util = "0.7"
 base64 = "0.23"
-fm-rs = { version = "0.3", optional = true }
+fm-rs = { version = "0.4", optional = true }

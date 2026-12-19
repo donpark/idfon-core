@@ -14,7 +14,7 @@ let package = Package(
         .library(name: "TygerVoiceCoreAI", targets: ["TygerVoiceCoreAI"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.32.3"),
+        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.33.1"),
     ],
     targets: [
         .target(name: "TygerVoice", path: "Sources/TygerVoice"),

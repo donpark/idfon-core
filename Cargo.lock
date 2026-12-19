@@ -1091,7 +1091,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -1533,9 +1533,9 @@ dependencies = [
 
 [[package]]
 name = "fm-rs"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f30041f6093aab2b756845e7677854bdf5aa8a35ace72d8219c204f4fd98c195"
+checksum = "17e5fb7c146e73689f6f9e0c7be18b25dfe21e80bef134d3b9af4c919d891aac"
 dependencies = [
  "serde",
  "serde_json",
@@ -3423,12 +3423,13 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.39.1"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
  "cc",
  "pkg-config",
+ "sqlite-wasm-rs",
  "vcpkg",
 ]
 
@@ -4301,7 +4302,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "git+https://github.com/donpark/noq?rev=cfc8a8e9777770e8266b7573b1179786be744d4a#cfc8a8e9777770e8266b7573b1179786be744d4a"
+source = "git+https://github.com/donpark/noq?rev=28b98912a496a66745344a5e10dc0fe420c5011c#28b98912a496a66745344a5e10dc0fe420c5011c"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4322,7 +4323,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "git+https://github.com/donpark/noq?rev=cfc8a8e9777770e8266b7573b1179786be744d4a#cfc8a8e9777770e8266b7573b1179786be744d4a"
+source = "git+https://github.com/donpark/noq?rev=28b98912a496a66745344a5e10dc0fe420c5011c#28b98912a496a66745344a5e10dc0fe420c5011c"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -4352,7 +4353,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.7.0"
-source = "git+https://github.com/donpark/noq?rev=cfc8a8e9777770e8266b7573b1179786be744d4a#cfc8a8e9777770e8266b7573b1179786be744d4a"
+source = "git+https://github.com/donpark/noq?rev=28b98912a496a66745344a5e10dc0fe420c5011c#28b98912a496a66745344a5e10dc0fe420c5011c"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -5785,9 +5786,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.41.1"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
 dependencies = [
  "bitflags",
  "fallible-iterator",
@@ -5795,7 +5796,6 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
- "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -6557,9 +6557,9 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.6.3"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
@@ -8188,9 +8188,9 @@ dependencies = [
 
 [[package]]
 name = "yoagent"
-version = "0.27.9"
+version = "0.28.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cf4bf74db911771a7589578bf49cf83c341e762fb02be14f01f5566032808de"
+checksum = "e3efc75f9c1e4c5816c6b996249edce93f1576dfe3ab81201c0ada824a8044f3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
