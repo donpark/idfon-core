@@ -445,7 +445,10 @@ share=ask
 ```
 
 `share=ask` (Ask Contacts Not to Share My Card) or `share=ok`. Sent to every contact
-when it changes and once to new contacts. Durable (outbox). The receiver
+when it changes and once to new contacts. Durable (outbox). A contact counts
+as told only once the send is delivered: one that failed, expired or was
+cancelled goes again at the app's next pass, one still waiting in the
+outbox doesn't. The receiver
 records it with `peer.update { ref, share }` (`Peer.share`). Your card
 carries it too (`share: "ask"` in the contact ticket, absent = ok, set with
 `identity.update { share }`) for people who add you later. It is advisory:
