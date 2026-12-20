@@ -14,22 +14,23 @@ import Foundation
 public final class LiquidCallCodec: @unchecked Sendable {
     public let models: LiquidModels
     public let silence: [Int32]
-    /// Packets carry the previous frame too, so one lost packet is rebuilt from the next (3.4 kbps instead of 1.7).
-    public let redundancy: Bool
+    /// Copies of earlier frames each packet carries, so a run of that many lost packets is rebuilt from the packet
+    /// after it (3: 6.8 kbps instead of 1.7).
+    public let copies: Int
 
-    public init(models: LiquidModels, redundancy: Bool = true) throws {
+    public init(models: LiquidModels, copies: Int = PacketCopies.calls) throws {
         self.models = models
         self.silence = try models.silenceCodes()
-        self.redundancy = redundancy
+        self.copies = copies
     }
 
     /// Load the models in `directory` (the Neural Engine compiles them on first use: seconds, then cached).
-    public static func load(from directory: URL, redundancy: Bool = true) throws -> LiquidCallCodec {
-        try LiquidCallCodec(models: LiquidModels(directory: directory), redundancy: redundancy)
+    public static func load(from directory: URL, copies: Int = PacketCopies.calls) throws -> LiquidCallCodec {
+        try LiquidCallCodec(models: LiquidModels(directory: directory), copies: copies)
     }
 
     /// The bitrate the catalog advertises, in bits per second.
-    public var bitrate: UInt32 { UInt32((redundancy ? 2 : 1) * CodePacker.bytesPerFrame * 8 * 1000 / 80) }
+    public var bitrate: UInt32 { UInt32(PacketCopies.bitrate(copies: copies)) }
 
     /// The C callback set for `media_liquid_register`. `context` stays valid while this object is alive: keep a
     /// strong reference for as long as the registration stands.
@@ -43,7 +44,7 @@ public final class LiquidCallCodec: @unchecked Sendable {
         public let encoderNew: @convention(c) (UnsafeRawPointer?) -> UnsafeRawPointer? = { ctx in
             guard let ctx else { return nil }
             let codec = Unmanaged<LiquidCallCodec>.fromOpaque(ctx).takeUnretainedValue()
-            guard let encoder = try? LiquidPacketEncoder(models: codec.models, redundancy: codec.redundancy)
+            guard let encoder = try? LiquidPacketEncoder(models: codec.models, copies: codec.copies)
             else { return nil }
             return UnsafeRawPointer(Unmanaged.passRetained(EncoderStream(encoder)).toOpaque())
         }

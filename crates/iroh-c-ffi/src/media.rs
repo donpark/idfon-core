@@ -355,6 +355,18 @@ const DECODE_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_millis
 /// The decoder waits at least this long: a packet reordered by a few
 /// milliseconds still plays as itself.
 const DECODE_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(40);
+/// The wait for a missing LiquidCodec packet: none. Each LiquidCodec packet
+/// carries copies of the frames before it (three; one from builds before
+/// 2026-12-20), so the packet after a lost or reordered one rebuilds it
+/// exactly; a retransmit could only bring the same frame later.
+///
+/// The wait counts from where the next packet begins to the newest packet's
+/// start, so with 80 ms packets anything above zero holds a lost packet until
+/// at least the second packet after it lands. The Opus wait of 250 ms held it
+/// for the fifth, about 400 ms, past a ~210 ms playout: on 2026-12-20 every
+/// lost packet whose retransmit took longer ran playout dry (83–134 ms), and the
+/// copy that had already arrived was never used.
+const LIQUID_DECODE_WAIT: std::time::Duration = std::time::Duration::ZERO;
 /// A retransmit must land this far inside [`DECODE_WAIT_MAX`] to be waited for.
 const RETRANSMIT_SLACK: std::time::Duration = std::time::Duration::from_millis(20);
 /// Once giving up early, a retransmit must land this much further inside the
@@ -391,9 +403,13 @@ fn wait_inside_target(target: std::time::Duration) -> std::time::Duration {
 ///   playout's target near its 200 ms ceiling, deep enough for the link's
 ///   200 ms outages; without them it decayed to 60–100 ms between outages.
 ///
+/// - LiquidCodec waits for nothing ([`LIQUID_DECODE_WAIT`]): its next packet
+///   rebuilds a lost one exactly, so the trade above is Opus's alone.
+///
 /// Check: patchbay `weak-4g`, `slow-3g` and `congested-cellular` with
 /// `--jitter-ms 0`, several runs before and after (docs/media-adaptation.md
-/// items 13 and 15). The simulator misses the second effect.
+/// items 13 and 15), with `--audio liquid` too. The simulator misses the
+/// second effect.
 #[derive(Default)]
 struct DecodeWait {
     /// Giving up inside the target (the retransmit would land too late).
@@ -401,6 +417,22 @@ struct DecodeWait {
 }
 
 impl DecodeWait {
+    /// The wait for a track of `codec`: [`LIQUID_DECODE_WAIT`] for LiquidCodec;
+    /// else [`wait`](Self::wait) for paced playback's `target`, and
+    /// [`DECODE_WAIT_MAX`] for device playback (no target).
+    fn wait_for(
+        &mut self,
+        codec: &str,
+        target: Option<std::time::Duration>,
+        rtt: Option<std::time::Duration>,
+    ) -> std::time::Duration {
+        match target {
+            _ if codec == "liquid" => LIQUID_DECODE_WAIT,
+            Some(target) => self.wait(target, rtt),
+            None => DECODE_WAIT_MAX,
+        }
+    }
+
     /// The wait for playout's `target` on a path whose round trip is `rtt`
     /// (unknown keeps the last choice).
     fn wait(&mut self, target: std::time::Duration, rtt: Option<std::time::Duration>) -> std::time::Duration {
@@ -3366,15 +3398,13 @@ async fn subscribe_decode_once(
                     }));
                 }
             }
-            if let Some(handle) = playout_handle.as_ref() {
-                let rtt = subscription
-                    .serving_link()
-                    .and_then(|link| link.sample.rtt.or(link.sample.min_rtt));
-                let wait = decode_wait.wait(handle.target(), rtt);
-                if wait != decode_wait_set {
-                    consumer.set_max_delay(wait);
-                    decode_wait_set = wait;
-                }
+            let rtt = subscription
+                .serving_link()
+                .and_then(|link| link.sample.rtt.or(link.sample.min_rtt));
+            let wait = decode_wait.wait_for(&current.codec, playout_handle.as_ref().map(|h| h.target()), rtt);
+            if wait != decode_wait_set {
+                consumer.set_max_delay(wait);
+                decode_wait_set = wait;
             }
             let frame = tokio::select! {
                 ready = async { pending_switch.as_mut().expect("guarded").await }, if pending_switch.is_some() => {
@@ -4096,7 +4126,7 @@ pub fn media_emergency_stop() {
 mod tests {
     use super::{
         wait_inside_target, AudioCodec, DecodeWait, VideoCodec, DECODE_WAIT_MARGIN, DECODE_WAIT_MAX, DECODE_WAIT_MIN,
-        LIQUID_PLAYOUT_FLOOR_MS,
+        LIQUID_DECODE_WAIT, LIQUID_PLAYOUT_FLOOR_MS,
     };
     use std::sync::Arc;
 
@@ -4572,6 +4602,13 @@ mod tests {
         assert_eq!(wait.wait(ms(200), Some(ms(185))), ms(160));
         // Unknown keeps the last choice.
         assert_eq!(wait.wait(ms(200), None), ms(160));
+        // LiquidCodec rebuilds from the next packet at once, whatever the round trip.
+        for rtt in [None, Some(ms(60)), Some(ms(300))] {
+            assert_eq!(wait.wait_for("liquid", Some(ms(210)), rtt), LIQUID_DECODE_WAIT);
+            assert_eq!(wait.wait_for("liquid", None, rtt), LIQUID_DECODE_WAIT);
+        }
+        assert_eq!(wait.wait_for("opus", Some(ms(200)), Some(ms(150))), DECODE_WAIT_MAX);
+        assert_eq!(wait.wait_for("opus", None, Some(ms(150))), DECODE_WAIT_MAX);
         for target in (60..=400).step_by(5) {
             let inside = wait_inside_target(ms(target));
             assert!(inside <= DECODE_WAIT_MAX);
