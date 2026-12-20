@@ -654,6 +654,18 @@ fn with_state_db<T>(
     result.map_err(io::Error::other)
 }
 
+/// Closes `data_dir`'s kept connection, as the end of the daemon that saved
+/// there would. A test that changes the database's files behind SQLite's
+/// back closes it first: whenever it closes (another test's save past
+/// [`STATE_DBS_KEPT`] closes them all), its last checkpoint writes the WAL it
+/// still holds open into the database file.
+#[cfg(test)]
+fn close_state_db(data_dir: &Path) {
+    if let Some(dbs) = STATE_DBS.get() {
+        dbs.lock().unwrap_or_else(|poison| poison.into_inner()).remove(data_dir);
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Rows this thread's saves wrote or deleted (records, state, meta).
@@ -10562,11 +10574,21 @@ mod tests {
         // What builds before 2026-12-19 wrote beside the database.
         let export = serde_json::to_vec_pretty(&state).unwrap();
         drop(state);
+        // The daemon that saved is gone, its connection with it.
+        close_state_db(&dir);
         for suffix in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(dir.join(format!("state.db{suffix}")));
         }
         let garbage = b"not a database ".repeat(128);
         std::fs::write(dir.join("state.db"), &garbage).unwrap();
+        // Saves to other data dirs close the kept connections (past
+        // STATE_DBS_KEPT), as any test's may at any time: one still open
+        // on this file would write it now, every run.
+        for _ in 0..STATE_DBS_KEPT {
+            let other = temp_dir("load-bad-database-other");
+            Store::load(&other).unwrap();
+            let _ = std::fs::remove_dir_all(other);
+        }
         for export_there in [true, false] {
             if export_there {
                 std::fs::write(dir.join("state.json"), &export).unwrap();
