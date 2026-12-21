@@ -63,6 +63,26 @@ static AUDIO_UNDERRUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// microseconds, every call since launch. Health reads deltas of them.
 static AUDIO_MIC_GAPS: AtomicU64 = AtomicU64::new(0);
 static AUDIO_MIC_GAP_US: AtomicU64 = AtomicU64::new(0);
+/// Trims of mic audio the send queues made because their pump fell behind
+/// capture, each a cut the far side hears in this side's audio, and how much
+/// they dropped in microseconds, every call since launch. Health reads deltas
+/// of them.
+static AUDIO_MIC_TRIMS: AtomicU64 = AtomicU64::new(0);
+static AUDIO_MIC_TRIM_US: AtomicU64 = AtomicU64::new(0);
+/// Send-pump wake-ups more than [`PUMP_LATE`] late, and how late they were in
+/// microseconds, every call since launch: how late this device runs the
+/// pump's thread (before 2026-12-20 the queue trimmed that much speech).
+static AUDIO_PUMP_LATE: AtomicU64 = AtomicU64::new(0);
+static AUDIO_PUMP_LATE_US: AtomicU64 = AtomicU64::new(0);
+/// How late a send-pump wake-up may be before it counts as late: tokio's own
+/// line for a missed tick.
+const PUMP_LATE: std::time::Duration = std::time::Duration::from_millis(5);
+/// The send pump's frame: 20 ms of mic audio a tick.
+const PUMP_FRAME: std::time::Duration = std::time::Duration::from_millis(20);
+/// A send pump this far behind its schedule starts the schedule again from
+/// now instead of catching up: capture's audio from that long ago is trimmed
+/// already ([`Capture::push_audio`]), so catching up would only send padding.
+const PUMP_RESYNC: std::time::Duration = std::time::Duration::from_millis(200);
 static VIDEO_FRAMES_PUSHED: AtomicU64 = AtomicU64::new(0);
 static VIDEO_FRAMES_CONSUMED: AtomicU64 = AtomicU64::new(0);
 /// The camera's clockwise turn in degrees, a quarter turn
@@ -121,13 +141,31 @@ pub(crate) fn underruns() -> u64 {
     AUDIO_UNDERRUN_SAMPLES.load(Ordering::Relaxed)
 }
 
-/// Mic gaps the send pumps sent, and how long they ran in microseconds, for
-/// health checks.
-pub(crate) fn mic_gaps() -> (u64, u64) {
-    (
-        AUDIO_MIC_GAPS.load(Ordering::Relaxed),
-        AUDIO_MIC_GAP_US.load(Ordering::Relaxed),
-    )
+/// The send pumps' mic counters since launch, for health checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MicCounts {
+    /// Mic gaps the pumps sent, and how long they ran in microseconds.
+    pub(crate) gaps: u64,
+    pub(crate) gap_us: u64,
+    /// Trims of mic audio a pump fell behind on, and how much they dropped
+    /// in microseconds.
+    pub(crate) trims: u64,
+    pub(crate) trim_us: u64,
+    /// Pump wake-ups more than 5 ms late, and how late in microseconds.
+    pub(crate) late_wakes: u64,
+    pub(crate) late_us: u64,
+}
+
+/// The send pumps' mic counters now ([`MicCounts`]).
+pub(crate) fn mic_counts() -> MicCounts {
+    MicCounts {
+        gaps: AUDIO_MIC_GAPS.load(Ordering::Relaxed),
+        gap_us: AUDIO_MIC_GAP_US.load(Ordering::Relaxed),
+        trims: AUDIO_MIC_TRIMS.load(Ordering::Relaxed),
+        trim_us: AUDIO_MIC_TRIM_US.load(Ordering::Relaxed),
+        late_wakes: AUDIO_PUMP_LATE.load(Ordering::Relaxed),
+        late_us: AUDIO_PUMP_LATE_US.load(Ordering::Relaxed),
+    }
 }
 
 /// Whether any call sends video, for health-check tips.
@@ -831,6 +869,9 @@ impl Capture {
         let excess = excess - excess % channels;
         if excess > 0 {
             self.overflows.fetch_add(excess as u64, Ordering::Relaxed);
+            AUDIO_MIC_TRIMS.fetch_add(1, Ordering::Relaxed);
+            let per_s = (rate * channels).max(1);
+            AUDIO_MIC_TRIM_US.fetch_add((excess * 1_000_000 / per_s) as u64, Ordering::Relaxed);
             q.drain(..excess);
         }
     }
@@ -1601,16 +1642,36 @@ fn audio_stream(
     // Samples a second, to time the gaps.
     let samples_per_s = (sample_rate as usize * channels as usize).max(1);
     let epoch = capture.epoch().unwrap_or_else(std::time::Instant::now);
-    let mut ticker = tokio::time::interval_at(
-        tokio::time::Instant::now() + std::time::Duration::from_millis(20),
-        std::time::Duration::from_millis(20),
-    );
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + PUMP_FRAME, PUMP_FRAME);
+    // A late wake-up reads the frames it missed at once, so the pump keeps
+    // pace with capture. `Delay` moved every later tick by the lateness: the
+    // pump fell behind for good, and the queue trimmed that much speech, a
+    // cut the far side heard and no counter showed (2026-12-20: choppy audio
+    // from a busy phone, with nothing lost on the way).
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
     Box::pin(unfold(
-        (capture, queue, ticker, MicWatch::default()),
-        move |(capture, queue, mut ticker, mut mic)| async move {
-            ticker.tick().await;
-            let now = std::time::Instant::now();
+        (
+            capture,
+            queue,
+            ticker,
+            MicWatch::default(),
+            None::<tokio::time::Instant>,
+        ),
+        move |(capture, queue, mut ticker, mut mic, last_wake)| async move {
+            let mut due = ticker.tick().await;
+            let now = tokio::time::Instant::now();
+            // A wake-up, not a frame read in a catch-up: those come at once.
+            let woke =
+                last_wake.is_none_or(|last| now.saturating_duration_since(last) >= std::time::Duration::from_millis(1));
+            let late = now.saturating_duration_since(due);
+            if woke && late > PUMP_LATE {
+                AUDIO_PUMP_LATE.fetch_add(1, Ordering::Relaxed);
+                AUDIO_PUMP_LATE_US.fetch_add(late.as_micros() as u64, Ordering::Relaxed);
+            }
+            if late > PUMP_RESYNC {
+                ticker.reset();
+                due = now;
+            }
             // The frame's one allocation: the bytes move into the frame.
             let mut bytes = Vec::with_capacity(frame_samples * 4);
             let counted = if capture.sending_audio() {
@@ -1642,11 +1703,12 @@ fn audio_stream(
                 tracing::info!(target: "quality", call, ms = samples * 1_000 / samples_per_s, "mic gap");
             }
             AUDIO_FRAMES_ENCODED.fetch_add(1, Ordering::Relaxed);
-            let pts = media_pts_us(epoch, now);
+            // Timed by the schedule, so frames read in a catch-up keep their spacing.
+            let pts = media_pts_us(epoch, due.into_std());
             let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
             Some((
                 AudioFrame::new(timestamp, bytes::Bytes::from(bytes)),
-                (capture, queue, ticker, mic),
+                (capture, queue, ticker, mic, Some(now)),
             ))
         },
     ))
@@ -2320,9 +2382,13 @@ fn stop_live(call: &MediaCall) {
     let underruns = capture.underruns.swap(0, Ordering::Relaxed);
     let overflows = capture.overflows.swap(0, Ordering::Relaxed);
     if underruns > 0 || overflows > 0 {
-        eprintln!(
-            "[media] call {} audio queue gaps: underrun_samples={} overflow_samples={}",
-            call.id, underruns, overflows
+        // The daemon log, which a phone keeps (stderr it does not).
+        tracing::info!(
+            target: "quality",
+            call = call.id,
+            underrun_samples = underruns,
+            overflow_samples = overflows,
+            "audio queue gaps"
         );
     }
     let publication = call.state().publication.take();
@@ -4764,6 +4830,109 @@ mod tests {
         let first = clock.map(1, 10_000, epoch, at(1_080));
         let faster = clock.map(1, 10_001, epoch, at(1_002));
         assert!(faster > first, "{faster} after {first}");
+    }
+
+    /// The send pump keeps pace with capture when it wakes late: it reads the
+    /// frames it missed, so the queue keeps no backlog to trim. It used to
+    /// move its schedule by every wake-up more than 5 ms late (tokio's
+    /// `Delay`), and the queue trimmed that much speech: choppy audio the
+    /// far side heard, with nothing lost on the way (2026-12-20). Capture
+    /// pushes 1024 samples a time, as the iPhone's 2048-frame tap does at
+    /// 48 kHz, and the pump wakes 15 ms late every tenth frame.
+    #[test]
+    fn a_late_send_pump_catches_up_instead_of_trimming_speech() {
+        use n0_future::StreamExt;
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let before = super::mic_counts();
+        let (trimmed, padded, frames, spacing) = runtime.block_on(async {
+            let capture = Arc::new(super::Capture::new());
+            capture.push_channels.store(1, std::sync::atomic::Ordering::Relaxed);
+            capture.queue_rate.store(24_000, std::sync::atomic::Ordering::Relaxed);
+            let queue = capture.audio_queue();
+            let mut pump = super::audio_stream(0, capture.clone(), queue, 24_000, 1);
+            let mic = capture.clone();
+            let pushing = tokio::spawn(async move {
+                // 1024 samples at 24 kHz.
+                let mut tap = tokio::time::interval(std::time::Duration::from_micros(42_667));
+                loop {
+                    tap.tick().await;
+                    mic.push_audio(&[0.25; 1_024]);
+                }
+            });
+            let mut pts = Vec::new();
+            for frame in 0..500 {
+                if frame % 10 == 9 {
+                    // Past the next tick's deadline, so it wakes 15 ms late.
+                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                }
+                pts.push(pump.next().await.unwrap().timestamp.as_micros().unwrap());
+            }
+            pushing.abort();
+            let spacing: std::collections::BTreeSet<u128> = pts.windows(2).map(|w| w[1] - w[0]).collect();
+            (
+                capture.overflows.load(std::sync::atomic::Ordering::Relaxed),
+                capture.underruns.load(std::sync::atomic::Ordering::Relaxed),
+                pts.len(),
+                spacing,
+            )
+        });
+        let after = super::mic_counts();
+        assert_eq!(frames, 500);
+        assert_eq!(
+            (after.late_wakes - before.late_wakes, after.late_us - before.late_us),
+            (50, 50 * 15_000),
+            "each late wake-up counted once, catch-up frames not"
+        );
+        assert_eq!(trimmed, 0, "no speech trimmed");
+        // The mic's first samples arrive with the first tick; nothing after.
+        assert_eq!(padded, 0, "and no silence padded in");
+        assert_eq!(
+            spacing,
+            [20_000].into(),
+            "frames keep 20 ms spacing through each catch-up"
+        );
+    }
+
+    /// A send pump asleep longer than the queue holds (a suspended app)
+    /// starts its schedule again from where it wakes: the time asleep stays
+    /// in the timestamps, and no burst of padding goes out for it.
+    #[test]
+    fn a_send_pump_asleep_past_its_queue_starts_its_schedule_again() {
+        use n0_future::StreamExt;
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let gaps = runtime.block_on(async {
+            let capture = Arc::new(super::Capture::new());
+            capture.push_channels.store(1, std::sync::atomic::Ordering::Relaxed);
+            capture.queue_rate.store(24_000, std::sync::atomic::Ordering::Relaxed);
+            let queue = capture.audio_queue();
+            let mut pump = super::audio_stream(0, capture.clone(), queue, 24_000, 1);
+            let mut pts = Vec::new();
+            for frame in 0..10 {
+                if frame == 5 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                pts.push(pump.next().await.unwrap().timestamp.as_micros().unwrap());
+            }
+            pts.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()
+        });
+        let woke = [
+            20_000, 20_000, 20_000, 20_000, 1_000_000, 20_000, 20_000, 20_000, 20_000,
+        ];
+        assert_eq!(gaps, woke, "one jump for the sleep, then 20 ms frames");
     }
 
     /// The mic's startup is no gap, padding inside a frame is no gap, and a

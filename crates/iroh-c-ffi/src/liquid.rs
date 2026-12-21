@@ -58,6 +58,20 @@ impl Drop for Handle {
     }
 }
 
+/// Runs one shell codec call, a neural-network pass that blocks for 5 to
+/// 150 ms on an iPhone, without holding an async worker: on a multi-thread
+/// runtime the worker first hands its queued tasks (the packet sends the call
+/// itself woke, the send pump) to another thread. Anywhere else (a
+/// current-thread runtime, a plain thread) the call just runs.
+fn blocking<T>(call: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(call)
+        }
+        _ => call(),
+    }
+}
+
 fn open(cb: &Callbacks, new: NewFn, free: FreeFn, what: &str) -> Result<Handle, String> {
     // SAFETY: the shell registered `new` for this purpose; ctx is its own pointer.
     let ptr = unsafe { new(cb.ctx as *const c_void) };
@@ -80,7 +94,7 @@ impl ExternalEncoder for Encoder {
         let mut out = vec![0u8; MAX_PACKET];
         let started = Instant::now();
         // SAFETY: buffers are valid for the lengths passed for the duration of the call.
-        let n = unsafe {
+        let n = blocking(|| unsafe {
             (self.cb.enc_encode)(
                 self.handle.ptr as *const c_void,
                 pcm.as_ptr(),
@@ -88,7 +102,7 @@ impl ExternalEncoder for Encoder {
                 out.as_mut_ptr(),
                 out.len(),
             )
-        };
+        });
         crate::health::note_liquid(LiquidWay::Encode, started.elapsed());
         if n <= 0 || n as usize > out.len() {
             return Err(format!("shell encode returned {n}"));
@@ -127,7 +141,7 @@ impl ExternalDecoder for Decoder {
         let mut out = vec![0f32; liquid::FRAME_SIZE];
         let started = Instant::now();
         // SAFETY: as above.
-        let n = unsafe {
+        let n = blocking(|| unsafe {
             (self.cb.dec_decode)(
                 self.handle.ptr as *const c_void,
                 packet.as_ptr(),
@@ -135,7 +149,7 @@ impl ExternalDecoder for Decoder {
                 out.as_mut_ptr(),
                 out.len(),
             )
-        };
+        });
         crate::health::note_liquid(LiquidWay::Decode, started.elapsed());
         Self::frame(n, out)
     }
@@ -145,7 +159,7 @@ impl ExternalDecoder for Decoder {
         let (ptr, len) = next.map_or((std::ptr::null(), 0), |p| (p.as_ptr(), p.len()));
         let started = Instant::now();
         // SAFETY: as above; a null `next` is part of the contract.
-        let n = unsafe {
+        let n = blocking(|| unsafe {
             (self.cb.dec_recover)(
                 self.handle.ptr as *const c_void,
                 ptr,
@@ -154,7 +168,7 @@ impl ExternalDecoder for Decoder {
                 out.as_mut_ptr(),
                 out.len(),
             )
-        };
+        });
         crate::health::note_liquid(LiquidWay::Decode, started.elapsed());
         Self::frame(n, out)
     }
@@ -211,4 +225,28 @@ pub fn media_liquid_register(
 #[ffi_export]
 pub fn media_liquid_available() -> u8 {
     u8::from(external::liquid_available())
+}
+
+#[cfg(test)]
+mod tests {
+    /// A codec call runs on every kind of caller: a worker of the shared
+    /// multi-thread runtime hands its tasks off first, while a
+    /// current-thread runtime and a plain thread just run it (handing off
+    /// there would panic).
+    #[test]
+    fn a_codec_call_runs_on_any_runtime() {
+        assert_eq!(super::blocking(|| 1), 1, "a plain thread");
+        let current = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!(
+            current.block_on(async { super::blocking(|| 2) }),
+            2,
+            "a current-thread runtime"
+        );
+        let shared = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let on_worker = shared.block_on(async { tokio::spawn(async { super::blocking(|| 3) }).await.unwrap() });
+        assert_eq!(on_worker, 3, "a worker of a multi-thread runtime");
+    }
 }

@@ -2096,6 +2096,56 @@ Measure first — everything below needs the same instrumentation to prove out.
     only when audio is already queued. The 5 ms fade (item 31) already
     softens the hole, so this is left for now.
 
+33. **The mic's send pump keeps pace when it wakes late (2026-12-20).**
+    A call on one home Wi-Fi: Don heard his wife's audio as choppy, while
+    she heard him fine. Her audio reached his phone whole (missing 0,
+    concealed 0, one 83 ms starvation), and the transport and playout
+    numbers were better in her direction than in his. So the cuts were made
+    before sending, where no counter looked.
+    - The send pump (`audio_stream`) reads 20 ms of mic audio a tick, on a
+      tokio interval with `MissedTickBehavior::Delay`. Past 5 ms late,
+      `Delay` moves every later tick by the lateness. The pump then reads
+      less than capture pushes, for good, and the mic queue
+      (`Capture::push_audio`) trims the backlog above twice the largest
+      capture push (2048-frame taps: about 85 ms). Each trim is a cut in
+      the waveform. Timestamps stayed continuous, so no receiver could see
+      it.
+    - Why her side: her phone was the busier one. Her LiquidCodec encodes
+      ran over 20 ms 25 times (8 over 80 ms) against his 4 (1), and a busy
+      phone wakes the pump late more often. Opus has no neural encode or
+      decode, so a phone sending it is less busy.
+    - The trims were counted (`overflow_samples`) but only printed to
+      stderr, which a phone does not keep.
+    - Fix: `Burst`, so a late wake reads the frames it missed and the
+      schedule holds. Timestamps come from the schedule, so a catch-up
+      keeps 20 ms spacing. A pump more than 200 ms behind (`PUMP_RESYNC`:
+      a suspended app) starts its schedule again instead of sending the
+      time as padding. Tests (paused time): with a wake 15 ms late every
+      tenth frame, the old pump trimmed 707 ms in 10 s and the new one
+      trims nothing and pads nothing
+      (`a_late_send_pump_catches_up_instead_of_trimming_speech`,
+      `a_send_pump_asleep_past_its_queue_starts_its_schedule_again`).
+    - LiquidCodec's encode and decode are Core ML passes (5 to 150 ms on
+      an iPhone) that ran straight on the shared async workers, holding a
+      worker and the tasks queued behind it (the packet sends the encode
+      had just woken). They now hand the worker's tasks off first
+      (`block_in_place`; a plain call where that would panic,
+      `a_codec_call_runs_on_any_runtime`). No main-thread work is on the
+      audio path: the callbacks take no lock and hop to no queue, and her
+      mic delivered without a gap (0 padded samples).
+    - The evidence on which phone ran late is mixed: her slow frames over
+      80 ms all fell in one 5 s window about 9 s into the call (the log line
+      is limited to one per 5 s and she had one), and the playback thread
+      woke more than a chunk late 9 times on Don's phone and 0 on hers. The
+      pump fault is real; that it cut her audio is not shown.
+    - Visible from now on, in the call record's local leg and the daemon
+      log: `audio_mic_trims` and `audio_mic_trim_ms` (cuts),
+      `audio_pump_late_wakes` and `audio_pump_late_ms` (wake-ups more than
+      5 ms late: what the old pump would have trimmed), and `audio queue
+      gaps` (`quality`). Next call between them: late wake-ups on her phone
+      in the hundreds of ms say the old pump cut her audio; few late
+      wake-ups with her audio still choppy say the cause is elsewhere.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.
