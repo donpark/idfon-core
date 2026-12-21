@@ -111,6 +111,8 @@ pub struct PacedPlayback {
 }
 
 struct PacedState {
+    // carried-state: scope=leg, ends=the pacing thread drains it as it plays; write() trims it past PLAYOUT_MAX;
+    // drops with the PacedPlayback
     queue: std::sync::Mutex<VecDeque<u8>>,
     wake: std::sync::Condvar,
     done: std::sync::atomic::AtomicBool,

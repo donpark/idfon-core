@@ -22,6 +22,8 @@ use iroh::Watcher as _;
 use moq_net::bandwidth::Rate;
 
 /// The running drivers, by call.
+// carried-state: scope=call, ends=video_rate::stop (stop_live: media_live_stop,
+// media_call_close) removes and aborts it; start() replaces it
 static DRIVERS: Mutex<Option<HashMap<u64, tokio::task::JoinHandle<()>>>> = Mutex::new(None);
 
 /// Start following call `call`'s viewer with the encoders of `rungs` (name and

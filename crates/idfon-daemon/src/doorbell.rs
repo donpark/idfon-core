@@ -228,6 +228,8 @@ pub fn seal_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 
 /// When each (identity, peer) doorbell last rang.
 fn last_rung() -> &'static Mutex<HashMap<(String, String), Instant>> {
+    // carried-state: scope=contact, ends=delivered() removes it on a delivery to that peer;
+    // past SPACING (10 min) it stops counting
     static LAST: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }

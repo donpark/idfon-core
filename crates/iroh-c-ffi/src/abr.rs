@@ -55,6 +55,8 @@ struct Driver {
 }
 
 /// The running drivers, by call (media handle).
+// carried-state: scope=call, ends=abr::stop (stop_live: media_live_stop, media_call_close) removes and aborts it;
+// start() replaces it
 static DRIVERS: Mutex<Option<HashMap<u64, Driver>>> = Mutex::new(None);
 
 fn drivers() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Driver>>> {

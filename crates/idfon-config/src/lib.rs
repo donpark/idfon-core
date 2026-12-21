@@ -214,6 +214,7 @@ fn table_value(table: &toml::Table, key: &str) -> Option<String> {
 /// legacy `~/.idfon/relay.conf` (`key=value`) fills `[relay]` keys the file
 /// does not set.
 fn file() -> &'static toml::Table {
+    // carried-state: scope=launch, ends=never reset: read once by file(); config edits take effect at the next launch
     static FILE: OnceLock<toml::Table> = OnceLock::new();
     FILE.get_or_init(|| {
         let path = paths::config_file();

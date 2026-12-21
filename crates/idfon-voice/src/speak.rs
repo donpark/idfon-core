@@ -48,6 +48,7 @@ impl Default for SpeakPolicy {
 /// Stateful, per-target enforcement of [`SpeakPolicy`].
 pub struct SpeakAuthorizer {
     policy: SpeakPolicy,
+    // carried-state: scope=session, ends=authorize_at pops entries older than 60 s; drops with its SpeakAuthorizer
     recent: Mutex<VecDeque<Instant>>,
 }
 

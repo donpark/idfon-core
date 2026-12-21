@@ -41,6 +41,7 @@ pub struct AppleVoiceBindings {
     pub free_text: FreeTextFn,
 }
 
+// carried-state: scope=process, ends=process exit, by design: a registered callback set, the first set_bindings wins
 static BINDINGS: OnceLock<AppleVoiceBindings> = OnceLock::new();
 
 /// Register the Swift engine. Idempotent: the first registration wins.

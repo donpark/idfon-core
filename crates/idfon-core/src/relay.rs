@@ -251,6 +251,7 @@ pub fn set_parameter_policy(bulk: Option<BulkPolicy>, media: Option<MediaPolicy>
     *POLICY.write().expect("relay policy poisoned") = (bulk, media);
 }
 
+// carried-state: scope=setting+launch, ends=replaced by the next set_parameter_override / set_parameter_policy
 static PARAMETER: RwLock<Option<RelayConfig>> = RwLock::new(None);
 static POLICY: RwLock<(Option<BulkPolicy>, Option<MediaPolicy>)> = RwLock::new((None, None));
 

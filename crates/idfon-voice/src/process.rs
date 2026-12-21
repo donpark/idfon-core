@@ -27,6 +27,7 @@ use crate::stub::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
 use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 
+// carried-state: scope=process, ends=process exit; only makes temp names unique, steers nothing
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_path(tag: &str, extension: &str) -> std::path::PathBuf {

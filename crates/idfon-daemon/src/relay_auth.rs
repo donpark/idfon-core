@@ -34,6 +34,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// (re-minting for every call would grow the server's token table forever).
 const TOKEN_REUSE_MARGIN_MS: u64 = 5 * 60 * 1000;
 
+// carried-state: scope=process, ends=the maintenance loop's notified() consumes a stored wake; holds no other state
 static POKE: OnceLock<Arc<Notify>> = OnceLock::new();
 
 fn notify() -> Arc<Notify> {

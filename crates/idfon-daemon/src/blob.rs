@@ -34,6 +34,8 @@ struct BlobProvider {
 }
 
 /// One provider per store root (the daemon has one; tests each bring their own).
+// carried-state: scope=launch, ends=never removed: a root's store stays open to serve until exit;
+// serve_on replaces a rebound transport
 static PROVIDERS: OnceLock<tokio::sync::Mutex<HashMap<PathBuf, BlobProvider>>> = OnceLock::new();
 
 /// A fetch root's store while fetch attempts use it.
@@ -48,6 +50,7 @@ struct FetchStore {
 /// fails at once ("Database already open"), so a download that overlapped a
 /// longer one used up its retries and failed. Closed with the last attempt
 /// (`close_fetch_store`): nothing stays open between downloads.
+// carried-state: scope=request, ends=close_fetch_store removes a root's store when the last attempt using it ends
 static FETCH_STORES: OnceLock<tokio::sync::Mutex<HashMap<PathBuf, FetchStore>>> = OnceLock::new();
 
 fn fetch_stores() -> &'static tokio::sync::Mutex<HashMap<PathBuf, FetchStore>> {
@@ -110,6 +113,7 @@ async fn close_fetch_store(root: &Path) {
 /// Shared runtime for the blocking `run_*` entry points. The blob provider's
 /// endpoint/router tasks live on this runtime; a runtime dropped after
 /// `block_on` returns would tear them down and leave the blob unservable.
+// carried-state: scope=process, ends=process exit, by design: the provider's tasks must outlive each block_on
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -120,6 +124,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// on this device so far (what an earlier, stopped fetch left included), and
 /// the switch `cancel_fetch` throws. `blob.get`'s first chunk blocks for the
 /// whole transfer, so this is what `blob.progress` reports meanwhile.
+// carried-state: scope=request, ends=FetchingGuard::drop removes the entry with its last fetch; cancel_fetch removes it
 static FETCHING: OnceLock<std::sync::Mutex<HashMap<iroh_blobs::Hash, Fetching>>> = OnceLock::new();
 
 struct Fetching {
@@ -147,6 +152,7 @@ struct FetchingGuard {
 
 impl FetchingGuard {
     fn new(hash: iroh_blobs::Hash) -> Self {
+        // carried-state: scope=process, ends=process exit; only tells entries apart, steers nothing
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let mut fetching = fetching();
         let entry = fetching.entry(hash).or_insert_with(|| Fetching {
@@ -469,6 +475,7 @@ pub async fn fetch(
 /// Writes `bytes` as the cache file for `ticket` (temp file, fsync, rename), so
 /// a reader never sees a half-written one.
 async fn write_cache(root: &Path, ticket: &BlobTicket, bytes: &[u8], output: &Path) -> std::io::Result<()> {
+    // carried-state: scope=process, ends=process exit; only makes temp names unique
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     tokio::fs::create_dir_all(root).await?;
     let tmp = root.join(format!(
@@ -519,6 +526,8 @@ impl Stamp {
 /// then. `blob.get` reads a blob in 400 KB chunks and every chunk checks the
 /// cache: when each check hashed the whole file, reading a blob cost its size
 /// squared (100 MB: 12 s of hashing instead of under 0.1 s).
+// carried-state: scope=cache, ends=cache_matches checks the file's stamp on every read (a mismatch removes it);
+// cleared past VERIFIED_LIMIT
 static VERIFIED: OnceLock<std::sync::Mutex<HashMap<PathBuf, Stamp>>> = OnceLock::new();
 
 /// Past this many files the record starts over; a forgotten file costs one hash.
@@ -594,9 +603,11 @@ fn cache_matches(path: &Path, hash: iroh_blobs::Hash) -> bool {
     matches
 }
 
+// carried-state: scope=test, ends=thread exit; tests read the count as deltas
 #[cfg(test)]
 thread_local! {
     /// Whole-file hashes `cache_matches` ran on this thread.
+    // carried-state: scope=test, ends=thread exit; tests read the count as deltas
     static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -624,6 +635,7 @@ async fn fetch_with(
     max_bytes: Option<u64>,
     guard: &FetchingGuard,
 ) -> anyhow::Result<PathBuf> {
+    // carried-state: scope=process, ends=process exit; only makes temp names unique
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     if guard.is_cancelled() {
         return Err(FetchCancelled.into());

@@ -31,6 +31,7 @@ use yoagent::provider::{ProviderError, StreamConfig, StreamEvent, StreamProvider
 use yoagent::types::{Content, Message, StopReason, Usage};
 
 const MODEL: &str = "apple-foundation-models";
+// carried-state: scope=process, ends=process exit; only makes tool-call ids unique, steers nothing
 static TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Deserialize)]

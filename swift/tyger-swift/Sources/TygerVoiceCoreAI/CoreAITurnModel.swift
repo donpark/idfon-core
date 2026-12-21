@@ -214,6 +214,7 @@ public final class CoreAITurnModel: TurnModel {
         return [7, 0, 80]
     }
 
+    // carried-state: scope=test, ends=each test resets it to nil in a defer; nothing else sets it
     /// Test seam: pin the ceiling without touching the process environment
     /// (`ProcessInfo.environment` is not reliably writable in-process).
     static var packageCeilingOverride: [Int]?

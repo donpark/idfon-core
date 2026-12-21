@@ -105,16 +105,22 @@ pub(crate) fn signals_of(subscription: &iroh_live::Subscription) -> watch::Recei
 // call closes or another call takes over ([`finish_call_sampling`],
 // [`attach`]). So does its sampler ([`CALL`]), which a stop folds but leaves
 // running.
+// carried-state: scope=call, ends=clear_sources(): finish_call_sampling at the owning call's close,
+// or attach_leg when another call takes over
 static SIGNALS: Mutex<Option<watch::Receiver<NetworkSignals>>> = Mutex::new(None);
 /// Prefer the dedicated video subscription when measuring video admission;
 /// the parallel audio subscription can otherwise overwrite its signals.
+// carried-state: scope=call, ends=clear_sources(), as SIGNALS
 static VIDEO_SIGNALS: Mutex<Option<watch::Receiver<NetworkSignals>>> = Mutex::new(None);
 /// The owning call's received channel count (1 when unknown).
+// carried-state: scope=call, ends=clear_sources() sets it back to 1, as SIGNALS
 static CHANNELS: AtomicU64 = AtomicU64::new(1);
 /// The endpoint of the attached session: where a merged check dials out.
+// carried-state: scope=call, ends=clear_sources(), as SIGNALS
 static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
 /// The attached session's connection: what the per-call record reads path
 /// state (direct/relay, path switches) from.
+// carried-state: scope=call, ends=clear_sources(), as SIGNALS
 static CONN: Mutex<Option<Connection>> = Mutex::new(None);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -129,6 +135,8 @@ pub(crate) fn serve(router: iroh::protocol::RouterBuilder) -> iroh::protocol::Ro
 
 /// The call (media handle) the attachment and the record follow; 0 = none.
 /// Taken before [`CALL`] by everything that takes both.
+// carried-state: scope=call, ends=finish_call_sampling sets it to 0 at the owning call's close;
+// a newer call's attach_leg replaces it
 static OWNER: Mutex<u64> = Mutex::new(0);
 
 /// Attach call `call`'s live session connection and signals so checks and
@@ -328,6 +336,8 @@ impl PathLoss {
     }
 }
 
+// carried-state: scope=call+network, ends=clear_sources() resets it; read() starts over on a new path,
+// drops readings past LOSS_WINDOW
 static PATH_LOSS: Mutex<PathLoss> = Mutex::new(PathLoss {
     readings: std::collections::VecDeque::new(),
 });
@@ -354,6 +364,8 @@ fn path_loss() -> Option<f64> {
 
 /// The last ended call's record as JSON (`idfon_media::health::CallRecord`),
 /// for shells to ship to `Diag` at hangup. Empty before any call has ended.
+// carried-state: scope=call, ends=media_health_last_report takes it; resume_call_sampling withdraws it;
+// the next fold replaces it
 static LAST_REPORT: Mutex<String> = Mutex::new(String::new());
 
 /// What one call accumulates between [`start_call_sampling`] and
@@ -374,6 +386,7 @@ struct CallSampler {
     /// How late each incoming video frame arrived, by its sender's rate.
     frame_waits: Mutex<idfon_adapt::forward_delay::FrameWaits>,
     /// A group call's tile budget changes (crate::tiles).
+    // carried-state: scope=call, ends=drops with its CallSampler (see CALL); capped at 256 steps
     tiles: Mutex<Vec<idfon_media::health::TileStep>>,
     video_seen: std::sync::Arc<AtomicBool>,
     underruns_at_start: u64,
@@ -381,6 +394,8 @@ struct CallSampler {
     video_frames_at_start: u64,
 }
 
+// carried-state: scope=call, ends=finish_call_sampling takes it at its call's close;
+// attach_leg takes an older call's when a newer attaches
 static CALL: Mutex<Option<CallSampler>> = Mutex::new(None);
 
 /// Snapshot decoded-audio gap counters for the bounded health-check window.
@@ -605,6 +620,7 @@ pub(crate) enum LiquidWay {
 
 /// When the last slow-Liquid line was logged (ms since the epoch), so a
 /// struggling phone logs one line every few seconds, not one per frame.
+// carried-state: scope=process, ends=never reset: a log throttle (one line per 5 s), steers no media
 static LIQUID_SLOW_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
 
 /// One Liquid frame took `took`, folded into the running call's record. A

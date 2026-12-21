@@ -37,8 +37,11 @@ use idfon_adapt::LinkSample;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
+// carried-state: scope=process, ends=process exit, by design: health reads deltas from each call's start
 static VIDEO_FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
 /// The newest frame any call presented, and its rendition, for health.
+// carried-state: scope=call, ends=video::stop (media_video_stop,
+// media_call_close) and unwatch of the lead watch clear both
 static VIDEO_LAST_FRAME_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static VIDEO_RENDITION: Mutex<Option<String>> = Mutex::new(None);
 
@@ -62,6 +65,7 @@ pub(crate) struct CallVideo {
     /// The rate our video went out at (`media_video_settled_start`).
     sent: Mutex<RateMemory>,
     /// A group call's member watches, by member (`media_video_watch`).
+    // carried-state: scope=call, ends=unwatch removes one; unwatch_all (drain_legs, media_call_close) takes all
     members: Mutex<BTreeMap<EndpointId, Arc<MemberWatch>>>,
 }
 

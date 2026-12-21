@@ -63,6 +63,7 @@ fn key(identity: &str, room_id: &str) -> String {
 }
 
 fn unique_key(prefix: &str) -> String {
+    // carried-state: scope=process, ends=process exit; only makes keys unique, steers nothing
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

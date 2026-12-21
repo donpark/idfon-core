@@ -49,6 +49,7 @@ pub struct Utterance {
 /// Append-only audit copy held at the holder.
 #[derive(Default)]
 pub struct AuditLog {
+    // carried-state: scope=session, ends=never trimmed (append-only by design); drops with its VoiceService
     entries: Mutex<Vec<Utterance>>,
 }
 

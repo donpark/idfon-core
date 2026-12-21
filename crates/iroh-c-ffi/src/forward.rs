@@ -101,12 +101,15 @@ pub(crate) struct Value {
 #[derive(Debug, Default)]
 pub(crate) struct Forward {
     /// What we measure of each peer's stream.
+    // carried-state: scope=call, ends=drops with its MediaCall (media_call_close); a new path restarts a peer's measure
     measured: Mutex<HashMap<EndpointId, ForwardDelay>>,
     /// What each viewer last reported of ours, and when it arrived.
+    // carried-state: scope=call, ends=read only within FRESH (1 s) of arrival; drops with its MediaCall
     heard: Mutex<HashMap<EndpointId, (Instant, Report)>>,
     /// The rate our video goes out at, while it follows one viewer.
     sending: Mutex<Option<u64>>,
     /// The rate each peer last said it sends its video at, and when.
+    // carried-state: scope=call, ends=read only within FRESH (1 s) of arrival; drops with its MediaCall
     senders: Mutex<HashMap<EndpointId, (Instant, u64)>>,
 }
 
