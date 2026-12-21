@@ -26,6 +26,14 @@
 //! standing queue for up to [`BASELINE`], and the sender cut its video
 //! toward the floor on a link with no queue at all.
 //!
+//! A fresh baseline says nothing yet either way: it starts at whatever the
+//! new path delivers, queue included, so it reads "no queue" on a congested
+//! path, and a path that flaps would restart it on every flap. So after a
+//! path change the report says it is settling ([`Report::settling`]) until
+//! the new path has carried [`SETTLE_FRAMES`] frames over [`SETTLE`]: the
+//! sender then holds its rate, neither climbing on the missing queue nor
+//! cutting on the old path's.
+//!
 //! Only video frames are measured. Decoded audio frames leave the decoder
 //! late: it holds later frames while it waits for a missing one, and its
 //! playout delay moves. In the lab they read 300–390 ms on a path with no
@@ -49,6 +57,11 @@ const DISCONTINUITY_US: i64 = 5_000_000;
 /// keyframe takes to drain on a link worth sending video on (20 KB at
 /// 500 kbps: 320 ms).
 pub const WINDOW: Duration = Duration::from_millis(500);
+/// After a path change the baseline settles for at least this long ...
+pub const SETTLE: Duration = Duration::from_secs(3);
+/// ... and over at least this many frames (a second at 30 fps; longer at a
+/// low frame rate), before its queue is a signal again.
+pub const SETTLE_FRAMES: u32 = 30;
 
 /// What the viewer saw over one report period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +75,10 @@ pub struct Report {
     pub max: Duration,
     /// Frames measured.
     pub frames: u32,
+    /// The path changed within [`SETTLE`] (or [`SETTLE_FRAMES`]): the
+    /// baseline is new, and the waits above say nothing of a queue yet.
+    /// Neither climb nor cut on them.
+    pub settling: bool,
 }
 
 /// The forward delay of one peer's stream. See the module docs.
@@ -76,6 +93,9 @@ pub struct ForwardDelay {
     recent: VecDeque<(Instant, u64)>,
     /// The path the last frame came over.
     path: Option<u64>,
+    /// While the baseline settles after a path change: when the new path's
+    /// first frame arrived, and the frames since.
+    settling: Option<(Instant, u32)>,
 }
 
 impl Default for ForwardDelay {
@@ -92,6 +112,7 @@ impl ForwardDelay {
             waits: Vec::new(),
             recent: VecDeque::new(),
             path: None,
+            settling: None,
         }
     }
 
@@ -109,7 +130,8 @@ impl ForwardDelay {
     /// `path` is any value that changes when the path does (a path
     /// generation); a new one starts the baseline, the standing queue and
     /// the waits since the last report over, so the old path's delivery
-    /// never reads as the new one's queue.
+    /// never reads as the new one's queue, and the reports settle
+    /// ([`Report::settling`]) until the new baseline has had its time.
     pub fn record(&mut self, arrival: Instant, pts_us: u64, path: u64) -> Option<Duration> {
         if pts_us == 0 {
             return None;
@@ -118,6 +140,13 @@ impl ForwardDelay {
             self.baseline = Baseline::default();
             self.recent.clear();
             self.waits.clear();
+            self.settling = Some((arrival, 0));
+        }
+        if let Some((since, frames)) = self.settling.as_mut() {
+            *frames += 1;
+            if *frames >= SETTLE_FRAMES && arrival.saturating_duration_since(*since) >= SETTLE {
+                self.settling = None;
+            }
         }
         let origin = *self.origin.get_or_insert(arrival);
         let arrival_us = arrival
@@ -150,6 +179,7 @@ impl ForwardDelay {
             p50: Duration::from_micros(self.waits[self.waits.len() / 2]),
             max: Duration::from_micros(*self.waits.last().unwrap_or(&0)),
             frames: self.waits.len().min(u32::MAX as usize) as u32,
+            settling: self.settling.is_some(),
         };
         self.waits.clear();
         Some(report)
@@ -439,16 +469,72 @@ mod tests {
         }
         let report = meter.report().expect("frames arrived");
         assert_eq!(report.frames, 30, "only the new path's frames");
-        assert_eq!(report.queue, Duration::ZERO, "{report:?}");
         assert_eq!(report.max, Duration::ZERO, "{report:?}");
+        assert!(report.settling, "a new baseline says nothing yet: {report:?}");
         assert_eq!(meter.path(), Some(2));
-        // A queue that then builds on the new path still reads.
-        for n in 90..120 {
+        // Settled once the new path has had its frames and its time.
+        for n in 90..160 {
+            let (sent, pts) = frame(n);
+            meter.record(sent + 70 * MS, pts, 2);
+        }
+        let report = meter.report().expect("frames arrived");
+        assert!(!report.settling, "{report:?}");
+        assert_eq!(report.queue, Duration::ZERO, "{report:?}");
+        // A queue that then builds on the new path reads.
+        for n in 160..190 {
             let (sent, pts) = frame(n);
             meter.record(sent + 130 * MS, pts, 2);
         }
         let report = meter.report().expect("frames arrived");
         assert_eq!(report.queue, 60 * MS, "{report:?}");
+        assert!(!report.settling);
+    }
+
+    /// A path that flaps on a congested link restarts the baseline at the
+    /// congested delivery each time; until a path holds, every report
+    /// settles (no signal either way), never a "no queue" the sender would
+    /// climb on.
+    #[test]
+    fn a_flapping_path_reports_settling_until_it_holds() {
+        let mut meter = ForwardDelay::new();
+        let start = Instant::now();
+        let frame = |n: u64| (start + 33 * MS * n as u32, 1_000 + 33_000 * n);
+        // Clear on path 1 for 4 s.
+        for n in 0..120 {
+            let (sent, pts) = frame(n);
+            meter.record(sent + 20 * MS, pts, 1);
+        }
+        assert!(!meter.report().expect("frames arrived").settling);
+        // Congested (150 ms more), and the path flips every second.
+        let mut n = 120;
+        for flap in 0..8u64 {
+            for _ in 0..30 {
+                let (sent, pts) = frame(n);
+                meter.record(sent + 170 * MS, pts, 2 + flap % 2);
+                n += 1;
+                if n % 6 == 0 {
+                    let report = meter.report().expect("frames arrived");
+                    assert!(report.settling, "flap {flap}: {report:?}");
+                }
+            }
+        }
+        // A path that holds (one more change, then none): once settled, the
+        // reports are a signal again.
+        let path = 2;
+        let mut settled_at = None;
+        for k in 0..150 {
+            let (sent, pts) = frame(n);
+            meter.record(sent + 170 * MS, pts, path);
+            n += 1;
+            if n % 6 == 0 && settled_at.is_none() && !meter.report().expect("frames arrived").settling {
+                settled_at = Some(k);
+            }
+        }
+        let settled_at = settled_at.expect("a held path settles");
+        assert!(
+            settled_at as u32 >= SETTLE_FRAMES && 33 * MS * settled_at as u32 >= SETTLE - 33 * MS,
+            "settled after {settled_at} frames"
+        );
     }
 
     #[test]

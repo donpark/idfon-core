@@ -1030,10 +1030,11 @@ struct Sim<'a> {
     last_shown: Option<Duration>,
     trace_video_bits: u64,
     /// B's measure of A's video ([`Scenario::viewer_report`]), its reports on
-    /// their way to A (when they land, the queue), and the last one A has.
+    /// their way to A (when they land, the queue, whether it settles), and
+    /// the last one A has.
     forward: ForwardDelay,
-    forward_flying: VecDeque<(Duration, Duration)>,
-    forward_latest: Option<(Duration, Duration)>,
+    forward_flying: VecDeque<(Duration, Duration, bool)>,
+    forward_latest: Option<(Duration, Duration, bool)>,
 }
 
 impl<'a> Sim<'a> {
@@ -1473,12 +1474,16 @@ impl<'a> Sim<'a> {
             if ms.is_multiple_of(FORWARD_PERIOD.as_millis()) {
                 if let Some(report) = self.forward.report() {
                     let lands = self.now + self.one_way();
-                    self.forward_flying.push_back((lands, report.queue));
+                    self.forward_flying.push_back((lands, report.queue, report.settling));
                 }
             }
-            while self.forward_flying.front().is_some_and(|(lands, _)| *lands <= self.now) {
-                let (_, queue) = self.forward_flying.pop_front().expect("front");
-                self.forward_latest = Some((self.now, queue));
+            while self
+                .forward_flying
+                .front()
+                .is_some_and(|(lands, _, _)| *lands <= self.now)
+            {
+                let (_, queue, settling) = self.forward_flying.pop_front().expect("front");
+                self.forward_latest = Some((self.now, queue, settling));
             }
         }
         if ms.is_multiple_of(SAMPLE_EVERY.as_millis()) {
@@ -1527,14 +1532,16 @@ impl<'a> Sim<'a> {
                 let video = self.meter.sample(self.now, &self.encoders);
                 let rung_bps = self.meter.rung.map(|rung| self.s.rungs[rung].bitrate);
                 let now = self.now;
-                let forward = self
+                let heard = self
                     .forward_latest
-                    .filter(|(at, _)| now.saturating_sub(*at) <= FORWARD_FRESH)
-                    .map(|(_, queue)| queue);
+                    .filter(|(at, _, _)| now.saturating_sub(*at) <= FORWARD_FRESH);
+                let settling = heard.is_some_and(|(_, _, settling)| settling);
+                let forward = heard.filter(|_| !settling).map(|(_, queue, _)| queue);
                 let link = Link {
                     video,
                     rung_bps,
                     forward,
+                    settling,
                     sent_packets: self.sent_packets,
                     lost_packets: self.lost_packets,
                     ..Link::from(&self.sample)

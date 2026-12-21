@@ -782,6 +782,7 @@ fn video_rate(call: &CallSampler) -> Option<VideoRateRecord> {
         returned: stats.returned,
         held_queue: stats.held_queue,
         held_drop: stats.held_drop,
+        held_settling: stats.held_settling,
         no_video: stats.no_video,
         capped: stats.capped,
         dropped_queue: stats.dropped_queue,

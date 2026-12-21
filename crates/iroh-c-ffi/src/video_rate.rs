@@ -155,12 +155,14 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             .map(|(_, bps)| *bps);
         // What the viewer reports of our stream outranks the round trip,
         // which carries its uplink's queue too (crate::forward).
-        let forward = crate::media::lookup(call).and_then(|call| call.forward.queue_to(peer, now));
+        let heard = crate::media::lookup(call).and_then(|call| call.forward.queue_to(peer, now));
+        let forward = heard.and_then(crate::forward::Heard::queue);
         let link = Link {
             video,
             rung_bps,
             idle,
             forward,
+            settling: heard == Some(crate::forward::Heard::Settling),
             ..with_path_counts(
                 Link::from(&crate::video::link_sample(&sample)),
                 session.connection(),
@@ -182,7 +184,11 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             reason = change.reason,
             queue_ms = change.queue.as_millis() as u64,
             floor_ms = change.floor.as_millis() as u64,
-            signal = if forward.is_some() { "viewer" } else { "rtt" },
+            signal = match heard {
+                Some(crate::forward::Heard::Queue(_)) => "viewer",
+                Some(crate::forward::Heard::Settling) => "settling",
+                None => "rtt",
+            },
             loss_pct = (change.loss * 100.0).round() as u64,
             sent_kbps = video.map(|bps| bps / 1000),
             "video rate"
@@ -230,7 +236,13 @@ async fn drive_room(call: u64, rungs: Vec<(String, u64)>) {
         viewers.dedup();
         let queues: Vec<_> = viewers
             .iter()
-            .map(|viewer| media_call.forward.queue_to(viewer, now))
+            // A viewer whose path settles has no queue to say yet.
+            .map(|viewer| {
+                media_call
+                    .forward
+                    .queue_to(viewer, now)
+                    .and_then(crate::forward::Heard::queue)
+            })
             .collect();
         let focus_pulled = broadcast
             .stats()

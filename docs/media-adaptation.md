@@ -1324,7 +1324,13 @@ Measure first — everything below needs the same instrumentation to prove out.
     floor. Now each frame names the path it came over (the player's path
     generation, which counts changes of the serving link and of its
     selected path) and a new path starts the baseline over, as
-    `RateControl` does with its own path counter.
+    `RateControl` does with its own path counter. A fresh baseline starts
+    at whatever the new path delivers, queue included, and a path that
+    flaps on a congested link would restart it at the congested delivery
+    every time, reading "no queue". So for 3 s and 30 frames after a path
+    change the viewer's report says it is settling, and the sender holds
+    its rate: no climb, no queue drop, only a loss drop (the record counts
+    `held_settling`).
 
     Lab A/B (`scripts/patchbay/video-call.sh`, real footage, arms
     interleaved; audio starved per side per 45 s, mean, and the mean video
