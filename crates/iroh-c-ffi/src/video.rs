@@ -1176,12 +1176,33 @@ async fn play(
     let mut audio_dry_seen = dry_of(&leg);
     let mut last_frame_at = Instant::now();
     let mut cleared = false;
+    // The path the peer's frames ride, for the forward delay's baseline
+    // (crate::forward): this watch's own key (a later watch's path counter
+    // starts over) with the player's path generation, which counts changes
+    // of the serving link and of its selected path. Read each tick.
+    let watch_key: u64 = rand::random();
+    let path_of = |generation: u64| {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        (watch_key, generation).hash(&mut key);
+        key.finish()
+    };
+    let mut path_generation = player.stats().network.map_or(0, |network| network.path_generation);
     while !stop.load(Ordering::Relaxed) {
         let next_due = early.front().map(|(_, due)| tokio::time::Instant::from_std(*due));
         let frame = tokio::select! {
             _ = stop_poll.tick() => {
                 if stop.load(Ordering::Relaxed) { break; }
                 let now = Instant::now();
+                if let Some(network) = player.stats().network {
+                    if network.path_generation != path_generation {
+                        let first = path_generation == 0;
+                        path_generation = network.path_generation;
+                        if !first {
+                            tracing::info!(target: "quality", call = call.id, tile = target.member().is_some(), "incoming video: new path; its forward delay starts over");
+                        }
+                    }
+                }
                 // WARNING: Regression Zone. Idle is measured from the last
                 // frame, never with a timeout built per pass: this branch runs
                 // every 100 ms, so a per-pass timeout restarts before it fires
@@ -1319,7 +1340,10 @@ async fn play(
         if let Some(watch) = target.member() {
             lock(&watch.trouble).frame(last_frame_at, pts_us);
         }
-        if let Some(wait) = call.forward.record(ticket.peer(), last_frame_at, pts_us) {
+        if let Some(wait) = call
+            .forward
+            .record(ticket.peer(), last_frame_at, pts_us, path_of(path_generation))
+        {
             let sender_bps = call.forward.sending_from(&ticket.peer(), last_frame_at);
             crate::health::note_frame_wait(call.id, wait, sender_bps);
         }

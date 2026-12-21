@@ -1423,7 +1423,8 @@ impl<'a> Sim<'a> {
         self.last_shown = Some(self.now);
         let now = self.instant();
         if self.s.viewer_report {
-            self.forward.record(now, pts.as_micros() as u64);
+            // One path for the whole run.
+            self.forward.record(now, pts.as_micros() as u64, 0);
         }
         self.abr.set_playing(Some(&self.s.rungs[rung].name), now);
         if let Some(step) = self.abr.frame(now, pts.as_micros() as u64) {

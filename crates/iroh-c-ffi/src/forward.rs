@@ -88,10 +88,15 @@ pub(crate) struct Forward {
 }
 
 impl Forward {
-    /// A video frame from `peer` arrived at `arrival`, stamped `pts_us`. Its
-    /// wait beyond the fastest recent frame, if it had timing.
-    pub(crate) fn record(&self, peer: EndpointId, arrival: Instant, pts_us: u64) -> Option<Duration> {
-        lock(&self.measured).entry(peer).or_default().record(arrival, pts_us)
+    /// A video frame from `peer` arrived at `arrival` over path `path` (any
+    /// value that changes with the path), stamped `pts_us`. Its wait beyond
+    /// the fastest recent frame on that path, if it had timing. A new path
+    /// starts the measure over ([`ForwardDelay::record`]).
+    pub(crate) fn record(&self, peer: EndpointId, arrival: Instant, pts_us: u64, path: u64) -> Option<Duration> {
+        lock(&self.measured)
+            .entry(peer)
+            .or_default()
+            .record(arrival, pts_us, path)
     }
 
     /// The standing queue `viewer` last reported on the path to it, if fresh.
@@ -305,7 +310,7 @@ mod tests {
         let start = Instant::now();
         for n in 0..10u32 {
             let sent = Duration::from_millis(33) * n;
-            viewer.record(sender, start + sent, 1_000 + sent.as_micros() as u64);
+            viewer.record(sender, start + sent, 1_000 + sent.as_micros() as u64, 0);
         }
         let reports = viewer.take_reports();
         let wire = reports.get(&sender.to_string()).expect("the sender's entry");

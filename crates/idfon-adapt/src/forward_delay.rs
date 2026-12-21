@@ -19,6 +19,13 @@
 //! period, and the sender's [`RateControl`](crate::video_rate::RateControl)
 //! acts on the standing queue in place of the round trip.
 //!
+//! The baseline is the path's: each frame names the path it came over, and a
+//! new path starts the baseline (and the standing queue) over. A handover
+//! from a direct path to the relay adds the relay's detour to every frame;
+//! measured against the direct path's fastest delivery, that read as a
+//! standing queue for up to [`BASELINE`], and the sender cut its video
+//! toward the floor on a link with no queue at all.
+//!
 //! Only video frames are measured. Decoded audio frames leave the decoder
 //! late: it holds later frames while it waits for a missing one, and its
 //! playout delay moves. In the lab they read 300–390 ms on a path with no
@@ -67,6 +74,8 @@ pub struct ForwardDelay {
     waits: Vec<u64>,
     /// Each wait over [`WINDOW`] and when its frame arrived, oldest first.
     recent: VecDeque<(Instant, u64)>,
+    /// The path the last frame came over.
+    path: Option<u64>,
 }
 
 impl Default for ForwardDelay {
@@ -82,15 +91,33 @@ impl ForwardDelay {
             baseline: Baseline::default(),
             waits: Vec::new(),
             recent: VecDeque::new(),
+            path: None,
         }
     }
 
-    /// One video frame arrived at `arrival`, stamped `pts_us` by the sender.
-    /// Its wait beyond the baseline; `None` for a frame stamped 0 (no
-    /// timing, skipped) or one that starts the stream over.
-    pub fn record(&mut self, arrival: Instant, pts_us: u64) -> Option<Duration> {
+    /// The path the last frame came over, as [`ForwardDelay::record`] was
+    /// told.
+    pub fn path(&self) -> Option<u64> {
+        self.path
+    }
+
+    /// One video frame arrived at `arrival` over path `path`, stamped
+    /// `pts_us` by the sender. Its wait beyond the baseline; `None` for a
+    /// frame stamped 0 (no timing, skipped) or one that starts the stream
+    /// over.
+    ///
+    /// `path` is any value that changes when the path does (a path
+    /// generation); a new one starts the baseline, the standing queue and
+    /// the waits since the last report over, so the old path's delivery
+    /// never reads as the new one's queue.
+    pub fn record(&mut self, arrival: Instant, pts_us: u64, path: u64) -> Option<Duration> {
         if pts_us == 0 {
             return None;
+        }
+        if self.path.replace(path).is_some_and(|last| last != path) {
+            self.baseline = Baseline::default();
+            self.recent.clear();
+            self.waits.clear();
         }
         let origin = *self.origin.get_or_insert(arrival);
         let arrival_us = arrival
@@ -254,7 +281,7 @@ mod tests {
         for n in 0..frames {
             let sent = spacing * n as u32;
             let arrival = start + sent + delay(n);
-            meter.record(arrival, offset_us + sent.as_micros() as u64);
+            meter.record(arrival, offset_us + sent.as_micros() as u64, 0);
         }
     }
 
@@ -307,7 +334,7 @@ mod tests {
             let first = period * 6;
             for n in first..first + 6 {
                 let sent = 33 * MS * n as u32;
-                meter.record(start + sent + 20 * MS + behind(n), 1_000 + sent.as_micros() as u64);
+                meter.record(start + sent + 20 * MS + behind(n), 1_000 + sent.as_micros() as u64, 0);
             }
             let report = meter.report().expect("frames arrived");
             if period >= 2 {
@@ -368,7 +395,7 @@ mod tests {
         let mut meter = ForwardDelay::new();
         let start = Instant::now();
         // One very fast frame, then a path 50 ms slower for good.
-        meter.record(start, 1_000);
+        meter.record(start, 1_000, 0);
         let slower = |n: u64| if n == 0 { Duration::ZERO } else { 50 * MS };
         feed(&mut meter, start, 2_000, 20 * MS, 1_000, slower);
         meter.report();
@@ -378,11 +405,57 @@ mod tests {
         assert_eq!(report.max, Duration::ZERO, "40 s later the slower path is the baseline");
     }
 
+    /// A handover from a direct path to the relay adds the detour to every
+    /// frame. On the same path that reads as a standing queue for up to the
+    /// baseline's 30 s; over a new path it starts the baseline over, and no
+    /// queue stands.
+    #[test]
+    fn a_new_path_starts_the_baseline_over() {
+        let mut meter = ForwardDelay::new();
+        let start = Instant::now();
+        let frame = |n: u64| (start + 33 * MS * n as u32, 1_000 + 33_000 * n);
+        for n in 0..60 {
+            let (sent, pts) = frame(n);
+            meter.record(sent + 20 * MS, pts, 1);
+        }
+        meter.report();
+        // The relay's detour: 50 ms more on every frame, on the old path ...
+        let mut same = ForwardDelay::new();
+        for n in 0..60 {
+            let (sent, pts) = frame(n);
+            same.record(sent + 20 * MS, pts, 1);
+        }
+        same.report();
+        for n in 60..90 {
+            let (sent, pts) = frame(n);
+            same.record(sent + 70 * MS, pts, 1);
+        }
+        let stale = same.report().expect("frames arrived");
+        assert_eq!(stale.queue, 50 * MS, "the same path reads the detour as queue");
+        // ... and on the new one.
+        for n in 60..90 {
+            let (sent, pts) = frame(n);
+            meter.record(sent + 70 * MS, pts, 2);
+        }
+        let report = meter.report().expect("frames arrived");
+        assert_eq!(report.frames, 30, "only the new path's frames");
+        assert_eq!(report.queue, Duration::ZERO, "{report:?}");
+        assert_eq!(report.max, Duration::ZERO, "{report:?}");
+        assert_eq!(meter.path(), Some(2));
+        // A queue that then builds on the new path still reads.
+        for n in 90..120 {
+            let (sent, pts) = frame(n);
+            meter.record(sent + 130 * MS, pts, 2);
+        }
+        let report = meter.report().expect("frames arrived");
+        assert_eq!(report.queue, 60 * MS, "{report:?}");
+    }
+
     #[test]
     fn nothing_arrived_reports_nothing() {
         let mut meter = ForwardDelay::new();
         assert_eq!(meter.report(), None);
-        assert_eq!(meter.record(Instant::now(), 0), None);
+        assert_eq!(meter.record(Instant::now(), 0, 0), None);
         assert_eq!(meter.report(), None);
     }
 
@@ -390,8 +463,8 @@ mod tests {
     fn each_frame_gives_its_wait_beyond_the_baseline() {
         let mut meter = ForwardDelay::new();
         let start = Instant::now();
-        assert_eq!(meter.record(start + 20 * MS, 1_000), Some(Duration::ZERO));
-        assert_eq!(meter.record(start + 33 * MS + 37 * MS, 34_000), Some(17 * MS));
+        assert_eq!(meter.record(start + 20 * MS, 1_000, 0), Some(Duration::ZERO));
+        assert_eq!(meter.record(start + 33 * MS + 37 * MS, 34_000, 0), Some(17 * MS));
     }
 
     #[test]
