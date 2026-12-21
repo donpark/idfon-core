@@ -736,7 +736,10 @@ struct Capture {
     /// must match it: the encoder's PCM layout is fixed when the track is created.
     push_channels: AtomicU32,
     queue_rate: AtomicUsize,
-    /// Largest single capture push seen, so the trim target fits the device.
+    /// Largest single capture push seen since the publish, so the trim
+    /// target fits the device. Starts over with each publish and at the
+    /// stop: a device that pushed in large bursts (a route's buffer size)
+    /// must not keep a later device's queue, and its latency, that deep.
     max_burst: AtomicUsize,
     audio_queue: Mutex<Option<Arc<Mutex<VecDeque<f32>>>>>,
     /// The newest pushed camera frame, waiting for the encoder.
@@ -2026,6 +2029,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
     capture.queue_rate.store(sample_rate as usize, Ordering::Relaxed);
     capture.underruns.store(0, Ordering::Relaxed);
     capture.overflows.store(0, Ordering::Relaxed);
+    capture.max_burst.store(0, Ordering::Relaxed);
     if push_audio {
         // Capture starts before the publisher so permission/device setup can
         // overlap network startup. Discard that startup backlog rather than
@@ -2422,6 +2426,7 @@ fn stop_live(call: &MediaCall) {
     capture.video_enabled.store(false, Ordering::Relaxed);
     let underruns = capture.underruns.swap(0, Ordering::Relaxed);
     let overflows = capture.overflows.swap(0, Ordering::Relaxed);
+    capture.max_burst.store(0, Ordering::Relaxed);
     if underruns > 0 || overflows > 0 {
         // The daemon log, which a phone keeps (stderr it does not).
         tracing::info!(
@@ -5249,6 +5254,31 @@ mod tests {
             .count();
         assert_eq!(rebuilt, 2, "rebuilt on the bare thread");
         super::media_live_stop(call.handle);
+    }
+
+    /// The largest capture push, which sizes the mic queue's trim target,
+    /// starts over at the stop and at the next publish: a big-burst device
+    /// kept every later publish's queue (and its delay) as deep.
+    #[test]
+    fn the_capture_burst_starts_over_at_the_stop() {
+        let call = TestCall::open();
+        call.call.capture.push_audio(&[0.0; 4_800]);
+        assert_eq!(
+            call.call.capture.max_burst.load(std::sync::atomic::Ordering::Relaxed),
+            4_800
+        );
+        super::media_live_stop(call.handle);
+        assert_eq!(
+            call.call.capture.max_burst.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        call.call.capture.push_audio(&[0.0; 480]);
+        assert_eq!(
+            call.call.capture.max_burst.load(std::sync::atomic::Ordering::Relaxed),
+            480,
+            "the next device's bursts size its queue"
+        );
+        super::media_call_close(call.handle);
     }
 
     /// A mode change rebuilds only the calls whose Opus encoding it moves:
