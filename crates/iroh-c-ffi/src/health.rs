@@ -9,13 +9,17 @@
 //! follow the newest call whose leg attached (call handles grow). The record
 //! names its call. A newer call's attach folds an older call's record (cut
 //! short, logged) and starts its own; an older call's leg re-attaching does
-//! not take them back. A call's stop folds its record; its close clears what
-//! was attached. A closed call never attaches again, nor one whose record was
-//! folded until it publishes again on its handle (the stereo toggle stops and
-//! republishes), which resumes its record. So nothing a call leaves behind
-//! carries into the next call (a leg that attached after its stop once left a
-//! sampler the next call's record continued), and a republish is not left
-//! without health. Per-call health is a follow-up.
+//! not take them back. A call's stop folds its record (the record so far,
+//! which the shell reads at the hang-up); its close ends the sampler and
+//! clears what was attached. A stop is not always the hang-up: a republish on
+//! the same handle (stereo, an audio route that changes the channel count)
+//! stops first, so the sampler runs on until the close, and the republish
+//! continues the same record. A closed call never attaches again, nor one
+//! whose record was folded and that has not published since. So nothing a
+//! call leaves behind carries into the next call (a leg that attached after
+//! its stop once left a sampler the next call's record continued), and a
+//! republish neither loses health nor splits the record. Per-call health is
+//! a follow-up.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,7 +103,8 @@ pub(crate) fn signals_of(subscription: &iroh_live::Subscription) -> watch::Recei
 
 // What is attached belongs to the call [`OWNER`] names, and goes when that
 // call closes or another call takes over ([`finish_call_sampling`],
-// [`attach`]).
+// [`attach`]). So does its sampler ([`CALL`]), which a stop folds but leaves
+// running.
 static SIGNALS: Mutex<Option<watch::Receiver<NetworkSignals>>> = Mutex::new(None);
 /// Prefer the dedicated video subscription when measuring video admission;
 /// the parallel audio subscription can otherwise overwrite its signals.
@@ -179,16 +184,28 @@ fn attach_leg(
         slot.take_if(|sampler| sampler.call != call.id)
     };
     if let Some(other) = other {
-        let open = crate::media::lookup(other.call).filter(|media| !media.closed());
-        tracing::info!(
-            target: "quality",
-            call = call.id,
-            replaced = other.call,
-            replaced_open = open.is_some(),
-            "health: another call's record folded; following this call"
-        );
-        let codecs = open.as_deref().map(crate::media::incoming_codecs).unwrap_or_default();
-        fold(other, codecs);
+        // A call that stopped (or closed) has had its record; its sampler
+        // only waited for a republish.
+        match crate::media::lookup(other.call).filter(|media| !media.closed() && !media.record_folded()) {
+            Some(media) => {
+                tracing::info!(
+                    target: "quality",
+                    call = call.id,
+                    replaced = other.call,
+                    "health: another call's record folded; following this call"
+                );
+                fold(other, crate::media::incoming_codecs(&media));
+            }
+            None => {
+                other.stop.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    target: "quality",
+                    call = call.id,
+                    replaced = other.call,
+                    "health: a stopped call's sampler ends; following this call"
+                );
+            }
+        }
     }
     if *owner != call.id {
         // Nothing the previous call attached carries into this one.
@@ -861,43 +878,60 @@ fn packet_counts(conn: &Connection) -> PacketCounts {
 /// `media`. Reads the codecs from `media` itself: on a close the call has
 /// already left the open-call map.
 ///
-/// A stop is not always the end: the stereo toggle stops and publishes again
-/// on the same handle. So an open call keeps what it attached, and a
-/// republish resumes its record from it ([`resume_call_sampling`]); its close
-/// (which stops it again) clears it.
+/// A stop is not always the end: a republish on the same handle (stereo, an
+/// audio route that changes the channel count) stops first. So the stop
+/// folds the record so far without ending the sampler, and an open call
+/// keeps what it attached: a republish continues the same record
+/// ([`resume_call_sampling`]), and the hang-up's stop folds the whole call.
+/// The close (which stops the call again) ends the sampler and clears what
+/// was attached, folding the record only if no stop did since the last
+/// publish: a stale second record would read as the next call's.
 pub(crate) fn finish_call_sampling(media: &crate::media::MediaCall) {
     let mut owner = lock(&OWNER);
     // Under OWNER, as `attach` reads it: from here no leg or watch of this
     // call attaches until it publishes again.
-    media.fold_record();
+    let folded = media.fold_record();
     if *owner != media.id {
         return;
     }
-    let sampler = lock(&CALL).take_if(|sampler| sampler.call == media.id);
-    if let Some(sampler) = sampler {
+    if !folded {
         // Before the sources go: the record reads the call's connection.
-        fold(sampler, crate::media::incoming_codecs(media));
+        let codecs = crate::media::incoming_codecs(media);
+        if let Some(sampler) = lock(&CALL).as_ref().filter(|sampler| sampler.call == media.id) {
+            record(sampler, codecs);
+        }
     }
     if media.closed() {
         *owner = 0;
+        if let Some(sampler) = lock(&CALL).take_if(|sampler| sampler.call == media.id) {
+            sampler.stop.store(true, Ordering::Relaxed);
+        }
         clear_sources();
     }
     drop(owner);
 }
 
-/// Call `media` published again on its handle (a republish after a stop:
-/// the stereo toggle). Its legs and watches may attach again, and if health
-/// still follows it, a new record starts at once from what they attached:
-/// a leg that keeps playing does not attach again until its next attempt.
+/// Call `media` published again on its handle after a stop. Its legs and
+/// watches may attach again, and if health still follows it, its record
+/// continues: the one its stop folded was the call so far, and is withdrawn
+/// unless already read, so the hang-up ships the whole call once.
 pub(crate) fn resume_call_sampling(media: &crate::media::MediaCall) {
     let owner = lock(&OWNER);
-    if !media.unfold_record() {
+    if !media.unfold_record() || *owner != media.id || media.closed() {
         return;
     }
-    if *owner == media.id && !media.closed() && lock(&SIGNALS).is_some() {
+    let kept = lock(&CALL).as_ref().is_some_and(|sampler| sampler.call == media.id);
+    let withdrawn = kept && !std::mem::take(&mut *lock(&LAST_REPORT)).is_empty();
+    if !kept && lock(&SIGNALS).is_some() {
         start_call_sampling(media.id);
-        tracing::info!(target: "quality", call = media.id, "health: call published again; a new record starts");
     }
+    tracing::info!(
+        target: "quality",
+        call = media.id,
+        continued = kept,
+        withdrawn,
+        "health: call published again; its record continues"
+    );
     drop(owner);
 }
 
@@ -905,7 +939,13 @@ pub(crate) fn resume_call_sampling(media: &crate::media::MediaCall) {
 /// [`media_health_last_report`].
 fn fold(sampler: CallSampler, codecs: crate::media::Codecs) {
     sampler.stop.store(true, Ordering::Relaxed);
-    let json = serde_json::to_string(&build_record(&sampler, codecs)).unwrap_or_default();
+    record(&sampler, codecs);
+}
+
+/// Fold `sampler`'s record so far, leaving it running: logged, and kept for
+/// [`media_health_last_report`].
+fn record(sampler: &CallSampler, codecs: crate::media::Codecs) {
+    let json = serde_json::to_string(&build_record(sampler, codecs)).unwrap_or_default();
     tracing::info!(target: "quality", "per-call record: {json}");
     eprintln!("[health] per-call record: {json}");
     *lock(&LAST_REPORT) = json;
@@ -913,16 +953,20 @@ fn fold(sampler: CallSampler, codecs: crate::media::Codecs) {
 
 /// The running call's record so far (`idfon_media::health::CallRecord`), read
 /// without stopping the sampler — what `/health-check` shows mid-call. Empty
-/// when no call is being sampled. Same shape as [`media_health_last_report`].
+/// when no call is being sampled, or the call stopped (its sampler waits for
+/// a republish or the close). Same shape as [`media_health_last_report`].
 #[ffi_export]
 pub fn media_health_live_report() -> char_p::Box {
     let sampling = lock(&CALL).as_ref().map(|sampler| sampler.call);
-    let codecs = sampling
+    let media = sampling
         .and_then(crate::media::lookup)
-        .map(|media| crate::media::incoming_codecs(&media))
-        .unwrap_or_default();
+        .filter(|media| !media.record_folded());
+    let codecs = media.as_deref().map(crate::media::incoming_codecs).unwrap_or_default();
     let call = lock(&CALL);
-    match call.as_ref() {
+    match call
+        .as_ref()
+        .filter(|call| media.as_ref().is_some_and(|media| media.id == call.call))
+    {
         Some(call) => serde_json::to_string(&build_record(call, codecs))
             .unwrap_or_default()
             .try_into()
