@@ -738,20 +738,29 @@ mod tests {
         idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
     }
 
-    /// Our own ticket is read from our store: no dial (which never connected:
-    /// that was `idfon get` hanging on a blob the same daemon had stored).
+    /// Our own ticket is read from our store: no dial (which once never
+    /// connected: `idfon get` hung on a blob the same daemon had stored).
+    /// Every dial goes through `fetch_with`, which opens a store in the fetch
+    /// root before it connects, so a root that holds only the cache file
+    /// shows no dial was made. No clock bound: it flaked (the local read once
+    /// took 2.19 s in the busy parallel suite), and the dial now connects in
+    /// 0.2 s here (relay off), so a bound no longer tells the paths apart.
     #[test]
     fn own_ticket_reads_from_the_store() {
         no_relay();
         let dir = std::env::temp_dir().join(format!("idfon-blob-own-{}", std::process::id()));
         let (ticket, _) = run_put(dir.join("blobs"), b"own bytes".to_vec(), None).unwrap();
-        let started = std::time::Instant::now();
-        let path = run_fetch(ticket.to_string(), dir.join("fetched"), None, None).unwrap();
+        let root = dir.join("fetched");
+        let path = run_fetch(ticket.to_string(), root.clone(), None, None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"own bytes");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
+        let entries: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            [path.file_name().unwrap()],
+            "the fetch opened a store: it dialed"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
