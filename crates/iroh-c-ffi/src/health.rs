@@ -280,7 +280,7 @@ struct CallSampler {
     tiles: Mutex<Vec<idfon_media::health::TileStep>>,
     video_seen: std::sync::Arc<AtomicBool>,
     underruns_at_start: u64,
-    mic_gaps_at_start: (u64, u64),
+    mic_gaps_at_start: crate::media::MicCounts,
     video_frames_at_start: u64,
 }
 
@@ -446,7 +446,7 @@ fn start_call_sampling() {
         tiles: Mutex::new(Vec::new()),
         video_seen,
         underruns_at_start: crate::media::underruns(),
-        mic_gaps_at_start: crate::media::mic_gaps(),
+        mic_gaps_at_start: crate::media::mic_counts(),
         video_frames_at_start,
     });
 }
@@ -869,11 +869,16 @@ impl ProtocolHandler for HealthProtocol {
     }
 }
 
-/// The mic gaps the send pumps sent since `at_start` ([`crate::media::mic_gaps`]).
-fn set_mic_gaps(leg: &mut Leg, at_start: (u64, u64)) {
-    let (gaps, us) = crate::media::mic_gaps();
-    leg.audio_mic_gaps = gaps.saturating_sub(at_start.0);
-    leg.audio_mic_gap_ms = us.saturating_sub(at_start.1) / 1_000;
+/// The mic gaps the send pumps sent, and the mic audio their queues trimmed,
+/// since `at_start` ([`crate::media::mic_counts`]).
+fn set_mic_gaps(leg: &mut Leg, at_start: crate::media::MicCounts) {
+    let now = crate::media::mic_counts();
+    leg.audio_mic_gaps = now.gaps.saturating_sub(at_start.gaps);
+    leg.audio_mic_gap_ms = now.gap_us.saturating_sub(at_start.gap_us) / 1_000;
+    leg.audio_mic_trims = now.trims.saturating_sub(at_start.trims);
+    leg.audio_mic_trim_ms = now.trim_us.saturating_sub(at_start.trim_us) / 1_000;
+    leg.audio_pump_late_wakes = now.late_wakes.saturating_sub(at_start.late_wakes);
+    leg.audio_pump_late_ms = now.late_us.saturating_sub(at_start.late_us) / 1_000;
 }
 
 /// Sample this endpoint's downlink over `window`, the responder half.
@@ -883,7 +888,7 @@ async fn sample_leg(window: Duration) -> Leg {
     };
     let start = Instant::now();
     let underruns_at_start = crate::media::underruns();
-    let mic_gaps_at_start = crate::media::mic_gaps();
+    let mic_gaps_at_start = crate::media::mic_counts();
     let video_frames_at_start = crate::video::frames_presented();
     let audio_at_start = audio_arrival_snapshot();
     let mut samples = Vec::new();
@@ -988,7 +993,7 @@ fn run_check(
         });
         let start = Instant::now();
         let underruns_at_start = crate::media::underruns();
-        let mic_gaps_at_start = crate::media::mic_gaps();
+        let mic_gaps_at_start = crate::media::mic_counts();
         let video_frames_at_start = crate::video::frames_presented();
         let audio_at_start = audio_arrival_snapshot();
         let mut samples = Vec::new();

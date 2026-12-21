@@ -48,6 +48,16 @@ pub struct Leg {
     pub audio_mic_gaps: u64,
     /// How long those gaps ran in all, in milliseconds.
     pub audio_mic_gap_ms: u64,
+    /// Cuts in this side's audio during the window: mic audio the send queue
+    /// dropped because its pump fell behind capture. Diagnosis only.
+    pub audio_mic_trims: u64,
+    /// How much those cuts dropped in all, in milliseconds.
+    pub audio_mic_trim_ms: u64,
+    /// Send-pump wake-ups more than 5 ms late during the window: how late
+    /// this device ran the pump's thread. Diagnosis only.
+    pub audio_pump_late_wakes: u64,
+    /// How late those wake-ups were in all, in milliseconds.
+    pub audio_pump_late_ms: u64,
     /// Decoded audio arrival gaps longer than 100 ms during the window.
     pub audio_stalls_over_100ms: u64,
     /// Audio frames inferred missing from PTS discontinuities in the window.
@@ -1396,7 +1406,11 @@ mod tests {
             [
                 "audio_mic_gap_ms",
                 "audio_mic_gaps",
+                "audio_mic_trim_ms",
+                "audio_mic_trims",
                 "audio_missing_frames",
+                "audio_pump_late_ms",
+                "audio_pump_late_wakes",
                 "audio_stalls_over_100ms",
                 "audio_starvations",
                 "audio_underrun_samples",

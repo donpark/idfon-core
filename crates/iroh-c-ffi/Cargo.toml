@@ -79,6 +79,10 @@ iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50f
 # a not(linux) target section and silently broke the Linux dylib (tokio
 # without rt-multi-thread -> iroh-blobs fs-store failed to compile). Keep
 # them unconditional.
+[dev-dependencies]
+# Paused time: send-pump tests run on a virtual clock, not the host's load.
+tokio = { version = "1.45.1", features = ["rt-multi-thread", "test-util"] }
+
 [features]
 default = ["linux-vaapi"]
 # Enable Linux hardware H.264 encoding. The CLI release disables this because
