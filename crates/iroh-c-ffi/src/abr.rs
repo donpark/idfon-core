@@ -19,12 +19,17 @@
 //! `audio-renditions-next`). With several peers reading the call, the lowest
 //! target wins: the broadcast is one encoding for all of them.
 //!
-//! One driver per process, following the newest call that published (or
-//! rebuilt) Opus audio. Every call shares the media plane's node, so the
-//! driver follows only the sessions of the call's own members.
+//! One driver per call that published (or rebuilt) Opus audio. Every call
+//! shares the media plane's node, so a driver follows only the sessions of
+//! its call's own members. Each driver holds its per-session followers, so
+//! stopping it (its call's stop, or a rebuild) ends them too. Until
+//! 2026-12-20 one driver served the process: a second call's publish
+//! aborted the first call's (call waiting left its audio at whatever rate
+//! it had reached), and the followers, detached, outlived their driver.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use iroh::EndpointId;
 use iroh::Watcher as _;
@@ -42,115 +47,168 @@ const BAND_MAX: u64 = 64_000;
 /// How often the driver looks for new sessions to follow.
 const SESSION_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The running driver and the call (media handle) it drives; dropping it
-/// (call end, or a newer call) stops it.
-static DRIVER: Mutex<Option<(u64, tokio::task::JoinHandle<()>)>> = Mutex::new(None);
+/// One call's running driver.
+struct Driver {
+    task: tokio::task::JoinHandle<()>,
+    /// How many sessions it follows now.
+    followers: Arc<AtomicUsize>,
+}
+
+/// The running drivers, by call (media handle).
+static DRIVERS: Mutex<Option<HashMap<u64, Driver>>> = Mutex::new(None);
+
+fn drivers() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Driver>>> {
+    DRIVERS.lock().unwrap_or_else(|poison| poison.into_inner())
+}
 
 /// Start driving rendition `rendition` of call `call`'s broadcast from the
-/// send estimates of the call's sessions, in place of any running driver.
-/// Returns whether ABR runs: `false` when the configured rate is outside the
-/// voice band (the caller's explicit choice stands).
+/// send estimates of the call's sessions, in place of any driver the call
+/// has; other calls' drivers keep running. Returns whether ABR runs:
+/// `false` when the configured rate is outside the voice band (the caller's
+/// explicit choice stands, and the call's driver stops).
 ///
 /// The driver holds neither the node nor the broadcast: it looks the call up
 /// at each step (`crate::media::call_publication`), so a hung-up call's path is
 /// free at once, and it ends when the call is closed.
 pub(crate) fn start(call: u64, rendition: String, configured_bps: u64, channels: u32) -> bool {
-    stop_driver();
     let Some(policy) = voice_policy(configured_bps, channels) else {
+        stop(call);
         return false;
     };
-    let task = crate::util::TOKIO_EXECUTOR.spawn(async move {
-        let targets: std::sync::Arc<Mutex<HashMap<EndpointId, u64>>> = Default::default();
-        let applied = std::sync::Arc::new(Mutex::new(configured_bps));
-        let mut followed: Vec<iroh_live::Session> = Vec::new();
-        loop {
-            let Some(sessions) = crate::media::call_publication(call).map(|(node, _, members)| {
-                let mut sessions = node.sessions().get();
-                sessions.retain(|session| members.contains(&session.peer()));
-                sessions
-            }) else {
-                // Not published yet (the call is starting), or the call is gone.
-                if crate::media::lookup(call).is_none() {
-                    break;
-                }
-                tokio::time::sleep(SESSION_POLL).await;
-                continue;
-            };
-            followed.retain(|session| sessions.contains(session));
-            for session in sessions {
-                if followed.contains(&session) {
-                    continue;
-                }
-                followed.push(session.clone());
-                let Some(mut send) = session.moq().send_bandwidth() else {
-                    continue;
-                };
-                let (policy, targets, applied, rendition) =
-                    (policy.clone(), targets.clone(), applied.clone(), rendition.clone());
-                tokio::spawn(async move {
-                    let peer = session.peer();
-                    let mut rate = Control::new(policy);
-                    let apply = |target: Option<Target>| {
-                        let Some(target) = target else { return };
-                        let bps = match target {
-                            Target::Enabled(rate) => rate.as_bps(),
-                            Target::Disabled => return,
-                        };
-                        let mut targets = targets.lock().unwrap_or_else(|p| p.into_inner());
-                        targets.insert(peer, bps);
-                        let lowest = targets.values().copied().min().unwrap_or(bps);
-                        drop(targets);
-                        let mut applied = applied.lock().unwrap_or_else(|p| p.into_inner());
-                        if *applied == lowest {
-                            return;
-                        }
-                        let Some((_, broadcast, _)) = crate::media::call_publication(call) else {
-                            return;
-                        };
-                        match broadcast.set_audio_bitrate(&rendition, Rate::from_bps(lowest)) {
-                            Ok(()) => {
-                                tracing::debug!(target: "idfon.media", bps = lowest, "audio ABR retune");
-                                *applied = lowest;
-                            }
-                            Err(err) => {
-                                tracing::debug!(target: "idfon.media", error = %err, "audio ABR retune refused");
-                            }
-                        }
-                    };
-                    apply(rate.update(send.peek(), Instant::now()));
-                    loop {
-                        tokio::select! {
-                            _ = session.closed() => break,
-                            changed = kio::wait(|waiter| send.poll_changed(waiter)) => {
-                                let Ok(estimate) = changed else { break };
-                                apply(rate.update(estimate, Instant::now()));
-                            }
-                        }
-                    }
-                    targets.lock().unwrap_or_else(|p| p.into_inner()).remove(&peer);
-                });
-            }
-            tokio::time::sleep(SESSION_POLL).await;
-        }
-    });
-    *DRIVER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some((call, task));
+    let followers = Arc::new(AtomicUsize::new(0));
+    let task = crate::util::TOKIO_EXECUTOR.spawn(drive(call, rendition, configured_bps, policy, followers.clone()));
+    let previous = drivers()
+        .get_or_insert_with(HashMap::new)
+        .insert(call, Driver { task, followers });
+    if let Some(previous) = previous {
+        previous.task.abort();
+    }
     true
 }
 
-/// Call `call` ended (or dropped its Opus audio): stop the driver if it
-/// drives that call. Its per-session followers end as the sessions close.
+/// Call `call` ended (or dropped its Opus audio): stop its driver and, with
+/// it, its per-session followers.
 pub(crate) fn stop(call: u64) {
-    let mut driver = DRIVER.lock().unwrap_or_else(|poison| poison.into_inner());
-    if driver.as_ref().is_some_and(|(driven, _)| *driven == call) {
-        if let Some((_, task)) = driver.take() {
-            task.abort();
-        }
+    let driver = drivers().as_mut().and_then(|drivers| drivers.remove(&call));
+    if let Some(driver) = driver {
+        driver.task.abort();
     }
 }
 
-fn stop_driver() {
-    if let Some((_, task)) = DRIVER.lock().unwrap_or_else(|poison| poison.into_inner()).take() {
-        task.abort();
+/// Whether call `call` has a driver running.
+#[cfg(test)]
+pub(crate) fn running(call: u64) -> bool {
+    drivers()
+        .as_ref()
+        .and_then(|drivers| drivers.get(&call))
+        .is_some_and(|driver| !driver.task.is_finished())
+}
+
+/// How many sessions call `call`'s driver follows, counted as long as the
+/// returned counter is held (also after the driver stops).
+#[cfg(test)]
+pub(crate) fn followers(call: u64) -> Option<Arc<AtomicUsize>> {
+    drivers()
+        .as_ref()
+        .and_then(|drivers| drivers.get(&call))
+        .map(|driver| driver.followers.clone())
+}
+
+/// One follower counted in its driver's `followers` while it lives.
+struct Following(Arc<AtomicUsize>);
+
+impl Following {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Call `call`'s driver: follows each of the call's sessions with a rate
+/// control of its own, and applies the lowest target. The followers live in
+/// a `JoinSet`, so they end with the driver.
+async fn drive(call: u64, rendition: String, configured_bps: u64, policy: Policy, count: Arc<AtomicUsize>) {
+    let targets: Arc<Mutex<HashMap<EndpointId, u64>>> = Default::default();
+    let applied = Arc::new(Mutex::new(configured_bps));
+    let mut followed: Vec<iroh_live::Session> = Vec::new();
+    let mut followers = tokio::task::JoinSet::new();
+    loop {
+        while followers.try_join_next().is_some() {}
+        let Some(sessions) = crate::media::call_publication(call).map(|(node, _, members)| {
+            let mut sessions = node.sessions().get();
+            sessions.retain(|session| members.contains(&session.peer()));
+            sessions
+        }) else {
+            // Not published yet (the call is starting), or the call is gone.
+            if crate::media::lookup(call).is_none() {
+                break;
+            }
+            tokio::time::sleep(SESSION_POLL).await;
+            continue;
+        };
+        followed.retain(|session| sessions.contains(session));
+        for session in sessions {
+            if followed.contains(&session) {
+                continue;
+            }
+            followed.push(session.clone());
+            let Some(mut send) = session.moq().send_bandwidth() else {
+                continue;
+            };
+            let (policy, targets, applied, rendition) =
+                (policy.clone(), targets.clone(), applied.clone(), rendition.clone());
+            let following = Following::new(count.clone());
+            followers.spawn(async move {
+                let _following = following;
+                let peer = session.peer();
+                let mut rate = Control::new(policy);
+                let apply = |target: Option<Target>| {
+                    let Some(target) = target else { return };
+                    let bps = match target {
+                        Target::Enabled(rate) => rate.as_bps(),
+                        Target::Disabled => return,
+                    };
+                    let mut targets = targets.lock().unwrap_or_else(|p| p.into_inner());
+                    targets.insert(peer, bps);
+                    let lowest = targets.values().copied().min().unwrap_or(bps);
+                    drop(targets);
+                    let mut applied = applied.lock().unwrap_or_else(|p| p.into_inner());
+                    if *applied == lowest {
+                        return;
+                    }
+                    let Some((_, broadcast, _)) = crate::media::call_publication(call) else {
+                        return;
+                    };
+                    match broadcast.set_audio_bitrate(&rendition, Rate::from_bps(lowest)) {
+                        Ok(()) => {
+                            tracing::debug!(target: "idfon.media", bps = lowest, "audio ABR retune");
+                            *applied = lowest;
+                        }
+                        Err(err) => {
+                            tracing::debug!(target: "idfon.media", error = %err, "audio ABR retune refused");
+                        }
+                    }
+                };
+                apply(rate.update(send.peek(), Instant::now()));
+                loop {
+                    tokio::select! {
+                        _ = session.closed() => break,
+                        changed = kio::wait(|waiter| send.poll_changed(waiter)) => {
+                            let Ok(estimate) = changed else { break };
+                            apply(rate.update(estimate, Instant::now()));
+                        }
+                    }
+                }
+                targets.lock().unwrap_or_else(|p| p.into_inner()).remove(&peer);
+            });
+        }
+        tokio::time::sleep(SESSION_POLL).await;
     }
 }
 

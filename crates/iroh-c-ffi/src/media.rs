@@ -5376,6 +5376,60 @@ mod tests {
         clear_playback_cb();
     }
 
+    /// Audio ABR runs one driver per call: a second call's publish leaves
+    /// the first call's running (call waiting), and stopping a driver ends
+    /// its per-session followers at once, not when their sessions close.
+    #[test]
+    fn audio_abr_drives_each_call_and_its_followers_stop_with_it() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let a = TestCall::open();
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        assert!(crate::abr::running(a.handle), "publishing Opus voice starts ABR");
+        let b = TestCall::open();
+        assert!(crate::abr::start(b.handle, "0.opus".into(), 36_000, 1));
+        assert!(crate::abr::running(b.handle));
+        assert!(crate::abr::running(a.handle), "another call's driver keeps running");
+        crate::abr::stop(b.handle);
+        assert!(!crate::abr::running(b.handle));
+        assert!(crate::abr::running(a.handle), "stopping one call leaves the other");
+
+        // A listener's session gets a follower; the driver's stop ends it
+        // while the session stays open.
+        let listener = remote_listener(&a);
+        let addr = publisher_addr(a.handle);
+        let node = listener.node.clone();
+        let session = super::tokio_executor(async move { node.connect(addr).await.expect("dial the publisher") });
+        let followers = crate::abr::followers(a.handle).expect("a's driver");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while followers.load(std::sync::atomic::Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            followers.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "the driver follows the listener's session"
+        );
+        crate::abr::stop(a.handle);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while followers.load(std::sync::atomic::Ordering::Relaxed) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            followers.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the followers end with their driver"
+        );
+        assert!(
+            session.connection().close_reason().is_none(),
+            "the session is still open"
+        );
+        super::media_live_stop(a.handle);
+        super::media_call_close(a.handle);
+        super::media_call_close(b.handle);
+        drop(session);
+    }
+
     /// The health record follows one call and nothing carries into the next
     /// (call waiting, glare): a newer call's attach folds the older call's
     /// record and starts its own, another call's notes never land in it,
