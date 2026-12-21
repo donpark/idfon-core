@@ -10042,6 +10042,10 @@ fn compact_peers(store: &Arc<Mutex<Store>>, identity: Option<&str>) -> Vec<u8> {
 
 fn compact_events(store: &Arc<Mutex<Store>>, after: Option<&str>, identity: Option<&str>) -> Vec<u8> {
     let state = store.lock().expect("store mutex poisoned");
+    // The compact answer has no error to send: a cursor this store never
+    // gave (another store's, `unknown_cursor`) reads from the start, as no
+    // cursor does, so the reader starts over instead of waiting at it.
+    let after = after.filter(|cursor| !cursor.is_empty() && unknown_cursor(cursor, &state.events).is_none());
     let identity_id = identity
         .and_then(|value| state.find_identity(value))
         .map(|item| item.id.as_str());
@@ -15683,6 +15687,44 @@ mod tests {
         let list = result["events"].as_array().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["cursor"].as_str().unwrap(), format!("cur_{:020}", 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `event.list.compact` with a cursor from another store (newer than
+    /// any here) reads from the start: it used to answer no events until
+    /// this store passed that cursor.
+    #[test]
+    fn a_compact_reader_with_another_stores_cursor_reads_from_the_start() {
+        let dir = temp_dir("compact-foreign-cursor");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            for index in 1..=3 {
+                state.events.push(idfon_protocol::Event {
+                    event_id: format!("evt-{index}"),
+                    cursor: format!("cur_{index:020}"),
+                    r#type: "message.received".into(),
+                    timestamp: now(),
+                    identity: "default".into(),
+                    data: serde_json::json!({"text": "hi"}),
+                });
+            }
+        }
+        let count = |after: Option<&str>| {
+            let payload = compact_events(&store, after, None);
+            u16::from_be_bytes([payload[0], payload[1]])
+        };
+        assert_eq!(
+            count(Some("cur_00000000000000099999")),
+            3,
+            "another store's cursor reads from the start"
+        );
+        assert_eq!(
+            count(Some("cur_00000000000000000002")),
+            1,
+            "this store's cursor reads after it"
+        );
+        assert_eq!(count(Some("cur_00000000000000000003")), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
