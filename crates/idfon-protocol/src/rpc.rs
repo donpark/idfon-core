@@ -47,7 +47,6 @@ pub const METHOD_ALIASES: &[(&str, &str)] = &[
     ("peers", "peer.list"),
     ("peers.compact", "peer.list.compact"),
     ("events", "event.list"),
-    ("events.compact", "event.list.compact"),
     ("events.export", "event.export"),
     ("events.sync", "event.sync"),
     ("events.merge", "event.merge"),
