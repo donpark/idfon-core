@@ -6,9 +6,14 @@
 //! this module only traces.
 //!
 //! Process-wide, not per call: one attachment and one per-call record, which
-//! follow the newest call whose leg attached (call handles grow). An older
-//! call's leg re-attaching does not take them back, and only that call's stop
-//! folds the record. Per-call health is a follow-up.
+//! follow the newest call whose leg attached (call handles grow). The record
+//! names its call. A newer call's attach folds an older call's record (cut
+//! short, logged) and starts its own; an older call's leg re-attaching does
+//! not take them back. A call's stop folds its record and clears what was
+//! attached; a closed call, or one whose record was folded, never attaches
+//! again, so nothing it leaves behind carries into the next call (a leg that
+//! attached after its stop once left a sampler the next call's record
+//! continued). Per-call health is a follow-up.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -90,16 +95,23 @@ pub(crate) fn signals_of(subscription: &iroh_live::Subscription) -> watch::Recei
     rx
 }
 
+// What is attached belongs to the call [`OWNER`] names, and goes when that
+// call's record is folded ([`finish_call_sampling`]).
 static SIGNALS: Mutex<Option<watch::Receiver<NetworkSignals>>> = Mutex::new(None);
 /// Prefer the dedicated video subscription when measuring video admission;
 /// the parallel audio subscription can otherwise overwrite its signals.
 static VIDEO_SIGNALS: Mutex<Option<watch::Receiver<NetworkSignals>>> = Mutex::new(None);
+/// The owning call's received channel count (1 when unknown).
 static CHANNELS: AtomicU64 = AtomicU64::new(1);
 /// The endpoint of the attached session: where a merged check dials out.
 static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
 /// The attached session's connection: what the per-call record reads path
 /// state (direct/relay, path switches) from.
 static CONN: Mutex<Option<Connection>> = Mutex::new(None);
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
 
 /// Serve the health ALPN on a call session's router, alongside MoQ
 /// (`media::plane` mounts it once on the media plane's own endpoint).
@@ -108,39 +120,98 @@ pub(crate) fn serve(router: iroh::protocol::RouterBuilder) -> iroh::protocol::Ro
 }
 
 /// The call (media handle) the attachment and the record follow; 0 = none.
+/// Taken before [`CALL`] by everything that takes both.
 static OWNER: Mutex<u64> = Mutex::new(0);
 
 /// Attach call `call`'s live session connection and signals so checks and
 /// the per-call record can sample them. Call it when a subscription is
 /// established; the last one wins, and a re-attach (the re-subscribe loop)
 /// keeps the record accumulating rather than starting a new one. A call older
-/// than the one attached is ignored (health follows the newest call).
-pub(crate) fn attach(call: u64, endpoint: &Endpoint, conn: &Connection, signals: watch::Receiver<NetworkSignals>) {
-    let mut owner = OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
-    if *owner > call {
-        return;
-    }
-    *owner = call;
-    *ENDPOINT.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(endpoint.clone());
-    *CONN.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(conn.clone());
-    *SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
-    start_call_sampling();
-    drop(owner);
-}
-
-/// Attach the video leg separately so an audio resubscribe cannot replace the
-/// goodput source that gates video admission.
-pub(crate) fn attach_video(
-    call: u64,
+/// than the one attached is ignored (health follows the newest call); a newer
+/// one folds the older call's record and starts its own. A call that is
+/// unknown, closed, or whose record was folded at its stop is refused.
+/// Returns whether it attached.
+pub(crate) fn attach(
+    call: &crate::media::MediaCall,
     endpoint: &Endpoint,
     conn: &Connection,
     signals: watch::Receiver<NetworkSignals>,
-) {
-    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) > call {
-        return;
+) -> bool {
+    attach_leg(call, endpoint, conn, signals, false)
+}
+
+/// Attach the video leg separately so an audio resubscribe cannot replace the
+/// goodput source that gates video admission. Refused as [`attach`] is.
+pub(crate) fn attach_video(
+    call: &crate::media::MediaCall,
+    endpoint: &Endpoint,
+    conn: &Connection,
+    signals: watch::Receiver<NetworkSignals>,
+) -> bool {
+    attach_leg(call, endpoint, conn, signals, true)
+}
+
+fn attach_leg(
+    call: &crate::media::MediaCall,
+    endpoint: &Endpoint,
+    conn: &Connection,
+    signals: watch::Receiver<NetworkSignals>,
+    video: bool,
+) -> bool {
+    // A handle no open call has: nothing would ever fold its record.
+    if crate::media::lookup(call.id).is_none() {
+        return false;
     }
-    attach(call, endpoint, conn, signals.clone());
-    *VIDEO_SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
+    let mut owner = lock(&OWNER);
+    // Read under OWNER, which a close's fold takes after it marks the call:
+    // either this sees the mark, or the fold sees this attachment and clears
+    // it. Either way nothing outlives the call.
+    if call.closed() || call.record_folded() || *owner > call.id {
+        return false;
+    }
+    // Another call's record (an older call this one replaces) folds before
+    // its sources go, so it reads its own connection.
+    let other = {
+        let mut slot = lock(&CALL);
+        slot.take_if(|sampler| sampler.call != call.id)
+    };
+    if let Some(other) = other {
+        let open = crate::media::lookup(other.call).filter(|media| !media.closed());
+        tracing::info!(
+            target: "quality",
+            call = call.id,
+            replaced = other.call,
+            replaced_open = open.is_some(),
+            "health: another call's record folded; following this call"
+        );
+        let codecs = open.as_deref().map(crate::media::incoming_codecs).unwrap_or_default();
+        fold(other, codecs);
+    }
+    if *owner != call.id {
+        // Nothing the previous call attached carries into this one.
+        clear_sources();
+    }
+    *owner = call.id;
+    *lock(&ENDPOINT) = Some(endpoint.clone());
+    *lock(&CONN) = Some(conn.clone());
+    if video {
+        *lock(&VIDEO_SIGNALS) = Some(signals.clone());
+    }
+    *lock(&SIGNALS) = Some(signals);
+    start_call_sampling(call.id);
+    drop(owner);
+    true
+}
+
+/// Forget what is attached (under [`OWNER`]): the owning call's record was
+/// folded, or another call took over.
+fn clear_sources() {
+    *lock(&ENDPOINT) = None;
+    *lock(&CONN) = None;
+    *lock(&SIGNALS) = None;
+    *lock(&VIDEO_SIGNALS) = None;
+    *lock(&PATH_LOSS) = PathLoss::default();
+    CHANNELS.store(1, Ordering::Relaxed);
 }
 
 /// The video leg's signals while its subscription lives, else the audio
@@ -168,9 +239,13 @@ fn pick_signals(
     }
 }
 
-/// The live session's channel count, for the mono/stereo tips.
-pub(crate) fn set_channels(channels: u64) {
-    CHANNELS.store(channels.max(1), Ordering::Relaxed);
+/// Call `call`'s received channel count, for the mono/stereo tips. No-op
+/// unless health follows `call`.
+pub(crate) fn set_channels(call: u64, channels: u64) {
+    let owner = lock(&OWNER);
+    if *owner == call {
+        CHANNELS.store(channels.max(1), Ordering::Relaxed);
+    }
 }
 
 fn take_sample(signals: &watch::Receiver<NetworkSignals>) -> Sample {
@@ -264,6 +339,8 @@ static LAST_REPORT: Mutex<String> = Mutex::new(String::new());
 /// What one call accumulates between [`start_call_sampling`] and
 /// [`finish_call_sampling`].
 struct CallSampler {
+    /// The call (media handle) the record is of: only its notes fold in.
+    call: u64,
     stop: std::sync::Arc<AtomicBool>,
     started: Instant,
     started_wall_ms: u64,
@@ -352,12 +429,12 @@ pub(crate) fn network_summary() -> Option<NetworkSummary> {
     })
 }
 
-/// Sample the attached session for the length of a call. Starts with
-/// [`attach`]; the record is produced by [`finish_call_sampling`]. A re-attach
-/// (the re-subscribe loop) keeps the same record accumulating — only a fresh
-/// [`start_call_sampling`] with no record running begins one.
-fn start_call_sampling() {
-    let mut slot = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
+/// Sample the attached session for the length of call `call`. Starts with
+/// [`attach`] (which folds another call's record first); the record is
+/// produced by [`finish_call_sampling`]. A re-attach (the re-subscribe loop)
+/// keeps the same record accumulating.
+fn start_call_sampling(call: u64) {
+    let mut slot = lock(&CALL);
     if slot.is_some() {
         return;
     }
@@ -431,6 +508,7 @@ fn start_call_sampling() {
         }
     });
     *slot = Some(CallSampler {
+        call,
         stop,
         started,
         started_wall_ms: SystemTime::now()
@@ -455,11 +533,7 @@ fn start_call_sampling() {
 /// record (crate::video_rate, every tick). No-op unless `call` is the call
 /// health follows ([`attach`]) and it is sampling.
 pub(crate) fn note_video_rate(call: u64, stats: idfon_adapt::video_rate::RateStats) {
-    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) != call {
-        return;
-    }
-    let sampler = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(sampler) = sampler.as_ref() {
+    if let Some(sampler) = lock(&CALL).as_ref().filter(|sampler| sampler.call == call) {
         sampler
             .video_rate
             .lock()
@@ -474,11 +548,7 @@ pub(crate) fn note_video_rate(call: u64, stats: idfon_adapt::video_rate::RateSta
 /// every frame). No-op unless `call` is the call health follows and it is
 /// sampling.
 pub(crate) fn note_frame_wait(call: u64, wait: Duration, sender_bps: Option<u64>) {
-    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) != call {
-        return;
-    }
-    let sampler = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(sampler) = sampler.as_ref() {
+    if let Some(sampler) = lock(&CALL).as_ref().filter(|sampler| sampler.call == call) {
         sampler
             .frame_waits
             .lock()
@@ -492,11 +562,7 @@ pub(crate) fn note_frame_wait(call: u64, wait: Duration, sender_bps: Option<u64>
 /// changes. No-op unless `call` is the call health follows and it is
 /// sampling.
 pub(crate) fn note_tiles(call: u64, from: usize, to: usize, reason: &str, showing: usize) {
-    if *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) != call {
-        return;
-    }
-    let sampler = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(sampler) = sampler.as_ref() {
+    if let Some(sampler) = lock(&CALL).as_ref().filter(|sampler| sampler.call == call) {
         let mut tiles = sampler.tiles.lock().unwrap_or_else(|poison| poison.into_inner());
         if tiles.len() < 256 {
             tiles.push(idfon_media::health::TileStep {
@@ -552,55 +618,46 @@ pub(crate) fn note_liquid(way: LiquidWay, took: Duration) {
     }
 }
 
-/// Feed one decoded frame into the running call's audio fold (the decode
-/// loop's pts observations). Time runs from the record's own start, so a
-/// second subscribe leg (return-leg re-invite) keeps one timeline. No-op
-/// when no call is sampling.
-pub(crate) fn note_frame(pts_us: u64, pts_gap_us: u64) {
-    let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(call) = call.as_ref() {
-        let arrival_us = call.started.elapsed().as_micros() as u64;
-        call.audio
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .record(arrival_us, pts_us, pts_gap_us);
+// The audio notes below fold into call `call`'s record only: another call's
+// legs (call waiting, glare) never land in it.
+
+/// Feed one decoded frame of call `call` into its record's audio fold (the
+/// decode loop's pts observations). Time runs from the record's own start,
+/// so a second subscribe leg (return-leg re-invite) keeps one timeline.
+pub(crate) fn note_frame(call: u64, pts_us: u64, pts_gap_us: u64) {
+    if let Some(sampler) = lock(&CALL).as_ref().filter(|sampler| sampler.call == call) {
+        let arrival_us = sampler.started.elapsed().as_micros() as u64;
+        lock(&sampler.audio).record(arrival_us, pts_us, pts_gap_us);
     }
 }
 
-/// One playback write left `depth` of audio buffered ahead of the speaker:
-/// folded into the running call's playout depth. No-op when no call is
-/// sampling.
-pub(crate) fn note_playout(depth: std::time::Duration) {
-    let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(call) = call.as_ref() {
-        call.audio
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .record_playout(depth.as_micros() as u64);
-    }
+/// One playback write of call `call` left `depth` of audio buffered ahead of
+/// the speaker: folded into its record's playout depth.
+pub(crate) fn note_playout(call: u64, depth: std::time::Duration) {
+    with_audio(call, |audio| audio.record_playout(depth.as_micros() as u64));
 }
 
-/// Lost packets the decoder rebuilt or concealed, and holes too long to
-/// bridge, since the last call, folded into the call's record.
-pub(crate) fn note_losses(recovered: u64, concealed: u64, unbridged: u64) {
+/// Lost packets call `call`'s decoder rebuilt or concealed, and holes too
+/// long to bridge, since the last note, folded into its record.
+pub(crate) fn note_losses(call: u64, recovered: u64, concealed: u64, unbridged: u64) {
     if recovered == 0 && concealed == 0 && unbridged == 0 {
         return;
     }
-    with_audio(|audio| audio.record_losses(recovered, concealed, unbridged));
+    with_audio(call, |audio| audio.record_losses(recovered, concealed, unbridged));
 }
 
-/// The sender declared a pause (a silent talker): the quiet before its next
-/// frame is not a stall.
-pub(crate) fn note_pause() {
-    with_audio(AudioArrival::record_pause);
+/// Call `call`'s sender declared a pause (a silent talker): the quiet before
+/// its next frame is not a stall.
+pub(crate) fn note_pause(call: u64) {
+    with_audio(call, AudioArrival::record_pause);
 }
 
-/// Playout trouble the leg's pacing thread saw, folded into the call's record.
-pub(crate) fn note_playout_trouble(trouble: &idfon_media::seam::PlayoutTrouble) {
+/// Playout trouble a leg of call `call` saw, folded into its record.
+pub(crate) fn note_playout_trouble(call: u64, trouble: &idfon_media::seam::PlayoutTrouble) {
     if trouble.starvations.is_empty() && trouble.late_emits == 0 && trouble.caught_up.is_zero() {
         return;
     }
-    with_audio(|audio| {
+    with_audio(call, |audio| {
         for (_, quiet) in &trouble.starvations {
             audio.record_starvation(quiet.as_micros() as u64);
         }
@@ -609,11 +666,10 @@ pub(crate) fn note_playout_trouble(trouble: &idfon_media::seam::PlayoutTrouble) 
     });
 }
 
-/// Runs `f` on the sampling call's audio fold. No-op when no call is sampling.
-fn with_audio(f: impl FnOnce(&mut AudioArrival)) {
-    let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(call) = call.as_ref() {
-        f(&mut call.audio.lock().unwrap_or_else(|poison| poison.into_inner()));
+/// Runs `f` on call `call`'s audio fold. No-op unless `call` is sampling.
+fn with_audio(call: u64, f: impl FnOnce(&mut AudioArrival)) {
+    if let Some(sampler) = lock(&CALL).as_ref().filter(|sampler| sampler.call == call) {
+        f(&mut lock(&sampler.audio));
     }
 }
 
@@ -796,26 +852,35 @@ fn packet_counts(conn: &Connection) -> PacketCounts {
 
 /// Produce the per-call quality record at call `call`'s hangup: fold the
 /// call's timeline, path switches and audio stats; log it (telemetry); keep
-/// it for [`media_health_last_report`] so the shell can ship it to `Diag`.
-/// No-op unless health follows `media`. Reads the codecs from `media`
+/// it for [`media_health_last_report`] so the shell can ship it to `Diag`;
+/// clear what the call attached. No-op, past marking the call's record
+/// folded, unless health follows `media`. Reads the codecs from `media`
 /// itself: on a close the call has already left the open-call map.
 pub(crate) fn finish_call_sampling(media: &crate::media::MediaCall) {
-    {
-        let mut owner = OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
-        if *owner != media.id {
-            return;
-        }
-        *owner = 0;
-    }
-    let Some(call) = CALL.lock().unwrap_or_else(|poison| poison.into_inner()).take() else {
+    // From here no leg or watch of this call attaches again (`attach`).
+    media.fold_record();
+    let mut owner = lock(&OWNER);
+    if *owner != media.id {
         return;
-    };
-    call.stop.store(true, Ordering::Relaxed);
-    let json = serde_json::to_string(&build_record(&call, crate::media::incoming_codecs(media))).unwrap_or_default();
+    }
+    *owner = 0;
+    let sampler = lock(&CALL).take_if(|sampler| sampler.call == media.id);
+    if let Some(sampler) = sampler {
+        // Before the sources go: the record reads the call's connection.
+        fold(sampler, crate::media::incoming_codecs(media));
+    }
+    clear_sources();
+    drop(owner);
+}
+
+/// Stop `sampler` and fold its record: logged, and kept for
+/// [`media_health_last_report`].
+fn fold(sampler: CallSampler, codecs: crate::media::Codecs) {
+    sampler.stop.store(true, Ordering::Relaxed);
+    let json = serde_json::to_string(&build_record(&sampler, codecs)).unwrap_or_default();
     tracing::info!(target: "quality", "per-call record: {json}");
     eprintln!("[health] per-call record: {json}");
-    *LAST_REPORT.lock().unwrap_or_else(|poison| poison.into_inner()) = json;
-    *VIDEO_SIGNALS.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    *lock(&LAST_REPORT) = json;
 }
 
 /// The running call's record so far (`idfon_media::health::CallRecord`), read
@@ -823,11 +888,12 @@ pub(crate) fn finish_call_sampling(media: &crate::media::MediaCall) {
 /// when no call is being sampled. Same shape as [`media_health_last_report`].
 #[ffi_export]
 pub fn media_health_live_report() -> char_p::Box {
-    let owner = *OWNER.lock().unwrap_or_else(|poison| poison.into_inner());
-    let codecs = crate::media::lookup(owner)
+    let sampling = lock(&CALL).as_ref().map(|sampler| sampler.call);
+    let codecs = sampling
+        .and_then(crate::media::lookup)
         .map(|media| crate::media::incoming_codecs(&media))
         .unwrap_or_default();
-    let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let call = lock(&CALL);
     match call.as_ref() {
         Some(call) => serde_json::to_string(&build_record(call, codecs))
             .unwrap_or_default()
@@ -1027,6 +1093,18 @@ fn run_check(
         });
     });
     0
+}
+
+/// The call the running record is of, if one runs.
+#[cfg(test)]
+pub(crate) fn sampling_call() -> Option<u64> {
+    lock(&CALL).as_ref().map(|sampler| sampler.call)
+}
+
+/// Whether anything is attached: a connection, an endpoint or signals.
+#[cfg(test)]
+pub(crate) fn attached() -> bool {
+    lock(&CONN).is_some() || lock(&ENDPOINT).is_some() || lock(&SIGNALS).is_some() || lock(&VIDEO_SIGNALS).is_some()
 }
 
 #[cfg(test)]

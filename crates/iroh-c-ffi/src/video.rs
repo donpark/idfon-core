@@ -1152,7 +1152,7 @@ async fn play(
     let attach_health = || {
         if let Some(peer_session) = subscription.session() {
             crate::health::attach_video(
-                call.id,
+                call,
                 &plane.endpoint,
                 peer_session.connection(),
                 crate::health::signals_of(subscription),

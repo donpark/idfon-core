@@ -642,6 +642,10 @@ pub(crate) struct MediaCall {
     /// Set by `media_call_close` before it stops anything: an entry racing it
     /// that installs a publication, leg or video watch afterwards undoes it.
     closed: AtomicBool,
+    /// The call's health record was folded at its stop (crate::health): a
+    /// leg or video watch that attaches after it starts no second record,
+    /// which the next call's hang-up would otherwise ship as its own.
+    record_folded: AtomicBool,
     state: Mutex<CallState>,
     capture: Arc<Capture>,
     /// The broadcast name, random per call so a path cannot be guessed;
@@ -893,6 +897,7 @@ impl MediaCall {
             id,
             call_id: call_id.to_string(),
             closed: AtomicBool::new(false),
+            record_folded: AtomicBool::new(false),
             state: Mutex::new(CallState {
                 publication: None,
                 subscribers: HashMap::new(),
@@ -936,6 +941,17 @@ impl MediaCall {
 
     pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Marks the call's health record folded (its stop); whether it was
+    /// already.
+    pub(crate) fn fold_record(&self) -> bool {
+        self.record_folded.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether the call's health record was folded at its stop.
+    pub(crate) fn record_folded(&self) -> bool {
+        self.record_folded.load(Ordering::Relaxed)
     }
 
     fn focused(&self) -> bool {
@@ -3138,7 +3154,7 @@ async fn subscribe_decode_once(
         let signals = crate::health::signals_of(&subscription);
         // Health checks sample this session's downlink (docs/media-adaptation.md §B2.2).
         if let Some(conn) = peer_conn.as_ref() {
-            crate::health::attach(call.id, &session.endpoint, conn, signals.clone());
+            crate::health::attach(call, &session.endpoint, conn, signals.clone());
         }
         // The publisher writes an empty catalog first and adds the audio
         // rendition once its encoder is probed, so the first snapshot a
@@ -3244,7 +3260,7 @@ async fn subscribe_decode_once(
             channels: consumer.layout().channels(),
         };
         *channels_out = input.channels;
-        crate::health::set_channels(input.channels as u64);
+        crate::health::set_channels(call.id, input.channels as u64);
         // Shell playback renders remote call audio on the app's playback bus,
         // which is the VoiceProcessingIO echo reference (docs/audio-media.md);
         // the bundled device engine is the fallback when no callback is set.
@@ -3537,7 +3553,7 @@ async fn subscribe_decode_once(
                         if !paused {
                             tracing::debug!(target: "idfon.media", attempt, "publisher paused (silent talker)");
                             playback.set_paused(true);
-                            crate::health::note_pause();
+                            crate::health::note_pause(call.id);
                         }
                         paused = true;
                         // A declared pause: the link delivers, and a silent
@@ -3614,9 +3630,10 @@ async fn subscribe_decode_once(
             expected_pts_us = Some(pts_us + pts_gap_us);
             last_arrival = Some(arrived);
             // Per-call quality record: one fold tick per decoded frame (§C1).
-            crate::health::note_frame(pts_us as u64, pts_gap_us as u64);
+            crate::health::note_frame(call.id, pts_us as u64, pts_gap_us as u64);
             let losses = consumer.losses();
             crate::health::note_losses(
+                call.id,
                 losses.recovered.saturating_sub(losses_seen.recovered),
                 losses.concealed.saturating_sub(losses_seen.concealed),
                 losses.gaps.saturating_sub(losses_seen.gaps),
@@ -3636,7 +3653,7 @@ async fn subscribe_decode_once(
                     "audio starved"
                 );
             }
-            crate::health::note_playout_trouble(&trouble);
+            crate::health::note_playout_trouble(call.id, &trouble);
             media_samples += frame_samples;
             if let Some(timing) = timing.as_deref_mut() {
                 timing.push_str(&format!(
@@ -3650,7 +3667,7 @@ async fn subscribe_decode_once(
                     continue;
                 }
                 playback.write(&apply_playback_gain(&startup, call.focused()), pts_us as u64)?;
-                crate::health::note_playout(playback.buffered());
+                crate::health::note_playout(call.id, playback.buffered());
                 // What is buffered ends with this frame: its end plays once
                 // the buffer drains.
                 if anchors_video {
@@ -3678,7 +3695,7 @@ async fn subscribe_decode_once(
                     data = &data[excess_samples * 4..];
                 }
                 playback.write(&apply_playback_gain(data, call.focused()), pts_us as u64)?;
-                crate::health::note_playout(playback.buffered());
+                crate::health::note_playout(call.id, playback.buffered());
                 // Anchored at the end of what was written (a trim only cut
                 // its front): that end plays once the buffer drains. The
                 // start of the write would be one frame early, since the
@@ -5322,6 +5339,81 @@ mod tests {
 
         super::media_live_unsubscribe(call.handle);
         clear_playback_cb();
+    }
+
+    /// The health record follows one call and nothing carries into the next
+    /// (call waiting, glare): a newer call's attach folds the older call's
+    /// record and starts its own, another call's notes never land in it,
+    /// the stop folds it and clears what was attached, and a call that
+    /// stopped or closed never attaches again (an orphan record the next
+    /// call continued).
+    #[test]
+    fn the_health_record_follows_one_call_and_nothing_carries_into_the_next() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let a = TestCall::open();
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        let listener = remote_listener(&a);
+        let addr = publisher_addr(a.handle);
+        let node = listener.node.clone();
+        let session = super::tokio_executor(async move { node.connect(addr).await.expect("dial the publisher") });
+        let conn = session.connection().clone();
+        let attach = |call: &TestCall| {
+            let (_tx, signals) = tokio::sync::watch::channel(crate::health::NetworkSignals::default());
+            crate::health::attach(&call.call, &listener.endpoint, &conn, signals)
+        };
+        let frames = || -> u64 {
+            let json = crate::health::media_health_live_report().to_str().to_string();
+            let record: idfon_media::health::CallRecord = serde_json::from_str(&json).expect("live record");
+            record.audio.frames
+        };
+        crate::health::media_health_last_report();
+
+        assert!(attach(&a), "an open call attaches");
+        assert_eq!(crate::health::sampling_call(), Some(a.handle));
+        crate::health::note_frame(a.handle, 20_000, 20_000);
+        assert_eq!(frames(), 1);
+
+        // A newer call takes over: the older call's record folds, cut short,
+        // and the newer one starts its own.
+        let b = TestCall::open();
+        assert!(attach(&b), "a newer call attaches");
+        assert_eq!(crate::health::sampling_call(), Some(b.handle));
+        let folded = crate::health::media_health_last_report().to_str().to_string();
+        let folded: idfon_media::health::CallRecord = serde_json::from_str(&folded).expect("the older record");
+        assert_eq!(folded.audio.frames, 1, "the older call's record kept its own frames");
+        assert_eq!(frames(), 0, "the newer call's record starts empty");
+        crate::health::note_frame(a.handle, 40_000, 20_000);
+        assert_eq!(frames(), 0, "the older call's frames stay out of it");
+        crate::health::note_frame(b.handle, 20_000, 20_000);
+        assert_eq!(frames(), 1);
+        assert!(!attach(&a), "an older call never takes health back");
+
+        // The stop folds the record and clears what was attached.
+        super::media_live_stop(b.handle);
+        assert!(!crate::health::media_health_last_report().to_str().is_empty());
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(!crate::health::attached(), "nothing attached outlives the call");
+        assert!(!attach(&b), "a stopped call starts no second record");
+        assert_eq!(crate::health::sampling_call(), None);
+
+        // A closed call never attaches: its orphan record would be the next
+        // call's.
+        super::media_call_close(a.handle);
+        assert!(!attach(&a), "a closed call never attaches");
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(!crate::health::attached());
+
+        let c = TestCall::open();
+        assert!(attach(&c));
+        assert_eq!(frames(), 0, "the next call starts clean");
+        super::media_call_close(c.handle);
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(!crate::health::attached());
+        assert!(!crate::health::media_health_last_report().to_str().is_empty());
+        super::media_call_close(b.handle);
+        drop(session);
     }
 
     /// Hanging up the publication first leaves the listen leg resubscribing to
