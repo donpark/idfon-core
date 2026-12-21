@@ -1,0 +1,18 @@
+# Every piece of carried state must say what it belongs to and what ends it
+# (docs/carried-state.md). Seconds to run: no Rust build.
+name: carried-state
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 scripts/carried-state.py crates swift

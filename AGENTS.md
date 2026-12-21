@@ -269,6 +269,20 @@ reach, design the authorization first and add a negative test.
   check on the authenticated QUIC remote id (not a field in the payload), and
   ships with a test that a non-authorized peer is refused.
 
+## Carried state
+
+State that outlives what made it (a static, a singleton's field, a saved
+value, a queue, a memo kept past a call, a ring, a run or a build) says what
+it belongs to and what ends it, in a `// carried-state: scope=…, ends=…`
+comment; `scripts/carried-state.py crates swift` checks every site (CI runs
+it). A saved value that steers a decision is a memo (`idfon_core::memo`,
+IdfonShared `MemoSlot`): versioned, dated in wall-clock time (`Instant`
+stops while a phone sleeps) and expiring; a change to what it means, or a
+fix to how it is written, bumps its version. Unknown is not fresh. Code
+that finds itself stuck restores the function by itself (there is no
+support desk), and a fix to a writer also heals the values the bug already
+wrote. `docs/carried-state.md` has the rule and why.
+
 ## Regression zones
 
 Code that broke before in ways tests did not catch carries a

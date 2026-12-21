@@ -11,6 +11,7 @@ kept because it records decisions; **design** = not all implemented.
 | Doc | Covers | Read when |
 | --- | --- | --- |
 | `../AGENTS.md` | repository working rules, the **security invariants** (state sync own-account only, call media members-only, remote handlers check the QUIC remote id; each with its guard test) and the iOS shipping checklist (gated IPA, credentials, build numbers, upload verification, TestFlight push smoke test) | shipping an iOS update, checking agent workflow rules, or touching sync, call media, or any remote-reachable handler |
+| `carried-state.md` | state that outlives what made it (statics, singletons, saved values, memos): scope and end, version, expiry, the authority check, self-healing; the `carried-state:` annotation, `scripts/carried-state.py`, `idfon_core::memo` and IdfonShared `MemoSlot` | adding a static, a singleton field, a saved value or a queue; changing what a saved value means or how it is written; a failure path that could leave a user stuck |
 | `communication-model.md` | identities, peers, messages, grants | anything about the core model |
 | `daemon.md` | why there is a daemon at all; the daemon as packaging of the feature functions | questioning the process model |
 | `protocol.md` | daemon JSON IPC methods/params, contact requests (unknown senders), introductions (the signed token, `contact.introduce`/`contact.inspect`), short links (`contact.link`/`contact.resolve`) | adding/changing an RPC or a client |

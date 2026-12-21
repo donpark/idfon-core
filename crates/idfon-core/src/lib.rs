@@ -14,6 +14,7 @@ pub mod alpn;
 pub mod devices;
 #[cfg(all(feature = "relay-gate", not(target_family = "wasm")))]
 pub mod direct_gate;
+pub mod memo;
 pub mod path;
 // Gossip + tokio I/O are native-only; the wasm build (Cloudflare Worker) uses
 // only the security helpers in this file.
