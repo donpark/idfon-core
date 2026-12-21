@@ -81,7 +81,7 @@ pub(crate) fn start(call: u64, rendition: String, configured_bps: u64, channels:
         .get_or_insert_with(HashMap::new)
         .insert(call, Driver { task, followers });
     if let Some(previous) = previous {
-        previous.task.abort();
+        previous.end(call, "replaced");
     }
     true
 }
@@ -91,7 +91,16 @@ pub(crate) fn start(call: u64, rendition: String, configured_bps: u64, channels:
 pub(crate) fn stop(call: u64) {
     let driver = drivers().as_mut().and_then(|drivers| drivers.remove(&call));
     if let Some(driver) = driver {
-        driver.task.abort();
+        driver.end(call, "stopped");
+    }
+}
+
+impl Driver {
+    /// Abort the driver, and with it its followers.
+    fn end(self, call: u64, why: &str) {
+        self.task.abort();
+        let followers = self.followers.load(Ordering::Relaxed);
+        tracing::debug!(target: "idfon.media", call, followers, why, "audio ABR driver ended");
     }
 }
 
