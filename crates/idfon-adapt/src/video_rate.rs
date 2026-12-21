@@ -15,7 +15,11 @@
 //! The signal is the queue the call's own media builds on the path, plus
 //! loss. The viewer measures it ([`crate::forward_delay`]: how late every
 //! video frame arrives beyond the fastest recent delivery) and reports it back; the
-//! driver passes the report as [`Link::forward`]. Without a fresh report (a
+//! driver passes the report as [`Link::forward`]. A report that says the
+//! viewer's path just changed ([`Link::settling`]) is no queue signal either
+//! way: its baseline starts at the new path's delivery, queue and all, so
+//! the rate neither climbs nor drops on the queue until it settles (loss
+//! still drops it). Without a fresh report (a
 //! peer that sends none, or none yet) the queue is the session's smoothed
 //! round trip less the smallest one on the current path (the link sampler
 //! starts that minimum over on a path change). The round trip misleads in a
@@ -312,6 +316,10 @@ pub struct Link {
     /// ([`crate::forward_delay::Report::queue`]); `None` without a fresh
     /// report. Read in place of the round trip when set.
     pub forward: Option<Duration>,
+    /// The viewer's fresh report says its path changed lately
+    /// ([`crate::forward_delay::Report::settling`]): no queue reading, from
+    /// it or the round trip, and the rate holds (loss still drops it).
+    pub settling: bool,
 }
 
 impl From<&LinkSample> for Link {
@@ -331,6 +339,7 @@ impl From<&LinkSample> for Link {
             rung_bps: None,
             idle: false,
             forward: None,
+            settling: false,
         }
     }
 }
@@ -369,6 +378,9 @@ pub struct RateStats {
     pub held_queue: u32,
     /// Held: within [`HOLD`] of a drop, or a drop within its gap.
     pub held_drop: u32,
+    /// Held: the viewer's path changed lately and its baseline settles
+    /// ([`Link::settling`]).
+    pub held_settling: u32,
     /// Held: no video going out ([`Link::idle`]), or no rung's rate yet (one
     /// just started).
     pub no_video: u32,
@@ -396,6 +408,7 @@ impl RateStats {
         self.returned += other.returned;
         self.held_queue += other.held_queue;
         self.held_drop += other.held_drop;
+        self.held_settling += other.held_settling;
         self.no_video += other.no_video;
         self.capped += other.capped;
         self.dropped_queue += other.dropped_queue;
@@ -544,6 +557,8 @@ impl RateControl {
         self.last = Some(now);
         let t = self.tuning;
         let (queue, source) = match (link.forward, link.rtt, link.min_rtt) {
+            // A new baseline on the viewer's path: no reading.
+            _ if link.settling => (Duration::ZERO, None),
             (Some(forward), _, _) => (forward, Some(Source::Viewer)),
             (None, Some(rtt), Some(min)) => {
                 let read = match t.signal {
@@ -641,6 +656,11 @@ impl RateControl {
         }
         if since_drop.is_some_and(|since| since < HOLD) {
             self.stats.held_drop += 1;
+            return None;
+        }
+        // No queue reading says there is headroom.
+        if link.settling {
+            self.stats.held_settling += 1;
             return None;
         }
         // The floor lifts the climb threshold, never to the drop's.
@@ -936,6 +956,49 @@ mod tests {
             .sample(t0 + TICK, forward(45, 0))
             .expect("the forward queue drops the target");
         assert_eq!((change.reason, change.queue), ("queue", MS * 45));
+    }
+
+    /// While the viewer's path settles, its report is no signal either way:
+    /// no climb on its missing queue, no drop on the round trip's; loss still
+    /// drops the rate. A path that flaps holds the rate until it holds.
+    #[test]
+    fn a_settling_viewer_path_holds_the_rate() {
+        let t0 = Instant::now();
+        let settling = |rtt_queue_ms: u64| Link {
+            forward: None,
+            settling: true,
+            ..link(rtt_queue_ms, 500_000)
+        };
+        let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        // Ten seconds of flapping: a clear reading would climb, a queued one
+        // drop; neither moves the rate.
+        for tick in 0..50 {
+            let rtt_queue_ms = if tick % 2 == 0 { 0 } else { 120 };
+            assert_eq!(
+                control.sample(t0 + TICK * tick, settling(rtt_queue_ms)),
+                None,
+                "tick {tick}"
+            );
+        }
+        assert_eq!(control.applied(), 700_000);
+        let stats = control.stats();
+        assert_eq!((stats.held_settling, stats.ticks), (50, 50), "{stats:?}");
+        assert_eq!(stats.viewer_readings, 0);
+        // Settled, the report steers again.
+        let change = control
+            .sample(
+                t0 + TICK * 60,
+                Link {
+                    forward: Some(MS * 2),
+                    ..link(0, 500_000)
+                },
+            )
+            .expect("a clear settled path climbs");
+        assert_eq!(change.reason, "clear");
+        // Loss still drops the rate while the path settles.
+        let mut control = RateControl::new(700_000, FLOOR_BPS, 2_000_000);
+        let changes = run_lossy(&mut control, t0, 3.0, settling(0), |_| 4);
+        assert!(changes.iter().any(|change| change.reason == "loss"), "{changes:?}");
     }
 
     #[test]

@@ -57,6 +57,29 @@ pub(crate) struct Wire {
     p50_us: u64,
     max_us: u64,
     frames: u32,
+    /// The path changed lately: the queue is no signal yet
+    /// ([`Report::settling`]). Absent from older peers, which never say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    settling: bool,
+}
+
+/// What a viewer's fresh report says of the path to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// The standing queue.
+    Queue(Duration),
+    /// Its path changed lately: no queue signal either way yet.
+    Settling,
+}
+
+impl Heard {
+    /// The standing queue, if this is one.
+    pub(crate) fn queue(self) -> Option<Duration> {
+        match self {
+            Self::Queue(queue) => Some(queue),
+            Self::Settling => None,
+        }
+    }
 }
 
 /// Each sender's entry, by endpoint id.
@@ -88,18 +111,31 @@ pub(crate) struct Forward {
 }
 
 impl Forward {
-    /// A video frame from `peer` arrived at `arrival`, stamped `pts_us`. Its
-    /// wait beyond the fastest recent frame, if it had timing.
-    pub(crate) fn record(&self, peer: EndpointId, arrival: Instant, pts_us: u64) -> Option<Duration> {
-        lock(&self.measured).entry(peer).or_default().record(arrival, pts_us)
+    /// A video frame from `peer` arrived at `arrival` over path `path` (any
+    /// value that changes with the path), stamped `pts_us`. Its wait beyond
+    /// the fastest recent frame on that path, if it had timing. A new path
+    /// starts the measure over ([`ForwardDelay::record`]).
+    pub(crate) fn record(&self, peer: EndpointId, arrival: Instant, pts_us: u64, path: u64) -> Option<Duration> {
+        lock(&self.measured)
+            .entry(peer)
+            .or_default()
+            .record(arrival, pts_us, path)
     }
 
-    /// The standing queue `viewer` last reported on the path to it, if fresh.
-    pub(crate) fn queue_to(&self, viewer: &EndpointId, now: Instant) -> Option<Duration> {
+    /// What `viewer` last reported on the path to it, if fresh: the
+    /// standing queue, or [`Heard::Settling`] while its path's baseline is
+    /// new.
+    pub(crate) fn queue_to(&self, viewer: &EndpointId, now: Instant) -> Option<Heard> {
         lock(&self.heard)
             .get(viewer)
             .filter(|(at, _)| now.saturating_duration_since(*at) <= FRESH)
-            .map(|(_, report)| report.queue)
+            .map(|(_, report)| {
+                if report.settling {
+                    Heard::Settling
+                } else {
+                    Heard::Queue(report.queue)
+                }
+            })
     }
 
     /// Our video now goes out at `bps`, or follows no one viewer (`None`).
@@ -137,6 +173,7 @@ impl Forward {
                         p50_us: report.p50.as_micros() as u64,
                         max_us: report.max.as_micros() as u64,
                         frames: report.frames,
+                        settling: report.settling,
                     },
                 ))
             })
@@ -149,6 +186,7 @@ impl Forward {
             p50: Duration::from_micros(wire.p50_us),
             max: Duration::from_micros(wire.max_us),
             frames: wire.frames,
+            settling: wire.settling,
         };
         lock(&self.heard).insert(viewer, (Instant::now(), report));
     }
@@ -305,7 +343,7 @@ mod tests {
         let start = Instant::now();
         for n in 0..10u32 {
             let sent = Duration::from_millis(33) * n;
-            viewer.record(sender, start + sent, 1_000 + sent.as_micros() as u64);
+            viewer.record(sender, start + sent, 1_000 + sent.as_micros() as u64, 0);
         }
         let reports = viewer.take_reports();
         let wire = reports.get(&sender.to_string()).expect("the sender's entry");
@@ -318,18 +356,60 @@ mod tests {
             sending_bps: None,
         };
         let text = serde_json::to_string(&value).expect("encodes");
+        assert!(!text.contains("settling"), "only said while true: {text}");
         let back: Value = serde_json::from_str(&text).expect("decodes");
         let ours = Forward::default();
         let from = id(2);
         ours.heard(from, back.peers[&sender.to_string()]);
         let now = Instant::now();
-        assert_eq!(ours.queue_to(&from, now), Some(Duration::ZERO));
+        assert_eq!(ours.queue_to(&from, now), Some(Heard::Queue(Duration::ZERO)));
         assert_eq!(ours.queue_to(&id(3), now), None, "another viewer reported nothing");
         assert_eq!(
             ours.queue_to(&from, now + FRESH * 2),
             None,
             "a stale report is not used"
         );
+    }
+
+    /// A viewer whose path just changed says so, and its sender reads no
+    /// queue from it; an older viewer's entry (no such field) reads as
+    /// settled.
+    #[test]
+    fn a_new_path_reaches_the_sender_as_settling() {
+        let sender = id(1);
+        let viewer = Forward::default();
+        let start = Instant::now();
+        for n in 0..10u32 {
+            let sent = Duration::from_millis(33) * n;
+            viewer.record(sender, start + sent, 1_000 + sent.as_micros() as u64, 0);
+        }
+        viewer.take_reports();
+        for n in 10..20u32 {
+            let sent = Duration::from_millis(33) * n;
+            viewer.record(
+                sender,
+                start + sent + Duration::from_millis(150),
+                1_000 + sent.as_micros() as u64,
+                1,
+            );
+        }
+        let value = Value {
+            peers: viewer.take_reports(),
+            sending_bps: None,
+        };
+        let text = serde_json::to_string(&value).expect("encodes");
+        let back: Value = serde_json::from_str(&text).expect("decodes");
+        let ours = Forward::default();
+        let from = id(2);
+        ours.heard(from, back.peers[&sender.to_string()]);
+        let now = Instant::now();
+        assert_eq!(ours.queue_to(&from, now), Some(Heard::Settling));
+        assert_eq!(ours.queue_to(&from, now).and_then(Heard::queue), None);
+
+        let old: Wire =
+            serde_json::from_str(r#"{"queue_us":40000,"p50_us":0,"max_us":0,"frames":5}"#).expect("decodes");
+        ours.heard(from, old);
+        assert_eq!(ours.queue_to(&from, now), Some(Heard::Queue(Duration::from_millis(40))));
     }
 
     #[test]

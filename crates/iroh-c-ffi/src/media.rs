@@ -199,6 +199,10 @@ mod redundancy {
     pub const DRED: u8 = 3;
 }
 static REDUNDANCY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(redundancy::AUTO);
+/// `MediaCall::audio_redundancy` of a track with no Opus rendition.
+const REDUNDANCY_NONE: u8 = u8::MAX;
+/// `MediaCall::audio_redundancy` before the call built a track.
+const REDUNDANCY_UNKNOWN: u8 = u8::MAX - 1;
 
 /// The redundancy mode in effect for a call: an explicit override (the
 /// ladder's `media_audio_set_fec`), else the automatic §D7.1 split — DRED for
@@ -220,14 +224,21 @@ fn redundancy_for(override_mode: u8, codec: AudioCodec, channels: u32, video: bo
     }
 }
 
-/// The call's audio encoding with the redundancy mode applied — the one place
-/// both construction sites (`start_live` and the track rebuild) mirror.
-fn call_options(codec: AudioCodec, sample_rate: u32, channels: u32, video: bool) -> anyhow::Result<AudioOptions> {
+/// The call's audio encoding with redundancy override `redundancy` (what
+/// [`REDUNDANCY`] held when the build began) applied — the one place both
+/// construction sites (`start_live` and the track rebuild) mirror.
+fn call_options(
+    redundancy: u8,
+    codec: AudioCodec,
+    sample_rate: u32,
+    channels: u32,
+    video: bool,
+) -> anyhow::Result<AudioOptions> {
     let layout = moq_audio::Layout::from_channels(channels)
         .map_err(|err| anyhow::anyhow!("audio channels {channels}: {err}"))?;
     let mut options = AudioOptions::new(sample_rate, layout);
     options.codec = codec;
-    let mode = redundancy_for(REDUNDANCY.load(Ordering::Relaxed), codec, channels, video);
+    let mode = redundancy_for(redundancy, codec, channels, video);
     // BITRATE is per channel: stereo speech wants ~64 kbps at the 32 kbps
     // default (music wants `media_audio_set_bitrate`). DRED and the stereo
     // image both need the 48 kbps per channel floor (docs/media-adaptation.md
@@ -497,15 +508,23 @@ impl DecodeWait {
 /// position and codec (`rendition_name`); one source feeds every encoder,
 /// resampled per rendition by moq-audio.
 fn call_renditions(
+    redundancy: u8,
     codec: AudioCodec,
     sample_rate: u32,
     channels: u32,
     video: bool,
 ) -> anyhow::Result<Vec<AudioOptions>> {
-    let mut renditions = vec![call_options(codec, sample_rate, channels, video)?];
+    let mut renditions = vec![call_options(redundancy, codec, sample_rate, channels, video)?];
     match codec {
-        AudioCodec::Liquid => renditions.push(call_options(AudioCodec::Opus, sample_rate, channels, video)?),
+        AudioCodec::Liquid => renditions.push(call_options(
+            redundancy,
+            AudioCodec::Opus,
+            sample_rate,
+            channels,
+            video,
+        )?),
         AudioCodec::Opus if moq_audio::external::liquid_available() => renditions.push(call_options(
+            redundancy,
             AudioCodec::Liquid,
             moq_audio::external::liquid::SAMPLE_RATE,
             1,
@@ -642,6 +661,16 @@ pub(crate) struct MediaCall {
     /// Set by `media_call_close` before it stops anything: an entry racing it
     /// that installs a publication, leg or video watch afterwards undoes it.
     closed: AtomicBool,
+    /// The call's health record was folded at its stop (crate::health): a
+    /// leg or video watch that attaches after it starts no second record,
+    /// which the next call's hang-up would otherwise ship as its own. A
+    /// republish on the handle (stereo, a route change) clears it, and the
+    /// record continues.
+    record_folded: AtomicBool,
+    /// The redundancy mode its live audio track's Opus rendition was built
+    /// with ([`opus_redundancy`]): [`REDUNDANCY_NONE`] for a track with no
+    /// Opus rendition, [`REDUNDANCY_UNKNOWN`] before the first.
+    audio_redundancy: AtomicU8,
     state: Mutex<CallState>,
     capture: Arc<Capture>,
     /// The broadcast name, random per call so a path cannot be guessed;
@@ -732,7 +761,10 @@ struct Capture {
     /// must match it: the encoder's PCM layout is fixed when the track is created.
     push_channels: AtomicU32,
     queue_rate: AtomicUsize,
-    /// Largest single capture push seen, so the trim target fits the device.
+    /// Largest single capture push seen since the publish, so the trim
+    /// target fits the device. Starts over with each publish and at the
+    /// stop: a device that pushed in large bursts (a route's buffer size)
+    /// must not keep a later device's queue, and its latency, that deep.
     max_burst: AtomicUsize,
     audio_queue: Mutex<Option<Arc<Mutex<VecDeque<f32>>>>>,
     /// The newest pushed camera frame, waiting for the encoder.
@@ -893,6 +925,8 @@ impl MediaCall {
             id,
             call_id: call_id.to_string(),
             closed: AtomicBool::new(false),
+            record_folded: AtomicBool::new(false),
+            audio_redundancy: AtomicU8::new(REDUNDANCY_UNKNOWN),
             state: Mutex::new(CallState {
                 publication: None,
                 subscribers: HashMap::new(),
@@ -936,6 +970,38 @@ impl MediaCall {
 
     pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Marks the call's health record folded (its stop); whether it was
+    /// already.
+    pub(crate) fn fold_record(&self) -> bool {
+        self.record_folded.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether the call's health record was folded at its stop.
+    pub(crate) fn record_folded(&self) -> bool {
+        self.record_folded.load(Ordering::Relaxed)
+    }
+
+    /// What its live audio track's Opus rendition was built with: `None`
+    /// before any track, `Some(None)` for a track without Opus.
+    fn applied_redundancy(&self) -> Option<Option<u8>> {
+        match self.audio_redundancy.load(Ordering::Relaxed) {
+            REDUNDANCY_UNKNOWN => None,
+            REDUNDANCY_NONE => Some(None),
+            mode => Some(Some(mode)),
+        }
+    }
+
+    fn set_applied_redundancy(&self, mode: Option<u8>) {
+        self.audio_redundancy
+            .store(mode.unwrap_or(REDUNDANCY_NONE), Ordering::Relaxed);
+    }
+
+    /// The call published again: its record may resume. Whether it was
+    /// folded.
+    pub(crate) fn unfold_record(&self) -> bool {
+        self.record_folded.swap(false, Ordering::Relaxed)
     }
 
     fn focused(&self) -> bool {
@@ -1939,7 +2005,7 @@ fn hevc_encoder() -> bool {
     false
 }
 
-/// Whether this device opens an HEVC encoder. Asked once per process (~5 ms).
+/// Whether this device opens an HEVC encoder (~5 ms to ask).
 ///
 /// Apple platforms only: there the encoder is the OS's own VideoToolbox, which
 /// Apple licenses for the device. Elsewhere moq-video would reach for a GPU
@@ -1947,15 +2013,40 @@ fn hevc_encoder() -> bool {
 /// the OS-codec reasoning does not cover. Never bundle a software HEVC codec.
 #[cfg(target_vendor = "apple")]
 fn hevc_encoder() -> bool {
-    static OPENS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OPENS.get_or_init(|| {
+    static OPENS: AtomicBool = AtomicBool::new(false);
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    probe_once_it_opens(&OPENS, &REFUSED, || {
         let rate = moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate");
         let mut probe = moq_video::encode::Config::new(480, 854, rate);
         probe.codec = VideoCodec::H265;
         moq_video::encode::Encoder::new(&probe)
-            .inspect_err(|err| tracing::info!(target: "quality", %err, "no HEVC encoder"))
+            .inspect_err(
+                |err| tracing::info!(target: "quality", %err, "no HEVC encoder; asking again at the next publish"),
+            )
             .is_ok()
     })
+}
+
+/// Runs `probe` until it says yes once, then answers yes without asking.
+/// A no is not kept: VideoToolbox refuses an encoder to an app in the
+/// background, and a refusal kept for the launch left every later call on
+/// H.264 until the app was killed. `refused` remembers that the last probe
+/// said no, so the yes that follows is logged as healed.
+#[cfg(any(target_vendor = "apple", test))]
+fn probe_once_it_opens(opens: &AtomicBool, refused: &AtomicBool, probe: impl FnOnce() -> bool) -> bool {
+    if opens.load(Ordering::Relaxed) {
+        return true;
+    }
+    let yes = probe();
+    if yes {
+        opens.store(true, Ordering::Relaxed);
+        if refused.swap(false, Ordering::Relaxed) {
+            tracing::info!(target: "quality", "HEVC encoder opens now (an earlier probe was refused)");
+        }
+    } else {
+        refused.store(true, Ordering::Relaxed);
+    }
+    yes
 }
 
 /// Publish `call`'s media with `config` (or republish it at the same path:
@@ -1985,6 +2076,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
     capture.queue_rate.store(sample_rate as usize, Ordering::Relaxed);
     capture.underruns.store(0, Ordering::Relaxed);
     capture.overflows.store(0, Ordering::Relaxed);
+    capture.max_burst.store(0, Ordering::Relaxed);
     if push_audio {
         // Capture starts before the publisher so permission/device setup can
         // overlap network startup. Discard that startup backlog rather than
@@ -2031,7 +2123,8 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         )?;
         tracing::info!(target: "idfon.media", "live broadcast created");
         if audio {
-            let renditions = call_renditions(codec, sample_rate, channels, video)?;
+            let redundancy = REDUNDANCY.load(Ordering::Relaxed);
+            let renditions = call_renditions(redundancy, codec, sample_rate, channels, video)?;
             // Audio ABR (docs/media-adaptation.md §C5): the Opus rendition follows the
             // sessions' send estimates (crate::abr). Started after the audio is set.
             let abr = opus_abr_target(&renditions);
@@ -2050,6 +2143,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
                 Box::new(DeviceAudioCapture::new(None))
             };
             broadcast.set_audio_renditions(source.into_source(), audio_renditions_of(renditions))?;
+            call.set_applied_redundancy(opus_redundancy(redundancy, codec, channels, video));
             if let Some((rendition, total, channels)) = abr {
                 crate::abr::start(call.id, rendition, total, channels);
             }
@@ -2099,6 +2193,9 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         Ok(ticket) => {
             call.set_error(None);
             *lock(&call.live_config) = Some(config);
+            // A republish after a stop (stereo, a route change) continues
+            // the call's health record.
+            crate::health::resume_call_sampling(call);
             Ok(ticket)
         }
         Err(err) => {
@@ -2381,6 +2478,7 @@ fn stop_live(call: &MediaCall) {
     capture.video_enabled.store(false, Ordering::Relaxed);
     let underruns = capture.underruns.swap(0, Ordering::Relaxed);
     let overflows = capture.overflows.swap(0, Ordering::Relaxed);
+    capture.max_burst.store(0, Ordering::Relaxed);
     if underruns > 0 || overflows > 0 {
         // The daemon log, which a phone keeps (stderr it does not).
         tracing::info!(
@@ -2418,10 +2516,13 @@ const SUB_RECONNECTING: u8 = 3;
 const SUB_FAILED: u8 = 4;
 
 /// When the OS last reported an interface change (NWPathMonitor). For a short
-/// grace window the stall watchdog waits 500 ms instead of 2 s, so a path
-/// switch is caught as it happens rather than after the old path has been
-/// silent for 2 s.
+/// grace window the stall watchdog of an attempt that started before it waits
+/// 1.5 s instead of 2-4 s, so a path switch is caught as it happens rather
+/// than after the old path has been silent that long ([`stall_window`]).
 static PATH_CHANGED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How long after a path change an attempt that started before it gets the
+/// short stall window.
+const PATH_CHANGE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// What the call's listening legs are doing: 0 idle, 1 connecting, 2 playing
 /// (audio, or the far side's declared silence), 3 reconnecting, 4 failed. 0
@@ -2630,12 +2731,17 @@ fn setup_stalled(
     redial
 }
 
-fn stall_window(call: &MediaCall, relay: bool) -> std::time::Duration {
-    let recent_path = PATH_CHANGED_AT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .map(|at| at.elapsed() < std::time::Duration::from_secs(15))
-        .unwrap_or(false);
+/// The stall window of an attempt that started at `attempt_started`
+/// (see [`normal_stall_window`] for the rest).
+///
+/// A path change shortens it only for an attempt that started before the
+/// change: one that started after it already runs on the new network, and
+/// has nothing to notice. The change is process-wide and was never cleared,
+/// so every attempt for 15 s after it got the short window; iOS reported
+/// one at launch, and calls placed then cut their first attempts short.
+fn stall_window(call: &MediaCall, relay: bool, attempt_started: std::time::Instant) -> std::time::Duration {
+    let changed_at = *PATH_CHANGED_AT.lock().unwrap_or_else(|poison| poison.into_inner());
+    let recent_path = changed_at.is_some_and(|at| attempt_started < at && at.elapsed() < PATH_CHANGE_GRACE);
     if recent_path || call.sub_kick.load(Ordering::Relaxed) {
         std::time::Duration::from_millis(1_500)
     } else {
@@ -3138,7 +3244,7 @@ async fn subscribe_decode_once(
         let signals = crate::health::signals_of(&subscription);
         // Health checks sample this session's downlink (docs/media-adaptation.md §B2.2).
         if let Some(conn) = peer_conn.as_ref() {
-            crate::health::attach(call.id, &session.endpoint, conn, signals.clone());
+            crate::health::attach(call, &session.endpoint, conn, signals.clone());
         }
         // The publisher writes an empty catalog first and adds the audio
         // rendition once its encoder is probed, so the first snapshot a
@@ -3244,7 +3350,7 @@ async fn subscribe_decode_once(
             channels: consumer.layout().channels(),
         };
         *channels_out = input.channels;
-        crate::health::set_channels(input.channels as u64);
+        crate::health::set_channels(call.id, input.channels as u64);
         // Shell playback renders remote call audio on the app's playback bus,
         // which is the VoiceProcessingIO echo reference (docs/audio-media.md);
         // the bundled device engine is the fallback when no callback is set.
@@ -3393,9 +3499,9 @@ async fn subscribe_decode_once(
                     pause_backstop()
                 }
             } else if first_frame_seen {
-                stall_window(call, relay)
+                stall_window(call, relay, attempt_started)
             } else {
-                stall_window(call, relay).max(normal_stall_window(relay))
+                stall_window(call, relay, attempt_started).max(normal_stall_window(relay))
             };
             if last_frame.elapsed() >= window {
                 let open_paths = peer_conn.as_ref().map(|conn| conn.paths().len());
@@ -3537,7 +3643,7 @@ async fn subscribe_decode_once(
                         if !paused {
                             tracing::debug!(target: "idfon.media", attempt, "publisher paused (silent talker)");
                             playback.set_paused(true);
-                            crate::health::note_pause();
+                            crate::health::note_pause(call.id);
                         }
                         paused = true;
                         // A declared pause: the link delivers, and a silent
@@ -3614,9 +3720,10 @@ async fn subscribe_decode_once(
             expected_pts_us = Some(pts_us + pts_gap_us);
             last_arrival = Some(arrived);
             // Per-call quality record: one fold tick per decoded frame (§C1).
-            crate::health::note_frame(pts_us as u64, pts_gap_us as u64);
+            crate::health::note_frame(call.id, pts_us as u64, pts_gap_us as u64);
             let losses = consumer.losses();
             crate::health::note_losses(
+                call.id,
                 losses.recovered.saturating_sub(losses_seen.recovered),
                 losses.concealed.saturating_sub(losses_seen.concealed),
                 losses.gaps.saturating_sub(losses_seen.gaps),
@@ -3636,7 +3743,7 @@ async fn subscribe_decode_once(
                     "audio starved"
                 );
             }
-            crate::health::note_playout_trouble(&trouble);
+            crate::health::note_playout_trouble(call.id, &trouble);
             media_samples += frame_samples;
             if let Some(timing) = timing.as_deref_mut() {
                 timing.push_str(&format!(
@@ -3650,7 +3757,7 @@ async fn subscribe_decode_once(
                     continue;
                 }
                 playback.write(&apply_playback_gain(&startup, call.focused()), pts_us as u64)?;
-                crate::health::note_playout(playback.buffered());
+                crate::health::note_playout(call.id, playback.buffered());
                 // What is buffered ends with this frame: its end plays once
                 // the buffer drains.
                 if anchors_video {
@@ -3678,7 +3785,7 @@ async fn subscribe_decode_once(
                     data = &data[excess_samples * 4..];
                 }
                 playback.write(&apply_playback_gain(data, call.focused()), pts_us as u64)?;
-                crate::health::note_playout(playback.buffered());
+                crate::health::note_playout(call.id, playback.buffered());
                 // Anchored at the end of what was written (a trim only cut
                 // its front): that end plays once the buffer drains. The
                 // start of the write would be one frame early, since the
@@ -4097,28 +4204,62 @@ pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
 /// mode (FEC off, the LBRR copy would couple the channels), auto stereo-off
 /// is resilience mode (FEC on, the measured recovery win is mono speech).
 /// `fec` on selects the `inband` redundancy mode; off returns to the
-/// automatic split ([`redundancy_for`]). Returns 0 on success, 1 when no call
-/// has a live audio track.
+/// automatic split ([`redundancy_for`]). Only a call whose Opus encoding
+/// the change moves is rebuilt: a rebuild restarts the encoder, and the app
+/// sets the mode on every call start, which used to rebuild every call's
+/// track (the new call's just after its publish) for nothing. Returns 0 on
+/// success, 1 when no call has a live audio track (or a rebuild failed).
+///
+/// Each call's track is compared with what it was built with
+/// (`MediaCall::audio_redundancy`), not with the last setting: a rebuild
+/// that failed leaves the track on its old mode, and the next call of this
+/// entry, the same mode or not, tries it again.
 #[ffi_export]
 pub fn media_audio_set_fec(fec: u8) -> u8 {
-    REDUNDANCY.store(
-        if fec != 0 { redundancy::INBAND } else { redundancy::AUTO },
-        Ordering::Relaxed,
-    );
-    let mut rebuilt = false;
+    let mode = if fec != 0 { redundancy::INBAND } else { redundancy::AUTO };
+    REDUNDANCY.store(mode, Ordering::Relaxed);
+    let mut ok = false;
     for call in every_call() {
-        rebuilt |= rebuild_audio_track(&call);
+        let Some(config) = lock(&call.live_config).clone().filter(|config| config.audio) else {
+            continue;
+        };
+        let want = opus_redundancy(mode, config.codec, config.channels, config.video);
+        let have = call.applied_redundancy();
+        if have == Some(want) {
+            ok = true;
+            continue;
+        }
+        tracing::info!(target: "idfon.media", call = call.id, ?have, ?want, "audio redundancy differs: rebuilding the track");
+        if rebuild_audio_track(&call, mode) {
+            ok = true;
+        } else {
+            tracing::warn!(target: "idfon.media", call = call.id, "audio track rebuild failed; the next set tries again");
+        }
     }
-    u8::from(!rebuilt)
+    u8::from(!ok)
 }
 
-/// Replace the call's live audio track with one built from the current
-/// [`call_options`]. Replacing restarts the encoder, which the ladder's
+/// The redundancy mode override `mode` gives a call's Opus rendition, if
+/// the call has one: the only encoding the mode changes (LiquidCodec carries
+/// its own redundancy, PCM none). Follows [`call_renditions`]: an Opus
+/// call's first rendition, a LiquidCodec call's Opus alternate.
+fn opus_redundancy(mode: u8, codec: AudioCodec, channels: u32, video: bool) -> Option<u8> {
+    matches!(codec, AudioCodec::Opus | AudioCodec::Liquid)
+        .then(|| redundancy_for(mode, AudioCodec::Opus, channels, video))
+}
+
+/// The calls whose audio track was rebuilt, in order, for the test that
+/// checks only changed ones are.
+#[cfg(test)]
+static AUDIO_REBUILT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Replace the call's live audio track with one built from
+/// [`call_options`] with redundancy override `redundancy`. Replacing restarts the encoder, which the ladder's
 /// channel change costs anyway. Runs inside the shared executor: the shells
 /// call the FFI entries from bare threads (Swift `Task.detached`), where tokio
 /// timers panic with "there is no reactor running" — `into_source` builds a
 /// time-based stream. Returns whether the call had a live audio track.
-fn rebuild_audio_track(call: &MediaCall) -> bool {
+fn rebuild_audio_track(call: &MediaCall, redundancy: u8) -> bool {
     tokio_executor(async move {
         let setup = lock(&call.live_config).clone();
         let Some(LiveConfig {
@@ -4133,7 +4274,7 @@ fn rebuild_audio_track(call: &MediaCall) -> bool {
         else {
             return false;
         };
-        let Ok(renditions) = call_renditions(codec, sample_rate, channels, video) else {
+        let Ok(renditions) = call_renditions(redundancy, codec, sample_rate, channels, video) else {
             return false;
         };
         // The shell queue is shared across replaces, so a push source keeps
@@ -4167,6 +4308,9 @@ fn rebuild_audio_track(call: &MediaCall) -> bool {
             return false;
         }
         drop(state);
+        call.set_applied_redundancy(opus_redundancy(redundancy, codec, channels, video));
+        #[cfg(test)]
+        lock(&AUDIO_REBUILT).push(call.id);
         // The replaced encoders start at their configured rates: restart ABR from there.
         match abr {
             Some((rendition, total, channels)) => {
@@ -4725,6 +4869,27 @@ mod tests {
         assert!(super::hevc_encoder());
     }
 
+    /// A refused probe (VideoToolbox in the background) is asked again at
+    /// the next publish; a yes is kept.
+    #[test]
+    fn a_refused_hevc_probe_is_asked_again_and_a_yes_is_kept() {
+        use std::sync::atomic::AtomicBool;
+        let (opens, refused) = (AtomicBool::new(false), AtomicBool::new(false));
+        let asked = &std::cell::Cell::new(0);
+        let probe = |answer: bool| {
+            move || {
+                asked.set(asked.get() + 1);
+                answer
+            }
+        };
+        assert!(!super::probe_once_it_opens(&opens, &refused, probe(false)));
+        assert!(!super::probe_once_it_opens(&opens, &refused, probe(false)));
+        assert_eq!(asked.get(), 2, "a no is asked again");
+        assert!(super::probe_once_it_opens(&opens, &refused, probe(true)));
+        assert!(super::probe_once_it_opens(&opens, &refused, probe(false)));
+        assert_eq!(asked.get(), 3, "a yes is kept");
+    }
+
     /// HEVC is fail-closed: with no switch answer (unit tests never look it
     /// up), the ladder is H.264 even where the encoder opens.
     #[test]
@@ -5024,6 +5189,9 @@ mod tests {
     /// The stall watchdog is 4 s direct / 2 s relay normally and 1.5 s after the shell asks for
     /// an immediate answer (foreground return) or the OS reports a path
     /// change. That shortening is what turns a 6 s transition hole into ~2 s.
+    /// A path change shortens only an attempt that started before it: one
+    /// that started after runs on the new network (iOS reported a change at
+    /// launch, and every attempt for 15 s after it got the short window).
     #[test]
     fn foreground_kick_and_path_change_shorten_the_stall_window() {
         let _guard = crate::util::MEDIA_TEST_GUARD
@@ -5032,33 +5200,57 @@ mod tests {
         let call = TestCall::open();
         *super::PATH_CHANGED_AT.lock().unwrap() = None;
         call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
         // A direct path going quiet is usually a cell handover that resumes
         // on its own; a relay path has no such behavior.
         assert_eq!(
-            super::stall_window(&call.call, false),
+            super::stall_window(&call.call, false, started),
             std::time::Duration::from_secs(4)
         );
-        assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_secs(2));
+        assert_eq!(
+            super::stall_window(&call.call, true, started),
+            std::time::Duration::from_secs(2)
+        );
 
         super::media_live_reconnect();
         assert_eq!(
-            super::stall_window(&call.call, false),
+            super::stall_window(&call.call, false, started),
             std::time::Duration::from_millis(1_500)
         );
         assert_eq!(
-            super::stall_window(&call.call, true),
+            super::stall_window(&call.call, true, started),
             std::time::Duration::from_millis(1_500)
         );
         call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
 
+        std::thread::sleep(std::time::Duration::from_millis(2));
         super::media_live_path_changed();
         assert_eq!(
-            super::stall_window(&call.call, false),
+            super::stall_window(&call.call, false, started),
             std::time::Duration::from_millis(1_500)
         );
         assert_eq!(
-            super::stall_window(&call.call, true),
+            super::stall_window(&call.call, true, started),
             std::time::Duration::from_millis(1_500)
+        );
+        // An attempt that started after the change runs on the new network.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let after = std::time::Instant::now();
+        assert_eq!(
+            super::stall_window(&call.call, false, after),
+            std::time::Duration::from_secs(4)
+        );
+        assert_eq!(
+            super::stall_window(&call.call, true, after),
+            std::time::Duration::from_secs(2)
+        );
+        // And the change ages out for the attempt that predates it.
+        *super::PATH_CHANGED_AT.lock().unwrap() =
+            Some(std::time::Instant::now() - super::PATH_CHANGE_GRACE - std::time::Duration::from_millis(1));
+        let long_before = std::time::Instant::now() - super::PATH_CHANGE_GRACE * 2;
+        assert_eq!(
+            super::stall_window(&call.call, false, long_before),
+            std::time::Duration::from_secs(4)
         );
 
         // The state the shell polls maps to the documented wire values.
@@ -5111,14 +5303,96 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
-        let ticket = super::media_live_start_with_profile(call.handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 1);
+        // Stereo: its redundancy moves (DRED to in-band), so the track rebuilds.
+        let ticket = super::media_live_start_with_profile(call.handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 2);
         assert!(!ticket.to_str().is_empty(), "publish");
         // This test thread has no tokio runtime, exactly like the call site.
         assert_eq!(super::media_audio_set_fec(0), 0);
         assert_eq!(super::media_audio_set_fec(1), 0);
         // Leaves the mode on auto for the other tests.
         assert_eq!(super::media_audio_set_fec(0), 0);
+        let rebuilt = super::lock(&super::AUDIO_REBUILT)
+            .iter()
+            .filter(|id| **id == call.handle)
+            .count();
+        assert_eq!(rebuilt, 2, "rebuilt on the bare thread");
         super::media_live_stop(call.handle);
+    }
+
+    /// The largest capture push, which sizes the mic queue's trim target,
+    /// starts over at the stop and at the next publish: a big-burst device
+    /// kept every later publish's queue (and its delay) as deep.
+    #[test]
+    fn the_capture_burst_starts_over_at_the_stop() {
+        let call = TestCall::open();
+        call.call.capture.push_audio(&[0.0; 4_800]);
+        assert_eq!(
+            call.call.capture.max_burst.load(std::sync::atomic::Ordering::Relaxed),
+            4_800
+        );
+        super::media_live_stop(call.handle);
+        assert_eq!(
+            call.call.capture.max_burst.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        call.call.capture.push_audio(&[0.0; 480]);
+        assert_eq!(
+            call.call.capture.max_burst.load(std::sync::atomic::Ordering::Relaxed),
+            480,
+            "the next device's bursts size its queue"
+        );
+        super::media_call_close(call.handle);
+    }
+
+    /// A mode change rebuilds only the calls whose Opus encoding it moves:
+    /// mono voice is in-band FEC either way, stereo goes DRED → in-band.
+    #[test]
+    fn set_fec_rebuilds_only_the_calls_it_changes() {
+        no_relay();
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let rebuilds = |call: &TestCall| {
+            super::lock(&super::AUDIO_REBUILT)
+                .iter()
+                .filter(|id| **id == call.handle)
+                .count()
+        };
+        // Start from auto, as every test leaves it.
+        super::media_audio_set_fec(0);
+        let mono = TestCall::open();
+        let _mono = mono.publish(AudioCodec::Opus, 48_000, 1);
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&mono), 0, "mono voice was in-band FEC already");
+        assert_eq!(super::media_audio_set_fec(0), 0);
+        assert_eq!(rebuilds(&mono), 0, "and stays so on auto");
+        let stereo = TestCall::open();
+        let _stereo = stereo.publish(AudioCodec::Opus, 48_000, 2);
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 1, "the stereo call moved (DRED to in-band)");
+        assert_eq!(rebuilds(&mono), 0, "the mono call did not");
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 1, "the same mode again changes nothing");
+        assert_eq!(super::media_audio_set_fec(0), 0);
+        assert_eq!(rebuilds(&stereo), 2, "back to auto: the stereo call returns to DRED");
+        assert_eq!(rebuilds(&mono), 0);
+
+        // A rebuild that fails (here: no publication to put the track on)
+        // leaves the track on its old mode, and the next set, the same mode
+        // or not, tries again.
+        let held = stereo.call.state().publication.take();
+        assert_eq!(super::media_audio_set_fec(1), 0, "the mono call is fine");
+        assert_eq!(rebuilds(&stereo), 2, "the rebuild failed");
+        stereo.call.state().publication = held;
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 3, "the same mode again retries the failed rebuild");
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 3, "and once applied, changes nothing");
+        assert_eq!(super::media_audio_set_fec(0), 0);
+        super::media_live_stop(mono.handle);
+        super::media_live_stop(stereo.handle);
+        super::media_call_close(mono.handle);
+        super::media_call_close(stereo.handle);
     }
 
     /// The §D7.1 automatic split: DRED for stereo and for the audio of any
@@ -5313,7 +5587,7 @@ mod tests {
         assert!(!ended.timeline.is_empty() && ended.audio.frames > 0, "{ended_json}");
         assert!(
             crate::health::media_health_live_report().to_str().is_empty(),
-            "no sampling runs after the stop"
+            "no record shows after the stop"
         );
         assert!(
             crate::health::media_health_last_report().to_str().is_empty(),
@@ -5322,6 +5596,205 @@ mod tests {
 
         super::media_live_unsubscribe(call.handle);
         clear_playback_cb();
+    }
+
+    /// Audio ABR runs one driver per call: a second call's publish leaves
+    /// the first call's running (call waiting), and stopping a driver ends
+    /// its per-session followers at once, not when their sessions close.
+    #[test]
+    fn audio_abr_drives_each_call_and_its_followers_stop_with_it() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let a = TestCall::open();
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        assert!(crate::abr::running(a.handle), "publishing Opus voice starts ABR");
+        let b = TestCall::open();
+        assert!(crate::abr::start(b.handle, "0.opus".into(), 36_000, 1));
+        assert!(crate::abr::running(b.handle));
+        assert!(crate::abr::running(a.handle), "another call's driver keeps running");
+        crate::abr::stop(b.handle);
+        assert!(!crate::abr::running(b.handle));
+        assert!(crate::abr::running(a.handle), "stopping one call leaves the other");
+
+        // A listener's session gets a follower; the driver's stop ends it
+        // while the session stays open.
+        let listener = remote_listener(&a);
+        let addr = publisher_addr(a.handle);
+        let node = listener.node.clone();
+        let session = super::tokio_executor(async move { node.connect(addr).await.expect("dial the publisher") });
+        let followers = crate::abr::followers(a.handle).expect("a's driver");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while followers.load(std::sync::atomic::Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            followers.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "the driver follows the listener's session"
+        );
+        crate::abr::stop(a.handle);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while followers.load(std::sync::atomic::Ordering::Relaxed) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            followers.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the followers end with their driver"
+        );
+        assert!(
+            session.connection().close_reason().is_none(),
+            "the session is still open"
+        );
+        super::media_live_stop(a.handle);
+        super::media_call_close(a.handle);
+        super::media_call_close(b.handle);
+        drop(session);
+    }
+
+    /// The health record follows one call and nothing carries into the next
+    /// (call waiting, glare): a newer call's attach folds the older call's
+    /// record and starts its own, another call's notes never land in it,
+    /// the stop folds it, the close ends it and clears what was attached,
+    /// and a call that stopped or closed never attaches again (an orphan
+    /// record the next call continued).
+    #[test]
+    fn the_health_record_follows_one_call_and_nothing_carries_into_the_next() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let a = TestCall::open();
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        let listener = remote_listener(&a);
+        let addr = publisher_addr(a.handle);
+        let node = listener.node.clone();
+        let session = super::tokio_executor(async move { node.connect(addr).await.expect("dial the publisher") });
+        let conn = session.connection().clone();
+        let attach = |call: &TestCall| {
+            let (_tx, signals) = tokio::sync::watch::channel(crate::health::NetworkSignals::default());
+            crate::health::attach(&call.call, &listener.endpoint, &conn, signals)
+        };
+        let frames = || -> u64 {
+            let json = crate::health::media_health_live_report().to_str().to_string();
+            let record: idfon_media::health::CallRecord = serde_json::from_str(&json).expect("live record");
+            record.audio.frames
+        };
+        crate::health::media_health_last_report();
+
+        assert!(attach(&a), "an open call attaches");
+        assert_eq!(crate::health::sampling_call(), Some(a.handle));
+        crate::health::note_frame(a.handle, 20_000, 20_000);
+        assert_eq!(frames(), 1);
+
+        // A newer call takes over: the older call's record folds, cut short,
+        // and the newer one starts its own.
+        let b = TestCall::open();
+        assert!(attach(&b), "a newer call attaches");
+        assert_eq!(crate::health::sampling_call(), Some(b.handle));
+        let folded = crate::health::media_health_last_report().to_str().to_string();
+        let folded: idfon_media::health::CallRecord = serde_json::from_str(&folded).expect("the older record");
+        assert_eq!(folded.audio.frames, 1, "the older call's record kept its own frames");
+        assert_eq!(frames(), 0, "the newer call's record starts empty");
+        crate::health::note_frame(a.handle, 40_000, 20_000);
+        assert_eq!(frames(), 0, "the older call's frames stay out of it");
+        crate::health::note_frame(b.handle, 20_000, 20_000);
+        assert_eq!(frames(), 1);
+        assert!(!attach(&a), "an older call never takes health back");
+
+        // The stop folds the record; a leg that attaches between it and the
+        // close starts no second record.
+        super::media_live_stop(b.handle);
+        assert!(!crate::health::media_health_last_report().to_str().is_empty());
+        assert!(!attach(&b), "a stopped call starts no second record");
+        assert!(crate::health::media_health_last_report().to_str().is_empty());
+        // Its close ends the record, ships no second one, and clears what it
+        // attached.
+        super::media_call_close(b.handle);
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(crate::health::media_health_last_report().to_str().is_empty());
+        assert!(!crate::health::attached(), "nothing attached outlives the call");
+        assert!(!attach(&b), "a closed call never attaches");
+
+        // A closed call never attaches: its orphan record would be the next
+        // call's.
+        super::media_call_close(a.handle);
+        assert!(!attach(&a), "a closed call never attaches");
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(!crate::health::attached());
+
+        let c = TestCall::open();
+        assert!(attach(&c));
+        assert_eq!(frames(), 0, "the next call starts clean");
+        super::media_call_close(c.handle);
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(!crate::health::attached());
+        assert!(!crate::health::media_health_last_report().to_str().is_empty());
+        drop(session);
+    }
+
+    /// A stop is not always the hang-up: stereo, or an audio route that
+    /// changes the channel count, stops and publishes again on the same
+    /// handle. The record continues across it (its legs keep playing and do
+    /// not attach again on their own), its legs attach again, and the
+    /// hang-up ships the whole call once; the close then clears everything.
+    #[test]
+    fn a_republish_on_the_same_handle_continues_the_health_record() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let a = TestCall::open();
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        let listener = remote_listener(&a);
+        let addr = publisher_addr(a.handle);
+        let node = listener.node.clone();
+        let session = super::tokio_executor(async move { node.connect(addr).await.expect("dial the publisher") });
+        let conn = session.connection().clone();
+        let attach = |call: &TestCall| {
+            let (_tx, signals) = tokio::sync::watch::channel(crate::health::NetworkSignals::default());
+            crate::health::attach(&call.call, &listener.endpoint, &conn, signals)
+        };
+        let frames = |json: &str| -> u64 {
+            let record: idfon_media::health::CallRecord = serde_json::from_str(json).expect("a record");
+            record.audio.frames
+        };
+        crate::health::media_health_last_report();
+        assert!(attach(&a));
+        crate::health::note_frame(a.handle, 20_000, 20_000);
+
+        // Stereo on: stop, then publish again on the handle. The stop's
+        // record is the call so far.
+        super::media_live_stop(a.handle);
+        let so_far = crate::health::media_health_last_report().to_str().to_string();
+        assert_eq!(frames(&so_far), 1);
+        assert_eq!(crate::health::sampling_call(), Some(a.handle), "the sampler runs on");
+        assert!(crate::health::attached(), "an open call keeps what it attached");
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 2);
+        assert_eq!(crate::health::sampling_call(), Some(a.handle));
+        crate::health::note_frame(a.handle, 40_000, 20_000);
+        assert!(attach(&a), "its legs attach again");
+        assert_eq!(crate::health::sampling_call(), Some(a.handle));
+
+        // Stereo off: the unread record so far is withdrawn at the
+        // republish, so only the whole call ships.
+        super::media_live_stop(a.handle);
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        assert!(crate::health::media_health_last_report().to_str().is_empty());
+        crate::health::note_frame(a.handle, 60_000, 20_000);
+        let live = crate::health::media_health_live_report().to_str().to_string();
+        assert_eq!(frames(&live), 3, "one record across both republishes");
+
+        // The hang-up: the stop folds the whole call, a late leg is refused,
+        // and the close ships no second record and clears everything.
+        super::media_live_stop(a.handle);
+        let whole = crate::health::media_health_last_report().to_str().to_string();
+        assert_eq!(frames(&whole), 3);
+        assert!(!attach(&a), "a leg between the stop and the close is refused");
+        super::media_call_close(a.handle);
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(!crate::health::attached());
+        assert!(!attach(&a));
+        assert!(crate::health::media_health_last_report().to_str().is_empty());
+        drop(session);
     }
 
     /// Hanging up the publication first leaves the listen leg resubscribing to
@@ -6513,7 +6986,8 @@ mod tests {
             let node = super::Node::new(endpoint.clone(), layout.config());
             let router = node.mount(iroh::protocol::Router::builder(endpoint.clone())).spawn();
             let broadcast: super::LocalBroadcast = layout.publish(&node, "tone").expect("publish");
-            let renditions = super::call_renditions(AudioCodec::Opus, 48_000, 1, false).expect("renditions");
+            let renditions = super::call_renditions(super::redundancy::AUTO, AudioCodec::Opus, 48_000, 1, false)
+                .expect("renditions");
             broadcast
                 .set_audio_renditions(
                     super::AudioSource::tone(hz, moq_audio::Layout::from_channels(1).unwrap()).expect("tone"),

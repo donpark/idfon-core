@@ -1317,6 +1317,21 @@ Measure first — everything below needs the same instrumentation to prove out.
     capture spacing stays, and every source sits the same way against the
     push.
 
+    A fourth, found in a code audit (2026-12-20): **a new path is not a
+    queue.** The baseline was the fastest delivery of the last 30 s on any
+    path, so after a direct-to-relay handover the relay's detour read as
+    standing queue until it let go, and the sender cut its video toward the
+    floor. Now each frame names the path it came over (the player's path
+    generation, which counts changes of the serving link and of its
+    selected path) and a new path starts the baseline over, as
+    `RateControl` does with its own path counter. A fresh baseline starts
+    at whatever the new path delivers, queue included, and a path that
+    flaps on a congested link would restart it at the congested delivery
+    every time, reading "no queue". So for 3 s and 30 frames after a path
+    change the viewer's report says it is settling, and the sender holds
+    its rate: no climb, no queue drop, only a loss drop (the record counts
+    `held_settling`).
+
     Lab A/B (`scripts/patchbay/video-call.sh`, real footage, arms
     interleaved; audio starved per side per 45 s, mean, and the mean video
     target over the last 30 s):
@@ -1393,7 +1408,10 @@ Measure first — everything below needs the same instrumentation to prove out.
       kind of network: the rung their video held 10 s, and a fifth under the
       rate ours went out at over the last minute, less its last 5 s
       (`media_video_settled_start`, `media_video_set_start`; the apps keep
-      it opaque). A first call starts at 450 kbps
+      it opaque for up to 30 days). It carries its logic version
+      (`START_VERSION` in `iroh-c-ffi/src/video.rs`, bumped whenever what a
+      start means changes); core ignores a start without it or with another,
+      so the call starts fresh and its own settled start replaces it. A first call starts at 450 kbps
       (`video_rate::FIRST_START_BPS`), not the medium rung's 700: SlideDown
       opens 720p at that rate, and 700 flooded a 500 kbps link's first
       seconds. At the 8%/s climb a fast link reaches 700 kbps in about 6 s.

@@ -711,6 +711,11 @@ pub struct VideoRateRecord {
     pub held_queue: u32,
     /// Held after a drop, or a drop held back within its gap.
     pub held_drop: u32,
+    /// Held while the viewer's path settled: it changed lately, and its
+    /// forward delay's new baseline was no queue signal yet. Many means the
+    /// path to the viewer flapped.
+    #[serde(default)]
+    pub held_settling: u32,
     /// Held: no video going out, or no rung's rate yet.
     pub no_video: u32,
     /// Pulled down to twice what the rung sent (never under 450 kbps).
