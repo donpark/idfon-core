@@ -170,6 +170,20 @@ public enum LiquidModelStore {
         return try? JSONDecoder().decode(Manifest.self, from: data)
     }
 
+    /// The id a call names the loaded model by (`media_liquid_set_model`): a hash of the path and SHA-256 of every
+    /// pack file `LiquidModels` loads (`files`, and the files inside those directories), sorted. Two devices compute
+    /// the same id for the same models whatever else the pack holds (license, notice, its `built` time), and
+    /// another id for any other model. nil when the manifest lists none of them.
+    public static func modelID(of manifest: Manifest) -> String? {
+        let lines = manifest.files
+            .filter { file in files.contains { file.path == $0 || file.path.hasPrefix($0 + "/") } }
+            .map { "\($0.path) \($0.sha256.lowercased())" }
+            .sorted()
+        guard !lines.isEmpty else { return nil }
+        let digest = SHA256.hash(data: Data(lines.joined(separator: "\n").utf8))
+        return "sha256-" + digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func sizesMatch(_ manifest: Manifest, at directory: URL) -> Bool {
         manifest.files.allSatisfy { file in
             let attrs = try? FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(file.path).path)

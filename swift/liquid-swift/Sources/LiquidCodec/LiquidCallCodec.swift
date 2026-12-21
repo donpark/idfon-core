@@ -17,16 +17,25 @@ public final class LiquidCallCodec: @unchecked Sendable {
     /// Copies of earlier frames each packet carries, so a run of that many lost packets is rebuilt from the packet
     /// after it (3: 6.8 kbps instead of 1.7).
     public let copies: Int
+    /// The loaded model's id (`LiquidModelStore.modelID`), for `media_liquid_set_model` right after
+    /// `media_liquid_register`; nil when it can't be told (no manifest, or the pack changed while loading), and
+    /// then calls play Opus with peers that name a model rather than guess.
+    public let modelID: String?
 
-    public init(models: LiquidModels, copies: Int = PacketCopies.calls) throws {
+    public init(models: LiquidModels, copies: Int = PacketCopies.calls, modelID: String? = nil) throws {
         self.models = models
         self.silence = try models.silenceCodes()
         self.copies = copies
+        self.modelID = modelID
     }
 
-    /// Load the models in `directory` (the Neural Engine compiles them on first use: seconds, then cached).
+    /// Load the models in `directory` (the Neural Engine compiles them on first use: seconds, then cached). The
+    /// manifest is read before and after: a refresh that swapped the pack in between leaves `modelID` nil.
     public static func load(from directory: URL, copies: Int = PacketCopies.calls) throws -> LiquidCallCodec {
-        try LiquidCallCodec(models: LiquidModels(directory: directory), copies: copies)
+        let before = LiquidModelStore.installedManifest(at: directory).flatMap(LiquidModelStore.modelID(of:))
+        let models = try LiquidModels(directory: directory)
+        let after = LiquidModelStore.installedManifest(at: directory).flatMap(LiquidModelStore.modelID(of:))
+        return try LiquidCallCodec(models: models, copies: copies, modelID: before == after ? before : nil)
     }
 
     /// The bitrate the catalog advertises, in bits per second.

@@ -47,6 +47,25 @@ final class LiquidCodecTests: XCTestCase {
 
     /// Packets carry copies of up to three earlier frames, newest first; a stream's first packets carry what exists.
     /// A one-copy packet (what builds before 2026-12-20 send) rebuilds only the frame right before it.
+    func testModelIDNamesOnlyTheModelsLoaded() {
+        typealias File = LiquidModelStore.Manifest.File
+        let models = [
+            File(path: "LiquidEncoder-W8.mlmodelc/weights/weight.bin", size: 10, sha256: "AA"),
+            File(path: "LiquidDecoder-C24.mlmodelc/coremldata.bin", size: 10, sha256: "bb"),
+            File(path: "synth_head.f32.bin", size: 10, sha256: "cc"),
+        ]
+        let license = File(path: "LICENSE", size: 1, sha256: "dd")
+        let id = LiquidModelStore.modelID(of: .init(built: 1, files: models + [license]))
+        XCTAssertNotNil(id)
+        XCTAssertEqual(LiquidModelStore.modelID(of: .init(built: 2, files: [license] + models.reversed())), id,
+                       "order, build time and other files don't change it")
+        let retrained = [File(path: "synth_head.f32.bin", size: 10, sha256: "ee")] + models.dropLast()
+        XCTAssertNotEqual(LiquidModelStore.modelID(of: .init(built: 1, files: retrained)), id)
+        XCTAssertNil(LiquidModelStore.modelID(of: .init(built: 1, files: [license])))
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_")
+        XCTAssertTrue(id!.count <= 64 && id!.unicodeScalars.allSatisfy(allowed.contains), "media_liquid_set_model takes it")
+    }
+
     func testPacketCopiesLayout() {
         let frames = (0..<6).map { k in [UInt8](repeating: UInt8(k + 1), count: CodePacker.bytesPerFrame) }
         var earlier: [[UInt8]] = []
