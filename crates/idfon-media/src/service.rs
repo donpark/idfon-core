@@ -102,8 +102,8 @@ impl MediaSessionHandle {
 /// Owns logical media sessions and their current iroh-live resources.
 #[derive(Clone, Default)]
 pub struct MediaService {
-    // carried-state: scope=call, ends=remove(), which the daemon calls only when keep_sessions trims past MAX_SESSIONS;
-    // stop() keeps the entry; the map drops with the daemon run
+    // carried-state: scope=call, ends=stop() (session.stop) and remove() (keep_sessions past MAX_SESSIONS)
+    // drop the entry; the map drops with the daemon run
     sessions: Arc<Mutex<HashMap<String, MediaSessionHandle>>>,
 }
 
@@ -148,16 +148,17 @@ impl MediaService {
             .ok_or(MediaServiceError::NotFound)
     }
 
+    /// Stops a session and forgets it: a stopped session holds nothing, and
+    /// its entry used to stay until the daemon run ended. A handle a caller
+    /// still holds reads as stopped.
     pub fn stop(&self, session_id: &str) -> Result<(), MediaServiceError> {
-        self.get(session_id)?.stop()
+        let removed = self.sessions.lock().expect("media service poisoned").remove(session_id);
+        removed.ok_or(MediaServiceError::NotFound)?.stop()
     }
 
-    /// Forgets a session: stopped, and no longer held.
+    /// Forgets a session, stopped or not: stopped, and no longer held.
     pub fn remove(&self, session_id: &str) {
-        let removed = self.sessions.lock().expect("media service poisoned").remove(session_id);
-        if let Some(handle) = removed {
-            let _ = handle.stop();
-        }
+        let _ = self.stop(session_id);
     }
 }
 
@@ -178,7 +179,37 @@ mod tests {
         assert!(handle.is_active());
         service.stop("session-1").unwrap();
         assert!(!handle.is_active());
-        assert_eq!(service.stop("session-1"), Err(MediaServiceError::AlreadyStopped));
+        assert_eq!(service.stop("session-1"), Err(MediaServiceError::NotFound));
+    }
+
+    /// A stopped session is forgotten at once, not held until the daemon
+    /// run ends; a handle stopped on its own is forgotten at the service's
+    /// stop too.
+    #[test]
+    fn a_stopped_session_is_not_held() {
+        let service = MediaService::default();
+        let start = |id: &str| {
+            service.start(
+                id,
+                "default",
+                "alice",
+                MediaKind::LiveAudio,
+                idfon_protocol::Capability::LiveAudioSubscribe,
+            )
+        };
+        start("session-3");
+        assert!(service.get("session-3").is_ok());
+        service.stop("session-3").unwrap();
+        assert_eq!(service.get("session-3").err(), Some(MediaServiceError::NotFound));
+
+        let handle = start("session-4");
+        handle.stop().unwrap();
+        assert_eq!(service.stop("session-4"), Err(MediaServiceError::AlreadyStopped));
+        assert_eq!(service.get("session-4").err(), Some(MediaServiceError::NotFound));
+
+        start("session-5");
+        service.remove("session-5");
+        assert_eq!(service.get("session-5").err(), Some(MediaServiceError::NotFound));
     }
 
     #[test]
