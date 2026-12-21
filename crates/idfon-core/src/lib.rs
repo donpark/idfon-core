@@ -205,6 +205,25 @@ pub fn sign_message_with_ticket(
     })
 }
 
+/// `message` signed again for `endpoint_id`, the endpoint it leaves from
+/// now: the same message id, key, content, ticket and conversation, and the
+/// same unsigned fields. For a message queued before this device's endpoint
+/// changed (a new phone): its signature named the old endpoint. Fails when
+/// `key` is not the message's signer.
+pub fn resign_message(
+    key: &IdentityKey,
+    endpoint_id: impl Into<String>,
+    message: &MessageEnvelope,
+) -> Result<MessageEnvelope, AuthError> {
+    if key.peer_id() != message.sender.peer_id {
+        return Err(AuthError::InvalidPeerId);
+    }
+    let mut resigned = message.clone();
+    resigned.sender.endpoint_id = endpoint_id.into();
+    resigned.sender.signature = hex::encode(key.sign(&auth_bytes(&resigned)?).to_bytes());
+    Ok(resigned)
+}
+
 /// The signed document inside a capability ticket: everything the issuer
 /// vouches for. The `rcan` envelope carries the issuer, the subject (as the
 /// audience) and the expiry.
@@ -935,6 +954,31 @@ mod tests {
         assert!(!expiry_passed("2099-01-01T00:00:00Z", 100));
         // Unparseable is treated as expired.
         assert!(expiry_passed("soon", 100));
+    }
+
+    #[test]
+    fn a_resigned_message_names_its_new_endpoint_and_keeps_the_rest() {
+        let key = IdentityKey::generate();
+        let mut message = sign_message(
+            &key,
+            "old-endpoint",
+            "msg_1",
+            MessageContent::Text { text: "hi".into() },
+            "key-1",
+            Some("room".into()),
+        )
+        .unwrap();
+        message.device_set = Some("d1.set".into());
+        let resigned = resign_message(&key, "new-endpoint", &message).unwrap();
+        verify_message(&resigned).unwrap();
+        assert_eq!(resigned.sender.endpoint_id, "new-endpoint");
+        assert_eq!(
+            (&resigned.message_id, &resigned.idempotency_key, &resigned.conversation),
+            (&message.message_id, &message.idempotency_key, &message.conversation)
+        );
+        assert_eq!(resigned.device_set, message.device_set);
+        // Only its signer can sign it again.
+        assert!(resign_message(&IdentityKey::generate(), "new-endpoint", &message).is_err());
     }
 
     #[test]

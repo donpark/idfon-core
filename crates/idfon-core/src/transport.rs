@@ -261,17 +261,42 @@ pub trait MessageTransport: Send + Sync {
     fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a>;
 }
 
+/// What [`FakeTransport`] does with a send.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FakeMode {
+    /// The remote takes it at once.
+    #[default]
+    Deliver,
+    /// The dial fails at once, as with an unreachable peer.
+    Fail,
+    /// The dial never finishes, as with a hung connection.
+    Stall,
+}
+
 /// Deterministic transport used by daemon tests. It models successful remote
-/// receipt without requiring sockets, discovery, or media dependencies.
+/// receipt without requiring sockets, discovery, or media dependencies
+/// (unless [`FakeTransport::set_mode`] says otherwise).
 #[derive(Clone, Default)]
 pub struct FakeTransport {
     sent: Arc<Mutex<Vec<MessageEnvelope>>>,
     /// Every send with its target endpoint id, for tests that route between stores.
     sent_to: Arc<Mutex<Vec<(String, MessageEnvelope)>>>,
     endpoint_tickets: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    mode: Arc<Mutex<FakeMode>>,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeTransport {
+    /// What the sends from here on do.
+    pub fn set_mode(&self, mode: FakeMode) {
+        *self.mode.lock().expect("fake transport poisoned") = mode;
+    }
+
+    /// How many sends were attempted so far, whatever became of them.
+    pub fn attempts(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn messages(&self) -> Vec<MessageEnvelope> {
         self.sent.lock().expect("fake transport poisoned").clone()
     }
@@ -302,6 +327,13 @@ impl FakeTransport {
 impl MessageTransport for FakeTransport {
     fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a> {
         Box::pin(async move {
+            self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mode = *self.mode.lock().expect("fake transport poisoned");
+            match mode {
+                FakeMode::Deliver => {}
+                FakeMode::Fail => return Err(TransportError::Failed("fake: unreachable".into())),
+                FakeMode::Stall => std::future::pending::<()>().await,
+            }
             if encode_frame(message)
                 .map_err(|_| TransportError::MessageTooLarge)?
                 .len()
