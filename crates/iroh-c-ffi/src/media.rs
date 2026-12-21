@@ -189,11 +189,9 @@ pub(crate) fn mic_counts() -> MicCounts {
     }
 }
 
-/// Whether any call sends video, for health-check tips.
-pub(crate) fn video_enabled() -> bool {
-    calls()
-        .values()
-        .any(|call| call.capture.video_enabled.load(Ordering::Relaxed))
+/// Whether call `call` sends video, for its health record and tips.
+pub(crate) fn sends_video(call: u64) -> bool {
+    lookup(call).is_some_and(|call| call.capture.video_enabled.load(Ordering::Relaxed))
 }
 /// The newest pushed camera frame: (width, height, RGBA pixels, pts in µs).
 type PushedFrame = (u32, u32, Vec<u8>, u64);
@@ -203,7 +201,11 @@ static PLAYBACK_CONTROL: Mutex<Option<moq_audio::playback::Control>> = Mutex::ne
 static PLAYBACK_ENGINE: Mutex<Option<moq_audio::playback::Engine>> = Mutex::new(None);
 // carried-state: scope=setting, ends=replaced by the next media_audio_set_volume; the next call plays at it
 static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
-// carried-state: scope=setting, ends=replaced by the next media_audio_set_bitrate;
+/// The Opus voice bitrate per channel a call's encoder opens at. A setting,
+/// not call state: the mac app's audio settings set it from what the user
+/// typed and applied, no call writes it, and audio ABR retunes each call's
+/// own encoder (crate::abr), never this.
+// carried-state: scope=setting, ends=replaced by the next media_audio_set_bitrate (a user's choice);
 // every later call's encoder starts from it
 static BITRATE: AtomicU64 = AtomicU64::new(36_000);
 
@@ -720,6 +722,11 @@ pub(crate) struct MediaCall {
     /// with ([`opus_redundancy`]): [`REDUNDANCY_NONE`] for a track with no
     /// Opus rendition, [`REDUNDANCY_UNKNOWN`] before the first.
     audio_redundancy: AtomicU8,
+    /// Its live audio has a LiquidCodec rendition: set at the publish,
+    /// cleared at the stop. LiquidCodec encodes run in the publisher's own
+    /// tasks, which name no call, so one counts towards this call's record
+    /// only while no other call sends LiquidCodec (`sole_liquid_sender`).
+    sends_liquid: AtomicBool,
     state: Mutex<CallState>,
     capture: Arc<Capture>,
     /// The broadcast name, random per call so a path cannot be guessed;
@@ -983,6 +990,7 @@ impl MediaCall {
             closed: AtomicBool::new(false),
             record_folded: AtomicBool::new(false),
             audio_redundancy: AtomicU8::new(REDUNDANCY_UNKNOWN),
+            sends_liquid: AtomicBool::new(false),
             state: Mutex::new(CallState {
                 publication: None,
                 subscribers: HashMap::new(),
@@ -1187,6 +1195,15 @@ pub(crate) fn lookup(handle: u64) -> Option<Arc<MediaCall>> {
 
 fn every_call() -> Vec<Arc<MediaCall>> {
     calls().values().cloned().collect()
+}
+
+/// The one open call that sends LiquidCodec, if exactly one does
+/// ([`MediaCall::sends_liquid`]).
+pub(crate) fn sole_liquid_sender() -> Option<u64> {
+    let calls = calls();
+    let mut senders = calls.values().filter(|call| call.sends_liquid.load(Ordering::Relaxed));
+    let first = senders.next()?.id;
+    senders.next().is_none().then_some(first)
 }
 
 /// Open a call's media handle: an empty call (no network yet), focused.
@@ -2331,7 +2348,9 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             } else {
                 Box::new(DeviceAudioCapture::new(None))
             };
+            let liquid = renditions.iter().any(|options| options.codec == AudioCodec::Liquid);
             broadcast.set_audio_renditions(source.into_source(), audio_renditions_of(renditions))?;
+            call.sends_liquid.store(liquid, Ordering::Relaxed);
             call.set_applied_redundancy(opus_redundancy(redundancy, codec, channels, video));
             if let Some((rendition, total, channels)) = abr {
                 crate::abr::start(call.id, rendition, total, channels);
@@ -2678,6 +2697,7 @@ fn stop_live(call: &MediaCall) {
             "audio queue gaps"
         );
     }
+    call.sends_liquid.store(false, Ordering::Relaxed);
     let publication = call.state().publication.take();
     if let Some(publication) = publication {
         tracing::info!(target: "idfon.media", call = call.id, ticket = %publication.ticket, "live publication stopped");
@@ -4014,7 +4034,8 @@ async fn subscribe_decode_once(
             }
         }
     };
-    let result = res.await;
+    // Its LiquidCodec decodes run inline here: they belong to this call's record.
+    let result = crate::health::in_call(call.id, res).await;
     if result.is_err() && redial {
         if let Some(peer_session) = used_session.take() {
             tracing::info!(
@@ -4405,6 +4426,9 @@ pub fn media_audio_set_volume(percent: u8) -> u8 {
     }
     0
 }
+/// Set the Opus voice bitrate per channel calls open their encoders at
+/// (bits per second, 8,000 to 510,000): a user setting ([`BITRATE`]), for
+/// calls that publish from now on. Returns 0, or 1 out of range.
 #[ffi_export]
 pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
     if !(8_000..=510_000).contains(&bitrate) {
@@ -5931,21 +5955,53 @@ mod tests {
         assert_eq!(crate::health::sampling_call(), Some(a.handle));
         crate::health::note_frame(a.handle, 20_000, 20_000);
         assert_eq!(frames(), 1);
+        // A LiquidCodec decode is the record's only when the call's own leg
+        // ran it; an encode only while one call sends LiquidCodec.
+        let liquid_decodes = || -> u64 {
+            let json = crate::health::media_health_live_report().to_str().to_string();
+            let record: idfon_media::health::CallRecord = serde_json::from_str(&json).expect("live record");
+            record.liquid.map_or(0, |liquid| liquid.decode.frames)
+        };
+        let decode = |call: Option<u64>| {
+            let note =
+                || crate::health::note_liquid(crate::health::LiquidWay::Decode, std::time::Duration::from_millis(9));
+            match call {
+                Some(call) => super::tokio_executor(crate::health::in_call(call, async move { note() })),
+                None => note(),
+            }
+        };
+        decode(None);
+        let other = a.handle + 1_000;
+        decode(Some(other));
+        crate::health::note_liquid(crate::health::LiquidWay::Encode, std::time::Duration::from_millis(9));
+        assert_eq!(
+            liquid_decodes(),
+            0,
+            "another call's, or nobody's, Liquid frames stay out"
+        );
+        decode(Some(a.handle));
+        assert_eq!(liquid_decodes(), 1);
 
         // A newer call takes over: the older call's record folds, cut short,
-        // and the newer one starts its own.
+        // and the newer one starts its own. The older record is the older
+        // call's: no other call's read takes it.
         let b = TestCall::open();
         assert!(attach(&b), "a newer call attaches");
         assert_eq!(crate::health::sampling_call(), Some(b.handle));
-        let folded = crate::health::media_health_last_report().to_str().to_string();
-        let folded: idfon_media::health::CallRecord = serde_json::from_str(&folded).expect("the older record");
-        assert_eq!(folded.audio.frames, 1, "the older call's record kept its own frames");
         assert_eq!(frames(), 0, "the newer call's record starts empty");
         crate::health::note_frame(a.handle, 40_000, 20_000);
         assert_eq!(frames(), 0, "the older call's frames stay out of it");
         crate::health::note_frame(b.handle, 20_000, 20_000);
         assert_eq!(frames(), 1);
         assert!(!attach(&a), "an older call never takes health back");
+        // A call that ends with no record of its own ships nothing, not the
+        // older call's unread one.
+        let d = TestCall::open();
+        super::media_call_close(d.handle);
+        assert!(
+            crate::health::media_health_last_report().to_str().is_empty(),
+            "a hang-up never ships another call's record"
+        );
 
         // The stop folds the record; a leg that attaches between it and the
         // close starts no second record.
@@ -5960,6 +6016,18 @@ mod tests {
         assert!(crate::health::media_health_last_report().to_str().is_empty());
         assert!(!crate::health::attached(), "nothing attached outlives the call");
         assert!(!attach(&b), "a closed call never attaches");
+
+        // The older call's own hang-up ships its record, cut short where the
+        // newer call took over.
+        super::media_live_stop(a.handle);
+        let folded = crate::health::media_health_last_report().to_str().to_string();
+        let folded: idfon_media::health::CallRecord = serde_json::from_str(&folded).expect("the older record");
+        assert_eq!(folded.audio.frames, 1, "the older call's record kept its own frames");
+        assert_eq!(folded.liquid.map(|liquid| liquid.decode.frames), Some(1));
+        assert!(
+            crate::health::media_health_call_report(a.handle).to_str().is_empty(),
+            "shipped once"
+        );
 
         // A closed call never attaches: its orphan record would be the next
         // call's.

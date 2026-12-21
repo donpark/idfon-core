@@ -6,8 +6,11 @@
 //! this module only traces.
 //!
 //! Process-wide, not per call: one attachment and one per-call record, which
-//! follow the newest call whose leg attached (call handles grow). The record
-//! names its call. A newer call's attach folds an older call's record (cut
+//! follow the newest call whose leg attached (call handles grow). A folded
+//! record is kept by its call's handle until the shell takes it
+//! (`media_health_call_report`, or `media_health_last_report` for the call
+//! that ended last), and what it reads of the call itself (codecs, incoming
+//! video, LiquidCodec timings) is that call's. A newer call's attach folds an older call's record (cut
 //! short, logged) and starts its own; an older call's leg re-attaching does
 //! not take them back. A call's stop folds its record (the record so far,
 //! which the shell reads at the hang-up); its close ends the sampler and
@@ -202,7 +205,7 @@ fn attach_leg(
                     replaced = other.call,
                     "health: another call's record folded; following this call"
                 );
-                fold(other, crate::media::incoming_codecs(&media));
+                fold(other, Seen::of(&media));
             }
             None => {
                 other.stop.store(true, Ordering::Relaxed);
@@ -226,9 +229,41 @@ fn attach_leg(
         *lock(&VIDEO_SIGNALS) = Some(signals.clone());
     }
     *lock(&SIGNALS) = Some(signals);
-    start_call_sampling(call.id);
+    start_call_sampling(call);
     drop(owner);
     true
+}
+
+/// What a record reads of its call itself, rather than of what is attached:
+/// the received codecs (for the tags) and its incoming video. Read from the
+/// call: on a close it has already left the open-call map.
+struct Seen {
+    codecs: crate::media::Codecs,
+    /// Frames the call's watches presented so far (`crate::video::frames_presented`).
+    video_frames: u64,
+    /// The rendition its video plays, and how long since its last frame (ms).
+    video: (Option<String>, Option<u64>),
+}
+
+impl Seen {
+    fn of(media: &crate::media::MediaCall) -> Self {
+        Self {
+            codecs: crate::media::incoming_codecs(media),
+            video_frames: crate::video::frames_presented(&media.video),
+            video: crate::video::health_view(&media.video),
+        }
+    }
+}
+
+/// The call health follows, while it is open.
+fn owner_call() -> Option<Arc<crate::media::MediaCall>> {
+    let owner = *lock(&OWNER);
+    (owner != 0).then(|| crate::media::lookup(owner)).flatten()
+}
+
+/// Frames `call`'s watches presented so far; 0 without a call.
+fn frames_of(call: Option<&crate::media::MediaCall>) -> u64 {
+    call.map_or(0, |call| crate::video::frames_presented(&call.video))
 }
 
 /// Forget what is attached (under [`OWNER`]): the owning call closed, or
@@ -362,11 +397,23 @@ fn path_loss() -> Option<f64> {
 
 // --- Per-call quality record (docs/media-adaptation.md §C1) --------------
 
-/// The last ended call's record as JSON (`idfon_media::health::CallRecord`),
-/// for shells to ship to `Diag` at hangup. Empty before any call has ended.
-// carried-state: scope=call, ends=media_health_last_report takes it; resume_call_sampling withdraws it;
-// the next fold replaces it
-static LAST_REPORT: Mutex<String> = Mutex::new(String::new());
+/// Each call's folded record as JSON (`idfon_media::health::CallRecord`), by
+/// call handle, until the shell takes it to ship to `Diag` at the hang-up
+/// ([`media_health_call_report`], [`media_health_last_report`]). Keyed by
+/// call: one record, kept process-wide and unread (a call whose record a
+/// newer call folded early, a close the shell read nothing after), shipped
+/// at a later hang-up as that call's own.
+// carried-state: scope=call, ends=media_health_call_report / media_health_last_report take a call's;
+// resume_call_sampling withdraws its call's; past REPORTS_KEPT the oldest call's goes
+static REPORTS: Mutex<std::collections::BTreeMap<u64, String>> = Mutex::new(std::collections::BTreeMap::new());
+/// Unread records kept at most: an app takes each at its call's hang-up, so
+/// more are calls nobody will ask for.
+const REPORTS_KEPT: usize = 8;
+/// The call that stopped or closed last: the one whose record
+/// [`media_health_last_report`] takes. 0 = none yet.
+// carried-state: scope=call, ends=the next stop or close (finish_call_sampling) replaces it; it only
+// names a record in REPORTS, which its call's own read takes
+static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
 
 /// What one call accumulates between [`start_call_sampling`] and
 /// [`finish_call_sampling`].
@@ -468,7 +515,8 @@ pub(crate) fn network_summary() -> Option<NetworkSummary> {
 /// [`attach`] (which folds another call's record first); the record is
 /// produced by [`finish_call_sampling`]. A re-attach (the re-subscribe loop)
 /// keeps the same record accumulating.
-fn start_call_sampling(call: u64) {
+fn start_call_sampling(media: &crate::media::MediaCall) {
+    let call = media.id;
     let mut slot = lock(&CALL);
     if slot.is_some() {
         return;
@@ -479,7 +527,7 @@ fn start_call_sampling(call: u64) {
     let last_path = std::sync::Arc::new(Mutex::new(None));
     let audio = std::sync::Arc::new(Mutex::new(AudioArrival::new()));
     let video_seen = std::sync::Arc::new(AtomicBool::new(false));
-    let video_frames_at_start = crate::video::frames_presented();
+    let video_frames_at_start = crate::video::frames_presented(&media.video);
     let thread_stop = stop.clone();
     let thread_timeline = timeline.clone();
     let thread_switches = switches.clone();
@@ -498,7 +546,7 @@ fn start_call_sampling(call: u64) {
             };
             let sample = take_sample(&signals);
             let t_ms = started.elapsed().as_millis() as u64;
-            if crate::media::video_enabled() {
+            if crate::media::sends_video(call) {
                 thread_video.store(true, Ordering::Relaxed);
             }
             // Path state comes from the connection each tick: a path switch
@@ -623,19 +671,39 @@ pub(crate) enum LiquidWay {
 // carried-state: scope=process, ends=never reset: a log throttle (one line per 5 s), steers no media
 static LIQUID_SLOW_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
 
-/// One Liquid frame took `took`, folded into the running call's record. A
-/// frame slower than its own 80 ms is also logged (at most every 5 s), so a
-/// call's log lines it up against `audio starved`. No-op when no call is
-/// sampling.
+tokio::task_local! {
+    /// The call whose listen leg runs the current task ([`in_call`]): the
+    /// LiquidCodec decodes in it are that call's.
+    // carried-state: scope=leg, ends=in_call's scope: set only while one leg attempt runs
+    static LIQUID_CALL: u64;
+}
+
+/// Runs `leg`, a listen leg's attempt of call `call`, with the LiquidCodec
+/// decodes in it counted as that call's ([`note_liquid`]).
+pub(crate) async fn in_call<F: std::future::Future>(call: u64, leg: F) -> F::Output {
+    LIQUID_CALL.scope(call, leg).await
+}
+
+/// One Liquid frame took `took`, folded into the record of the call it
+/// belongs to when health samples that call: a decode belongs to the call
+/// whose leg ran it ([`in_call`]); an encode, which runs in the publisher's
+/// own tasks, to the one call that sends LiquidCodec, and to none while
+/// several do. A frame slower than its own 80 ms is also logged (at most
+/// every 5 s), so a call's log lines it up against `audio starved`.
 pub(crate) fn note_liquid(way: LiquidWay, took: Duration) {
     let us = took.as_micros() as u64;
-    {
+    let of = match way {
+        LiquidWay::Encode => crate::media::sole_liquid_sender(),
+        LiquidWay::Decode => LIQUID_CALL.try_with(|call| *call).ok(),
+    };
+    if let Some(of) = of {
         let call = CALL.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(call) = call.as_ref() else { return };
-        let mut clocks = call.liquid.lock().unwrap_or_else(|poison| poison.into_inner());
-        match way {
-            LiquidWay::Encode => clocks.0.record(us),
-            LiquidWay::Decode => clocks.1.record(us),
+        if let Some(call) = call.as_ref().filter(|sampler| sampler.call == of) {
+            let mut clocks = call.liquid.lock().unwrap_or_else(|poison| poison.into_inner());
+            match way {
+                LiquidWay::Encode => clocks.0.record(us),
+                LiquidWay::Decode => clocks.1.record(us),
+            }
         }
     }
     if us > 80_000 {
@@ -729,9 +797,8 @@ fn thin(timeline: &mut Vec<NetPoint>, stride: &mut u64) {
 }
 
 /// Fold the call's accumulators into the record (the same shape whether the
-/// call is still running or just ended). `codecs` are the received audio and
-/// video codecs, for the tags.
-fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord {
+/// call is still running or just ended), with what `seen` read of the call.
+fn build_record(call: &CallSampler, seen: Seen) -> CallRecord {
     let underruns = crate::media::underruns().saturating_sub(call.underruns_at_start);
     let points = call
         .timeline
@@ -757,7 +824,7 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .stats(underruns);
-    let video_frames = crate::video::frames_presented().saturating_sub(call.video_frames_at_start);
+    let video_frames = seen.video_frames.saturating_sub(call.video_frames_at_start);
     let mut leg = Leg::fold_with_media(
         &samples,
         underruns,
@@ -767,8 +834,7 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
     );
     leg.audio_starvations = audio.starvations;
     set_mic_gaps(&mut leg, call.mic_gaps_at_start);
-    leg.video_rendition = crate::video::current_rendition();
-    leg.video_frame_age_ms = crate::video::last_frame_age_ms();
+    (leg.video_rendition, leg.video_frame_age_ms) = seen.video;
     leg.window_ms = call.started.elapsed().as_millis() as u64;
     let report = Report::one_sided(leg, context);
     // One snapshot: a guard held across the literal would deadlock `tags`.
@@ -786,7 +852,7 @@ fn build_record(call: &CallSampler, codecs: crate::media::Codecs) -> CallRecord 
             .unwrap_or_else(|poison| poison.into_inner())
             .clone(),
         packets: conn.as_ref().map(packet_counts),
-        tags: tags(conn.as_ref(), context, codecs),
+        tags: tags(conn.as_ref(), context, seen.codecs),
         liquid: liquid_timing(call),
         video_rate: video_rate(call),
         frame_waits: frame_waits(call),
@@ -904,6 +970,7 @@ fn packet_counts(conn: &Connection) -> PacketCounts {
 /// publish: a stale second record would read as the next call's.
 pub(crate) fn finish_call_sampling(media: &crate::media::MediaCall) {
     let mut owner = lock(&OWNER);
+    LAST_ENDED.store(media.id, Ordering::Relaxed);
     // Under OWNER, as `attach` reads it: from here no leg or watch of this
     // call attaches until it publishes again.
     let folded = media.fold_record();
@@ -912,9 +979,9 @@ pub(crate) fn finish_call_sampling(media: &crate::media::MediaCall) {
     }
     if !folded {
         // Before the sources go: the record reads the call's connection.
-        let codecs = crate::media::incoming_codecs(media);
+        let seen = Seen::of(media);
         if let Some(sampler) = lock(&CALL).as_ref().filter(|sampler| sampler.call == media.id) {
-            record(sampler, codecs);
+            record(sampler, seen);
         }
     }
     if media.closed() {
@@ -937,9 +1004,9 @@ pub(crate) fn resume_call_sampling(media: &crate::media::MediaCall) {
         return;
     }
     let kept = lock(&CALL).as_ref().is_some_and(|sampler| sampler.call == media.id);
-    let withdrawn = kept && !std::mem::take(&mut *lock(&LAST_REPORT)).is_empty();
+    let withdrawn = kept && lock(&REPORTS).remove(&media.id).is_some();
     if !kept && lock(&SIGNALS).is_some() {
-        start_call_sampling(media.id);
+        start_call_sampling(media);
     }
     tracing::info!(
         target: "quality",
@@ -953,18 +1020,24 @@ pub(crate) fn resume_call_sampling(media: &crate::media::MediaCall) {
 
 /// Stop `sampler` and fold its record: logged, and kept for
 /// [`media_health_last_report`].
-fn fold(sampler: CallSampler, codecs: crate::media::Codecs) {
+fn fold(sampler: CallSampler, seen: Seen) {
     sampler.stop.store(true, Ordering::Relaxed);
-    record(&sampler, codecs);
+    record(&sampler, seen);
 }
 
 /// Fold `sampler`'s record so far, leaving it running: logged, and kept for
 /// [`media_health_last_report`].
-fn record(sampler: &CallSampler, codecs: crate::media::Codecs) {
-    let json = serde_json::to_string(&build_record(sampler, codecs)).unwrap_or_default();
-    tracing::info!(target: "quality", "per-call record: {json}");
+fn record(sampler: &CallSampler, seen: Seen) {
+    let json = serde_json::to_string(&build_record(sampler, seen)).unwrap_or_default();
+    tracing::info!(target: "quality", call = sampler.call, "per-call record: {json}");
     eprintln!("[health] per-call record: {json}");
-    *lock(&LAST_REPORT) = json;
+    let mut reports = lock(&REPORTS);
+    reports.insert(sampler.call, json);
+    while reports.len() > REPORTS_KEPT {
+        if let Some((call, _)) = reports.pop_first() {
+            tracing::info!(target: "quality", call, "health: an unread call record dropped");
+        }
+    }
 }
 
 /// The running call's record so far (`idfon_media::health::CallRecord`), read
@@ -977,13 +1050,14 @@ pub fn media_health_live_report() -> char_p::Box {
     let media = sampling
         .and_then(crate::media::lookup)
         .filter(|media| !media.record_folded());
-    let codecs = media.as_deref().map(crate::media::incoming_codecs).unwrap_or_default();
+    let seen = media.as_deref().map(Seen::of);
     let call = lock(&CALL);
     match call
         .as_ref()
         .filter(|call| media.as_ref().is_some_and(|media| media.id == call.call))
+        .zip(seen)
     {
-        Some(call) => serde_json::to_string(&build_record(call, codecs))
+        Some((call, seen)) => serde_json::to_string(&build_record(call, seen))
             .unwrap_or_default()
             .try_into()
             .unwrap(),
@@ -991,14 +1065,24 @@ pub fn media_health_live_report() -> char_p::Box {
     }
 }
 
-/// The last ended call's record JSON (`idfon_media::health::CallRecord`),
-/// taken (and cleared) so one record ships exactly once. Empty when no call
-/// has ended since the last read.
+/// Call `call`'s record JSON (`idfon_media::health::CallRecord`), taken (and
+/// cleared) so one record ships exactly once: the one its stop or close
+/// folded, or a newer call's attach folded early. Empty when it has none, or
+/// it was taken. Read it after `media_live_stop(call)` or
+/// `media_call_close(call)`.
+#[ffi_export]
+pub fn media_health_call_report(call: u64) -> char_p::Box {
+    lock(&REPORTS).remove(&call).unwrap_or_default().try_into().unwrap()
+}
+
+/// The record of the call that stopped or closed last
+/// ([`media_health_call_report`] of that call): read right after a hang-up's
+/// `media_live_stop` or `media_call_close`, it is that call's, and never an
+/// earlier call's left unread. Taken (and cleared) so one record ships
+/// exactly once. Empty when that call has none.
 #[ffi_export]
 pub fn media_health_last_report() -> char_p::Box {
-    std::mem::take(&mut *LAST_REPORT.lock().unwrap_or_else(|poison| poison.into_inner()))
-        .try_into()
-        .unwrap()
+    media_health_call_report(LAST_ENDED.load(Ordering::Relaxed))
 }
 
 /// One probe request: sample for `probe_ms` and answer with one `Leg`.
@@ -1040,10 +1124,12 @@ async fn sample_leg(window: Duration) -> Leg {
     let Some(signals) = current_signals() else {
         return Leg::default();
     };
+    // The video is the call health follows, as the signals are.
+    let media = owner_call();
     let start = Instant::now();
     let underruns_at_start = crate::media::underruns();
     let mic_gaps_at_start = crate::media::mic_counts();
-    let video_frames_at_start = crate::video::frames_presented();
+    let video_frames_at_start = frames_of(media.as_deref());
     let audio_at_start = audio_arrival_snapshot();
     let mut samples = Vec::new();
     while start.elapsed() < window {
@@ -1051,13 +1137,14 @@ async fn sample_leg(window: Duration) -> Leg {
         samples.push(take_sample(&signals));
     }
     let underruns = crate::media::underruns().saturating_sub(underruns_at_start);
-    let video_frames = crate::video::frames_presented().saturating_sub(video_frames_at_start);
+    let video_frames = frames_of(media.as_deref()).saturating_sub(video_frames_at_start);
     let (stalls, missing, starvations) = audio_window_counts(audio_at_start);
     let mut leg = Leg::fold_with_media(&samples, underruns, stalls, missing, video_frames);
     leg.audio_starvations = starvations;
     set_mic_gaps(&mut leg, mic_gaps_at_start);
-    leg.video_rendition = crate::video::current_rendition();
-    leg.video_frame_age_ms = crate::video::last_frame_age_ms();
+    (leg.video_rendition, leg.video_frame_age_ms) = media
+        .as_deref()
+        .map_or((None, None), |media| crate::video::health_view(&media.video));
     leg.window_ms = start.elapsed().as_millis() as u64;
     leg
 }
@@ -1145,10 +1232,12 @@ fn run_check(
         let remote_leg = remote.map(|(endpoint, addr)| {
             crate::util::TOKIO_EXECUTOR.spawn(fetch_remote_leg(endpoint, addr, duration.as_millis() as u64))
         });
+        // The video is the call health follows, as the signals are.
+        let media = owner_call();
         let start = Instant::now();
         let underruns_at_start = crate::media::underruns();
         let mic_gaps_at_start = crate::media::mic_counts();
-        let video_frames_at_start = crate::video::frames_presented();
+        let video_frames_at_start = frames_of(media.as_deref());
         let audio_at_start = audio_arrival_snapshot();
         let mut samples = Vec::new();
         while start.elapsed() < duration {
@@ -1160,16 +1249,17 @@ fn run_check(
             });
         }
         let underruns = crate::media::underruns().saturating_sub(underruns_at_start);
-        let video_frames = crate::video::frames_presented().saturating_sub(video_frames_at_start);
+        let video_frames = frames_of(media.as_deref()).saturating_sub(video_frames_at_start);
         let (stalls, missing, starvations) = audio_window_counts(audio_at_start);
         let mut local = Leg::fold_with_media(&samples, underruns, stalls, missing, video_frames);
         local.audio_starvations = starvations;
         set_mic_gaps(&mut local, mic_gaps_at_start);
-        local.video_rendition = crate::video::current_rendition();
-        local.video_frame_age_ms = crate::video::last_frame_age_ms();
+        (local.video_rendition, local.video_frame_age_ms) = media
+            .as_deref()
+            .map_or((None, None), |media| crate::video::health_view(&media.video));
         local.window_ms = start.elapsed().as_millis() as u64;
         let context = Context {
-            video_on: crate::media::video_enabled(),
+            video_on: media.as_ref().is_some_and(|media| crate::media::sends_video(media.id)),
             stereo: CHANNELS.load(Ordering::Relaxed) > 1,
         };
         let report = match remote_leg.map(crate::util::tokio_executor) {
