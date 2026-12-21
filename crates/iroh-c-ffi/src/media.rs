@@ -644,7 +644,8 @@ pub(crate) struct MediaCall {
     closed: AtomicBool,
     /// The call's health record was folded at its stop (crate::health): a
     /// leg or video watch that attaches after it starts no second record,
-    /// which the next call's hang-up would otherwise ship as its own.
+    /// which the next call's hang-up would otherwise ship as its own. A
+    /// republish on the handle (the stereo toggle) clears it.
     record_folded: AtomicBool,
     state: Mutex<CallState>,
     capture: Arc<Capture>,
@@ -955,6 +956,12 @@ impl MediaCall {
     /// Whether the call's health record was folded at its stop.
     pub(crate) fn record_folded(&self) -> bool {
         self.record_folded.load(Ordering::Relaxed)
+    }
+
+    /// The call published again: its record may resume. Whether it was
+    /// folded.
+    pub(crate) fn unfold_record(&self) -> bool {
+        self.record_folded.swap(false, Ordering::Relaxed)
     }
 
     fn focused(&self) -> bool {
@@ -2144,6 +2151,9 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         Ok(ticket) => {
             call.set_error(None);
             *lock(&call.live_config) = Some(config);
+            // A republish after a stop (the stereo toggle) resumes the
+            // call's health record.
+            crate::health::resume_call_sampling(call);
             Ok(ticket)
         }
         Err(err) => {
@@ -5625,13 +5635,18 @@ mod tests {
         assert_eq!(frames(), 1);
         assert!(!attach(&a), "an older call never takes health back");
 
-        // The stop folds the record and clears what was attached.
+        // The stop folds the record; a leg that attaches between it and the
+        // close starts no second record.
         super::media_live_stop(b.handle);
         assert!(!crate::health::media_health_last_report().to_str().is_empty());
         assert_eq!(crate::health::sampling_call(), None);
-        assert!(!crate::health::attached(), "nothing attached outlives the call");
         assert!(!attach(&b), "a stopped call starts no second record");
         assert_eq!(crate::health::sampling_call(), None);
+        assert!(crate::health::media_health_last_report().to_str().is_empty());
+        // Its close clears what it attached.
+        super::media_call_close(b.handle);
+        assert!(!crate::health::attached(), "nothing attached outlives the call");
+        assert!(!attach(&b), "a closed call never attaches");
 
         // A closed call never attaches: its orphan record would be the next
         // call's.
@@ -5647,7 +5662,58 @@ mod tests {
         assert_eq!(crate::health::sampling_call(), None);
         assert!(!crate::health::attached());
         assert!(!crate::health::media_health_last_report().to_str().is_empty());
-        super::media_call_close(b.handle);
+        drop(session);
+    }
+
+    /// A stop is not always the hang-up: the stereo toggle stops and
+    /// publishes again on the same handle. The republish resumes the call's
+    /// record from what it attached (its legs keep playing and do not
+    /// attach again on their own), and its legs attach again; the close
+    /// still clears everything.
+    #[test]
+    fn a_republish_on_the_same_handle_resumes_the_health_record() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let a = TestCall::open();
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        let listener = remote_listener(&a);
+        let addr = publisher_addr(a.handle);
+        let node = listener.node.clone();
+        let session = super::tokio_executor(async move { node.connect(addr).await.expect("dial the publisher") });
+        let conn = session.connection().clone();
+        let attach = |call: &TestCall| {
+            let (_tx, signals) = tokio::sync::watch::channel(crate::health::NetworkSignals::default());
+            crate::health::attach(&call.call, &listener.endpoint, &conn, signals)
+        };
+        crate::health::media_health_last_report();
+        assert!(attach(&a));
+        assert_eq!(crate::health::sampling_call(), Some(a.handle));
+
+        // Stereo on: stop, then publish again on the handle.
+        super::media_live_stop(a.handle);
+        assert!(!crate::health::media_health_last_report().to_str().is_empty());
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(crate::health::attached(), "an open call keeps what it attached");
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 2);
+        assert_eq!(
+            crate::health::sampling_call(),
+            Some(a.handle),
+            "the republish resumes the record"
+        );
+        assert!(!crate::health::media_health_live_report().to_str().is_empty());
+        assert!(attach(&a), "its legs attach again");
+        assert_eq!(crate::health::sampling_call(), Some(a.handle));
+
+        // The hang-up: stop folds, a late leg is refused, close clears.
+        super::media_live_stop(a.handle);
+        assert!(!crate::health::media_health_last_report().to_str().is_empty());
+        assert!(!attach(&a), "a leg between the stop and the close is refused");
+        super::media_call_close(a.handle);
+        assert_eq!(crate::health::sampling_call(), None);
+        assert!(!crate::health::attached());
+        assert!(!attach(&a));
+        assert!(crate::health::media_health_last_report().to_str().is_empty());
         drop(session);
     }
 

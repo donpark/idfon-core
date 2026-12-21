@@ -9,11 +9,13 @@
 //! follow the newest call whose leg attached (call handles grow). The record
 //! names its call. A newer call's attach folds an older call's record (cut
 //! short, logged) and starts its own; an older call's leg re-attaching does
-//! not take them back. A call's stop folds its record and clears what was
-//! attached; a closed call, or one whose record was folded, never attaches
-//! again, so nothing it leaves behind carries into the next call (a leg that
-//! attached after its stop once left a sampler the next call's record
-//! continued). Per-call health is a follow-up.
+//! not take them back. A call's stop folds its record; its close clears what
+//! was attached. A closed call never attaches again, nor one whose record was
+//! folded until it publishes again on its handle (the stereo toggle stops and
+//! republishes), which resumes its record. So nothing a call leaves behind
+//! carries into the next call (a leg that attached after its stop once left a
+//! sampler the next call's record continued), and a republish is not left
+//! without health. Per-call health is a follow-up.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,7 +98,8 @@ pub(crate) fn signals_of(subscription: &iroh_live::Subscription) -> watch::Recei
 }
 
 // What is attached belongs to the call [`OWNER`] names, and goes when that
-// call's record is folded ([`finish_call_sampling`]).
+// call closes or another call takes over ([`finish_call_sampling`],
+// [`attach`]).
 static SIGNALS: Mutex<Option<watch::Receiver<NetworkSignals>>> = Mutex::new(None);
 /// Prefer the dedicated video subscription when measuring video admission;
 /// the parallel audio subscription can otherwise overwrite its signals.
@@ -129,8 +132,8 @@ static OWNER: Mutex<u64> = Mutex::new(0);
 /// keeps the record accumulating rather than starting a new one. A call older
 /// than the one attached is ignored (health follows the newest call); a newer
 /// one folds the older call's record and starts its own. A call that is
-/// unknown, closed, or whose record was folded at its stop is refused.
-/// Returns whether it attached.
+/// unknown, closed, or whose record was folded at its stop (and that has not
+/// published again since) is refused. Returns whether it attached.
 pub(crate) fn attach(
     call: &crate::media::MediaCall,
     endpoint: &Endpoint,
@@ -203,8 +206,8 @@ fn attach_leg(
     true
 }
 
-/// Forget what is attached (under [`OWNER`]): the owning call's record was
-/// folded, or another call took over.
+/// Forget what is attached (under [`OWNER`]): the owning call closed, or
+/// another call took over.
 fn clear_sources() {
     *lock(&ENDPOINT) = None;
     *lock(&CONN) = None;
@@ -850,26 +853,50 @@ fn packet_counts(conn: &Connection) -> PacketCounts {
     counts
 }
 
-/// Produce the per-call quality record at call `call`'s hangup: fold the
+/// Produce the per-call quality record at call `call`'s stop: fold the
 /// call's timeline, path switches and audio stats; log it (telemetry); keep
-/// it for [`media_health_last_report`] so the shell can ship it to `Diag`;
-/// clear what the call attached. No-op, past marking the call's record
-/// folded, unless health follows `media`. Reads the codecs from `media`
-/// itself: on a close the call has already left the open-call map.
+/// it for [`media_health_last_report`] so the shell can ship it to `Diag`.
+/// No-op, past marking the call's record folded, unless health follows
+/// `media`. Reads the codecs from `media` itself: on a close the call has
+/// already left the open-call map.
+///
+/// A stop is not always the end: the stereo toggle stops and publishes again
+/// on the same handle. So an open call keeps what it attached, and a
+/// republish resumes its record from it ([`resume_call_sampling`]); its close
+/// (which stops it again) clears it.
 pub(crate) fn finish_call_sampling(media: &crate::media::MediaCall) {
-    // From here no leg or watch of this call attaches again (`attach`).
-    media.fold_record();
     let mut owner = lock(&OWNER);
+    // Under OWNER, as `attach` reads it: from here no leg or watch of this
+    // call attaches until it publishes again.
+    media.fold_record();
     if *owner != media.id {
         return;
     }
-    *owner = 0;
     let sampler = lock(&CALL).take_if(|sampler| sampler.call == media.id);
     if let Some(sampler) = sampler {
         // Before the sources go: the record reads the call's connection.
         fold(sampler, crate::media::incoming_codecs(media));
     }
-    clear_sources();
+    if media.closed() {
+        *owner = 0;
+        clear_sources();
+    }
+    drop(owner);
+}
+
+/// Call `media` published again on its handle (a republish after a stop:
+/// the stereo toggle). Its legs and watches may attach again, and if health
+/// still follows it, a new record starts at once from what they attached:
+/// a leg that keeps playing does not attach again until its next attempt.
+pub(crate) fn resume_call_sampling(media: &crate::media::MediaCall) {
+    let owner = lock(&OWNER);
+    if !media.unfold_record() {
+        return;
+    }
+    if *owner == media.id && !media.closed() && lock(&SIGNALS).is_some() {
+        start_call_sampling(media.id);
+        tracing::info!(target: "quality", call = media.id, "health: call published again; a new record starts");
+    }
     drop(owner);
 }
 
