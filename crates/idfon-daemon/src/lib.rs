@@ -10755,8 +10755,12 @@ fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// operation id (the apps' failed bubbles from builds before 2026-12-20,
 /// which the daemon may heal: `heal_failed_sends`). `to` (a peer id, name or
 /// alias) and `identity` narrow it; a key that several peers' sends use
-/// without `to` is ambiguous. The newest send under the key wins. Local
-/// only, as `operation.get`.
+/// without `to` is ambiguous. The newest send under the key wins. A bare
+/// message key (no `:`) stands for the whole message: its first send and
+/// its retries (`<key>:<uuid>`, [`message_key`]), the newest winning. A
+/// bubble an older build retried kept only its message key, its first send
+/// was cancelled by the retry, and the retry is the send to follow. A key
+/// with a `:` matches only itself. Local only, as `operation.get`.
 fn operation_find(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let Some(key) = request_text(&request.params, "idempotency_key").filter(|key| !key.is_empty()) else {
         return error_response(
@@ -10784,19 +10788,27 @@ fn operation_find(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         targets.push(to);
         targets
     });
+    let ours = |operation: &&idfon_protocol::Operation, exact: bool| {
+        operation.outbound.is_some()
+            && operation.idempotency_key.as_deref().is_some_and(|sent| {
+                if exact {
+                    sent == key
+                } else {
+                    message_key(sent) == key
+                }
+            })
+            && identity
+                .as_deref()
+                .is_none_or(|identity| operation.identity == identity)
+            && to
+                .as_ref()
+                .is_none_or(|targets| operation.target.as_ref().is_some_and(|target| targets.contains(target)))
+    };
+    let exact = key.contains(':');
     let found: Vec<&idfon_protocol::Operation> = state
         .operations
         .iter()
-        .filter(|operation| {
-            operation.outbound.is_some()
-                && operation.idempotency_key.as_deref() == Some(key.as_str())
-                && identity
-                    .as_deref()
-                    .is_none_or(|identity| operation.identity == identity)
-                && to
-                    .as_ref()
-                    .is_none_or(|targets| operation.target.as_ref().is_some_and(|target| targets.contains(target)))
-        })
+        .filter(|operation| ours(operation, exact))
         .collect();
     let peers: HashSet<(&str, Option<&str>)> = found
         .iter()
@@ -18996,6 +19008,53 @@ mod tests {
         ] {
             assert!(!find(missing.clone()).ok, "{missing}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A bare message key stands for the whole message (an older build's
+    /// bubble kept only `mac-<id>`, and Try Again sent `mac-<id>:<uuid>`,
+    /// cancelling the first send): the newest of its sends wins. A key with
+    /// a `:` matches only itself.
+    #[test]
+    fn operation_find_follows_a_message_key_to_its_retries() {
+        let (dir, store, _, _, bob) = outbox_fixture("operation-find-retries");
+        let status = idfon_protocol::OperationStatus::Queued;
+        {
+            let mut state = store.lock().unwrap();
+            state
+                .operations
+                .push(stored_send("first-retry", "mac-1:aaaa", &bob, status.clone()));
+            state
+                .operations
+                .push(stored_send("second-retry", "mac-1:bbbb", &bob, status.clone()));
+            state
+                .operations
+                .push(stored_send("other", "mac-10:cccc", &bob, status.clone()));
+            state
+                .operations
+                .push(stored_send("exact", "mac-2", &bob, status.clone()));
+            state
+                .operations
+                .push(stored_send("exact-retry", "mac-2:dddd", &bob, status.clone()));
+        }
+        let find = |key: &str| {
+            let response = dispatch(
+                rpc("operation.find", serde_json::json!({"idempotency_key": key, "to": bob})),
+                &store,
+            );
+            response
+                .ok
+                .then(|| result_of(&response)["operation_id"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(find("mac-1").as_deref(), Some("second-retry"), "the newest retry");
+        assert_eq!(
+            find("mac-2").as_deref(),
+            Some("exact-retry"),
+            "the retry, not the first send it cancelled"
+        );
+        assert_eq!(find("mac-1:aaaa").as_deref(), Some("first-retry"));
+        assert_eq!(find("mac-1:zzzz"), None, "a key with a `:` matches only exactly");
+        assert_eq!(find("mac"), None, "a message key matches whole, not as a prefix");
         let _ = std::fs::remove_dir_all(dir);
     }
 
