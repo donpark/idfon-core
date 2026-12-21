@@ -753,6 +753,11 @@ pub(crate) struct MediaCall {
     /// would otherwise shut down as soon as the dial returned. Released when
     /// the call closes.
     warm_plane: Mutex<Option<Arc<MediaPlane>>>,
+    /// The peer that warm-up dials: while the call is open, its session with
+    /// that peer is in use ([`MediaCall::peers`]), so another call's end
+    /// leaves it open.
+    // carried-state: scope=call, ends=media_live_preconnect replaces it; dropped with the call
+    warm_peer: Mutex<Option<EndpointId>>,
     /// The identity the call runs as: the one the call's contact (or room)
     /// is bound to (`media_call_set_identity`; `default` until set). With
     /// the daemon in this process, its media rides that identity's endpoint.
@@ -987,6 +992,7 @@ impl MediaCall {
             ink: crate::ink::Ink::default(),
             video: crate::video::CallVideo::new(),
             warm_plane: Mutex::new(None),
+            warm_peer: Mutex::new(None),
             identity: Mutex::new((DEFAULT_IDENTITY.to_owned(), false)),
         }
     }
@@ -1003,6 +1009,28 @@ impl MediaCall {
 
     fn state(&self) -> MutexGuard<'_, CallState> {
         lock(&self.state)
+    }
+
+    /// The identity the call runs as, read without fixing it (for a close).
+    fn identity_name(&self) -> String {
+        lock(&self.identity).0.clone()
+    }
+
+    /// The peers whose media sessions the call uses on its plane: its legs,
+    /// its audience (the members admitted before a leg exists too), its group
+    /// members, the members it watches, and its warm-up dial's peer.
+    fn peers(&self) -> BTreeSet<EndpointId> {
+        let mut peers = {
+            let state = self.state();
+            let mut peers = state.audience.get();
+            peers.extend(state.subscribers.keys().copied());
+            peers.extend(state.admitted.iter().copied());
+            peers
+        };
+        peers.extend(lock(&self.group_peers).iter().copied());
+        peers.extend(self.video.member_watches().iter().map(|watch| watch.peer));
+        peers.extend(*lock(&self.warm_peer));
+        peers
     }
 
     pub(crate) fn closed(&self) -> bool {
@@ -1193,18 +1221,26 @@ pub fn media_call_set_identity(call: u64, identity: char_p::Ref<'_>) -> u8 {
 }
 
 /// Close a call: stop its publication, listen legs and incoming video, and
-/// drop the handle. The media plane shuts down once no call uses it.
-/// Idempotent; a stale handle is a no-op.
+/// drop the handle. The media plane shuts down once no call uses it; while
+/// another call keeps it up, each peer this call used gets its media session
+/// closed unless an open call still uses that peer
+/// ([`close_unused_sessions`]). Idempotent; a stale handle is a no-op.
 #[ffi_export]
 pub fn media_call_close(call: u64) {
     let Some(call) = forget_call(&mut calls(), call) else {
         return;
     };
     call.closed.store(true, Ordering::Relaxed);
+    // Read before the teardown below forgets the legs and members.
+    let peers = call.peers();
+    let identity = call.identity_name();
     crate::video::stop_all(&call);
     stop_live(&call);
     unsubscribe(&call);
     lock(&call.warm_plane).take();
+    if let Some(plane) = live_plane(&identity) {
+        close_unused_sessions(&plane, &identity, &peers, call.id, "its call ended");
+    }
     tracing::info!(target: "idfon.media", call = call.id, call_id = %call.call_id, "media call closed");
 }
 
@@ -1432,6 +1468,86 @@ fn plane_live() -> bool {
 
 fn live_plane(identity: &str) -> Option<Arc<MediaPlane>> {
     lock(&PLANES).get(identity).and_then(Weak::upgrade)
+}
+
+/// The peers the open calls of `identity` use on its plane
+/// ([`MediaCall::peers`]).
+fn peers_in_use(identity: &str) -> BTreeSet<EndpointId> {
+    every_call()
+        .iter()
+        .filter(|call| call.identity_name() == identity)
+        .flat_map(|call| call.peers())
+        .collect()
+}
+
+/// Close `plane`'s sessions with each of `peers` that no open call of
+/// `identity` uses. A plane outlives a call while another call holds it (a
+/// room open all day, a held call, a warm-up dial still out), and its node
+/// hands an existing session to the next dial as it is
+/// (`iroh_live::Node::connect`): without this, the next call with the same
+/// peer inherited the session an earlier call ended with, its path state and
+/// packet counts included, or a dead one it had to stall on twice to leave.
+/// Closing both ways is safe: a session is a peer's for all of this
+/// identity's calls, so one no open call uses carries nothing anyone hears.
+/// `call` and `why` are for the log.
+fn close_unused_sessions(plane: &MediaPlane, identity: &str, peers: &BTreeSet<EndpointId>, call: u64, why: &str) {
+    use iroh::Watcher;
+    if peers.is_empty() {
+        return;
+    }
+    let in_use = peers_in_use(identity);
+    let unused: Vec<iroh_live::Session> = plane
+        .node
+        .sessions()
+        .get()
+        .into_iter()
+        .filter(|session| peers.contains(&session.peer()) && !in_use.contains(&session.peer()))
+        .filter(|session| session.connection().close_reason().is_none())
+        .collect();
+    if unused.is_empty() {
+        return;
+    }
+    // Closing a connection may need a Tokio context; the shells call in from bare threads.
+    let _runtime = crate::util::TOKIO_EXECUTOR.enter();
+    for session in unused {
+        tracing::info!(
+            target: "idfon.media",
+            call,
+            peer = %session.peer().fmt_short(),
+            "closing the peer's media session: {why}, and no open call uses the peer"
+        );
+        session.close(moq_net::SessionError::Cancel.into());
+        session.connection().close(0u32.into(), b"no call uses this session");
+    }
+}
+
+/// Before a call dials `peer` on `plane`: close a session with it that has
+/// no open path left, so the dial makes a new one. `Node::connect` skips a
+/// closed or closing session but hands back one with no path as it is, and a
+/// leg's first attempt then waits out two stalls before it redials. Dead
+/// means what [`link_dead`] means (a closed connection, or no open path),
+/// never the path selection. Whoever else used it has no audio over it
+/// either. `call` is for the log.
+fn drop_dead_session(plane: &MediaPlane, peer: EndpointId, call: u64) {
+    use iroh::Watcher;
+    let dead: Vec<iroh_live::Session> = plane
+        .node
+        .sessions()
+        .get()
+        .into_iter()
+        .filter(|session| session.peer() == peer)
+        .filter(|session| session.connection().close_reason().is_none() && link_dead(session.connection()))
+        .collect();
+    for session in dead {
+        tracing::info!(
+            target: "idfon.media",
+            call,
+            peer = %peer.fmt_short(),
+            "a session to the peer has no open path; closing it so the dial makes a new one"
+        );
+        session.close(moq_net::SessionError::Cancel.into());
+        session.connection().close(0u32.into(), b"no open path");
+    }
 }
 
 /// `identity`'s media plane, building it if nothing holds one. Runs on the
@@ -2877,13 +2993,16 @@ pub fn media_live_preconnect(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::
             }
         };
         *lock(&call.warm_plane) = Some(plane.clone());
+        *lock(&call.warm_peer) = Some(addr.id);
         // Closed meanwhile: `media_call_close` may have released the plane
         // before this took it.
         if call.closed() {
             lock(&call.warm_plane).take();
             return;
         }
-        let peer = addr.id.fmt_short();
+        let peer_id = addr.id;
+        let peer = peer_id.fmt_short();
+        drop_dead_session(&plane, peer_id, call.id);
         match tokio::time::timeout(std::time::Duration::from_secs(8), plane.node.connect(addr)).await {
             Ok(Ok(_session)) => tracing::info!(
                 target: "idfon.media",
@@ -2894,6 +3013,17 @@ pub fn media_live_preconnect(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::
             ),
             Ok(Err(err)) => tracing::info!(target: "idfon.media", call = call.id, %peer, "preconnect failed: {err:#}"),
             Err(_) => tracing::info!(target: "idfon.media", call = call.id, %peer, "preconnect timed out"),
+        }
+        // The call closed while the dial was out: its close found no session
+        // to end, so the one the dial made would outlive the call.
+        if call.closed() {
+            close_unused_sessions(
+                &plane,
+                &call.identity_name(),
+                &BTreeSet::from([peer_id]),
+                call.id,
+                "its warm-up outlived its call",
+            );
         }
     });
     0
@@ -3203,6 +3333,8 @@ async fn subscribe_decode_once(
     // Interleaved samples this attempt decoded (log context only).
     let mut media_samples = 0usize;
     let attempt_started = std::time::Instant::now();
+    // A session to the peer with no open path left would be handed back as it is.
+    drop_dead_session(&session, ticket.peer(), call.id);
     let res = async {
         // Dial the known address first: a bare-id dial waits on discovery,
         // which failed outright with the relay off (iroh-live upgrade, step 1).
@@ -7163,6 +7295,94 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), session.closed()).await
         });
         assert!(closed.is_ok(), "closing the call releases the warm-up's session");
+        super::tokio_executor(async move {
+            caller.router.shutdown().await.ok();
+            caller.node.shutdown().await;
+        });
+    }
+
+    /// The session `publisher` accepted from the plane, once the plane's dial reaches it.
+    fn accepted_session(publisher: &TonePublisher) -> iroh_live::Session {
+        use iroh::Watcher;
+        let mut sessions = publisher.node.sessions();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let accepted = sessions
+                .get()
+                .into_iter()
+                .find(|session| session.direction() == iroh_live::node::Direction::Accepted);
+            if let Some(session) = accepted {
+                return session;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the plane's dial reached the publisher"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Whether `session` closes within `secs` seconds.
+    fn closes_within(session: &iroh_live::Session, secs: u64) -> bool {
+        let session = session.clone();
+        super::tokio_executor(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(secs), session.closed())
+                .await
+                .is_ok()
+        })
+    }
+
+    /// A call's end closes the media session to each peer it used once no
+    /// open call uses that peer, even while another call keeps the plane up
+    /// (a room open all day): the next call with the peer dials a new one
+    /// instead of inheriting it. A peer another open call uses (a held call,
+    /// a warm-up) keeps its session.
+    #[test]
+    fn a_call_end_closes_the_peer_session_no_open_call_uses() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let caller = tone_publisher(440.0);
+        let ticket = std::ffi::CString::new(caller.ticket.clone()).expect("ticket");
+        let addr = std::ffi::CString::new(caller.addr.clone()).expect("addr");
+        // Holds the plane for the whole test, as a room would.
+        let room = TestCall::open();
+        let _room_ticket = room.publish(AudioCodec::Opus, 48_000, 1);
+        let ended = TestCall::open();
+        assert_eq!(
+            super::media_live_preconnect(ended.handle, ticket.as_c_str().into(), addr.as_c_str().into()),
+            0
+        );
+        let session = accepted_session(&caller);
+        drop(ended);
+        assert!(super::plane_live(), "the room keeps the plane up");
+        assert!(
+            closes_within(&session, 10),
+            "no open call uses the peer: its session closes"
+        );
+
+        let held = TestCall::open();
+        let current = TestCall::open();
+        for call in [&held, &current] {
+            assert_eq!(
+                super::media_live_preconnect(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()),
+                0
+            );
+        }
+        // Both warm-ups ride one new session.
+        let session = loop {
+            let session = accepted_session(&caller);
+            if session.connection().close_reason().is_none() {
+                break session;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(current);
+        assert!(!closes_within(&session, 2), "the held call still uses the peer");
+        drop(held);
+        assert!(closes_within(&session, 10), "the last call with the peer ended");
+        drop(room);
         super::tokio_executor(async move {
             caller.router.shutdown().await.ok();
             caller.node.shutdown().await;
