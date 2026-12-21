@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -147,6 +147,12 @@ struct RunScoped {
     ticker: Option<AbortOnDrop>,
     /// The broadcasts `live.publish` started.
     live: live::Publishers,
+    /// The outbox queues a round is sending now (`OutboxRound`).
+    // carried-state: scope=launch, ends=each round removes its queue when it ends (OutboxRound::next,
+    // ::send, ::drop); dropped with the run
+    outbox_rounds: HashSet<OutboxQueue>,
+    /// The outbox clock (`OUTBOX_TICK`), dropped (aborted) with the run.
+    outbox_ticker: Option<AbortOnDrop>,
 }
 
 impl std::fmt::Debug for RunScoped {
@@ -159,6 +165,8 @@ impl std::fmt::Debug for RunScoped {
             .field("sync_guards", &self.sync_guards.len())
             .field("ticker", &self.ticker.is_some())
             .field("live", &self.live.len())
+            .field("outbox_rounds", &self.outbox_rounds.len())
+            .field("outbox_ticker", &self.outbox_ticker.is_some())
             .finish()
     }
 }
@@ -1828,6 +1836,24 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         }
     }
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
+    if iroh {
+        // The outbox clock: a queue whose head's put-off ran out goes again.
+        let ticker = {
+            let (store, transport) = (Arc::clone(&store), Arc::clone(&transport));
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(OUTBOX_TICK);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    let (store, transport) = (Arc::clone(&store), Arc::clone(&transport));
+                    let _ =
+                        tokio::task::spawn_blocking(move || resume_queued(&store, &transport, None, None, false, 1))
+                            .await;
+                }
+            })
+        };
+        store.lock().expect("store mutex poisoned").run.outbox_ticker = Some(AbortOnDrop::new(ticker));
+    }
     // Used invites whose links the edge didn't delete last run (swaps.rs).
     links::delete_used_invites_later(Arc::clone(&store));
     // Relay auto-enrollment (idfon-edge/docs/relay-auth.md §6): keeps every identity and
@@ -2750,62 +2776,65 @@ fn announce_devices(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
     }
 }
 
+/// The outbox's pace (docs/protocol.md "Outbox"). A round of a peer's
+/// queue that fails puts its head off: 5 s after the first failure,
+/// doubling up to an hour. A message from the peer, a new send to them or a
+/// resume aimed at them makes their queue due at once.
+const OUTBOX_FIRST_RETRY_SECS: u64 = 5;
+const OUTBOX_MAX_RETRY_SECS: u64 = 60 * 60;
+/// How long a durable send may wait undelivered before it ends `failed`
+/// (`failure: too_old`). There is no mailbox: delivery is best effort, and
+/// a message to someone gone for two weeks is news no longer.
+const OUTBOX_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+/// How often the run looks for queues whose head is due again.
+const OUTBOX_TICK: Duration = Duration::from_secs(5);
+
+/// How long the outbox waits before the next round after `attempts` failed.
+fn outbox_retry_after(attempts: u32) -> u64 {
+    (OUTBOX_FIRST_RETRY_SECS << attempts.saturating_sub(1).min(16)).min(OUTBOX_MAX_RETRY_SECS)
+}
+
+/// An outbox item: a durable send waiting to go.
+fn is_outbox_item(operation: &idfon_protocol::Operation) -> bool {
+    operation.durable && operation.outbound.is_some() && operation.status == idfon_protocol::OperationStatus::Queued
+}
+
+/// Past the outbox's age limit at `now`. A send whose age can't be read
+/// counts as past it: unknown is not fresh.
+fn outbox_item_too_old(operation: &idfon_protocol::Operation, now: u64) -> bool {
+    operation
+        .created_at
+        .parse::<u64>()
+        .map_or(true, |queued| now.saturating_sub(queued) > OUTBOX_MAX_AGE_SECS)
+}
+
+/// A peer's outbox, one queue per (identity, peer).
+type OutboxQueue = (String, String);
+
 /// Startup: retry the outbox a previous process left queued or mid-send.
 /// Time-bound sends (call signals; not `durable`) it left behind are failed
 /// instead: delivered now, an invite or hang-up from a call long over would
-/// act on the call the peer is in now. The previous process's sends are
-/// claimed before this start's device announcement is queued (that one is
-/// this process's own) and leave after it.
+/// act on the call the peer is in now. Failed sends an older build left are
+/// healed ([`heal_failed_sends`]). The previous process's sends are queued
+/// ahead of this start's device announcement, so they leave first.
 fn resume_pending_operations(store: Arc<Mutex<Store>>, transport: Arc<TransportMode>) {
-    let claimed = claim_queued(&store, None, None, true);
+    release_interrupted(&store);
+    heal_failed_sends(&store);
     // A new phone (Transfer to New iPhone leaves the endpoint key behind)
     // tells its contacts where it is now.
     announce_devices(&store, &transport);
-    send_claimed(&store, &transport, claimed, 4);
+    resume_queued(&store, &transport, None, None, false, 4);
 }
 
-/// Re-attempt the outbox: queued sends (only `target`'s when given; `stale`
-/// also takes sends a previous process left `Transmitting`). Returns how
-/// many were claimed ([`claim_queued`]).
-fn resume_queued(
-    store: &Arc<Mutex<Store>>,
-    transport: &Arc<TransportMode>,
-    target: Option<&str>,
-    identity: Option<&str>,
-    stale: bool,
-    attempts: usize,
-) -> usize {
-    let claimed = claim_queued(store, target, identity, stale);
-    let count = claimed.len();
-    send_claimed(store, transport, claimed, attempts);
-    count
-}
-
-/// Claims the outbox sends waiting to go (see [`resume_queued`]). Each one
-/// is claimed (→ `Transmitting`) under the store lock before any send, so
-/// overlapping triggers — app foreground, a message from the peer, a path
-/// change — never send one message twice. Only durable sends: a time-bound
-/// one is `Queued` only until its own worker takes it (`send_message`),
-/// which also holds its deadline. Each claimed envelope is brought up to
-/// date first ([`refresh_outbound`]).
-fn claim_queued(
-    store: &Arc<Mutex<Store>>,
-    target: Option<&str>,
-    identity: Option<&str>,
-    stale: bool,
-) -> Vec<idfon_protocol::Operation> {
+/// Sends a previous process left mid-send (`Transmitting`): a durable one
+/// goes back to its queue, due now; a time-bound one is failed.
+fn release_interrupted(store: &Arc<Mutex<Store>>) {
     let mut state = store.lock().expect("store mutex poisoned");
-    let waiting: Vec<(String, String, bool)> = state
+    let left: Vec<(String, String, bool)> = state
         .operations
         .iter()
         .filter(|operation| {
-            let waiting = operation.status == idfon_protocol::OperationStatus::Queued
-                || (stale && operation.status == idfon_protocol::OperationStatus::Transmitting);
-            waiting
-                && (stale || operation.durable)
-                && operation.outbound.is_some()
-                && target.is_none_or(|target| operation.target.as_deref() == Some(target))
-                && identity.is_none_or(|identity| operation.identity == identity)
+            operation.status == idfon_protocol::OperationStatus::Transmitting && operation.outbound.is_some()
         })
         .map(|operation| {
             (
@@ -2815,73 +2844,423 @@ fn claim_queued(
             )
         })
         .collect();
-    let mut ids = Vec::new();
-    let mut expired = 0;
-    for (operation_id, identity, durable) in waiting {
-        if stale && !durable {
-            // Left mid-send by a previous process: too late to deliver
-            // (`resume_pending_operations`).
+    if left.is_empty() {
+        return;
+    }
+    let (mut requeued, mut expired) = (0, 0);
+    for (operation_id, identity, durable) in left {
+        if durable {
             set_operation_status(
                 &mut state,
                 &operation_id,
                 &identity,
-                idfon_protocol::OperationStatus::Failed,
+                idfon_protocol::OperationStatus::Queued,
             );
-            expired += 1;
+            requeued += 1;
         } else {
-            ids.push((operation_id, identity));
+            set_operation_failed(&mut state, &operation_id, &identity, "unreachable");
+            expired += 1;
         }
     }
-    if expired > 0 {
-        tracing::info!(target: "idfon.daemon", expired, "failed time-bound sends left by a previous process");
-        state.save_or_warn();
+    tracing::info!(target: "idfon.daemon", requeued, expired, "sends left by a previous process: durable ones queued again, time-bound ones failed");
+    state.save_or_warn();
+}
+
+/// The message a send's idempotency key stands for: the part before the
+/// first `:`. The apps send a failed bubble again as `<message key>:<uuid>`,
+/// and a group message to each member as `<message key>[:<uuid>]:<member>`
+/// (`room.send`).
+fn message_key(key: &str) -> &str {
+    key.split(':').next().unwrap_or(key)
+}
+
+/// Durable sends an older build failed are healed, at start and on every
+/// resume. A durable send ends `failed` now only for a reason that stays
+/// true (`failure` says which), but older builds failed them for reasons
+/// that didn't (a device set the receiver refused, few attempts), and the
+/// user's message was lost. One the user sent again since (a newer send of
+/// the same message to the same peer, under `<message key>:<uuid>`) is
+/// cancelled as superseded; one within the outbox's age limit goes back to
+/// its queue; an older one is marked `too_old`. Logged.
+fn heal_failed_sends(store: &Arc<Mutex<Store>>) {
+    let mut state = store.lock().expect("store mutex poisoned");
+    let now = now_secs();
+    let unexplained: Vec<usize> = state
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, operation)| {
+            operation.status == idfon_protocol::OperationStatus::Failed
+                && operation.durable
+                && operation.outbound.is_some()
+                && operation.failure.is_none()
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if unexplained.is_empty() {
+        return;
     }
-    let mut claimed = Vec::new();
-    for (operation_id, identity) in ids {
-        set_operation_status(
-            &mut state,
-            &operation_id,
-            &identity,
-            idfon_protocol::OperationStatus::Transmitting,
-        );
-        let refreshed = state
-            .operations
-            .iter()
-            .find(|operation| is_send_operation(operation, &operation_id, &identity))
-            .and_then(|operation| refresh_outbound(&state, operation));
-        if let Some(envelope) = refreshed {
-            if let Some(mut operation) = state
-                .operations
-                .iter_mut()
-                .find(|operation| is_send_operation(operation, &operation_id, &identity))
-            {
-                operation.outbound = Some(envelope);
+    let (mut requeued, mut superseded, mut too_old) = (0, 0, 0);
+    for index in unexplained {
+        let Some(operation) = state.operations.iter().nth(index).cloned() else {
+            continue;
+        };
+        let key = operation.idempotency_key.as_deref().map(message_key);
+        let resent = state.operations.iter().skip(index + 1).any(|later| {
+            later.identity == operation.identity
+                && later.target == operation.target
+                && later.outbound.is_some()
+                && key.is_some_and(|key| later.idempotency_key.as_deref().map(message_key) == Some(key))
+        });
+        if resent {
+            set_operation_status(
+                &mut state,
+                &operation.operation_id,
+                &operation.identity,
+                idfon_protocol::OperationStatus::Cancelled,
+            );
+            superseded += 1;
+        } else if outbox_item_too_old(&operation, now) {
+            if let Some(mut stored) = state.operations.get_mut(index) {
+                stored.failure = Some("too_old".into());
+            }
+            too_old += 1;
+        } else {
+            set_operation_status(
+                &mut state,
+                &operation.operation_id,
+                &operation.identity,
+                idfon_protocol::OperationStatus::Queued,
+            );
+            requeued += 1;
+        }
+    }
+    tracing::info!(target: "idfon.daemon", requeued, superseded, too_old, "healed durable sends an older build failed");
+    state.save_or_warn();
+}
+
+/// Retry the outbox: start a round of each queue whose head is due (only
+/// `target`'s and `identity`'s when given). `target` makes that peer's
+/// queue due at once first: a message from them, or a resume aimed at
+/// them. `stale` also takes sends a previous process left `Transmitting`
+/// ([`release_interrupted`]). Returns how many items wait in the queues
+/// whose round this call started.
+fn resume_queued(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    target: Option<&str>,
+    identity: Option<&str>,
+    stale: bool,
+    attempts: usize,
+) -> usize {
+    if stale {
+        release_interrupted(store);
+    }
+    let due: Vec<(OutboxQueue, usize)> = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        if let Some(target) = target {
+            make_due(&mut state, identity, target);
+        }
+        due_queues(&state, now_secs(), target, identity)
+    };
+    due.into_iter()
+        .filter(|(queue, _)| start_round(store, transport, queue, attempts))
+        .map(|(_, waiting)| waiting)
+        .sum()
+}
+
+/// Clears the put-off of every item waiting for `peer` (of `identity`,
+/// when given).
+fn make_due(state: &mut Store, identity: Option<&str>, peer: &str) {
+    for mut operation in state.operations.iter_mut() {
+        if is_outbox_item(&operation)
+            && operation.target.as_deref() == Some(peer)
+            && identity.is_none_or(|identity| operation.identity == identity)
+            && operation.next_attempt_at.is_some()
+        {
+            operation.next_attempt_at = None;
+        }
+    }
+}
+
+/// The queues whose head (first item, queue order) is due at `now`, with
+/// how many items each holds.
+fn due_queues(state: &Store, now: u64, target: Option<&str>, identity: Option<&str>) -> Vec<(OutboxQueue, usize)> {
+    let mut queues: Vec<(OutboxQueue, bool, usize)> = Vec::new();
+    for operation in state.operations.iter().filter(|operation| is_outbox_item(operation)) {
+        let Some(peer) = operation.target.as_deref() else {
+            continue;
+        };
+        if target.is_some_and(|target| target != peer)
+            || identity.is_some_and(|identity| identity != operation.identity)
+        {
+            continue;
+        }
+        match queues
+            .iter_mut()
+            .find(|((owner, queued), _, _)| *owner == operation.identity && queued == peer)
+        {
+            Some((_, _, waiting)) => *waiting += 1,
+            None => {
+                let due = operation.next_attempt_at.is_none_or(|at| at <= now) || outbox_item_too_old(operation, now);
+                queues.push(((operation.identity.clone(), peer.to_owned()), due, 1));
             }
         }
-        if let Some(operation) = state
-            .operations
-            .iter()
-            .find(|operation| is_send_operation(operation, &operation_id, &identity))
-        {
-            claimed.push(operation.clone());
+    }
+    queues
+        .into_iter()
+        .filter(|(_, due, _)| *due)
+        .map(|(queue, _, waiting)| (queue, waiting))
+        .collect()
+}
+
+/// Starts a round of `queue` unless one runs: its items go one at a time,
+/// in queue order, so a later control never lands before an earlier one
+/// (last writer wins at the receiver). True when this call started it.
+fn start_round(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    queue: &OutboxQueue,
+    attempts: usize,
+) -> bool {
+    if !store
+        .lock()
+        .expect("store mutex poisoned")
+        .run
+        .outbox_rounds
+        .insert(queue.clone())
+    {
+        return false;
+    }
+    let round = OutboxRound {
+        store: Arc::clone(store),
+        queue: Some(queue.clone()),
+    };
+    let transport = Arc::clone(transport);
+    tokio::spawn(async move { round.run(&transport, attempts).await });
+    true
+}
+
+/// One round of a peer's queue. Its entry in `RunScoped::outbox_rounds`
+/// leaves under the same lock as the look for a next item that found none,
+/// so a send queued meanwhile either is found or starts its own round; and
+/// a round that ends any other way (a panic) still takes it out on drop.
+struct OutboxRound {
+    store: Arc<Mutex<Store>>,
+    queue: Option<OutboxQueue>,
+}
+
+/// How an outbox item's attempt ended for its queue.
+enum Sent {
+    /// Delivered, refused, cancelled or gone: on to the next item.
+    Next,
+    /// Undelivered: the queue waits behind it.
+    Stop,
+}
+
+impl Drop for OutboxRound {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            self.store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .run
+                .outbox_rounds
+                .remove(&queue);
         }
     }
-    if !claimed.is_empty() {
-        state.save_or_warn();
+}
+
+impl OutboxRound {
+    async fn run(mut self, transport: &Arc<TransportMode>, attempts: usize) {
+        while let Some((operation, peer)) = self.next() {
+            if let Sent::Stop = self.send(transport, operation, peer, attempts).await {
+                break;
+            }
+        }
+        // Ended by `next` (nothing due) or by a failed item, under the lock
+        // that recorded it.
+        self.queue = None;
     }
-    claimed
+
+    /// The queue's next item, claimed (`Transmitting`, its envelope brought
+    /// up to date by [`refresh_outbound`]) with the peer to send it to; or
+    /// `None`, ending the round, when the queue is empty or its head waits.
+    /// Items past the outbox's age limit, and items whose peer is gone, end
+    /// `failed` on the way.
+    fn next(&mut self) -> Option<(idfon_protocol::Operation, idfon_protocol::Peer)> {
+        let (identity, peer_id) = self.queue.clone()?;
+        let mut state = self.store.lock().expect("store mutex poisoned");
+        let now = now_secs();
+        let mut changed = false;
+        let found = loop {
+            let Some(head) = state
+                .operations
+                .iter()
+                .find(|operation| {
+                    is_outbox_item(operation)
+                        && operation.identity == identity
+                        && operation.target.as_deref() == Some(peer_id.as_str())
+                })
+                .cloned()
+            else {
+                break None;
+            };
+            if outbox_item_too_old(&head, now) {
+                tracing::info!(target: "idfon.daemon", identity = %identity, operation_id = %head.operation_id, "outbox send undelivered past the age limit; failed");
+                set_operation_failed(&mut state, &head.operation_id, &identity, "too_old");
+                changed = true;
+                continue;
+            }
+            let Some(peer) = state
+                .peers
+                .iter()
+                .find(|peer| peer.identity == identity && peer.id == peer_id)
+                .cloned()
+            else {
+                // The peer is gone (deleted): nothing will ever deliver this.
+                set_operation_failed(&mut state, &head.operation_id, &identity, "peer_gone");
+                changed = true;
+                continue;
+            };
+            if head.next_attempt_at.is_some_and(|at| at > now) {
+                break None;
+            }
+            set_operation_status(
+                &mut state,
+                &head.operation_id,
+                &identity,
+                idfon_protocol::OperationStatus::Transmitting,
+            );
+            let refreshed = refresh_outbound(&state, &head);
+            let mut claimed = head;
+            if let Some(envelope) = refreshed {
+                if let Some(mut stored) = state
+                    .operations
+                    .iter_mut()
+                    .find(|operation| is_send_operation(operation, &claimed.operation_id, &identity))
+                {
+                    stored.outbound = Some(envelope.clone());
+                }
+                claimed.outbound = Some(envelope);
+            }
+            changed = true;
+            break Some((claimed, peer));
+        };
+        if found.is_none() {
+            if let Some(queue) = self.queue.take() {
+                state.run.outbox_rounds.remove(&queue);
+            }
+        }
+        if changed {
+            state.save_or_warn();
+        }
+        found
+    }
+
+    /// Sends one claimed item, up to `attempts` times, and records how it
+    /// ended: delivered; failed (refused for good); or back at the head of
+    /// its queue, put off by [`outbox_retry_after`], which ends the round.
+    async fn send(
+        &mut self,
+        transport: &Arc<TransportMode>,
+        operation: idfon_protocol::Operation,
+        peer: idfon_protocol::Peer,
+        attempts: usize,
+    ) -> Sent {
+        let Some(envelope) = operation.outbound.clone() else {
+            return Sent::Next;
+        };
+        let mut result = Err(io::Error::other("no transport attempt"));
+        for attempt in 0..attempts.max(1) {
+            if is_cancelled(&self.store, &operation.operation_id, &operation.identity) {
+                return Sent::Next;
+            }
+            let transport = Arc::clone(transport);
+            let identity = operation.identity.clone();
+            let peer = peer.clone();
+            let envelope = envelope.clone();
+            let policy = operation.delivery.clone();
+            result =
+                tokio::task::spawn_blocking(move || transport.send(&identity, &peer, &envelope, policy.as_ref(), None))
+                    .await
+                    .unwrap_or_else(|error| Err(io::Error::other(error)));
+            if let Err(error) = &result {
+                if refused(error) {
+                    tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
+                }
+            }
+            if result.as_ref().map_or_else(refused, |_| true) {
+                break;
+            }
+            if attempt + 1 < attempts {
+                tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(3))).await;
+            }
+        }
+        if result.is_ok() {
+            // Delivered: the next wait for them may ring their doorbell
+            // again. Only the first send's worker said so, so a peer
+            // reached through the outbox stayed spaced out.
+            doorbell::delivered(&operation.identity, &peer.id);
+        }
+        let mut state = self.store.lock().expect("store mutex poisoned");
+        let sent = match &result {
+            Ok(_) => {
+                set_operation_status(
+                    &mut state,
+                    &operation.operation_id,
+                    &operation.identity,
+                    idfon_protocol::OperationStatus::Delivered,
+                );
+                Sent::Next
+            }
+            Err(error) if refused(error) => {
+                set_operation_failed(&mut state, &operation.operation_id, &operation.identity, "refused");
+                Sent::Next
+            }
+            Err(_) => {
+                set_operation_status(
+                    &mut state,
+                    &operation.operation_id,
+                    &operation.identity,
+                    idfon_protocol::OperationStatus::Queued,
+                );
+                let now = now_secs();
+                if let Some(mut stored) = state
+                    .operations
+                    .iter_mut()
+                    .find(|stored| is_send_operation(stored, &operation.operation_id, &operation.identity))
+                {
+                    if stored.status == idfon_protocol::OperationStatus::Queued {
+                        stored.attempts = stored.attempts.saturating_add(1);
+                        stored.next_attempt_at = Some(now + outbox_retry_after(stored.attempts));
+                    }
+                }
+                if let Some(queue) = self.queue.take() {
+                    state.run.outbox_rounds.remove(&queue);
+                }
+                Sent::Stop
+            }
+        };
+        tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, delivered = result.is_ok(), "outbox send finished");
+        state.save_or_warn();
+        sent
+    }
 }
 
 /// A queued send's envelope as it leaves now, or `None` when it already
 /// is: what it carries outside its signature (this identity's device set,
-/// the swap token, the introduction) as the store holds them now, and,
-/// when this device's endpoint is no longer the one it was signed for,
-/// signed again for the current one (same id, key and content). A send can
-/// wait in the outbox for days; frozen at queue time, the messages queued
-/// before Transfer to New iPhone left the new phone with the old set, the
+/// the swap token, the introduction) as the store holds them now; the
+/// newest capability ticket a send to this peer carried, when the queued
+/// one expired or was replaced since ([`current_ticket`]); and, when this
+/// device's endpoint is no longer the one it was signed for, or the ticket
+/// changed, signed again (same id, key and content). A send can wait in the
+/// outbox for days; frozen at queue time, the messages queued before
+/// Transfer to New iPhone left the new phone with the old set, the
 /// contact's daemon refused them for good (`devices::vouches`), and the
-/// chat was lost. The receiver's checks are unchanged: the set is the one
-/// this identity's key signed for the devices it runs on now.
+/// chat was lost; one with a ticket that expired meanwhile was refused too.
+/// The receiver's checks are unchanged: the set is the one this identity's
+/// key signed for the devices it runs on now, and a ticket is the peer's.
 fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Option<idfon_protocol::MessageEnvelope> {
     let queued = operation.outbound.as_ref()?;
     let identity = state
@@ -2893,11 +3272,13 @@ fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Opt
     envelope.device_set = identity.device_set.clone();
     envelope.introduction = introductions::pending_token(state, &identity.id, peer);
     envelope.swap = swaps::pending_token(state, &identity.id, peer, introductions::epoch_now());
+    envelope.capability_ticket = current_ticket(state, operation, now_secs());
     let moved = identity
         .endpoint_id
         .as_deref()
         .filter(|endpoint| !endpoint.is_empty() && *endpoint != envelope.sender.endpoint_id);
-    if let Some(endpoint) = moved {
+    if moved.is_some() || envelope.capability_ticket != queued.capability_ticket {
+        let endpoint = moved.unwrap_or(&envelope.sender.endpoint_id).to_owned();
         let resigned = state
             .identity_key(&identity.id)
             .map_err(|error| error.to_string())
@@ -2905,7 +3286,8 @@ fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Opt
         match resigned {
             Ok(resigned) => envelope = resigned,
             Err(error) => {
-                tracing::warn!(target: "idfon.daemon", identity = %identity.id, operation_id = %operation.operation_id, error = %error, "a queued message could not be signed for this device's endpoint")
+                tracing::warn!(target: "idfon.daemon", identity = %identity.id, operation_id = %operation.operation_id, error = %error, "a queued message could not be signed again; it leaves as queued");
+                return None;
             }
         }
     }
@@ -2918,96 +3300,55 @@ fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Opt
         operation_id = %operation.operation_id,
         device_set = envelope.device_set != queued.device_set,
         endpoint = envelope.sender.endpoint_id != queued.sender.endpoint_id,
+        ticket = envelope.capability_ticket != queued.capability_ticket,
         "a queued message leaves with what this device holds now"
     );
     Some(envelope)
 }
 
-/// Sends what [`claim_queued`] claimed, each up to `attempts` times.
-fn send_claimed(
-    store: &Arc<Mutex<Store>>,
-    transport: &Arc<TransportMode>,
-    claimed: Vec<idfon_protocol::Operation>,
-    attempts: usize,
-) {
-    for operation in claimed {
-        let store = Arc::clone(store);
-        let transport = Arc::clone(transport);
-        tokio::spawn(async move {
-            let Some(envelope) = operation.outbound.clone() else {
-                return;
-            };
-            let peer = {
-                let state = store.lock().expect("store mutex poisoned");
-                operation
-                    .target
-                    .as_deref()
-                    .and_then(|target| {
-                        state
-                            .peers
-                            .iter()
-                            .find(|peer| peer.identity == operation.identity && peer.id == target)
-                    })
-                    .cloned()
-            };
-            // The peer is gone (deleted): nothing will ever deliver this.
-            let Some(peer) = peer else {
-                let _ = update_operation(
-                    &store,
-                    &operation.operation_id,
-                    &operation.identity,
-                    idfon_protocol::OperationStatus::Failed,
-                );
-                return;
-            };
-            let mut result = Err(io::Error::other("no transport attempt"));
-            for attempt in 0..attempts.max(1) {
-                if is_cancelled(&store, &operation.operation_id, &operation.identity) {
-                    return;
-                }
-                let transport = Arc::clone(&transport);
-                let identity = operation.identity.clone();
-                let peer = peer.clone();
-                let envelope = envelope.clone();
-                let policy = operation.delivery.clone();
-                result = tokio::task::spawn_blocking(move || {
-                    transport.send(&identity, &peer, &envelope, policy.as_ref(), None)
-                })
-                .await
-                .unwrap_or_else(|error| Err(io::Error::other(error)));
-                if let Err(error) = &result {
-                    if refused(error) {
-                        tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
-                    }
-                }
-                if result.as_ref().map_or_else(refused, |_| true) {
-                    break;
-                }
-                if attempt + 1 < attempts {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(3))).await;
-                }
-            }
-            let status = final_send_status(&result, operation.durable);
-            tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, status = ?status, "outbox resume finished");
-            if result.is_ok() {
-                // Delivered: the next wait for them may ring their doorbell
-                // again. Only the first send's worker said so, so a peer
-                // reached through the outbox stayed spaced out.
-                doorbell::delivered(&operation.identity, &peer.id);
-            }
-            let _ = update_operation(&store, &operation.operation_id, &operation.identity, status);
-        });
+/// The capability ticket a queued send leaves with: the newest one a send
+/// to the same peer carried (the app passes the peer's ticket with every
+/// send, so a later send carries a rotated one) when it is still good at
+/// `now` for this message; else the queued one if still good; else none.
+/// An expired ticket is refused by the receiver even when its grant would
+/// let the message in, so a ticket that expired in the outbox is dropped.
+fn current_ticket(state: &Store, operation: &idfon_protocol::Operation, now: u64) -> Option<String> {
+    let queued = operation.outbound.as_ref()?;
+    let good = |token: &str| {
+        idfon_core::CapabilityTicket::decode(token).is_ok_and(|ticket| {
+            !ticket.is_expired(now)
+                && ticket
+                    .conversation()
+                    .is_none_or(|scope| Some(scope) == queued.conversation.as_deref())
+        })
+    };
+    let newest = state
+        .operations
+        .iter()
+        .rev()
+        .filter(|other| other.identity == operation.identity && other.target == operation.target)
+        .filter_map(|other| other.outbound.as_ref()?.capability_ticket.as_deref())
+        .find(|token| good(token));
+    match (newest, queued.capability_ticket.as_deref()) {
+        (Some(newest), _) => Some(newest.to_owned()),
+        (None, Some(token)) if good(token) => Some(token.to_owned()),
+        (None, _) => None,
     }
 }
 
 /// `operation.resume` — retry the outbox now (all peers, or `target`'s). The
 /// app calls it on its own reachability signals (foreground, network change,
 /// opening a chat); the daemon also retries a peer's sends when that peer
-/// messages us.
+/// messages us, and every [`OUTBOX_TICK`] a queue whose head is due. Aimed
+/// at a peer (or room), it makes their queue due at once. Without a target
+/// it is this device's network signal: kept connections are dropped and
+/// iroh re-checks its paths, and only queues whose head is due go. Either
+/// way, failed sends an older build left are healed first.
 fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
+    heal_failed_sends(store);
     // A peer first; else a room's id or name resumes what waits for each of
     // its members (a durable `room.send` queues one send per member).
     let targets: Option<Vec<String>> = request_text(&request.params, "target").map(|target| {
@@ -3025,7 +3366,15 @@ fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Opt
             .iter()
             .map(|target| resume_queued(store, transport, Some(target), None, false, 2))
             .sum(),
-        None => resume_queued(store, transport, None, None, false, 2),
+        None => {
+            if let TransportMode::Iroh(manager) = transport.as_ref() {
+                let forgotten = manager.forget_kept();
+                tracing::info!(target: "idfon.daemon", forgotten, "resume: kept connections dropped; iroh re-checks its paths");
+                let manager = Arc::clone(manager);
+                tokio::spawn(async move { manager.network_change().await });
+            }
+            resume_queued(store, transport, None, None, false, 2)
+        }
     };
     success(request, serde_json::json!({"resumed": resumed}))
 }
@@ -5369,6 +5718,9 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             outbound: Some(envelope.clone()),
             delivery: None,
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         };
         if !time_bound {
             state.operations.push(operation.clone());
@@ -6154,6 +6506,9 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         outbound: Some(envelope.clone()),
         delivery: delivery_policy.clone(),
         durable,
+        attempts: 0,
+        next_attempt_at: None,
+        failure: None,
     };
     // A time-bound send leaves no operation, and saves only a new grant.
     let result = if !time_bound {
@@ -6187,6 +6542,22 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     );
     let operation_id = operation.operation_id.clone();
     let response_message_id = envelope.message_id.clone();
+    if durable && !time_bound {
+        // An outbox item from the start: it goes in queue order with what
+        // waits for this peer already (`OutboxRound`), and a new send makes
+        // that queue due at once (the user is writing to them now).
+        let queue = (identity.id.clone(), peer.id.clone());
+        make_due(
+            &mut store.lock().expect("store mutex poisoned"),
+            Some(&queue.0),
+            &queue.1,
+        );
+        start_round(store, transport, &queue, retries + 1);
+        return success(
+            request,
+            serde_json::json!({"operation_id": operation.operation_id, "message_id": response_message_id, "status": "queued", "authenticated": true}),
+        );
+    }
     let worker_store = Arc::clone(store);
     let worker_transport = Arc::clone(transport);
     let worker_envelope = envelope.clone();
@@ -6293,9 +6664,18 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         }
         if !time_bound {
             let identity = worker_identity.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
-                    .await;
+            let reason = failure_reason(&delivery);
+            let _ = tokio::task::spawn_blocking(move || {
+                if status == idfon_protocol::OperationStatus::Failed {
+                    let mut state = worker_store.lock().expect("store mutex poisoned");
+                    set_operation_failed(&mut state, &operation_id, &identity, reason);
+                    state.save_or_warn();
+                    Ok(())
+                } else {
+                    update_operation(&worker_store, &operation_id, &identity, status)
+                }
+            })
+            .await;
         }
     });
     success(
@@ -6430,9 +6810,21 @@ fn set_operation_status(
         return;
     }
     tracing::info!(target: "idfon.daemon", identity = %identity, operation_id = %operation_id, message_id = ?operation.message_id, status = ?status, "operation state changed");
+    if status != idfon_protocol::OperationStatus::Failed {
+        operation.failure = None;
+    }
+    if !matches!(
+        status,
+        idfon_protocol::OperationStatus::Queued | idfon_protocol::OperationStatus::Transmitting
+    ) {
+        // Out of the outbox: no round counts for it any more.
+        operation.attempts = 0;
+        operation.next_attempt_at = None;
+    }
     operation.status = status.clone();
     operation.updated_at = now();
     let message_id = operation.message_id.clone();
+    let failure = operation.failure.clone();
     let event_number = next_event_number(&state.events);
     let cursor = format!("cur_{event_number:020}");
     state.events.push(idfon_protocol::Event {
@@ -6441,11 +6833,35 @@ fn set_operation_status(
         r#type: "operation.state_changed".into(),
         timestamp: now(),
         identity: "default".into(),
-        data: serde_json::json!({"operation_id": operation_id, "status": status, "message_id": message_id}),
+        data: serde_json::json!({"operation_id": operation_id, "status": status, "message_id": message_id, "failure": failure}),
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
         state.events.remove_range(..excess);
+    }
+}
+
+/// The send ends `failed` for `reason` (`Operation::failure`), with its
+/// event, under a held store lock (no save).
+fn set_operation_failed(state: &mut Store, operation_id: &str, identity: &str, reason: &str) {
+    if let Some(mut operation) = state
+        .operations
+        .iter_mut()
+        .find(|operation| is_send_operation(operation, operation_id, identity))
+    {
+        if operation.status == idfon_protocol::OperationStatus::Cancelled {
+            return;
+        }
+        operation.failure = Some(reason.to_owned());
+    }
+    set_operation_status(state, operation_id, identity, idfon_protocol::OperationStatus::Failed);
+}
+
+/// Why a send that did not deliver failed (`Operation::failure`).
+fn failure_reason(delivery: &io::Result<idfon_protocol::MessageAck>) -> &'static str {
+    match delivery {
+        Err(error) if refused(error) => "refused",
+        _ => "unreachable",
     }
 }
 
@@ -6802,6 +7218,9 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         outbound: None,
         delivery: None,
         durable: false,
+        attempts: 0,
+        next_attempt_at: None,
+        failure: None,
     };
     state.received.push(ReceivedKey::new(
         &receiving_identity,
@@ -11438,6 +11857,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let wait = |params: serde_json::Value| -> serde_json::Value {
@@ -14461,6 +14883,9 @@ mod tests {
                 ..Default::default()
             }),
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         state.save(&dir).unwrap();
         let restored = Store::load(&dir).unwrap();
@@ -15209,6 +15634,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         let response = dispatch(
             Request {
@@ -16510,6 +16938,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         }
     }
 
@@ -17365,19 +17796,52 @@ mod tests {
             "plain: fails as before"
         );
         assert!(fake.messages().is_empty());
-        // Still unreachable: a resume tries and puts it back in the outbox.
+        // Put off after the failed round: 5 s, then doubling.
+        let put_off = |operation_id: &str| {
+            let state = store.lock().unwrap();
+            let operation = state
+                .operations
+                .iter()
+                .find(|op| op.operation_id == operation_id)
+                .unwrap()
+                .clone();
+            (
+                operation.attempts,
+                operation.next_attempt_at.map(|at| at.saturating_sub(now_secs())),
+            )
+        };
+        assert!(
+            matches!(put_off(&waiting_id), (1, Some(4..=5))),
+            "{:?}",
+            put_off(&waiting_id)
+        );
+        // A resume without a target leaves a queue that is put off alone.
+        assert_eq!(rpc("operation.resume", serde_json::json!({}))["resumed"], 0);
+        // Still unreachable: a resume aimed at bob tries at once and puts it
+        // back in the outbox, put off longer.
         assert_eq!(
             rpc("operation.resume", serde_json::json!({"target": "bob"}))["resumed"],
             1
         );
         wait_for_attempts(&runtime, &store, &waiting_id, 2);
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Queued);
+        assert!(
+            matches!(put_off(&waiting_id), (2, Some(9..=10))),
+            "{:?}",
+            put_off(&waiting_id)
+        );
 
-        // Bob becomes reachable; two overlapping triggers deliver it once.
+        // Bob becomes reachable, and the put-off has run out; two
+        // overlapping triggers deliver it once.
         {
             let mut state = store.lock().unwrap();
             state.peers[0].endpoint_id = Some(bob_endpoint.to_string());
             state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(bob_endpoint)).unwrap());
+            for mut operation in state.operations.iter_mut() {
+                if operation.next_attempt_at.is_some() {
+                    operation.next_attempt_at = Some(now_secs() - 1);
+                }
+            }
         }
         assert_eq!(
             rpc("operation.resume", serde_json::json!({})),
@@ -17571,7 +18035,7 @@ mod tests {
             state.peers[0].endpoint_id = Some(endpoint.to_string());
             state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
         }
-        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 1);
         wait_for_attempts(&runtime, &store, &operation_id, 2);
         let delivered = fake.messages();
         assert_eq!(delivered.len(), 1, "the queued send was sent");
@@ -17653,6 +18117,331 @@ mod tests {
         }
     }
 
+    /// Polls `done` until it holds, for at most 10 s.
+    fn wait_until(runtime: &tokio::runtime::Runtime, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}: not within 10 s");
+            runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
+        }
+    }
+
+    /// A store, a fake transport and a contact `bob` we may message.
+    fn outbox_fixture(name: &str) -> (PathBuf, Arc<Mutex<Store>>, FakeTransport, Arc<TransportMode>, String) {
+        let dir = temp_dir(name);
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let fake = FakeTransport::default();
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let bob_key = idfon_core::IdentityKey::generate();
+        let bob = bob_key.peer_id();
+        {
+            let mut state = store.lock().unwrap();
+            let mut peer = test_peer(&bob, DEFAULT_IDENTITY, "bob");
+            let endpoint = endpoint_of(&bob_key);
+            peer.endpoint_id = Some(endpoint.to_string());
+            peer.endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
+            state.peers.push(peer);
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageSend,
+                identity: DEFAULT_IDENTITY.into(),
+                subject: bob.clone(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        (dir, store, fake, transport, bob)
+    }
+
+    /// An outbox item for `target` as an older build may have left it.
+    fn stored_send(
+        id: &str,
+        key: &str,
+        target: &str,
+        status: idfon_protocol::OperationStatus,
+    ) -> idfon_protocol::Operation {
+        let signer = idfon_core::IdentityKey::generate();
+        let envelope = idfon_core::sign_message(
+            &signer,
+            "endpoint-a",
+            id,
+            idfon_protocol::MessageContent::Text { text: id.into() },
+            key,
+            None,
+        )
+        .unwrap();
+        idfon_protocol::Operation {
+            identity: DEFAULT_IDENTITY.into(),
+            operation_id: id.into(),
+            method: "message.send".into(),
+            status,
+            target: Some(target.into()),
+            request_fingerprint: None,
+            created_at: now(),
+            updated_at: now(),
+            idempotency_key: Some(key.into()),
+            message_id: Some(id.into()),
+            outbound: Some(envelope),
+            delivery: None,
+            durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
+        }
+    }
+
+    fn operation_named(store: &Arc<Mutex<Store>>, id: &str) -> idfon_protocol::Operation {
+        store
+            .lock()
+            .unwrap()
+            .operations
+            .iter()
+            .find(|operation| operation.operation_id == id)
+            .unwrap()
+            .clone()
+    }
+
+    /// A peer's outbox goes one item at a time, in queue order. While the
+    /// peer is unreachable only the head is tried (each new send makes the
+    /// queue due and tries the head again; the items behind it wait), and
+    /// once the peer is reachable the items leave in the order they were
+    /// queued: a later control never lands before an earlier one.
+    #[test]
+    fn a_peers_outbox_goes_in_order_one_at_a_time() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-order");
+        fake.set_mode(idfon_core::transport::FakeMode::Fail);
+        let mut ids = Vec::new();
+        for (index, text) in ["one", "two", "three"].into_iter().enumerate() {
+            let sent = dispatch_with_transport(
+                rpc(
+                    "message.send",
+                    serde_json::json!({"to": bob, "text": text, "idempotency_key": format!("k-{text}"), "durable": true, "retries": 0}),
+                ),
+                &store,
+                Some(&transport),
+            );
+            ids.push(result_of(&sent)["operation_id"].as_str().unwrap().to_owned());
+            wait_until(&runtime, "the round ends", || {
+                fake.attempts() == index + 1 && store.lock().unwrap().run.outbox_rounds.is_empty()
+            });
+        }
+        assert_eq!(fake.attempts(), 3, "the head each time, never the items behind it");
+        assert_eq!(operation_named(&store, &ids[0]).attempts, 3);
+        for id in &ids[1..] {
+            let operation = operation_named(&store, id);
+            assert_eq!(
+                (operation.status, operation.attempts),
+                (idfon_protocol::OperationStatus::Queued, 0)
+            );
+        }
+        fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 3);
+        wait_until(&runtime, "all delivered", || {
+            ids.iter()
+                .all(|id| operation_named(&store, id).status == idfon_protocol::OperationStatus::Delivered)
+        });
+        let texts: Vec<String> = fake
+            .messages()
+            .into_iter()
+            .map(|message| match message.content {
+                idfon_protocol::MessageContent::Text { text } => text,
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+        let head = operation_named(&store, &ids[0]);
+        assert_eq!(
+            (head.attempts, head.next_attempt_at),
+            (0, None),
+            "delivered: no round counts"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A durable send undelivered past the outbox's age limit ends failed
+    /// (`too_old`) instead of being tried for ever, and the next one goes.
+    #[test]
+    fn an_outbox_item_past_the_age_limit_ends_failed() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-age");
+        {
+            let mut state = store.lock().unwrap();
+            let mut old = stored_send("old", "k-old", &bob, idfon_protocol::OperationStatus::Queued);
+            old.created_at = (now_secs() - OUTBOX_MAX_AGE_SECS - 60).to_string();
+            state.operations.push(old);
+            let mut unreadable = stored_send(
+                "unreadable",
+                "k-unreadable",
+                &bob,
+                idfon_protocol::OperationStatus::Queued,
+            );
+            unreadable.created_at = "yesterday".into();
+            state.operations.push(unreadable);
+            state.operations.push(stored_send(
+                "fresh",
+                "k-fresh",
+                &bob,
+                idfon_protocol::OperationStatus::Queued,
+            ));
+        }
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 3);
+        wait_until(&runtime, "the fresh one delivered", || {
+            operation_named(&store, "fresh").status == idfon_protocol::OperationStatus::Delivered
+        });
+        for id in ["old", "unreadable"] {
+            let operation = operation_named(&store, id);
+            assert_eq!(operation.status, idfon_protocol::OperationStatus::Failed);
+            assert_eq!(operation.failure.as_deref(), Some("too_old"));
+        }
+        assert_eq!(fake.messages().len(), 1, "only the fresh one left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Durable sends an older build failed (no `failure`) are healed at
+    /// start and on resume: one the user sent again since (the apps resend a
+    /// failed bubble as `<message key>:<uuid>`) is cancelled as superseded,
+    /// one within the age limit goes back to its queue and is delivered, an
+    /// older one is marked `too_old`. A failure with a reason stays.
+    #[test]
+    fn failed_sends_an_older_build_left_are_healed() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-heal");
+        let failed = idfon_protocol::OperationStatus::Failed;
+        {
+            let mut state = store.lock().unwrap();
+            state
+                .operations
+                .push(stored_send("lost", "ios-a", &bob, failed.clone()));
+            state
+                .operations
+                .push(stored_send("retried", "ios-b", &bob, failed.clone()));
+            let mut old = stored_send("old", "ios-c", &bob, failed.clone());
+            old.created_at = (now_secs() - OUTBOX_MAX_AGE_SECS - 60).to_string();
+            state.operations.push(old);
+            let mut refused = stored_send("refused", "ios-d", &bob, failed.clone());
+            refused.failure = Some("refused".into());
+            state.operations.push(refused);
+            // The user tapped "try again" on the second: a new send of it.
+            state.operations.push(stored_send(
+                "retry",
+                "ios-b:6F9619FF-8B86-D011-B42D-00C04FC964FF",
+                &bob,
+                idfon_protocol::OperationStatus::Delivered,
+            ));
+        }
+        let resumed = dispatch_with_transport(
+            rpc("operation.resume", serde_json::json!({"target": bob})),
+            &store,
+            Some(&transport),
+        );
+        assert_eq!(result_of(&resumed)["resumed"], 1, "the lost one goes back to its queue");
+        wait_until(&runtime, "the lost one delivered", || {
+            operation_named(&store, "lost").status == idfon_protocol::OperationStatus::Delivered
+        });
+        assert_eq!(
+            operation_named(&store, "retried").status,
+            idfon_protocol::OperationStatus::Cancelled,
+            "superseded by the user's own retry"
+        );
+        let old = operation_named(&store, "old");
+        assert_eq!((old.status, old.failure.as_deref()), (failed.clone(), Some("too_old")));
+        assert_eq!(operation_named(&store, "refused").status, failed);
+        assert_eq!(fake.messages().len(), 1);
+        // Healed once: nothing left to heal.
+        let before = fake.messages().len();
+        heal_failed_sends(&store);
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 0);
+        assert_eq!(fake.messages().len(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A queued send leaves with the peer's newest good capability ticket:
+    /// one a later send carried (the app passes the current ticket with
+    /// every send) replaces the queued one, and one that expired in the
+    /// outbox is dropped (the receiver refuses an expired ticket even when
+    /// its grant would let the message in). Signed again either way.
+    #[test]
+    fn a_queued_send_leaves_with_a_current_capability_ticket() {
+        let dir = temp_dir("outbox-ticket");
+        let store = Store::load(&dir).unwrap();
+        let ours = store.identity_key(DEFAULT_IDENTITY).unwrap();
+        let bob_key = idfon_core::IdentityKey::generate();
+        let bob = bob_key.peer_id();
+        let ticket = |id: &str, expires: &str| {
+            idfon_core::TicketSpec::new(id)
+                .subject(ours.peer_id())
+                .grant(idfon_protocol::Capability::MessageReceive)
+                .expires_at(expires)
+                .issue(&bob_key)
+                .unwrap()
+        };
+        let send = |id: &str, ticket: Option<idfon_core::CapabilityTicket>, status| {
+            let envelope = idfon_core::sign_message_with_ticket(
+                &ours,
+                "endpoint-a",
+                id,
+                idfon_protocol::MessageContent::Text { text: id.into() },
+                id,
+                None,
+                ticket,
+            )
+            .unwrap();
+            idfon_protocol::Operation {
+                outbound: Some(envelope),
+                ..stored_send(id, id, &bob, status)
+            }
+        };
+        let mut state = store;
+        let expired = ticket("t-old", "2001-01-01T00:00:00Z");
+        let queued = send("queued", Some(expired), idfon_protocol::OperationStatus::Queued);
+        state.operations.push(queued.clone());
+        let refreshed = refresh_outbound(&state, &queued).expect("the expired ticket goes");
+        assert_eq!(refreshed.capability_ticket, None);
+        idfon_core::verify_message(&refreshed).expect("signed again");
+        let fresh = ticket("t-new", "2999-01-01T00:00:00Z");
+        state.operations.push(send(
+            "later",
+            Some(fresh.clone()),
+            idfon_protocol::OperationStatus::Delivered,
+        ));
+        let refreshed = refresh_outbound(&state, &queued).expect("the newer ticket comes in");
+        assert_eq!(refreshed.capability_ticket, Some(fresh.token()));
+        idfon_core::verify_message(&refreshed).expect("signed again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A message from the peer (or a resume aimed at them) makes their
+    /// queue due at once, however long it was put off.
+    #[test]
+    fn a_message_from_the_peer_makes_their_queue_due() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-due");
+        {
+            let mut state = store.lock().unwrap();
+            let mut waiting = stored_send("waiting", "k-waiting", &bob, idfon_protocol::OperationStatus::Queued);
+            waiting.attempts = 9;
+            waiting.next_attempt_at = Some(now_secs() + 3600);
+            state.operations.push(waiting);
+        }
+        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 0, "put off");
+        assert_eq!(
+            resume_queued(&store, &transport, Some(&bob), Some(DEFAULT_IDENTITY), false, 1),
+            1
+        );
+        wait_until(&runtime, "delivered", || {
+            operation_named(&store, "waiting").status == idfon_protocol::OperationStatus::Delivered
+        });
+        assert_eq!(fake.messages().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A queued send that is cancelled (deleted before it was sent) is never
     /// resumed.
     #[test]
@@ -17686,6 +18475,9 @@ mod tests {
             outbound: Some(envelope),
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         assert_eq!(resume_queued(&store, &transport, None, None, true, 1), 0);
         std::fs::remove_dir_all(dir).unwrap();
@@ -17726,6 +18518,9 @@ mod tests {
                 outbound: Some(envelope),
                 delivery: None,
                 durable,
+                attempts: 0,
+                next_attempt_at: None,
+                failure: None,
             });
         }
         assert_eq!(
@@ -18183,6 +18978,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         // A store saved before the counter existed: continue past its operations.
         assert_eq!(state.next_message_id(), "msg_2");
@@ -18217,6 +19015,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         };
         let key = |n: usize, at: u64| ReceivedKey {
             at,

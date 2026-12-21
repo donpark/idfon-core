@@ -301,6 +301,25 @@ pub struct Operation {
     /// other time-bound sends do not (a late call invite is worse than none).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub durable: bool,
+    /// Outbox rounds a durable send has failed so far (reset when it is
+    /// delivered), and when the next may start (Unix seconds): 5 s after
+    /// the first failure, doubling up to an hour. A message from the peer,
+    /// a new send to them or a resume aimed at them makes it due at once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<u64>,
+    /// Why a send ended `failed`: `refused` (the receiver refused it for
+    /// good), `too_old` (a durable send undelivered past the outbox's age
+    /// limit), `peer_gone` (the contact was deleted), `unreachable` (a send
+    /// that could not wait in the outbox). `None` on a failure recorded by
+    /// a build before 2026-12-20, which the daemon heals at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
