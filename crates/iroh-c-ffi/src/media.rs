@@ -2434,10 +2434,13 @@ const SUB_RECONNECTING: u8 = 3;
 const SUB_FAILED: u8 = 4;
 
 /// When the OS last reported an interface change (NWPathMonitor). For a short
-/// grace window the stall watchdog waits 500 ms instead of 2 s, so a path
-/// switch is caught as it happens rather than after the old path has been
-/// silent for 2 s.
+/// grace window the stall watchdog of an attempt that started before it waits
+/// 1.5 s instead of 2-4 s, so a path switch is caught as it happens rather
+/// than after the old path has been silent that long ([`stall_window`]).
 static PATH_CHANGED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How long after a path change an attempt that started before it gets the
+/// short stall window.
+const PATH_CHANGE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// What the call's listening legs are doing: 0 idle, 1 connecting, 2 playing
 /// (audio, or the far side's declared silence), 3 reconnecting, 4 failed. 0
@@ -2646,12 +2649,17 @@ fn setup_stalled(
     redial
 }
 
-fn stall_window(call: &MediaCall, relay: bool) -> std::time::Duration {
-    let recent_path = PATH_CHANGED_AT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .map(|at| at.elapsed() < std::time::Duration::from_secs(15))
-        .unwrap_or(false);
+/// The stall window of an attempt that started at `attempt_started`
+/// (see [`normal_stall_window`] for the rest).
+///
+/// A path change shortens it only for an attempt that started before the
+/// change: one that started after it already runs on the new network, and
+/// has nothing to notice. The change is process-wide and was never cleared,
+/// so every attempt for 15 s after it got the short window; iOS reported
+/// one at launch, and calls placed then cut their first attempts short.
+fn stall_window(call: &MediaCall, relay: bool, attempt_started: std::time::Instant) -> std::time::Duration {
+    let changed_at = *PATH_CHANGED_AT.lock().unwrap_or_else(|poison| poison.into_inner());
+    let recent_path = changed_at.is_some_and(|at| attempt_started < at && at.elapsed() < PATH_CHANGE_GRACE);
     if recent_path || call.sub_kick.load(Ordering::Relaxed) {
         std::time::Duration::from_millis(1_500)
     } else {
@@ -3409,9 +3417,9 @@ async fn subscribe_decode_once(
                     pause_backstop()
                 }
             } else if first_frame_seen {
-                stall_window(call, relay)
+                stall_window(call, relay, attempt_started)
             } else {
-                stall_window(call, relay).max(normal_stall_window(relay))
+                stall_window(call, relay, attempt_started).max(normal_stall_window(relay))
             };
             if last_frame.elapsed() >= window {
                 let open_paths = peer_conn.as_ref().map(|conn| conn.paths().len());
@@ -5041,6 +5049,9 @@ mod tests {
     /// The stall watchdog is 4 s direct / 2 s relay normally and 1.5 s after the shell asks for
     /// an immediate answer (foreground return) or the OS reports a path
     /// change. That shortening is what turns a 6 s transition hole into ~2 s.
+    /// A path change shortens only an attempt that started before it: one
+    /// that started after runs on the new network (iOS reported a change at
+    /// launch, and every attempt for 15 s after it got the short window).
     #[test]
     fn foreground_kick_and_path_change_shorten_the_stall_window() {
         let _guard = crate::util::MEDIA_TEST_GUARD
@@ -5049,33 +5060,57 @@ mod tests {
         let call = TestCall::open();
         *super::PATH_CHANGED_AT.lock().unwrap() = None;
         call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
         // A direct path going quiet is usually a cell handover that resumes
         // on its own; a relay path has no such behavior.
         assert_eq!(
-            super::stall_window(&call.call, false),
+            super::stall_window(&call.call, false, started),
             std::time::Duration::from_secs(4)
         );
-        assert_eq!(super::stall_window(&call.call, true), std::time::Duration::from_secs(2));
+        assert_eq!(
+            super::stall_window(&call.call, true, started),
+            std::time::Duration::from_secs(2)
+        );
 
         super::media_live_reconnect();
         assert_eq!(
-            super::stall_window(&call.call, false),
+            super::stall_window(&call.call, false, started),
             std::time::Duration::from_millis(1_500)
         );
         assert_eq!(
-            super::stall_window(&call.call, true),
+            super::stall_window(&call.call, true, started),
             std::time::Duration::from_millis(1_500)
         );
         call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
 
+        std::thread::sleep(std::time::Duration::from_millis(2));
         super::media_live_path_changed();
         assert_eq!(
-            super::stall_window(&call.call, false),
+            super::stall_window(&call.call, false, started),
             std::time::Duration::from_millis(1_500)
         );
         assert_eq!(
-            super::stall_window(&call.call, true),
+            super::stall_window(&call.call, true, started),
             std::time::Duration::from_millis(1_500)
+        );
+        // An attempt that started after the change runs on the new network.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let after = std::time::Instant::now();
+        assert_eq!(
+            super::stall_window(&call.call, false, after),
+            std::time::Duration::from_secs(4)
+        );
+        assert_eq!(
+            super::stall_window(&call.call, true, after),
+            std::time::Duration::from_secs(2)
+        );
+        // And the change ages out for the attempt that predates it.
+        *super::PATH_CHANGED_AT.lock().unwrap() =
+            Some(std::time::Instant::now() - super::PATH_CHANGE_GRACE - std::time::Duration::from_millis(1));
+        let long_before = std::time::Instant::now() - super::PATH_CHANGE_GRACE * 2;
+        assert_eq!(
+            super::stall_window(&call.call, false, long_before),
+            std::time::Duration::from_secs(4)
         );
 
         // The state the shell polls maps to the documented wire values.
