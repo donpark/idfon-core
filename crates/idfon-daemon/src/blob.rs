@@ -303,8 +303,11 @@ pub async fn serve(root: PathBuf, transport: Arc<IrohTransport>) -> anyhow::Resu
 
 /// The blob behind `ticket`, when the ticket names an endpoint this process
 /// serves blobs on: our own blob. `Ok(None)` means it is someone else's (dial
-/// them). An endpoint can't dial itself, and a throwaway endpoint in the same
-/// process doesn't reach it either, so our own tickets are read from the store.
+/// them). An endpoint can't dial itself, so our own tickets are read from the
+/// store: no throwaway endpoint, no network. A throwaway endpoint in the same
+/// process once never connected to ours (`idfon get` hung on our own blob);
+/// with the relay off it now connects in 0.2 s (2026-12-20), but the store
+/// read is still the cheaper path.
 async fn read_own(ticket: &BlobTicket) -> anyhow::Result<Option<Vec<u8>>> {
     let Some(providers) = PROVIDERS.get() else {
         return Ok(None);
