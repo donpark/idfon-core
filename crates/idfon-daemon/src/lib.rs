@@ -10281,13 +10281,13 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
         .map(|list| list.iter().filter_map(serde_json::Value::as_str).collect());
     let peer = request.params.get("peer").and_then(serde_json::Value::as_str);
     let state = store.lock().expect("store mutex poisoned");
-    if let (Some(after), Some(oldest)) = (after, state.events.first()) {
-        if !after.is_empty() && after < oldest.cursor.as_str() {
+    if let Some(after) = after.filter(|after| !after.is_empty()) {
+        if let Some(message) = unknown_cursor(after, &state.events) {
             return error_response(
                 request.id.clone(),
                 &request.method,
                 ErrorCode::CursorTooOld,
-                "event cursor is older than retained history".into(),
+                message.into(),
                 false,
             );
         }
@@ -10340,6 +10340,25 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
         result["more"] = true.into();
     }
     success(request, result)
+}
+
+/// Why `after` names no point in this store's retained events, if it
+/// doesn't: older than the oldest, or newer than the newest. A newer one
+/// came from another store: the app's saved cursor survives an iCloud
+/// restore or a lost save while the daemon's store (kept out of backups)
+/// starts over at 1, and read as "after" it hid every new event until the
+/// store passed it. Both answers are `cursor_too_old` with "cursor" in the
+/// message: the apps reset their cursor on that and read on from the
+/// retained history.
+fn unknown_cursor(after: &str, events: &Records<idfon_protocol::Event>) -> Option<&'static str> {
+    if events.first().is_some_and(|oldest| after < oldest.cursor.as_str()) {
+        return Some("event cursor is older than retained history");
+    }
+    if events.last().is_none_or(|newest| after > newest.cursor.as_str()) {
+        tracing::warn!(target: "idfon.daemon", after, newest = ?events.last().map(|event| &event.cursor), "an event cursor from another store; the reader starts over");
+        return Some("event cursor is newer than any event of this store (another store's cursor); read again without one");
+    }
+    None
 }
 
 /// `event` as a page can carry it, and its JSON size. One too large for any
@@ -14718,6 +14737,70 @@ mod tests {
                 ..
             }
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A cursor newer than every event here came from another store (the
+    /// app's saved cursor survives an iCloud restore; the daemon's store,
+    /// kept out of backups, starts over at 1). Taken as "after", it hid
+    /// every new event until the store passed it. It is refused as
+    /// `cursor_too_old` with "cursor" in the message, which the apps'
+    /// message loops reset on, and reading without one starts over.
+    #[test]
+    fn a_cursor_from_another_store_is_refused_so_the_reader_starts_over() {
+        let dir = temp_dir("events-other-store");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let event = |number: u64| idfon_protocol::Event {
+            event_id: format!("evt-{number}"),
+            cursor: format!("cur_{number:020}"),
+            r#type: "message.received".into(),
+            timestamp: now(),
+            identity: "default".into(),
+            data: serde_json::json!({"peer_id": "alice"}),
+        };
+        let read = |method: &str, after: Option<&str>| {
+            let mut params = serde_json::json!({"type": "message.received", "timeout_ms": 0});
+            if let Some(after) = after {
+                params["after"] = after.into();
+            }
+            dispatch(
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: "read".into(),
+                    method: method.into(),
+                    params,
+                },
+                &store,
+            )
+        };
+        let refused = |response: &Response| match &response.body {
+            ResponseBody::Failure { error, .. } => {
+                error.code == ErrorCode::CursorTooOld && error.message.contains("cursor")
+            }
+            ResponseBody::Success { .. } => false,
+        };
+        // A store that has no events yet knows no cursor at all.
+        store.lock().unwrap().events = Vec::new().into();
+        let saved = "cur_00000000000000012345";
+        for method in ["event.list", "event.wait"] {
+            assert!(refused(&read(method, Some(saved))), "{method}");
+        }
+        store.lock().unwrap().events = vec![event(1), event(2)].into();
+        for method in ["event.list", "event.wait"] {
+            let response = read(method, Some(saved));
+            assert!(refused(&response), "{method}: {response:?}");
+        }
+        // Its own newest cursor is fine: nothing after it yet.
+        let current = read("event.list", Some("cur_00000000000000000002"));
+        let ResponseBody::Success { result, .. } = &current.body else {
+            panic!("{current:?}")
+        };
+        assert_eq!(result["events"].as_array().unwrap().len(), 0);
+        // The reader starts over without a cursor and sees the events.
+        let ResponseBody::Success { result, .. } = &read("event.wait", None).body else {
+            panic!("reading without a cursor failed")
+        };
+        assert_eq!(result["events"][0]["cursor"], "cur_00000000000000000001");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
