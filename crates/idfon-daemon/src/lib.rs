@@ -145,6 +145,8 @@ struct RunScoped {
     sync_guards: Vec<SideChannelGuard>,
     /// The group-call clock (`room_calls::tick_all`).
     ticker: Option<AbortOnDrop>,
+    /// The broadcasts `live.publish` started.
+    live: live::Publishers,
 }
 
 impl std::fmt::Debug for RunScoped {
@@ -156,6 +158,7 @@ impl std::fmt::Debug for RunScoped {
             .field("providers", &self.providers.len())
             .field("sync_guards", &self.sync_guards.len())
             .field("ticker", &self.ticker.is_some())
+            .field("live", &self.live.len())
             .finish()
     }
 }
@@ -4762,7 +4765,7 @@ fn dispatch_with_transport(
         "blob.progress" => media_resource_progress(&request, store),
         "blob.cancel" => media_resource_cancel(&request),
         "session.list" => media_sessions(&request, store),
-        "live.publish" => live::live_publish(&request),
+        "live.publish" => live::live_publish(&request, store),
         "live.dial" => live_dial_dispatch(&request, store, transport),
         "live.answer" => {
             let identity_id = resolved_identity_id(&request, store);
@@ -4777,9 +4780,9 @@ fn dispatch_with_transport(
                 Err((code, message)) => error_response(request.id, &request.method, code, message, false),
             }
         }
-        "live.stop" => live::live_stop(&request),
+        "live.stop" => live::live_stop(&request, store),
         "live.subscribe" => live::live_subscribe(&request),
-        "live.list" => live::live_publishers(&request),
+        "live.list" => live::live_publishers(&request, store),
         "policy.set" => policy_set(&request, store),
         "policy.dry_run" => policy_dry_run(&request, store),
         // Two identities, fixed (2026-12-09): the named one and the
@@ -16282,6 +16285,77 @@ mod tests {
         .await;
         assert!(joined, "joined once it could be");
         store.lock().unwrap().run = RunScoped::default();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A live broadcast belongs to the daemon run that published it: an
+    /// audio file that does not loop drops from `live.list` (its endpoint
+    /// stopped) once it has played, one that loops stays until `live.stop`,
+    /// and the run's end stops whatever is left. They were a process static
+    /// that only `live.stop` cleared.
+    #[test]
+    fn live_broadcasts_end_with_their_file_or_their_run() {
+        no_relay();
+        let dir = temp_dir("live-publishers");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        // 0.3 s of a 440 Hz tone: 48 kHz mono 16-bit WAV.
+        let wav = dir.join("short.wav");
+        let samples: Vec<i16> = (0..14_400)
+            .map(|i| ((i as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 16_000.0) as i16)
+            .collect();
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        // PCM, mono, 48 kHz, 96 000 bytes a second, 2-byte frames of 16 bits.
+        for field in [1u16, 1] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        for field in [48_000u32, 96_000] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        for field in [2u16, 16] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&wav, bytes).unwrap();
+
+        let publish = |name: &str, looping: bool| {
+            let params = serde_json::json!({"file": wav, "name": name, "loop": looping, "relay": false});
+            let response = dispatch(rpc("live.publish", params), &store);
+            assert!(response.ok, "publish {name}: {response:?}");
+        };
+        let listed = || -> Vec<String> {
+            let ids = result_of(&dispatch(rpc("live.list", serde_json::json!({})), &store))["ids"].clone();
+            serde_json::from_value(ids).unwrap()
+        };
+        let stop = |id: &str| dispatch(rpc("live.stop", serde_json::json!({"id": id})), &store).ok;
+        publish("looped", true);
+        publish("short", false);
+        assert_eq!(listed(), ["live-looped", "live-short"]);
+        let waited = std::time::Instant::now();
+        while listed().len() > 1 {
+            assert!(waited.elapsed() < Duration::from_secs(15), "the short file never ended");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(listed(), ["live-looped"], "the file played to its end");
+        assert!(!stop("live-short"), "nothing left to stop");
+
+        publish("stopped", true);
+        assert!(stop("live-stopped"));
+        assert_eq!(listed(), ["live-looped"]);
+
+        // The run ends (`LiveGuard`): what it published stops with it.
+        let ended = std::mem::take(&mut store.lock().unwrap().run);
+        assert_eq!(ended.live.len(), 1);
+        drop(ended);
+        assert!(listed().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

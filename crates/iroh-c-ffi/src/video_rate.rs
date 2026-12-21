@@ -313,19 +313,25 @@ struct VideoFlow {
 /// a gap in them is the camera's, not the path's.
 #[derive(Debug, Default)]
 struct CameraFlow {
+    /// The count at this driver's first reading. The count runs since
+    /// launch, so frames before it were an earlier call's.
+    first: Option<u64>,
     pushed: Option<u64>,
 }
 
 impl CameraFlow {
-    /// The camera pushed frames before and none since the last tick: it
-    /// stopped for a moment at least (a tick sees 3-6 frames at 15-30 fps).
-    /// A camera flip rebuilds the capture session: on a real call
+    /// The camera pushed frames in this call and none since the last tick:
+    /// it stopped for a moment at least (a tick sees 3-6 frames at 15-30
+    /// fps). A camera flip rebuilds the capture session: on a real call
     /// (2026-12-13) three flips lost about 1 s of frames in 6 s. The frames
     /// the publisher sent would stall too on a backed-up path or while a
     /// rung's encoder starts, so they are not the count: in the lab they
-    /// read a gap 2-3 times a side per call on a 500 kbps link.
+    /// read a gap 2-3 times a side per call on a 500 kbps link. A camera
+    /// that has not started in this call is no gap, whatever earlier calls
+    /// pushed.
     fn stalled(&mut self, pushed: u64) -> bool {
-        let stalled = self.pushed.is_some_and(|before| before > 0 && before == pushed);
+        let first = *self.first.get_or_insert(pushed);
+        let stalled = self.pushed.is_some_and(|before| before > first && before == pushed);
         self.pushed = Some(pushed);
         stalled
     }
@@ -553,6 +559,20 @@ mod tests {
         assert!(!camera.stalled(12), "frames came: whatever was sent");
         assert!(camera.stalled(12), "none came");
         assert!(!camera.stalled(18));
+    }
+
+    /// The camera's count runs since launch: a new call's driver counts from
+    /// its own first reading, so a camera that has not started in this call
+    /// is no gap, however many frames earlier calls pushed.
+    #[test]
+    fn frames_from_an_earlier_call_are_not_this_calls() {
+        let mut camera = CameraFlow::default();
+        assert!(!camera.stalled(900), "an earlier call pushed 900");
+        assert!(!camera.stalled(900), "this call's camera has not started");
+        assert!(!camera.stalled(900));
+        assert!(!camera.stalled(906), "it started");
+        assert!(camera.stalled(906), "and stopped for a tick");
+        assert!(!camera.stalled(912));
     }
 
     #[test]

@@ -105,8 +105,9 @@ char *  media_video_settled_start(uint64_t call);
 out to every focused call whose send switch is on and, for audio, whose
 publisher's channel count matches), `media_audio_set_playback_cb` (one shell
 output; every call's legs mix into it), `media_audio_set_volume`,
-`media_audio_set_bitrate`, `media_audio_set_fec` (rebuilds every call's audio
-track), `media_audio_probe`, `media_audio_input_count`,
+`media_audio_set_bitrate`, `media_audio_set_fec` (rebuilds the calls whose
+Opus encoding it changes; back to automatic when the last call closes),
+`media_audio_probe`, `media_audio_input_count`,
 `media_audio_output_count`, `media_live_path_changed`, `media_live_reconnect`
 (kicks every call's legs), `media_emergency_stop` (stops every call's media;
 the handles stay valid and empty), `media_liquid_*`, and the `media_health_*`

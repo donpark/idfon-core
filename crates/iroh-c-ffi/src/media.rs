@@ -93,13 +93,19 @@ const PUMP_FRAME: std::time::Duration = std::time::Duration::from_millis(20);
 /// already ([`Capture::push_audio`]), so catching up would only send padding.
 const PUMP_RESYNC: std::time::Duration = std::time::Duration::from_millis(200);
 // carried-state: scope=process, ends=process exit, by design: since-launch counts for logs;
-// video_rate's CameraFlow compares ticks
+// video_rate's CameraFlow counts from each call's first reading
 static VIDEO_FRAMES_PUSHED: AtomicU64 = AtomicU64::new(0);
 static VIDEO_FRAMES_CONSUMED: AtomicU64 = AtomicU64::new(0);
 /// The camera's clockwise turn in degrees, a quarter turn
 /// (`media_video_set_rotation`). One camera, so one value for every call.
-// carried-state: scope=process, ends=replaced by the shell's next media_video_set_rotation;
-// not reset between calls (one camera)
+/// Kept between calls on purpose: the iPhone app's rotation coordinator
+/// outlives the call (it is replaced only when the capture session is set
+/// up again, which sends the turn at once) and sends every change, between
+/// calls too, so the value is the phone's current turn. Reset at a call's
+/// close, a call on a phone held sideways would go out upright until the
+/// phone turned. The Mac never sets it (0, upright).
+// carried-state: scope=process, ends=replaced by the shell's next media_video_set_rotation, which the iPhone
+// app sends on every turn and at each capture setup, between calls too; 0 (upright) until the first
 static VIDEO_ROTATION: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the shell's camera frames are wider than tall: a Mac pushes its
@@ -218,8 +224,12 @@ mod redundancy {
     /// Opus deep redundancy (DRED).
     pub const DRED: u8 = 3;
 }
-// carried-state: scope=process, ends=replaced by the next media_audio_set_fec;
-// never reset when a call ends (follow-up: per call)
+/// The ladder's override (`media_audio_set_fec`), for the calls open now
+/// and any that open while one is: back to automatic when the last call
+/// closes. The iOS app sets it before each publish, but a shell that sets it
+/// only on a re-publish (the Mac) built every later call's first encoder on
+/// the previous call's mode.
+// carried-state: scope=call, ends=media_call_close resets it to auto once no call is open (forget_call)
 static REDUNDANCY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(redundancy::AUTO);
 /// `MediaCall::audio_redundancy` of a track with no Opus rendition.
 const REDUNDANCY_NONE: u8 = u8::MAX;
@@ -1187,7 +1197,7 @@ pub fn media_call_set_identity(call: u64, identity: char_p::Ref<'_>) -> u8 {
 /// Idempotent; a stale handle is a no-op.
 #[ffi_export]
 pub fn media_call_close(call: u64) {
-    let Some(call) = calls().remove(&call) else {
+    let Some(call) = forget_call(&mut calls(), call) else {
         return;
     };
     call.closed.store(true, Ordering::Relaxed);
@@ -1196,6 +1206,17 @@ pub fn media_call_close(call: u64) {
     unsubscribe(&call);
     lock(&call.warm_plane).take();
     tracing::info!(target: "idfon.media", call = call.id, call_id = %call.call_id, "media call closed");
+}
+
+/// Take call `handle` out of `calls`. Once none is left, the redundancy
+/// override goes back to automatic, under the calls' lock: a call that
+/// opens next (and the override its shell sets for it) comes after.
+fn forget_call(calls: &mut BTreeMap<u64, Arc<MediaCall>>, handle: u64) -> Option<Arc<MediaCall>> {
+    let call = calls.remove(&handle)?;
+    if calls.is_empty() && REDUNDANCY.swap(redundancy::AUTO, Ordering::Relaxed) != redundancy::AUTO {
+        tracing::info!(target: "idfon.media", call = call.id, "last call closed: audio redundancy back to auto");
+    }
+    Some(call)
 }
 
 /// Give a call focus (1) or take it away (0). An unfocused call is on hold:
@@ -4081,6 +4102,9 @@ pub fn media_live_remove_member(call: u64, peer: char_p::Ref<'_>) -> u8 {
     };
     stop_subscriber(leg);
     lock(&call.group_peers).remove(&peer);
+    // After its leg (and the leg's marks reader) stopped: a member who left
+    // stayed listed until the call closed.
+    call.ink.left(&peer);
     crate::video::unwatch(&call, &peer);
     tracing::info!(target: "idfon.media", call = call.id, peer = %peer.fmt_short(), "group member removed");
     release_mixer_if_idle();
@@ -4248,10 +4272,12 @@ pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
 /// mode (FEC off, the LBRR copy would couple the channels), auto stereo-off
 /// is resilience mode (FEC on, the measured recovery win is mono speech).
 /// `fec` on selects the `inband` redundancy mode; off returns to the
-/// automatic split ([`redundancy_for`]). Only a call whose Opus encoding
-/// the change moves is rebuilt: a rebuild restarts the encoder, and the app
-/// sets the mode on every call start, which used to rebuild every call's
-/// track (the new call's just after its publish) for nothing. Returns 0 on
+/// automatic split ([`redundancy_for`]). The mode lasts while a call is
+/// open: the last call's close sets it back to automatic. Only a call whose
+/// Opus encoding the change moves is rebuilt: a rebuild restarts the
+/// encoder, and the app sets the mode on every call start, which used to
+/// rebuild every call's track (the new call's just after its publish) for
+/// nothing. Returns 0 on
 /// success, 1 when no call has a live audio track (or a rebuild failed).
 ///
 /// Each call's track is compared with what it was built with
@@ -5438,6 +5464,33 @@ mod tests {
         super::media_live_stop(stereo.handle);
         super::media_call_close(mono.handle);
         super::media_call_close(stereo.handle);
+    }
+
+    /// The ladder's FEC override lasts while a call is open: the last call's
+    /// close puts it back to automatic, so the next call's first encoder is
+    /// built on the automatic split, not on an earlier call's mode (a shell
+    /// that sets it only on a re-publish never set it back). Through
+    /// `forget_call` on a map of its own: other tests' calls stay open in
+    /// the process's.
+    #[test]
+    fn the_fec_override_ends_with_the_last_call() {
+        use super::redundancy;
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (first, second) = (u64::MAX - 2, u64::MAX - 1);
+        let mut calls = std::collections::BTreeMap::new();
+        for handle in [first, second] {
+            calls.insert(handle, Arc::new(super::MediaCall::new(handle, "fec-scope")));
+        }
+        let mode = || super::REDUNDANCY.load(std::sync::atomic::Ordering::Relaxed);
+        super::REDUNDANCY.store(redundancy::INBAND, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::forget_call(&mut calls, first).is_some());
+        assert_eq!(mode(), redundancy::INBAND, "a call is still open: its mode stays");
+        assert!(super::forget_call(&mut calls, first).is_none(), "a stale handle");
+        assert_eq!(mode(), redundancy::INBAND);
+        assert!(super::forget_call(&mut calls, second).is_some());
+        assert_eq!(mode(), redundancy::AUTO, "the last call closed");
     }
 
     /// The §D7.1 automatic split: DRED for stereo and for the audio of any
@@ -7195,6 +7248,25 @@ mod tests {
             assert!(level > 0.02, "a speaking member's level: {levels}");
         }
 
+        // Every member is listed for marks (crate::ink) from the moment its leg opens.
+        let marks = || -> serde_json::Value {
+            serde_json::from_str(crate::ink::media_ink_peers(call.handle, 0).to_str()).expect("marks json")
+        };
+        let peer_of = |ticket: &str| {
+            ticket
+                .parse::<super::BroadcastTicket>()
+                .expect("ticket")
+                .peer()
+                .to_string()
+        };
+        for member in &members {
+            assert!(
+                marks()["peers"].get(peer_of(&member.ticket)).is_some(),
+                "listed: {}",
+                marks()
+            );
+        }
+
         // The 660 Hz member leaves, named by its ticket as the room roster carries it.
         let leaving = members[1].ticket.clone();
         let leaving = std::ffi::CString::new(leaving).unwrap();
@@ -7203,6 +7275,14 @@ mod tests {
             0
         );
         assert_eq!(call.members(), 2);
+        // No longer listed for marks: it stayed until the call closed.
+        let listed = marks();
+        assert!(listed["peers"].get(peer_of(&members[1].ticket)).is_none(), "{listed}");
+        assert_eq!(
+            listed["peers"].as_object().map(serde_json::Map::len),
+            Some(2),
+            "{listed}"
+        );
         std::thread::sleep(std::time::Duration::from_millis(300));
         GROUP_MIX.lock().unwrap().clear();
         std::thread::sleep(std::time::Duration::from_millis(1_500));
