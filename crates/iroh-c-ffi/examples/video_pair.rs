@@ -220,14 +220,18 @@ impl Clip {
 /// `--audio liquid`: a stand-in for LiquidCodec, registered as the apps register
 /// the real one (`media_liquid_register`). The real codec runs on Core ML in the
 /// apps, so this harness cannot load it. The stand-in writes packets the size of
-/// LiquidCodec's (34 bytes per 80 ms frame: 3.4 kbps with its redundancy) and
-/// decodes each to 80 ms of tone, so the transport, the 80 ms framing and the
-/// 120 ms playout floor behave as in a LiquidCodec call. The sound does not.
+/// LiquidCodec's (17 bytes per 80 ms frame plus copies of the three before it:
+/// 68 bytes, 6.8 kbps) and decodes each to 80 ms of tone, so the transport, the
+/// 80 ms framing, the 120 ms playout floor and moq-audio's count of frames
+/// rebuilt from copies behave as in a LiquidCodec call. The sound does not.
 mod liquid_stand_in {
     use std::ffi::c_void;
 
-    /// One packet: 3.4 kbps over 80 ms frames.
-    const PACKET: usize = 34;
+    /// One frame's codes.
+    const FRAME_BYTES: usize = 17;
+    /// Copies of earlier frames a packet carries, as `PacketCopies.calls` in
+    /// swift/liquid-swift.
+    const COPIES: usize = 3;
     /// 80 ms at 24 kHz.
     const FRAME: usize = 1_920;
 
@@ -241,7 +245,7 @@ mod liquid_stand_in {
             decode,
             recover,
             free,
-            3_400,
+            ((1 + COPIES) * FRAME_BYTES * 8 * 1000 / 80) as u32,
         );
     }
 
@@ -261,15 +265,17 @@ mod liquid_stand_in {
         out: *mut u8,
         cap: usize,
     ) -> i32 {
-        if cap < PACKET {
+        let count = unsafe { &mut *(stream as *mut u64) };
+        // A stream's first packets carry copies of the frames there are.
+        let len = FRAME_BYTES * (1 + COPIES.min(*count as usize));
+        if cap < len {
             return -1;
         }
-        let count = unsafe { &mut *(stream as *mut u64) };
-        let packet = unsafe { std::slice::from_raw_parts_mut(out, PACKET) };
+        let packet = unsafe { std::slice::from_raw_parts_mut(out, len) };
         packet.fill(0);
         packet[..8].copy_from_slice(&count.to_le_bytes());
         *count += 1;
-        PACKET as i32
+        len as i32
     }
 
     unsafe extern "C" fn decode(

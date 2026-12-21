@@ -232,7 +232,7 @@ mod tests {
     }
 
     fn ladder() -> Vec<Rendition> {
-        vec![r("0.opus", "opus", 32_000), r("1.liquid", "liquid", 3_400)]
+        vec![r("0.opus", "opus", 32_000), r("1.liquid", "liquid", 6_800)]
     }
 
     #[test]
@@ -248,7 +248,7 @@ mod tests {
         let no_liquid = |c: &str| c != "liquid";
         assert_eq!(p.choose(&ladder(), Some("liquid"), no_liquid).unwrap().codec, "opus");
         assert!(p
-            .choose(&[r("0.liquid", "liquid", 3_400)], Some("liquid"), no_liquid)
+            .choose(&[r("0.liquid", "liquid", 6_800)], Some("liquid"), no_liquid)
             .is_none());
     }
 
@@ -337,7 +337,7 @@ mod tests {
     fn publisher_order_survives_the_catalog_map() {
         // A catalog map iterates by name: "liquid" before "opus". The index prefix restores the
         // publisher's order, so with no preference the publisher's first codec plays.
-        let from_map = vec![r("1.liquid", "liquid", 3_400), r("0.opus", "opus", 32_000)];
+        let from_map = vec![r("1.liquid", "liquid", 6_800), r("0.opus", "opus", 32_000)];
         let ordered = in_publisher_order(from_map);
         assert_eq!(ordered[0].name, "0.opus");
         let p = Policy::new();

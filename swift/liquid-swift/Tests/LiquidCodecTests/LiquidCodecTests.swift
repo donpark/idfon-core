@@ -45,7 +45,33 @@ final class LiquidCodecTests: XCTestCase {
         XCTAssertEqual(head.bias.count, rows)
     }
 
-    /// The C callback set, driven the way crates/iroh-c-ffi/src/liquid.rs drives it. Needs the models:
+    /// Packets carry copies of up to three earlier frames, newest first; a stream's first packets carry what exists.
+    /// A one-copy packet (what builds before 2026-12-20 send) rebuilds only the frame right before it.
+    func testPacketCopiesLayout() {
+        let frames = (0..<6).map { k in [UInt8](repeating: UInt8(k + 1), count: CodePacker.bytesPerFrame) }
+        var earlier: [[UInt8]] = []
+        var packets: [[UInt8]] = []
+        for frame in frames {
+            packets.append(PacketCopies.packet(frame, earlier: earlier))
+            earlier = Array(([frame] + earlier).prefix(PacketCopies.calls))
+        }
+        XCTAssertEqual(packets.map(\.count), [17, 34, 51, 68, 68, 68])
+        for (k, packet) in packets.enumerated() {
+            XCTAssertEqual(Array(packet.prefix(17)), frames[k])
+            for back in 1...4 {
+                XCTAssertEqual(PacketCopies.copy(in: packet, framesBack: back), back <= min(k, 3) ? frames[k - back] : nil)
+            }
+            XCTAssertNil(PacketCopies.copy(in: packet, framesBack: 0))
+        }
+        let old = frames[3] + frames[2]
+        XCTAssertEqual(PacketCopies.copy(in: old, framesBack: 1), frames[2])
+        XCTAssertNil(PacketCopies.copy(in: old, framesBack: 2))
+        XCTAssertEqual(PacketCopies.bitrate(copies: 3), 6800)
+        XCTAssertEqual(PacketCopies.bitrate(copies: 1), 3400)
+    }
+
+    /// The C callback set, driven the way crates/iroh-c-ffi/src/liquid.rs drives it: three packets in a row lost and
+    /// rebuilt from the copies the next one carries decode as if none were lost. Needs the models:
     /// LIQUID_MODELS=<dir with the .mlmodelc files> swift test
     func testCallbacksRoundTripAndRecover() throws {
         guard let dir = ProcessInfo.processInfo.environment["LIQUID_MODELS"] else {
@@ -53,40 +79,54 @@ final class LiquidCodecTests: XCTestCase {
         }
         let codec = try LiquidCallCodec.load(from: URL(fileURLWithPath: dir))
         let cb = codec.callbacks
-        XCTAssertEqual(cb.bitrate, 3400)
+        XCTAssertEqual(cb.bitrate, 6800)
         let enc = try XCTUnwrap(cb.encoderNew(cb.context))
-        let dec = try XCTUnwrap(cb.decoderNew(cb.context))
-        defer {
-            cb.encoderFree(enc)
-            cb.decoderFree(dec)
-        }
+        defer { cb.encoderFree(enc) }
         var packets: [[UInt8]] = []
-        for k in 0..<10 {
+        for k in 0..<12 {
             let pcm = (0..<1920).map { n in Float(sin(Double(k * 1920 + n) * 2 * .pi * 220 / 24000) * 0.3) }
             var out = [UInt8](repeating: 0, count: 256)
             let n = pcm.withUnsafeBufferPointer { p in
                 out.withUnsafeMutableBufferPointer { cb.encode(enc, p.baseAddress, 1920, $0.baseAddress, 256) }
             }
-            XCTAssertEqual(n, 34)
+            XCTAssertEqual(n, Int32(17 * (1 + min(k, 3))))
             packets.append(Array(out.prefix(Int(n))))
         }
-        var energy: Float = 0
-        for (k, packet) in packets.enumerated() {
-            var pcm = [Float](repeating: 0, count: 1920)
-            let n: Int32
-            if k == 5 {  // lost: rebuilt from packet 6's redundant copy
-                n = packets[6].withUnsafeBufferPointer { p in
-                    pcm.withUnsafeMutableBufferPointer { cb.recover(dec, p.baseAddress, p.count, 1, $0.baseAddress, 1920) }
+        /// Every frame decoded, with `lost` packets rebuilt from the packet after the run.
+        func play(lost: Set<Int>) throws -> [[Float]] {
+            let dec = try XCTUnwrap(cb.decoderNew(cb.context))
+            defer { cb.decoderFree(dec) }
+            return packets.indices.map { k in
+                var pcm = [Float](repeating: 0, count: 1920)
+                let n: Int32
+                if lost.contains(k) {
+                    let next = (k...).first { !lost.contains($0) }!
+                    n = packets[next].withUnsafeBufferPointer { p in
+                        pcm.withUnsafeMutableBufferPointer {
+                            cb.recover(dec, p.baseAddress, p.count, UInt32(next - k), $0.baseAddress, 1920)
+                        }
+                    }
+                } else {
+                    n = packets[k].withUnsafeBufferPointer { p in
+                        pcm.withUnsafeMutableBufferPointer { cb.decode(dec, p.baseAddress, p.count, $0.baseAddress, 1920) }
+                    }
                 }
-            } else {
-                n = packet.withUnsafeBufferPointer { p in
-                    pcm.withUnsafeMutableBufferPointer { cb.decode(dec, p.baseAddress, p.count, $0.baseAddress, 1920) }
-                }
+                XCTAssertEqual(n, 1920)
+                return pcm
             }
-            XCTAssertEqual(n, 1920)
-            if k >= 3 { energy += pcm.reduce(0) { $0 + $1 * $1 } }
         }
+        let clean = try play(lost: [])
+        XCTAssertFalse(clean.joined().contains { !$0.isFinite }, "every sample is a number")
+        let energy = clean.dropFirst(3).joined().reduce(0) { $0 + $1 * $1 }
         XCTAssertGreaterThan(energy, 10, "a 220 Hz tone should decode to audible output")
+        let rebuilt = try play(lost: [5, 6, 7])
+        for k in packets.indices {
+            let diff = zip(clean[k], rebuilt[k]).map { abs($0 - $1) }.max()!
+            XCTAssertLessThan(diff, 1e-3, "frame \(k) differs from the lossless decode")
+        }
+        // A run longer than the copies conceals its first frame: that one cannot match.
+        let longer = try play(lost: [4, 5, 6, 7])
+        XCTAssertGreaterThan(zip(clean[4], longer[4]).map { abs($0 - $1) }.max()!, 1e-3)
     }
 }
 
@@ -106,7 +146,7 @@ final class LiquidModelStoreTests: XCTestCase {
         let codec = try await service.ready()
         XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
         XCTAssertNotNil(LiquidModelStore.installedManifest(at: dir))
-        XCTAssertEqual(codec.bitrate, 3400)
+        XCTAssertEqual(codec.bitrate, 6800)
         let seen = states.all
         XCTAssertTrue(seen.contains { if case .downloading = $0 { return true } else { return false } })
         XCTAssertEqual(seen.last, .ready)

@@ -355,7 +355,8 @@ final class Synthesizer {
             hi -= Self.tail
         }
         guard hi > lo else { return [] }
-        return (lo..<hi).map { audio[$0] / envelope[$0] }
+        // A stream's first sample has no window over it (0 / 0): silence, not NaN.
+        return (lo..<hi).map { envelope[$0] > 1e-11 ? audio[$0] / envelope[$0] : 0 }
     }
 }
 
@@ -412,30 +413,53 @@ public extension LiquidModels {
 
 // MARK: - Packets (one 80 ms frame per packet, for a transport)
 
-/// Packet format: 17 bytes of the frame's codes, optionally followed by 17 bytes of the previous frame's codes
-/// (redundancy, so a receiver one frame behind can rebuild a single lost packet).
+/// Packet layout: the frame's 17 bytes of codes, then copies of up to `copies` frames before it, newest first, 17 bytes
+/// each. A receiver one frame behind rebuilds that many lost packets right before one exactly. A stream's first packets
+/// carry fewer copies (there are no earlier frames), and a packet with one copy is what builds before 2026-12-20 sent:
+/// they read the first copy only, so either side decodes the other's packets.
+public enum PacketCopies {
+    /// Copies of earlier frames each packet carries in calls: a run of up to three lost packets (240 ms) is rebuilt.
+    public static let calls = 3
+
+    /// `frame` followed by `earlier` (newest first).
+    public static func packet(_ frame: [UInt8], earlier: [[UInt8]]) -> [UInt8] {
+        earlier.reduce(frame, +)
+    }
+
+    /// The copy of the frame `framesBack` frames before `packet`, if it carries one.
+    public static func copy(in packet: [UInt8], framesBack: Int) -> [UInt8]? {
+        let n = CodePacker.bytesPerFrame
+        guard framesBack >= 1, packet.count >= (framesBack + 1) * n else { return nil }
+        return Array(packet[(framesBack * n)..<((framesBack + 1) * n)])
+    }
+
+    /// The bits per second packets average once they carry all `copies`.
+    public static func bitrate(copies: Int) -> Int { (1 + copies) * CodePacker.bytesPerFrame * 8 * 1000 / 80 }
+}
+
 public final class LiquidPacketEncoder {
     private let encoder: StreamingEncoder
-    private let redundancy: Bool
-    private var previous: [UInt8]?
+    private let copies: Int
+    /// The frames before the next one, newest first, at most `copies`.
+    private var earlier: [[UInt8]] = []
     public var lastPredictSeconds: Double { encoder.lastPredictSeconds }
 
-    public init(models: LiquidModels, redundancy: Bool) throws {
+    public init(models: LiquidModels, copies: Int) throws {
         encoder = try StreamingEncoder(models: models, extraDelay: LiquidCodec.lookahead)
-        self.redundancy = redundancy
+        self.copies = max(0, copies)
     }
 
     /// Exactly one frame (1920 samples, 24 kHz mono) in, one packet out. Packets code the input 480 samples late.
     public func encode(_ pcm: [Float]) throws -> [UInt8] {
         precondition(pcm.count == LiquidCodec.frameSamples)
         guard let codes = try encoder.push(pcm).first else { throw LiquidError.noFrame }
-        let packet = CodePacker.pack(codes)
-        defer { previous = packet }
-        guard redundancy else { return packet }
-        return packet + (previous ?? packet)
+        let frame = CodePacker.pack(codes)
+        let packet = PacketCopies.packet(frame, earlier: earlier)
+        earlier = Array(([frame] + earlier).prefix(copies))
+        return packet
     }
 
-    public var bitrate: Int { (redundancy ? 2 : 1) * CodePacker.bytesPerFrame * 8 * 1000 / 80 }
+    public var bitrate: Int { PacketCopies.bitrate(copies: copies) }
 }
 
 public final class LiquidPacketDecoder {
@@ -454,12 +478,11 @@ public final class LiquidPacketDecoder {
         return try decoder.push(CodePacker.unpack(Array(packet.prefix(CodePacker.bytesPerFrame))))
     }
 
-    /// A frame for a lost packet: the redundant copy `next` carries when it is the very next packet, else the
+    /// A frame for a lost packet `framesToNext` frames before `next`: the copy `next` carries of it, else the
     /// previous frame's codes again (or silence before any).
     public func recover(next: [UInt8]?, framesToNext: Int) throws -> [Float] {
-        let n = CodePacker.bytesPerFrame
-        if framesToNext == 1, let next, next.count >= 2 * n {
-            return try decoder.push(CodePacker.unpack(Array(next[n..<(2 * n)])))
+        if let next, let copy = PacketCopies.copy(in: next, framesBack: framesToNext) {
+            return try decoder.push(CodePacker.unpack(copy))
         }
         return try decoder.push(decoder.lastCodes.isEmpty ? silence : decoder.lastCodes)
     }

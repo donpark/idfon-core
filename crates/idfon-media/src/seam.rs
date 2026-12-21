@@ -164,6 +164,11 @@ const QUIET_PEAK: f32 = 0.01;
 /// A skipped chunk's start crossfades into the next chunk's over this long,
 /// so the splice does not click.
 const SPLICE: Duration = Duration::from_millis(5);
+/// When playout runs dry, what played last runs on this long, mirrored and
+/// fading to silence, and the first audio after it fades in over as long. A
+/// dropout used to start and end with a step in the waveform, which clicks:
+/// the app's player goes from the last sample straight to silence and back.
+const EDGE_FADE: Duration = Duration::from_millis(5);
 
 /// Brings a queue that stands over the playout target back down to it.
 ///
@@ -215,6 +220,34 @@ impl CatchUp {
         }
         self.budget -= chunk;
         true
+    }
+}
+
+/// What plays after `last` when playout runs dry: `last`'s frames in
+/// reverse, fading to silence, so the waveform turns back from where it
+/// stopped instead of stepping to zero. `frame` bytes per sample frame.
+fn fade_tail(last: &[u8], frame: usize) -> Vec<u8> {
+    let frames = last.len() / frame;
+    let mut tail = Vec::with_capacity(frames * frame);
+    for index in 0..frames {
+        let gain = 1.0 - (index + 1) as f32 / (frames + 1) as f32;
+        let from = (frames - 1 - index) * frame;
+        for sample in last[from..from + frame].as_chunks::<4>().0 {
+            tail.extend_from_slice(&(f32::from_le_bytes(*sample) * gain).to_le_bytes());
+        }
+    }
+    tail
+}
+
+/// Fades the first `len` bytes of `pcm` in from silence, one gain per
+/// `frame` bytes so interleaved channels move together.
+fn fade_in(pcm: &mut [u8], len: usize, frame: usize) {
+    let frames = len.min(pcm.len()) / frame;
+    for index in 0..frames {
+        let gain = (index + 1) as f32 / (frames + 1) as f32;
+        for sample in pcm[index * frame..(index + 1) * frame].as_chunks_mut::<4>().0 {
+            *sample = (f32::from_le_bytes(*sample) * gain).to_le_bytes();
+        }
     }
 }
 
@@ -311,7 +344,8 @@ impl PacedPlayback {
         });
         let thread_shared = shared.clone();
         let bytes_per_ms = Self::bytes_per_ms(input);
-        let thread = std::thread::spawn(move || Self::drain(&thread_shared, bytes_per_ms));
+        let frame = 4 * (input.channels as usize).max(1);
+        let thread = std::thread::spawn(move || Self::drain(&thread_shared, bytes_per_ms, frame));
         Self {
             input,
             shared,
@@ -351,7 +385,8 @@ impl PacedPlayback {
         input.sample_rate as usize * input.channels as usize * 4 / 1000
     }
 
-    fn drain(shared: &PacedState, bytes_per_ms: usize) {
+    /// `frame` is one sample frame's bytes, every channel's sample.
+    fn drain(shared: &PacedState, bytes_per_ms: usize, frame: usize) {
         let chunk = PLAYOUT_CHUNK.as_millis() as usize * bytes_per_ms;
         let mut started = false;
         let mut next = std::time::Instant::now();
@@ -361,6 +396,19 @@ impl PacedPlayback {
         let mut dry: Option<(std::time::Instant, u64)> = None;
         let mut catch_up = CatchUp::new(next);
         let splice_len = SPLICE.as_millis() as usize * bytes_per_ms;
+        let fade_len = EDGE_FADE.as_millis() as usize * bytes_per_ms;
+        // The last `fade_len` bytes emitted since playout last faded out, and
+        // whether it has faded out since: the next audio fades in.
+        let mut last: Vec<u8> = Vec::with_capacity(2 * fade_len);
+        let mut faded = false;
+        // Runs `last` out to silence, once per dry spell; the next tail mirrors
+        // only audio played after this one.
+        let fade_out = |last: &mut Vec<u8>, faded: &mut bool| {
+            if !std::mem::replace(faded, true) && !last.is_empty() {
+                (shared.emit)(&fade_tail(last, frame));
+            }
+            last.clear();
+        };
         // Reused for every chunk.
         let mut data: Vec<u8> = Vec::with_capacity(chunk);
         let mut skipped: Vec<u8> = Vec::with_capacity(chunk);
@@ -425,6 +473,7 @@ impl PacedPlayback {
                 }
             }
             if take == 0 {
+                fade_out(&mut last, &mut faded);
                 // Underrun: re-prebuffer instead of burst-catching-up.
                 started = false;
                 next = std::time::Instant::now();
@@ -447,6 +496,9 @@ impl PacedPlayback {
             if next < std::time::Instant::now() {
                 next = std::time::Instant::now();
             }
+            if std::mem::take(&mut faded) {
+                fade_in(&mut data, fade_len, frame);
+            }
             let volume = f32::from_bits(shared.volume.load(std::sync::atomic::Ordering::Relaxed));
             if volume != 1.0 {
                 for sample in data.as_chunks_mut::<4>().0 {
@@ -454,6 +506,12 @@ impl PacedPlayback {
                 }
             }
             (shared.emit)(&data);
+            last.extend_from_slice(&data[data.len().saturating_sub(fade_len)..]);
+            last.drain(..last.len().saturating_sub(fade_len));
+            // Short: the queue ran dry inside this chunk, so quiet follows it.
+            if take < chunk {
+                fade_out(&mut last, &mut faded);
+            }
         }
     }
 }
@@ -756,9 +814,12 @@ mod tests {
             "buffered = {:?}",
             sink.buffered()
         );
-        // The adaptive prebuffer must not truncate the 200 ms burst.
+        // The adaptive prebuffer must not truncate the 200 ms burst; once it
+        // runs dry, the 5 ms fade follows it.
         std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(*emitted.lock().unwrap(), pcm);
+        let out = emitted.lock().unwrap();
+        assert_eq!(out[..pcm.len()], pcm[..]);
+        assert_eq!(out.len(), pcm.len() + FADE_MONO);
         assert!(
             sink.buffered() <= Duration::from_millis(20),
             "buffered = {:?}",
@@ -793,7 +854,9 @@ mod tests {
             sink.write(&pcm, 0).unwrap();
             std::thread::sleep(Duration::from_millis(400));
             let out = emitted.lock().unwrap();
-            let samples: Vec<f32> = out
+            // What played, less the fade that follows it once the queue ran dry.
+            let played = &out[..out.len() - FADE_MONO * channels as usize];
+            let samples: Vec<f32> = played
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -912,9 +975,52 @@ mod tests {
         sink.write(&pcm, 0).unwrap();
         std::thread::sleep(Duration::from_millis(600));
         let out = emitted.lock().unwrap();
-        assert_eq!(out.len(), pcm.len());
+        assert_eq!(out.len(), pcm.len() + FADE_MONO);
         let first = f32::from_le_bytes(out[0..4].try_into().unwrap());
         assert_eq!(first, 0.5);
+    }
+
+    /// The 5 ms fade after the queue runs dry, in bytes of f32 mono @ 48 kHz.
+    const FADE_MONO: usize = 5 * 48 * 4;
+
+    /// A dropout fades out from the last audio, and the audio after it fades
+    /// back in: neither edge steps, which clicks. Whether the queue runs dry
+    /// on a chunk boundary (100 ms) or inside a chunk (90 ms).
+    #[test]
+    fn a_dropout_fades_out_and_back_in() {
+        for ms in [100, 90] {
+            let emits = Arc::new(std::sync::Mutex::new(Vec::<Vec<f32>>::new()));
+            let sink_out = emits.clone();
+            let mut sink = PacedPlayback::new(
+                f32_mono(),
+                Box::new(move |data: &[u8]| {
+                    let samples = data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                    sink_out.lock().unwrap().push(samples);
+                }),
+            );
+            sink.write(&pcm(ms, 0.5), 0).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            sink.write(&pcm(200, 0.5), 100_000).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let emits = emits.lock().unwrap();
+            let tails: Vec<usize> = (0..emits.len()).filter(|&i| emits[i].len() == FADE_MONO / 4).collect();
+            assert_eq!(tails.len(), 1, "{ms} ms: one fade per dropout");
+            let tail = &emits[tails[0]];
+            assert!(
+                (tail[0] - 0.5).abs() < 0.01,
+                "{ms} ms: runs on from the last sample: {}",
+                tail[0]
+            );
+            assert!(tail.windows(2).all(|w| w[1] <= w[0]), "{ms} ms: falls");
+            assert!(*tail.last().unwrap() < 0.01, "{ms} ms: to silence");
+            let resumed = &emits[tails[0] + 1];
+            assert!(resumed[0] < 0.01, "{ms} ms: comes back from silence: {}", resumed[0]);
+            assert!(resumed.windows(2).take(239).all(|w| w[1] >= w[0]), "{ms} ms: rises");
+            assert!(
+                resumed[240..].iter().all(|v| *v == 0.5),
+                "{ms} ms: then plays as written"
+            );
+        }
     }
 
     /// 100 ms of f32 mono @ 48 kHz.

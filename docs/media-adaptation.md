@@ -2021,6 +2021,64 @@ Measure first — everything below needs the same instrumentation to prove out.
       from the fourth attempt on, every outage waited a full second more.
       It now waits by failures in a row.
 
+31. **LiquidCodec rebuilds lost packets at once, from three copies; dropouts
+    fade** (2026-12-20). A call from a phone on T-Mobile cellular had three
+    short dropouts (134, 115 and 83 ms) on a clean link (one direct path, RTT
+    44-87 ms, loss 0.1-0.2%). Nothing was lost for good: recovered,
+    concealed and missing were all 0, so every dropout was a packet that came
+    late by resend.
+
+    - Each LiquidCodec packet carried a copy of the frame before it, but the
+      decoder waited for the resend as for Opus (`DecodeWait`, 250 ms on a
+      short round trip). The skip counts that wait in newest-packet starts,
+      so with 80 ms packets a lost one held playout until the fifth packet
+      after it, about 400 ms, past a ~210 ms queue, while the copy had
+      already arrived. LiquidCodec now waits for nothing
+      (`LIQUID_DECODE_WAIT`). Every Liquid packet was already its own group
+      (`AUDIO_GROUP_SPAN` 20 ms), so grouping played no part. Lab,
+      `--audio liquid --no-camera`, 4 seeds, both sides, before → after,
+      starved ms per side (paired 90% CI): random 1% loss −32 [−46, −19];
+      random 3% −118 [−149, −85] (dropouts 37 → 3); `slow-3g` −624 [−846,
+      −401]; `lte-fades` −188 [−279, −111]; `congested-cellular` −404
+      [−1036, +214]; `weak-4g` +76 [−268, +485] (one 1.6 s outage); the
+      T-Mobile CellReplay traces 0 → 0. The random-loss cells sit on
+      `cap1200-rtt60` with no burst, the closest to that call.
+    - Moving on at once concealed the frames before the last after an
+      outage (`lte-fades`: 7 → 71 concealed), and playout played them as
+      repeated codes. Packets now carry copies of the three frames before
+      them (`PacketCopies.calls`; 68 bytes, 6.8 kbps from 3.4), so a run of
+      up to three lost packets is rebuilt exactly; moq `7879780488` counts
+      those as rebuilt. A build before this one reads only the first copy,
+      and reads the new packets as before. On Core ML, three packets lost in
+      a row decode within 10⁻³ of the lossless decode
+      (`testCallbacksRoundTripAndRecover`). Lab, one copy → three:
+      `lte-fades` concealed 71 → 22 with starved ms unchanged (+12 [−20,
+      +50]); `slow-3g` −430 [−782, −104]; random 3% −15 [−29, −1].
+      `lte-loss3` read +506 and `weak-4g` +401, but the three-copy runs drew
+      2.3× the loss (netem's bursts are a per-packet chain, the same packet
+      count in both arms) and one 2.2 s outage. Reruns (rounds 3–5, with an
+      A/A pair of identical builds) showed these unseeded cells cannot see
+      such differences: the identical builds differed by +214 ms per side on
+      `weak-4g`, a "significant" paired interval, as each run draws its own
+      loss. Starvation follows the arrival gap alone (an n-frame hole starves
+      about n×80 − 60 ms in both arms), and on the seeded `lte-fades` the two
+      arms' dropouts match seed by seed within 5 ms: the copies come in the
+      packet that ends the gap, so they cannot change its length. Most of
+      `lte-loss3`'s pooled difference is a burst at a spurt's end, where the
+      lost end-of-speech marker books the 1.5 s pause as starvation. Compare
+      arms on seeded cells.
+    - A dropout started and ended with a step: the app's player went from
+      the last sample straight to silence and back, which clicks. Playout
+      now runs the last 5 ms on, mirrored and fading to silence, when it
+      runs dry, and fades the first 5 ms back in (`EDGE_FADE`,
+      `a_dropout_fades_out_and_back_in`).
+    - The LiquidCodec decoder's first sample was NaN (0 / 0 where no window
+      covers it). moq-audio trims those 480 priming samples, so no call
+      played it; it is silence now.
+    - Still counted, not heard: `unbridged_gaps` rose by about one per two
+      calls with no wait, with no dropout beside them (a group skipped
+      before the first frame or at a pause edge counts as one).
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.
