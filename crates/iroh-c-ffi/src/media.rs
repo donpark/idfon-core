@@ -1955,7 +1955,7 @@ fn hevc_encoder() -> bool {
     false
 }
 
-/// Whether this device opens an HEVC encoder. Asked once per process (~5 ms).
+/// Whether this device opens an HEVC encoder (~5 ms to ask).
 ///
 /// Apple platforms only: there the encoder is the OS's own VideoToolbox, which
 /// Apple licenses for the device. Elsewhere moq-video would reach for a GPU
@@ -1963,15 +1963,40 @@ fn hevc_encoder() -> bool {
 /// the OS-codec reasoning does not cover. Never bundle a software HEVC codec.
 #[cfg(target_vendor = "apple")]
 fn hevc_encoder() -> bool {
-    static OPENS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OPENS.get_or_init(|| {
+    static OPENS: AtomicBool = AtomicBool::new(false);
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    probe_once_it_opens(&OPENS, &REFUSED, || {
         let rate = moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate");
         let mut probe = moq_video::encode::Config::new(480, 854, rate);
         probe.codec = VideoCodec::H265;
         moq_video::encode::Encoder::new(&probe)
-            .inspect_err(|err| tracing::info!(target: "quality", %err, "no HEVC encoder"))
+            .inspect_err(
+                |err| tracing::info!(target: "quality", %err, "no HEVC encoder; asking again at the next publish"),
+            )
             .is_ok()
     })
+}
+
+/// Runs `probe` until it says yes once, then answers yes without asking.
+/// A no is not kept: VideoToolbox refuses an encoder to an app in the
+/// background, and a refusal kept for the launch left every later call on
+/// H.264 until the app was killed. `refused` remembers that the last probe
+/// said no, so the yes that follows is logged as healed.
+#[cfg(any(target_vendor = "apple", test))]
+fn probe_once_it_opens(opens: &AtomicBool, refused: &AtomicBool, probe: impl FnOnce() -> bool) -> bool {
+    if opens.load(Ordering::Relaxed) {
+        return true;
+    }
+    let yes = probe();
+    if yes {
+        opens.store(true, Ordering::Relaxed);
+        if refused.swap(false, Ordering::Relaxed) {
+            tracing::info!(target: "quality", "HEVC encoder opens now (an earlier probe was refused)");
+        }
+    } else {
+        refused.store(true, Ordering::Relaxed);
+    }
+    yes
 }
 
 /// Publish `call`'s media with `config` (or republish it at the same path:
@@ -4774,6 +4799,27 @@ mod tests {
     #[test]
     fn apple_devices_open_an_hevc_encoder() {
         assert!(super::hevc_encoder());
+    }
+
+    /// A refused probe (VideoToolbox in the background) is asked again at
+    /// the next publish; a yes is kept.
+    #[test]
+    fn a_refused_hevc_probe_is_asked_again_and_a_yes_is_kept() {
+        use std::sync::atomic::AtomicBool;
+        let (opens, refused) = (AtomicBool::new(false), AtomicBool::new(false));
+        let asked = &std::cell::Cell::new(0);
+        let probe = |answer: bool| {
+            move || {
+                asked.set(asked.get() + 1);
+                answer
+            }
+        };
+        assert!(!super::probe_once_it_opens(&opens, &refused, probe(false)));
+        assert!(!super::probe_once_it_opens(&opens, &refused, probe(false)));
+        assert_eq!(asked.get(), 2, "a no is asked again");
+        assert!(super::probe_once_it_opens(&opens, &refused, probe(true)));
+        assert!(super::probe_once_it_opens(&opens, &refused, probe(false)));
+        assert_eq!(asked.get(), 3, "a yes is kept");
     }
 
     /// HEVC is fail-closed: with no switch answer (unit tests never look it
