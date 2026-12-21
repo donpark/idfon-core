@@ -499,7 +499,14 @@ pub(crate) struct NetworkSummary {
     pub delivery_bps: Option<u64>,
 }
 
-pub(crate) fn network_summary() -> Option<NetworkSummary> {
+/// Call `call`'s path and signals for its status line; `None` unless health
+/// follows `call` (what is attached is another call's then, or a dead one's).
+pub(crate) fn network_summary(call: u64) -> Option<NetworkSummary> {
+    let owner = lock(&OWNER);
+    if *owner != call {
+        return None;
+    }
+    drop(owner);
     let (_, relay, _, _) = selected_path()?;
     let signals = current_signals();
     let sample = signals.as_ref().map(take_sample);

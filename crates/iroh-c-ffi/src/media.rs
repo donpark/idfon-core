@@ -359,7 +359,9 @@ fn audio_renditions(catalog: &iroh_live::media::Catalog) -> Vec<crate::audio_ren
 /// `high 720p · HEVC · 30 fps · HW decode · 1.5 Mbps` / `LiquidCodec · direct · 10 ms · 0% loss · 4.8 Mbps avail`.
 ///
 /// The video line and the codecs are the call's own; the path and its
-/// signals are the process-wide health attachment's (the newest call's leg).
+/// signals are the health attachment's, shown only on the call health
+/// follows (the newest call whose leg attached), so no call shows another's
+/// path, or a dead call's.
 #[ffi_export]
 pub fn media_live_summary(call: u64) -> char_p::Box {
     let Some(call) = lookup(call) else {
@@ -412,7 +414,7 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
         (None, Some(o)) => line.push(codec_name(&o)),
         (None, None) => {}
     }
-    if let Some(net) = crate::health::network_summary() {
+    if let Some(net) = crate::health::network_summary(call.id) {
         line.push(if net.relay { "relay".into() } else { "direct".into() });
         if let Some(rtt) = net.rtt_ms {
             line.push(format!("{rtt} ms"));
@@ -5994,6 +5996,10 @@ mod tests {
         crate::health::note_frame(b.handle, 20_000, 20_000);
         assert_eq!(frames(), 1);
         assert!(!attach(&a), "an older call never takes health back");
+        assert!(
+            crate::health::network_summary(a.handle).is_none(),
+            "the older call's status line shows no path of another call's"
+        );
         // A call that ends with no record of its own ships nothing, not the
         // older call's unread one.
         let d = TestCall::open();
