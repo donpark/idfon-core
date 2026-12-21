@@ -5058,6 +5058,8 @@ fn gossip_receive_request(content: &[u8], identity: &str) -> Option<Request> {
     })
 }
 
+/// Joins a room's gossip topic; one that can't be joined now (no endpoint
+/// yet, the subscribe failed) is tried again later (`rejoin_gossip_room_later`).
 async fn join_gossip_room(
     identity: String,
     room_id: String,
@@ -5065,8 +5067,31 @@ async fn join_gossip_room(
     store: Arc<Mutex<Store>>,
     transport: Arc<TransportMode>,
 ) {
+    let joined = try_join_gossip_room(
+        identity.clone(),
+        room_id.clone(),
+        members,
+        Arc::clone(&store),
+        Arc::clone(&transport),
+    )
+    .await;
+    if !joined {
+        rejoin_gossip_room_later(identity, room_id, store, transport);
+    }
+}
+
+/// One join: false when the room couldn't be joined now and is worth
+/// trying again; true when it is joined (or already was, or the transport
+/// has no gossip).
+async fn try_join_gossip_room(
+    identity: String,
+    room_id: String,
+    members: Vec<String>,
+    store: Arc<Mutex<Store>>,
+    transport: Arc<TransportMode>,
+) -> bool {
     let TransportMode::Iroh(manager) = transport.as_ref() else {
-        return;
+        return true;
     };
     let key = format!("{identity}:{room_id}");
     // A topic whose reader ended is no join: take it again.
@@ -5078,10 +5103,11 @@ async fn join_gossip_room(
         .get(&key)
         .is_some_and(|topic| !topic.task.is_finished())
     {
-        return;
+        return true;
     }
     let Some(iroh) = manager.current(&identity) else {
-        return;
+        tracing::info!(target: "idfon.daemon", room = %room_id, "gossip room join waits for the identity's endpoint");
+        return false;
     };
     let service = iroh.enable_gossip();
     let bootstrap = {
@@ -5102,12 +5128,29 @@ async fn join_gossip_room(
         Ok(topic) => topic,
         Err(error) => {
             tracing::warn!(target: "idfon.daemon", room = %room_id, error = %error, "gossip room join failed");
-            return;
+            return false;
         }
     };
-    let (sender, mut receiver) = topic.split();
+    let (sender, receiver) = topic.split();
+    install_gossip_topic(identity, room_id, sender, receiver, store, transport);
+    true
+}
+
+/// Registers a joined topic with a task reading `receiver`. When the topic
+/// ends under it (its endpoint closed, gossip gave up), the task drops its
+/// own entry and, while the run lasts and the room is still ours, the room
+/// is joined again. Returns the join's number.
+fn install_gossip_topic<E: Send + 'static>(
+    identity: String,
+    room_id: String,
+    sender: GossipSender,
+    mut receiver: impl futures_util::Stream<Item = Result<GossipEvent, E>> + Send + Unpin + 'static,
+    store: Arc<Mutex<Store>>,
+    transport: Arc<TransportMode>,
+) -> u64 {
     static JOINS: AtomicU64 = AtomicU64::new(0);
     let join = JOINS.fetch_add(1, Ordering::Relaxed);
+    let key = format!("{identity}:{room_id}");
     let task = {
         let (store, key) = (Arc::clone(&store), key.clone());
         tokio::spawn(async move {
@@ -5120,27 +5163,20 @@ async fn join_gossip_room(
                 };
                 let _ = receive_message(&request, &store);
             }
-            // The topic ended under us (its endpoint closed, gossip gave
-            // up). Its entry stayed: sends went to a dead topic and every
-            // join skipped the room until a restart. Drop it (only this
-            // join's), and join again while the run lasts and the room is
-            // still ours.
-            let members = {
+            // Its entry stayed: sends went to a dead topic and every join
+            // skipped the room until a restart. Drop it (only this join's).
+            let rejoin = {
                 let mut state = store.lock().expect("store mutex poisoned");
                 if state.run.gossip.get(&key).is_some_and(|topic| topic.join == join) {
                     if let Some(topic) = state.run.gossip.remove(&key) {
                         topic.task.detach();
                     }
                 }
-                let room = state
-                    .rooms
-                    .iter()
-                    .find(|room| room.identity == identity && room.id == room_id);
-                room.filter(|_| state.run.active).map(|room| room.members.clone())
+                state.run.active && room_members(&state, &identity, &room_id).is_some()
             };
-            tracing::info!(target: "idfon.daemon", room = %room_id, rejoin = members.is_some(), "a room's gossip topic ended");
-            if let Some(members) = members {
-                rejoin_gossip_room_later(identity, room_id, members, store, transport);
+            tracing::info!(target: "idfon.daemon", room = %room_id, rejoin, "a room's gossip topic ended");
+            if rejoin {
+                rejoin_gossip_room_later(identity, room_id, store, transport);
             }
         })
     };
@@ -5154,23 +5190,68 @@ async fn join_gossip_room(
     );
     // A join that raced this one: its reader stops.
     drop(replaced);
+    join
 }
 
-/// How long a room whose topic ended waits before it is joined again.
-const GOSSIP_REJOIN_PAUSE: Duration = Duration::from_secs(5);
+/// The members of `identity`'s room `room_id`, while it exists.
+fn room_members(state: &Store, identity: &str, room_id: &str) -> Option<Vec<String>> {
+    state
+        .rooms
+        .iter()
+        .find(|room| room.identity == identity && room.id == room_id)
+        .map(|room| room.members.clone())
+}
 
-/// Joins a room again after [`GOSSIP_REJOIN_PAUSE`]. A plain function, so
-/// the join's future doesn't hold itself.
+/// How long a room that couldn't be joined (or whose topic ended) waits
+/// before the next try; each failed try doubles it, up to
+/// [`GOSSIP_REJOIN_MAX_PAUSE`].
+const GOSSIP_REJOIN_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
+
+/// The longest wait between two joins of a room that keeps failing.
+const GOSSIP_REJOIN_MAX_PAUSE: Duration = Duration::from_secs(300);
+
+/// Joins a room again after [`GOSSIP_REJOIN_PAUSE`], and keeps trying, each
+/// wait twice the last, until it is joined, the room is gone or the run
+/// ended. It used to try once: a join that found no endpoint or whose
+/// subscribe failed left the room off gossip until a restart. A plain
+/// function, so the join's future doesn't hold itself.
 fn rejoin_gossip_room_later(
     identity: String,
     room_id: String,
-    members: Vec<String>,
     store: Arc<Mutex<Store>>,
     transport: Arc<TransportMode>,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(GOSSIP_REJOIN_PAUSE).await;
-        join_gossip_room(identity, room_id, members, store, transport).await;
+        let mut pause = GOSSIP_REJOIN_PAUSE;
+        for tries in 1u32.. {
+            tokio::time::sleep(pause).await;
+            // The members as they are now; none once the room or the run is gone.
+            let members = {
+                let state = store.lock().expect("store mutex poisoned");
+                room_members(&state, &identity, &room_id).filter(|_| state.run.active)
+            };
+            let Some(members) = members else {
+                return;
+            };
+            let joined = try_join_gossip_room(
+                identity.clone(),
+                room_id.clone(),
+                members,
+                Arc::clone(&store),
+                Arc::clone(&transport),
+            )
+            .await;
+            if joined {
+                tracing::info!(target: "idfon.daemon", room = %room_id, tries, "room joined again");
+                return;
+            }
+            pause = (pause * 2).min(GOSSIP_REJOIN_MAX_PAUSE);
+            tracing::info!(target: "idfon.daemon", room = %room_id, tries, next_in = ?pause, "room join failed; trying again");
+        }
     });
 }
 
@@ -15979,12 +16060,31 @@ mod tests {
         let _turn = RUN_TEST.lock().await;
         no_relay();
         let dir = temp_dir("run-again");
-        let live_store = || LIVE.read().unwrap().clone().map(|live| live.store);
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        // A room each run joins at start.
+        {
+            let mut state = Store::load(&dir).unwrap();
+            state.rooms.push(
+                serde_json::from_value(
+                    serde_json::json!({"id": "room-r", "identity": DEFAULT_IDENTITY, "members": []}),
+                )
+                .unwrap(),
+            );
+            state.save(&dir).unwrap();
+        }
+        let room_key = format!("{DEFAULT_IDENTITY}:room-r");
+        let live = || LIVE.read().unwrap().clone().map(|live| (live.store, live.transport));
         let wired = |store: &Arc<Mutex<Store>>| {
             let state = store.lock().unwrap();
             state.run.active
                 && state.run.ticker.as_ref().is_some_and(|ticker| !ticker.is_finished())
                 && !state.run.sync_guards.is_empty()
+                && state
+                    .run
+                    .gossip
+                    .get(&room_key)
+                    .is_some_and(|topic| !topic.task.is_finished())
         };
         let mut stores = Vec::new();
         for _ in 0..2 {
@@ -15992,12 +16092,12 @@ mod tests {
                 socket: dir.join("idfond.sock"),
                 data_dir: dir.clone(),
                 transport: Some("iroh".into()),
-                idle_exit: Some(Duration::from_millis(1500)),
+                idle_exit: Some(Duration::from_millis(3000)),
             }));
             let started = std::time::Instant::now();
-            let store = loop {
-                if let Some(store) = live_store().filter(|store| wired(store)) {
-                    break store;
+            let (store, transport) = loop {
+                if let Some((store, transport)) = live().filter(|(store, _)| wired(store)) {
+                    break (store, transport.expect("iroh transport"));
                 }
                 assert!(
                     started.elapsed() < Duration::from_secs(20),
@@ -16006,6 +16106,38 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
+            // A gateway and a file provider start on this run's endpoint;
+            // with process-wide maps the second run found the first's.
+            let request = |method: &str, params: serde_json::Value| Request {
+                version: PROTOCOL_VERSION,
+                id: method.into(),
+                method: method.into(),
+                params,
+            };
+            let gateway = request("gateway.start", serde_json::json!({"identity": DEFAULT_IDENTITY}));
+            assert!(
+                gateway_start(&gateway, &store, Some(&transport), DEFAULT_IDENTITY)
+                    .await
+                    .ok
+            );
+            let provider = request(
+                "provider.start",
+                serde_json::json!({"identity": DEFAULT_IDENTITY, "root": shared.display().to_string()}),
+            );
+            assert!(
+                provider_start(&provider, &store, Some(&transport), DEFAULT_IDENTITY)
+                    .await
+                    .ok
+            );
+            {
+                let state = store.lock().unwrap();
+                assert!(state.run.gateways.contains_key(DEFAULT_IDENTITY), "gateway on this run");
+                assert!(
+                    state.run.providers.contains_key(DEFAULT_IDENTITY),
+                    "provider on this run"
+                );
+            }
+            drop(transport);
             let ended = tokio::time::timeout(Duration::from_secs(20), daemon)
                 .await
                 .unwrap()
@@ -16015,6 +16147,7 @@ mod tests {
             let state = store.lock().unwrap();
             assert!(!state.run.active);
             assert!(state.run.ticker.is_none() && state.run.sync_guards.is_empty());
+            assert!(state.run.gossip.is_empty() && state.run.gateways.is_empty() && state.run.providers.is_empty());
             drop(state);
             stores.push(store);
         }
@@ -16022,9 +16155,22 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Polls `done` every 20 ms for up to `limit`.
+    async fn eventually(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < limit {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        done()
+    }
+
     /// A room topic whose reader ended stayed registered: sends went to a
-    /// dead topic and every join skipped the room until a restart. Its
-    /// entry is no join now: the room is joined again.
+    /// dead topic and every join skipped the room until a restart. The
+    /// reader that ends drops its own entry and the room is joined again,
+    /// while the run lasts; after it, the entry is only dropped.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_room_whose_topic_ended_is_joined_again() {
         no_relay();
@@ -16035,6 +16181,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"id": "room-x", "identity": DEFAULT_IDENTITY, "members": []}))
                 .unwrap();
         store.lock().unwrap().rooms.push(room);
+        store.lock().unwrap().run.active = true;
         let TransportMode::Iroh(manager) = transport.as_ref() else {
             unreachable!()
         };
@@ -16045,36 +16192,89 @@ mod tests {
             .await
             .unwrap()
             .split();
-        let ended = tokio::spawn(async {});
-        while !ended.is_finished() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
         let key = format!("{DEFAULT_IDENTITY}:room-x");
-        store.lock().unwrap().run.gossip.insert(
-            key.clone(),
-            GossipTopicHandle {
-                sender,
-                task: AbortOnDrop::new(ended),
-                join: u64::MAX,
-            },
-        );
-        join_gossip_room(
+        // A topic that ends at once, as a closed endpoint's does.
+        let ended = || futures_util::stream::empty::<Result<GossipEvent, ()>>();
+        let first = install_gossip_topic(
             DEFAULT_IDENTITY.into(),
             "room-x".into(),
+            sender.clone(),
+            ended(),
+            Arc::clone(&store),
+            Arc::clone(&transport),
+        );
+        let rejoined = eventually(Duration::from_secs(10), || {
+            let state = store.lock().unwrap();
+            state
+                .run
+                .gossip
+                .get(&key)
+                .is_some_and(|topic| topic.join != first && !topic.task.is_finished())
+        })
+        .await;
+        assert!(rejoined, "the room is joined again");
+
+        // The run is over: an ended topic is dropped, and nothing joins.
+        store.lock().unwrap().run.active = false;
+        install_gossip_topic(
+            DEFAULT_IDENTITY.into(),
+            "room-x".into(),
+            sender,
+            ended(),
+            Arc::clone(&store),
+            Arc::clone(&transport),
+        );
+        assert!(
+            eventually(Duration::from_secs(2), || !store
+                .lock()
+                .unwrap()
+                .run
+                .gossip
+                .contains_key(&key))
+            .await
+        );
+        tokio::time::sleep(GOSSIP_REJOIN_PAUSE * 4).await;
+        assert!(
+            !store.lock().unwrap().run.gossip.contains_key(&key),
+            "no join after the run"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A room join that found no endpoint (or whose subscribe failed) was
+    /// not tried again: the room stayed off gossip until a restart. It is
+    /// tried again, each wait longer, until it joins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_join_that_failed_is_tried_again() {
+        no_relay();
+        let dir = temp_dir("gossip-retry");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transport = Arc::new(TransportMode::new("iroh", Some([52; 32]), None).await.unwrap());
+        let room: idfon_protocol::Room =
+            serde_json::from_value(serde_json::json!({"id": "room-y", "identity": "later", "members": []})).unwrap();
+        store.lock().unwrap().rooms.push(room);
+        store.lock().unwrap().run.active = true;
+        let key = "later:room-y";
+        // No endpoint for "later" yet: the join fails.
+        join_gossip_room(
+            "later".into(),
+            "room-y".into(),
             Vec::new(),
             Arc::clone(&store),
             Arc::clone(&transport),
         )
         .await;
-        {
+        assert!(!store.lock().unwrap().run.gossip.contains_key(key));
+        // Its endpoint comes up a few retries later.
+        tokio::time::sleep(GOSSIP_REJOIN_PAUSE * 4).await;
+        transport.add_identity("later", [53; 32]).await.unwrap();
+        let joined = eventually(Duration::from_secs(10), || {
             let state = store.lock().unwrap();
-            let topic = state.run.gossip.get(&key).expect("joined again");
-            assert_ne!(topic.join, u64::MAX, "a new join");
-            assert!(!topic.task.is_finished());
-        }
-        // Gone with the store's run: its reader stops.
-        let topic = store.lock().unwrap().run.gossip.remove(&key).unwrap();
-        drop(topic);
+            state.run.gossip.get(key).is_some_and(|topic| !topic.task.is_finished())
+        })
+        .await;
+        assert!(joined, "joined once it could be");
+        store.lock().unwrap().run = RunScoped::default();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
