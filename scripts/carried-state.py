@@ -23,7 +23,9 @@ writes of the same key in one file (annotate one of them).
 What it looks for:
   Rust   statics with interior mutability (Mutex, RwLock, atomics, OnceLock,
          LazyLock, Lazy, OnceCell, Cell, RefCell), `static mut`,
-         `thread_local!`, `lazy_static!`; not in test modules.
+         `thread_local!`, `lazy_static!`, and struct fields holding a
+         shared collection (`Mutex<HashMap…>`, `RwLock<Vec…>`, `DashMap`):
+         a server's or daemon's long-lived state; not in test modules.
   Swift  stored `static var`/`class var`, file-scope `var`, `static let
          shared` singletons, and defaults writes (`.set(…, forKey:)`).
   TS/JS  module-level `let`/`var`, and module-level `new Map/Set/…`.
@@ -62,6 +64,10 @@ RUST_STATIC = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?static\s+(mut\s+)?([A-Za
 RUST_MUTABLE = re.compile(r"\b(Mutex|RwLock|Atomic\w+|OnceLock|OnceCell|LazyLock|Lazy|Cell|RefCell|UnsafeCell|"
                           r"ArcSwap\w*|DashMap)\b")
 RUST_MACRO = re.compile(r"^\s*(thread_local|lazy_static)!")
+RUST_SHARED_FIELD = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:\s*(?:Arc<)?(?:std::sync::|tokio::sync::|parking_lot::)?"
+    r"(?:(?:Mutex|RwLock)<\s*(?:std::collections::)?(?:HashMap|BTreeMap|HashSet|BTreeSet|Vec|VecDeque|IndexMap)\b|"
+    r"DashMap<)")
 RUST_TEST_ATTR = re.compile(r"^\s*#\[cfg\((?:all\()?test")
 
 SWIFT_STATIC_VAR = re.compile(
@@ -147,6 +153,8 @@ def sites(path, lang, lines):
                 out.append((i, "static " + m.group(2), False))
             elif RUST_MACRO.match(line):
                 out.append((i, RUST_MACRO.match(line).group(1) + "!", False))
+            elif RUST_SHARED_FIELD.match(line) and not re.search(r"\b(let|fn)\b", line):
+                out.append((i, "shared field " + RUST_SHARED_FIELD.match(line).group(1), False))
         elif lang == "swift":
             code = line.split("//", 1)[0]
             m = SWIFT_STATIC_VAR.match(code)
