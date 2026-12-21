@@ -84,7 +84,7 @@ pub fn peer_param_key(method: &str) -> Option<&'static str> {
     Some(match method {
         "peer.add" | "peer.update" | "peer.remove" | "peer.resolve" | "peer.show" | "peer.status"
         | "peer.device.add" | "peer.device.update" | "peer.device.remove" | "web.url" | "contact.introduce" => "ref",
-        "message.send" | "mcp.listen" | "live.dial" => "to",
+        "message.send" | "mcp.listen" | "live.dial" | "operation.find" => "to",
         "access.check" | "access.grant" | "access.revoke" | "access.ticket" => "subject",
         "live.answer" => "from",
         _ => return None,
@@ -480,6 +480,16 @@ methods! {
         pub timeout_ms: Option<u64>,
     }
     "operation.cancel" => OperationCancel { pub operation_id: String }
+    // This daemon's own send under `idempotency_key` (to `peer`, of
+    // `identity`, when given): for a client that kept a message's key but
+    // not its operation id.
+    "operation.find" => OperationFind {
+        pub idempotency_key: String,
+        #[serde(rename = "to", alias = "peer", default, skip_serializing_if = "Option::is_none")]
+        pub peer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub identity: Option<String>,
+    }
 
     // Access
     "access.check" => AccessCheck {

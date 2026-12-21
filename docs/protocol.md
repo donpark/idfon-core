@@ -430,7 +430,11 @@ Async operations (message sends, transfers) are persisted with ids and
 terminal statuses `delivered | failed | expired | cancelled`. A durable send
 (the outbox) that cannot be delivered yet rests at `queued`, which is not
 terminal: `operation.wait` on it runs to its timeout. Every status change is
-an `operation.state_changed` event `{ operation_id, status, message_id }`.
+an `operation.state_changed` event `{ operation_id, status, message_id,
+failure }`. A `failed` send says why in `failure`: `refused` (the receiver
+refused it for good), `too_old` (a durable send undelivered past the
+outbox's age limit), `peer_gone` (the contact was deleted), `unreachable`
+(a send that could not wait in the outbox).
 
 `expired` (a send that is not durable, past its `deadline_ms`) means "not
 confirmed within the deadline", not "not delivered": the deadline can cut
@@ -440,12 +444,36 @@ same time and has the whole window. A room message that goes to each member
 directly (gossip unavailable) ends `expired` the same way when the deadline
 cut an attempt off.
 
-**Outbox retries.** Queued sends are retried at daemon start, whenever a
-peer's message arrives (proof it is reachable: its queued sends go), and on
-`operation.resume` — which the apps call on their own reachability signals
-(foreground, network change, opening the chat). Each retry claims its sends
-first, so overlapping triggers never send one message twice. Cancelling a
-queued send (`operation.cancel`) withdraws it; nothing left the device.
+**Outbox retries.** Each identity has one queue per peer, and a queue's
+sends go one at a time, in the order they were queued, so a later message
+or control never lands before an earlier one. A round of a queue stops at
+the first send that does not get through; that send is put off 5 s,
+doubling with each failed round up to an hour (`attempts`,
+`next_attempt_at` in Unix seconds, on the operation), and the sends behind
+it wait. A queue goes again when its head is due (the daemon looks every
+5 s while it runs), at daemon start, and at once, whatever the put-off,
+when the peer's own message arrives (proof it is reachable), when a new
+send to that peer is queued, or on `operation.resume` aimed at the peer or
+their room. `operation.resume` without a target (the apps call it on
+foreground and network change) takes only the queues whose head is due,
+and also drops the daemon's kept connections and has iroh re-check its
+paths. A round claims each send before it goes, so overlapping triggers
+never send one message twice. Cancelling a queued send
+(`operation.cancel`) withdraws it; nothing left the device.
+
+There is no mailbox, so delivery is best effort: a durable send still
+undelivered 14 days after it was queued ends `failed` (`too_old`). A send
+the receiver refused for good ends `failed` (`refused`) and the queue goes
+on to the next.
+
+Durable sends that a build before 2026-12-20 marked `failed` (they carry no
+`failure`) are healed at daemon start and on every `operation.resume`: one
+the user sent again since (a newer send to the same peer whose idempotency
+key has the same part before the first `:`; the apps resend a failed bubble
+as `<message key>:<uuid>`) is `cancelled` as superseded; one younger than
+the age limit goes back to its queue (`queued`); an older one gets
+`failure: too_old`. A client that kept only a message's key finds its
+operation with `operation.find`.
 At daemon start, a time-bound send (not `durable`: call signaling) that the
 previous process left queued or mid-send ends `failed` instead: replayed
 minutes later, a call invite or hang-up acts on whatever call the peer is in
@@ -454,6 +482,7 @@ then.
 | method | params | result |
 |---|---|---|
 | `operation.get` | `{ operation_id, timeout_ms? }` | `{ operation: { status, ... } }` |
+| `operation.find` | `{ idempotency_key, to?, identity? }` (`to` = peer id, name or alias; `peer` also accepted) | `{ operation_id, status, operation }` — this daemon's own send under that key (the newest), for a client that kept a message's key but not its operation id; `ambiguous_peer` when sends to several peers use the key and `to` is missing; `invalid_request` "operation not found" when none |
 | `operation.wait` | `{ operation_id, timeout_ms? }` | polls server-side until a terminal status or `timeout_ms` passes (capped at 300000), then returns the operation; without `timeout_ms` it answers at once |
 | `operation.cancel` | `{ operation_id }` | `{}` |
 | `operation.resume` | `{ target? }` (peer id, name or alias; else a room id or name) | `{ resumed }` — retries queued sends now (all peers, `target`'s, or each member's of a room); returns how many it claimed |

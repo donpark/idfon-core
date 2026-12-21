@@ -4956,6 +4956,7 @@ fn dispatch_with_transport(
         "room.call.status" => room_calls::status(&request, store),
         "room.call.peer_lost" => room_calls::peer_lost(&request, store, transport),
         "operation.get" => operation_get(&request, store),
+        "operation.find" => operation_find(&request, store),
         "operation.wait" => operation_wait(&request, store),
         "operation.cancel" => operation_cancel(&request, store),
         "operation.resume" => operation_resume(&request, store, transport),
@@ -7800,6 +7801,8 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
             let mut peer = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: who.peer_id.into(),
                 identity: identity.into(),
                 name: who.name,
@@ -9508,6 +9511,8 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
     let mut peer = idfon_protocol::Peer {
         device_set: None,
         doorbell_key: None,
+        doorbell_key_issued_at: None,
+        endpoint_addr_at: None,
         id,
         identity,
         name,
@@ -9663,6 +9668,8 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             let reciprocal = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: source.public_key.clone().unwrap_or_default(),
                 identity: remote.id.clone(),
                 name: source.name.clone(),
@@ -10179,6 +10186,8 @@ fn peer_device_from_params(request: &Request) -> Result<idfon_protocol::PeerDevi
         .unwrap_or_default();
     Ok(idfon_protocol::PeerDevice {
         endpoint_id,
+        // Learned now, from whoever adds the device.
+        endpoint_addr_at: endpoint_addr.as_ref().map(|_| now_secs()),
         endpoint_addr,
         label,
         device_class,
@@ -10485,6 +10494,88 @@ fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .map(|index| &state.operations[index])
     {
         Some(operation) => success(request, serde_json::json!({"operation": operation})),
+        None => error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "operation not found".into(),
+            false,
+        ),
+    }
+}
+
+/// `operation.find { idempotency_key, to?, identity? }`: this daemon's own
+/// send (a `message.send`, or one member's of a `room.send`, whose key is
+/// `<key>:<member>`) under that key, as `operation.get` returns it, with its
+/// id and status. For a client that kept a message's key but not its
+/// operation id (the apps' failed bubbles from builds before 2026-12-20,
+/// which the daemon may heal: `heal_failed_sends`). `to` (a peer id, name or
+/// alias) and `identity` narrow it; a key that several peers' sends use
+/// without `to` is ambiguous. The newest send under the key wins. Local
+/// only, as `operation.get`.
+fn operation_find(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    let Some(key) = request_text(&request.params, "idempotency_key").filter(|key| !key.is_empty()) else {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "idempotency_key is required".into(),
+            false,
+        );
+    };
+    let identity = request
+        .params
+        .get("identity")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let state = store.lock().expect("store mutex poisoned");
+    let to = request_text(&request.params, "to").map(|to| {
+        let mut targets: Vec<String> = state
+            .peers
+            .iter()
+            .filter(|peer| identity.as_deref().is_none_or(|identity| peer.identity == identity))
+            .filter(|peer| peer_matches(peer, &to))
+            .map(|peer| peer.id.clone())
+            .collect();
+        targets.push(to);
+        targets
+    });
+    let found: Vec<&idfon_protocol::Operation> = state
+        .operations
+        .iter()
+        .filter(|operation| {
+            operation.outbound.is_some()
+                && operation.idempotency_key.as_deref() == Some(key.as_str())
+                && identity
+                    .as_deref()
+                    .is_none_or(|identity| operation.identity == identity)
+                && to
+                    .as_ref()
+                    .is_none_or(|targets| operation.target.as_ref().is_some_and(|target| targets.contains(target)))
+        })
+        .collect();
+    let peers: HashSet<(&str, Option<&str>)> = found
+        .iter()
+        .map(|operation| (operation.identity.as_str(), operation.target.as_deref()))
+        .collect();
+    if peers.len() > 1 {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::AmbiguousPeer,
+            "sends to several peers use this key; give `to`".into(),
+            false,
+        );
+    }
+    match found.last() {
+        Some(operation) => success(
+            request,
+            serde_json::json!({
+                "operation_id": operation.operation_id,
+                "status": operation.status,
+                "operation": operation,
+            }),
+        ),
         None => error_response(
             request.id.clone(),
             &request.method,
@@ -11945,6 +12036,8 @@ mod tests {
         idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: id.into(),
             identity: identity.into(),
             name: name.into(),
@@ -12258,6 +12351,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "p1".into(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -12512,6 +12607,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: peer_id.clone(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -12645,6 +12742,8 @@ mod tests {
             let mut peer = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: account_id.into(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -12772,6 +12871,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "caller".into(),
                 identity: "default".into(),
                 name: "Caller".into(),
@@ -12905,6 +13006,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "consumer".into(),
                 identity: "e2e".into(),
                 name: "Consumer".into(),
@@ -12971,6 +13074,8 @@ mod tests {
             let mut peer = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: account_id.into(),
                 identity: "default".into(),
                 name: "Producer".into(),
@@ -13115,6 +13220,8 @@ mod tests {
         state.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: peer_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -13767,6 +13874,7 @@ mod tests {
         peer.devices = vec![idfon_protocol::PeerDevice {
             endpoint_id: phone.clone(),
             endpoint_addr: Some(address(&phone)),
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -14422,6 +14530,8 @@ mod tests {
         store.lock().unwrap().peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: sender_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -14598,6 +14708,8 @@ mod tests {
         store.lock().unwrap().peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: sender_id.clone(),
             identity: "default".into(),
             name: "MacApp".into(),
@@ -14660,6 +14772,8 @@ mod tests {
         state.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: sender_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -14768,6 +14882,8 @@ mod tests {
         state.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: peer_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -15195,6 +15311,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "peer-1".into(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -15468,6 +15586,8 @@ mod tests {
                 store.peers.push(idfon_protocol::Peer {
                     device_set: None,
                     doorbell_key: None,
+                    doorbell_key_issued_at: None,
+                    endpoint_addr_at: None,
                     id: id.into(),
                     identity: "default".into(),
                     name: id.into(),
@@ -15521,6 +15641,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: identity.public_key.clone().unwrap(),
                 identity: identity.id,
                 name: "Self".into(),
@@ -15898,6 +16020,8 @@ mod tests {
         let peer = idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: "alice".into(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -16058,6 +16182,8 @@ mod tests {
         let peer = |id: &str, endpoint: &str| idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: id.into(),
             identity: "default".into(),
             name: id.into(),
@@ -17239,6 +17365,8 @@ mod tests {
         store.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: "peer-1".into(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -17281,6 +17409,8 @@ mod tests {
             store.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: id.into(),
                 identity: "default".into(),
                 name: "same".into(),
@@ -17340,6 +17470,7 @@ mod tests {
         bob.devices.push(idfon_protocol::PeerDevice {
             endpoint_id: mac.to_string(),
             endpoint_addr: None,
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -17384,6 +17515,7 @@ mod tests {
         bob.devices.push(idfon_protocol::PeerDevice {
             endpoint_id: mac.to_string(),
             endpoint_addr: None,
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -17422,6 +17554,7 @@ mod tests {
         bob.devices.push(idfon_protocol::PeerDevice {
             endpoint_id: mac.clone(),
             endpoint_addr: None,
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -17474,6 +17607,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "peer-b".into(),
                 identity: "default".into(),
                 name: "Bob".into(),
@@ -17577,6 +17712,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: bob.clone(),
                 identity: "default".into(),
                 name: "bob".into(),
@@ -17717,6 +17854,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: bob.clone(),
                 identity: "default".into(),
                 name: "bob".into(),
@@ -18247,9 +18386,9 @@ mod tests {
         let texts: Vec<String> = fake
             .messages()
             .into_iter()
-            .map(|message| match message.content {
-                idfon_protocol::MessageContent::Text { text } => text,
-                _ => String::new(),
+            .map(|message| {
+                let idfon_protocol::MessageContent::Text { text } = message.content;
+                text
             })
             .collect();
         assert_eq!(texts, ["one", "two", "three"]);
@@ -18413,6 +18552,54 @@ mod tests {
         let refreshed = refresh_outbound(&state, &queued).expect("the newer ticket comes in");
         assert_eq!(refreshed.capability_ticket, Some(fresh.token()));
         idfon_core::verify_message(&refreshed).expect("signed again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `operation.find` maps a send's idempotency key back to its operation
+    /// (the apps' failed bubbles from older builds kept only the key): this
+    /// daemon's own sends only, narrowed by `to`, ambiguous across peers.
+    #[test]
+    fn operation_find_maps_a_key_to_its_send() {
+        let (dir, store, _, _, bob) = outbox_fixture("operation-find");
+        let carol = idfon_core::IdentityKey::generate().peer_id();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&carol, DEFAULT_IDENTITY, "carol"));
+            state.operations.push(stored_send(
+                "to-bob",
+                "ios-1",
+                &bob,
+                idfon_protocol::OperationStatus::Failed,
+            ));
+            state.operations.push(stored_send(
+                "to-carol",
+                "ios-1",
+                &carol,
+                idfon_protocol::OperationStatus::Queued,
+            ));
+            let mut received = stored_send("received", "ios-2", &bob, idfon_protocol::OperationStatus::Delivered);
+            received.outbound = None;
+            state.operations.push(received);
+        }
+        let find = |params: serde_json::Value| dispatch(rpc("operation.find", params), &store);
+        let found = find(serde_json::json!({"idempotency_key": "ios-1", "to": "bob"}));
+        let found = result_of(&found);
+        assert_eq!(found["operation_id"], "to-bob");
+        assert_eq!(found["status"], "failed");
+        assert_eq!(found["operation"]["operation_id"], "to-bob");
+        let by_peer_param = find(serde_json::json!({"idempotency_key": "ios-1", "peer": carol}));
+        assert_eq!(result_of(&by_peer_param)["operation_id"], "to-carol");
+        let ambiguous = find(serde_json::json!({"idempotency_key": "ios-1"}));
+        assert!(
+            matches!(&ambiguous.body, ResponseBody::Failure { error, .. } if error.code == ErrorCode::AmbiguousPeer)
+        );
+        for missing in [
+            serde_json::json!({"idempotency_key": "ios-2"}),
+            serde_json::json!({"idempotency_key": "ios-1", "to": "nobody"}),
+            serde_json::json!({}),
+        ] {
+            assert!(!find(missing.clone()).ok, "{missing}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -18740,6 +18927,8 @@ mod tests {
                 state.peers.push(idfon_protocol::Peer {
                     device_set: None,
                     doorbell_key: None,
+                    doorbell_key_issued_at: None,
+                    endpoint_addr_at: None,
                     id: other.peer_id.clone(),
                     identity: "default".into(),
                     name: other.peer_id[..8].to_string(),

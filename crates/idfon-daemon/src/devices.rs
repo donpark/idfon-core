@@ -237,6 +237,7 @@ pub(crate) fn apply(peer: &mut Peer, set: &DeviceSet, via: Option<(&str, Option<
         known.push(PeerDevice {
             endpoint_id,
             endpoint_addr: peer.endpoint_addr.take(),
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -254,6 +255,7 @@ pub(crate) fn apply(peer: &mut Peer, set: &DeviceSet, via: Option<(&str, Option<
                 .unwrap_or_else(|| PeerDevice {
                     endpoint_id: endpoint.clone(),
                     endpoint_addr: None,
+                    endpoint_addr_at: None,
                     label: None,
                     device_class: None,
                     capabilities: Vec::new(),
@@ -317,6 +319,8 @@ mod tests {
         Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: account.into(),
             identity: "default".into(),
             name: "Ana".into(),
