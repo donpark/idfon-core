@@ -95,14 +95,17 @@ fn self_peer(state: &Store, identity: &str) -> String {
         .unwrap_or_else(|| identity.to_string())
 }
 
-/// The room's call, created on first use.
+/// The room's call, created on first use. Its room setting is read again
+/// on every use: kept from creation, a changed setting never reached it.
 fn call_for<'a>(state: &'a mut Store, identity: &str, room: &idfon_protocol::Room) -> &'a mut RoomCall {
     let me = self_peer(state, identity);
-    state
+    let call = state
         .room_calls
         .calls
         .entry(key(identity, &room.id))
-        .or_insert_with(|| RoomCall::new(room.id.clone(), me, room.call_auto_close()))
+        .or_insert_with(|| RoomCall::new(room.id.clone(), me, room.call_auto_close()));
+    call.room_auto_close = room.call_auto_close();
+    call
 }
 
 /// The event payload: the roster and this side's place in it.
@@ -136,6 +139,19 @@ fn apply(state: &mut Store, identity: &str, call: &RoomCall, effects: Vec<Effect
     if before.as_ref() != Some(&after) {
         record_state_event(state, identity, "room.call.updated", after);
     }
+}
+
+/// Drops the calls nothing keeps: idle ones ([`RoomCall::is_idle`]), and
+/// those of rooms this identity no longer has (left or deleted). They were
+/// kept for the life of the process, along with the room setting they were
+/// made with.
+fn drop_unused(state: &mut Store) {
+    let rooms: std::collections::HashSet<String> =
+        state.rooms.iter().map(|room| key(&room.identity, &room.id)).collect();
+    state
+        .room_calls
+        .calls
+        .retain(|key, call| !call.is_idle() && rooms.contains(key));
 }
 
 /// Run every call's clock: refreshes and expiry. Called about once a second.
@@ -172,6 +188,7 @@ pub(super) fn tick_all(store: &Arc<Mutex<Store>>) {
                 .unwrap_or_default();
             apply(&mut state, &identity, &call, effects, Some(before));
         }
+        drop_unused(&mut state);
         any
     };
     if any {
@@ -453,4 +470,49 @@ fn liveness_json(call: &RoomCall, now: u64) -> serde_json::Value {
         "heard": heard,
         "probing": call.lost().collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room(id: &str, auto_close: bool) -> idfon_protocol::Room {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "identity": crate::DEFAULT_IDENTITY,
+            "members": [],
+            "call_auto_close": auto_close,
+        }))
+        .unwrap()
+    }
+
+    /// Calls nothing keeps are dropped on the clock: an idle one, and any
+    /// whose room is gone (left or deleted), even mid-session. A call in
+    /// progress stays, and its room setting is read again on every use.
+    #[test]
+    fn unused_calls_are_dropped_and_settings_read_fresh() {
+        let dir = std::env::temp_dir().join(format!("idfond-room-calls-{}", now_ms()));
+        let mut state = Store::load(&dir).unwrap();
+        let identity = crate::DEFAULT_IDENTITY;
+        let (idle, live, gone) = (room("r-idle", true), room("r-live", true), room("r-gone", true));
+        state.rooms.extend([idle.clone(), live.clone(), gone.clone()]);
+        call_for(&mut state, identity, &idle);
+        let join = || LocalJoin {
+            ticket: "t".into(),
+            addr: None,
+            audio_codec: None,
+        };
+        call_for(&mut state, identity, &live).join(join(), now_ms(), || "call-1".into());
+        call_for(&mut state, identity, &gone).join(join(), now_ms(), || "call-2".into());
+        state.rooms.retain(|room| room.id != "r-gone");
+        drop_unused(&mut state);
+        let mut kept: Vec<&String> = state.room_calls.calls.keys().collect();
+        kept.sort();
+        assert_eq!(kept, [&key(identity, "r-live")]);
+        // The room's setting changed: the call reads it at its next use.
+        assert!(state.room_calls.calls[&key(identity, "r-live")].room_auto_close);
+        call_for(&mut state, identity, &room("r-live", false));
+        assert!(!state.room_calls.calls[&key(identity, "r-live")].room_auto_close);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

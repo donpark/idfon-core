@@ -360,6 +360,19 @@ impl RoomCall {
         }
     }
 
+    /// Nothing left to keep: no session, this side neither in nor waiting,
+    /// no member, lost member or recently gone sender (whose last `seq`
+    /// still turns away a late duplicate). The daemon drops an idle call;
+    /// the next use starts a fresh one from the room's current setting.
+    pub fn is_idle(&self) -> bool {
+        self.call_id.is_none()
+            && self.joined.is_none()
+            && self.waiting.is_none()
+            && self.members.is_empty()
+            && self.lost.is_empty()
+            && self.seen.is_empty()
+    }
+
     /// People in the call, this side included when it is in.
     pub fn people(&self) -> usize {
         self.members.len() + usize::from(self.joined.is_some())
@@ -979,5 +992,22 @@ mod tests {
         me.receive("early", &early, 6_100);
         assert!(me.joined.is_none());
         assert_eq!(me.refused, Some(Refusal::Full));
+    }
+
+    /// A call is idle only with nothing left to keep: a fresh one is; one
+    /// this side joined is not, nor, after it left, while the session or a
+    /// sender's last `seq` is remembered.
+    #[test]
+    fn a_call_is_idle_only_with_nothing_to_keep() {
+        let mut call = RoomCall::new("room", "me", true);
+        assert!(call.is_idle());
+        call.join(local("me"), 1_000, || "call-1".into());
+        assert!(!call.is_idle(), "in the call");
+        call.leave(2_000);
+        assert!(call.is_idle(), "left an auto-close call alone: the session ended");
+        let mut kept = RoomCall::new("room", "me", false);
+        kept.join(local("me"), 1_000, || "call-2".into());
+        kept.leave(2_000);
+        assert!(!kept.is_idle(), "a room whose session stays");
     }
 }

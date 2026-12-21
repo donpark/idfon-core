@@ -79,11 +79,6 @@ const DEFAULT_IDENTITY: &str = "default";
 /// card links to nothing else of yours. Its endpoint starts on first use.
 const ANONYMOUS_IDENTITY: &str = "anonymous";
 const EVENT_RETENTION: usize = 1000;
-// Per-response cap for events.compact: the app's host-result budget is 256 KiB,
-// so a full-history response eventually exceeds it and wedges delivery (the
-// client's error path never advances its cursor). The client drains the rest
-// via its cursor on the next 1s poll.
-const COMPACT_EVENTS_MAX_BYTES: usize = 128 * 1024;
 const MAX_RESOURCE_BYTES: usize = 512 * 1024;
 /// Cap on the unsigned per-turn `context` a sender may attach. Pushed by the
 /// UI for active caller-side state; receivers treat it as untrusted data.
@@ -265,7 +260,7 @@ impl TransportMode {
         peer: &idfon_protocol::Peer,
         message: &idfon_protocol::MessageEnvelope,
         policy: Option<&idfon_protocol::DeliveryPolicy>,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<SendDeadline>,
     ) -> io::Result<idfon_protocol::MessageAck> {
         block_on_runtime(self.send_async(identity, peer, message, policy, deadline))
     }
@@ -280,7 +275,7 @@ impl TransportMode {
         peer: &idfon_protocol::Peer,
         message: &idfon_protocol::MessageEnvelope,
         policy: Option<&idfon_protocol::DeliveryPolicy>,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<SendDeadline>,
     ) -> io::Result<idfon_protocol::MessageAck> {
         let targets = dialable(peer).dial_targets_with(policy);
         if targets.is_empty() && matches!(self, Self::Fake(_)) {
@@ -312,7 +307,7 @@ impl TransportMode {
         identity: &str,
         address: &str,
         message: &idfon_protocol::MessageEnvelope,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<SendDeadline>,
     ) -> io::Result<idfon_protocol::MessageAck> {
         let target = serde_json::from_str(address)
             .map_err(|error| io::Error::other(format!("invalid endpoint address: {error}")))?;
@@ -323,11 +318,45 @@ impl TransportMode {
             }
         };
         match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, send).await {
-                Ok(result) => result.map_err(io::Error::other),
-                Err(_) => Err(deadline_passed()),
+            Some(deadline) => tokio::select! {
+                biased;
+                result = send => result.map_err(io::Error::other),
+                () = deadline.reached() => Err(deadline_passed()),
             },
             None => send.await.map_err(io::Error::other),
+        }
+    }
+}
+
+/// A time-bound send's deadline, on both clocks ([`idfon_core::memo::Stamp`]).
+/// It was a `tokio::time::Instant`, which stops while an Apple device
+/// sleeps: a call signal's 30 s ran on for as long as the phone slept, and
+/// the signal could land minutes after its moment.
+#[derive(Clone, Copy, Debug)]
+struct SendDeadline {
+    start: idfon_core::memo::Stamp,
+    window: Duration,
+}
+
+impl SendDeadline {
+    fn after(window: Duration) -> Self {
+        SendDeadline {
+            start: idfon_core::memo::Stamp::now(),
+            window,
+        }
+    }
+
+    /// Passed already, or will have within `pause`.
+    fn passed_within(&self, pause: Duration) -> bool {
+        self.start.elapsed().saturating_add(pause) >= self.window
+    }
+
+    /// Completes once it has passed: sleeps toward it a second at most at a
+    /// time, so the wall clock is read again soon after a wake.
+    async fn reached(self) {
+        while !self.passed_within(Duration::ZERO) {
+            let left = self.window.saturating_sub(self.start.elapsed());
+            tokio::time::sleep(left.min(Duration::from_secs(1))).await;
         }
     }
 }
@@ -2537,14 +2566,6 @@ async fn handle_request(
     }
     if request.method == "identity.list.compact" {
         return Ok(compact_identities(store));
-    }
-    if request.method == "event.list.compact" {
-        let after = request_text(&request.params, "after");
-        return Ok(compact_events(
-            store,
-            after.as_deref(),
-            request_text(&request.params, "identity").as_deref(),
-        ));
     }
     if request.method == "gateway.start" {
         let identity = request_identity(&request);
@@ -5943,7 +5964,7 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
     let identity = operation.identity.clone();
     let worker_store = Arc::clone(store);
     let worker_transport = Arc::clone(transport);
-    let deadline = tokio::time::Instant::now() + SEND_DEADLINE;
+    let deadline = SendDeadline::after(SEND_DEADLINE);
     tokio::spawn(async move {
         let result = sender
             .broadcast(serde_json::to_vec(&envelope).unwrap_or_default().into())
@@ -6479,7 +6500,7 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             .get("deadline_ms")
             .and_then(serde_json::Value::as_u64)
             .map_or(SEND_DEADLINE, |ms| Duration::from_millis(ms.min(MAX_SEND_DEADLINE_MS)));
-        tokio::time::Instant::now() + after
+        SendDeadline::after(after)
     });
     if to.is_none()
         || text.is_none()
@@ -6795,8 +6816,8 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             }
         }
         let mut delivery = Err(io::Error::other("no transport attempt"));
-        let past = |deadline: Option<tokio::time::Instant>, pause: Duration| {
-            deadline.is_some_and(|deadline| tokio::time::Instant::now() + pause >= deadline)
+        let past = |deadline: Option<SendDeadline>, pause: Duration| {
+            deadline.is_some_and(|deadline| deadline.passed_within(pause))
         };
         let mut expired = false;
         for attempt in 0..=retries {
@@ -10864,80 +10885,6 @@ fn compact_peers(store: &Arc<Mutex<Store>>, identity: Option<&str>) -> Vec<u8> {
     payload
 }
 
-fn compact_events(store: &Arc<Mutex<Store>>, after: Option<&str>, identity: Option<&str>) -> Vec<u8> {
-    let state = store.lock().expect("store mutex poisoned");
-    // The compact answer has no error to send: a cursor this store never
-    // gave (another store's, `unknown_cursor`) reads from the start, as no
-    // cursor does, so the reader starts over instead of waiting at it.
-    let after = after.filter(|cursor| !cursor.is_empty() && unknown_cursor(cursor, &state.events).is_none());
-    let identity_id = identity
-        .and_then(|value| state.find_identity(value))
-        .map(|item| item.id.as_str());
-    let events: Vec<_> = state
-        .events
-        .iter()
-        .filter(|event| identity_id.is_none_or(|value| event.identity == value))
-        .filter(|event| after.is_none_or(|cursor| event.cursor.as_str() > cursor))
-        .collect();
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&[0, 0]); // event count, patched below
-    let mut count: usize = 0;
-    for event in events {
-        let fields = [
-            event.cursor.as_bytes(),
-            event.r#type.as_bytes(),
-            event
-                .data
-                .get("peer_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .as_bytes(),
-            event
-                .data
-                .get("message_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .as_bytes(),
-            event
-                .data
-                .get("text")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .as_bytes(),
-            // 6th field (epoch seconds): lets the GUI surface only fresh
-            // invites from the initial drain instead of replaying calls from
-            // past sessions (app relaunches reset the GUI cursor).
-            event.timestamp.as_bytes(),
-            // 7th: the identity it happened to (`peer_id` alone can be a
-            // contact of both).
-            event.identity.as_bytes(),
-        ];
-        if fields.iter().any(|value| value.len() > u16::MAX as usize) {
-            // ponytail: skipped rather than wedging the stream; pathological
-            // input only — the log makes it observable if it ever fires.
-            tracing::warn!(
-                target: "idfon.daemon",
-                event_id = %event.event_id,
-                identity = %event.identity,
-                "events.compact skipping oversized event"
-            );
-            continue;
-        }
-        let needed: usize = fields.iter().map(|value| value.len() + 2).sum();
-        // Always include at least one event so a page boundary can't loop forever.
-        if count > 0 && payload.len() + needed > COMPACT_EVENTS_MAX_BYTES {
-            break;
-        }
-        for value in fields {
-            payload.extend_from_slice(&(value.len() as u16).to_be_bytes());
-            payload.extend_from_slice(value);
-        }
-        count += 1;
-    }
-    payload[0..2].copy_from_slice(&(count as u16).to_be_bytes());
-    payload
-}
-
 fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
@@ -11499,13 +11446,24 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// The next event's number (its cursor `cur_<number>`): one past the
+/// newest event's, and at least the clock in microseconds. Counting on from
+/// the last event alone reused numbers after a lost save (a crash before
+/// the store was written): an app that read the lost events holds a cursor
+/// past them, and the new events numbered below it were skipped once the
+/// store passed it. The clock keeps a new number past any the app saw; the
+/// count keeps numbers rising when the clock is set back.
 fn next_event_number(events: &Records<idfon_protocol::Event>) -> u64 {
-    events
+    let next = events
         .last()
         .and_then(|event| event.cursor.strip_prefix("cur_"))
         .and_then(|number| number.parse::<u64>().ok())
         .unwrap_or(0)
-        .saturating_add(1)
+        .saturating_add(1);
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_micros()).unwrap_or(u64::MAX));
+    next.max(clock)
 }
 
 fn record_state_event(state: &mut Store, identity: &str, event_type: &str, data: serde_json::Value) {
@@ -13395,6 +13353,9 @@ mod tests {
         assert!(staging_file(&root, "../default", "a.txt").is_none());
     }
 
+    /// Event numbers keep rising after retention drops the oldest, and
+    /// start from the clock: a store that lost its last save never numbers a
+    /// new event at or below one an app already read.
     #[test]
     fn event_cursor_keeps_advancing_after_retention_fills() {
         let event = |number: u64| idfon_protocol::Event {
@@ -13405,12 +13366,30 @@ mod tests {
             identity: "default".into(),
             data: serde_json::json!({}),
         };
+        let clock = || {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros(),
+            )
+            .unwrap()
+        };
+        let before = clock();
         let mut events: Records<_> = (1..=EVENT_RETENTION as u64).map(event).collect();
-        assert_eq!(next_event_number(&events), EVENT_RETENTION as u64 + 1);
-        events.push(event(EVENT_RETENTION as u64 + 1));
+        let first = next_event_number(&events);
+        assert!(
+            first >= before,
+            "from the clock, not 1001: a lost save can't reuse a number"
+        );
+        events.push(event(first));
         events.remove_range(..1);
         assert_eq!(events.len(), EVENT_RETENTION);
-        assert_eq!(next_event_number(&events), EVENT_RETENTION as u64 + 2);
+        assert!(next_event_number(&events) > first);
+        // A clock set back: still one past the newest.
+        let ahead = clock() + 3_600_000_000;
+        events.push(event(ahead));
+        assert_eq!(next_event_number(&events), ahead + 1);
     }
 
     #[test]
@@ -16574,13 +16553,10 @@ mod tests {
         record_state_event(&mut state, "default", "identity.renamed", serde_json::json!({}));
         let cursors: Vec<&str> = state.events.iter().map(|event| event.cursor.as_str()).collect();
         let n = cursors.len();
-        assert_eq!(
-            &cursors[n - 3..],
-            [
-                "cur_00000000000000000001",
-                "cur_00000000000000000002",
-                "cur_00000000000000000003"
-            ]
+        let last = &cursors[n - 3..];
+        assert!(
+            last.windows(2).all(|pair| pair[0] < pair[1]) && last[2] < "cur_18446744073709551615",
+            "local cursors, rising, not the laptop's: {last:?}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -16644,102 +16620,6 @@ mod tests {
         let list = result["events"].as_array().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["cursor"].as_str().unwrap(), format!("cur_{:020}", 0));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// `event.list.compact` with a cursor from another store (newer than
-    /// any here) reads from the start: it used to answer no events until
-    /// this store passed that cursor.
-    #[test]
-    fn a_compact_reader_with_another_stores_cursor_reads_from_the_start() {
-        let dir = temp_dir("compact-foreign-cursor");
-        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
-        {
-            let mut state = store.lock().unwrap();
-            for index in 1..=3 {
-                state.events.push(idfon_protocol::Event {
-                    event_id: format!("evt-{index}"),
-                    cursor: format!("cur_{index:020}"),
-                    r#type: "message.received".into(),
-                    timestamp: now(),
-                    identity: "default".into(),
-                    data: serde_json::json!({"text": "hi"}),
-                });
-            }
-        }
-        let count = |after: Option<&str>| {
-            let payload = compact_events(&store, after, None);
-            u16::from_be_bytes([payload[0], payload[1]])
-        };
-        assert_eq!(
-            count(Some("cur_00000000000000099999")),
-            3,
-            "another store's cursor reads from the start"
-        );
-        assert_eq!(
-            count(Some("cur_00000000000000000002")),
-            1,
-            "this store's cursor reads after it"
-        );
-        assert_eq!(count(Some("cur_00000000000000000003")), 0);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn compact_events_pages_large_histories() {
-        fn read_u16_field(payload: &[u8], offset: &mut usize) -> Vec<u8> {
-            let length = payload[*offset] as usize * 256 + payload[*offset + 1] as usize;
-            *offset += 2;
-            let value = payload[*offset..*offset + length].to_vec();
-            *offset += length;
-            value
-        }
-        let dir = temp_dir("compact-pages");
-        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
-        {
-            let mut state = store.lock().unwrap();
-            for index in 0..20 {
-                state.events.push(idfon_protocol::Event {
-                    event_id: format!("evt-{index}"),
-                    cursor: format!("cur_{index:020}"),
-                    r#type: "message.received".into(),
-                    timestamp: now(),
-                    identity: "default".into(),
-                    data: serde_json::json!({"text": "x".repeat(16 * 1024)}),
-                });
-            }
-        }
-        let mut after: Option<String> = None;
-        let mut seen: Vec<String> = Vec::new();
-        loop {
-            let payload = compact_events(&store, after.as_deref(), None);
-            assert!(payload.len() >= 2);
-            assert!(payload.len() <= COMPACT_EVENTS_MAX_BYTES);
-            let count = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-            let mut offset = 2;
-            let mut cursors: Vec<String> = Vec::new();
-            for _ in 0..count {
-                cursors.push(String::from_utf8(read_u16_field(&payload, &mut offset)).unwrap());
-                let _kind = read_u16_field(&payload, &mut offset);
-                let _peer = read_u16_field(&payload, &mut offset);
-                let _message = read_u16_field(&payload, &mut offset);
-                let _text = read_u16_field(&payload, &mut offset);
-                let _timestamp = read_u16_field(&payload, &mut offset);
-                assert_eq!(read_u16_field(&payload, &mut offset), b"default");
-            }
-            assert_eq!(offset, payload.len());
-            if count == 0 {
-                break;
-            }
-            assert!(
-                seen.last().is_none_or(|last| cursors[0] > *last),
-                "pages overlap or regress"
-            );
-            seen.extend(cursors);
-            after = Some(seen.last().unwrap().clone());
-            assert!(seen.len() <= 20, "paging did not terminate");
-        }
-        assert_eq!(seen.len(), 20);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

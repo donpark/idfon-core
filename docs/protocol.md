@@ -64,7 +64,7 @@ field carries the canonical name:
 | `status`, `context` | `daemon.status` |
 | `identities`, `identities.compact` | `identity.list`, `identity.list.compact` |
 | `peers`, `peers.compact` | `peer.list`, `peer.list.compact` |
-| `events`, `events.compact`, `events.export`, `events.sync`, `events.merge` | `event.list`, `event.list.compact`, `event.export`, `event.sync`, `event.merge` |
+| `events`, `events.export`, `events.sync`, `events.merge` | `event.list`, `event.export`, `event.sync`, `event.merge` |
 | `wait` | `event.wait` |
 | `capability.ticket`, `capability.ticket.revoke` | `access.ticket`, `access.ticket.revoke` |
 | `media.resource.put`, `media.resource.fetch` | `blob.put`, `blob.get` |

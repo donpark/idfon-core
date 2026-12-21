@@ -15,8 +15,10 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use idfon_core::memo::Stamp;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use idfon_protocol::{ErrorCode, Request, Response};
@@ -261,11 +263,14 @@ pub fn seal_request(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     }
 }
 
-/// When each (identity, peer) doorbell last rang.
-fn last_rung() -> &'static Mutex<HashMap<(String, String), Instant>> {
+/// When each (identity, peer) doorbell last rang, on both clocks
+/// ([`Stamp`]): `Instant` alone stops while a Mac sleeps, so a doorbell an
+/// hour of sleep ago still counted as "recent" and the waiting messages
+/// never woke the phone.
+fn last_rung() -> &'static Mutex<HashMap<(String, String), Stamp>> {
     // carried-state: scope=contact, ends=delivered() removes it on a delivery to that peer;
     // past SPACING (10 min) it stops counting
-    static LAST: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    static LAST: OnceLock<Mutex<HashMap<(String, String), Stamp>>> = OnceLock::new();
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -410,7 +415,7 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
     // Spaced only when it woke a device: with none registered (`rung: 0`),
     // the edge pushed nothing, and the next wait may try again.
     if rung > 0 {
-        last_rung().lock().expect("doorbell mutex").insert(slot, Instant::now());
+        last_rung().lock().expect("doorbell mutex").insert(slot, Stamp::now());
     }
     tracing::info!(target: "idfon.daemon", peer = %ring.peer_id, rung, "doorbell rang");
     success(request, serde_json::json!({"rung": rung}))
@@ -441,7 +446,7 @@ pub(crate) fn mark_rung(identity: &str, peer: &str) {
     last_rung()
         .lock()
         .expect("doorbell mutex")
-        .insert((identity.to_owned(), peer.to_owned()), Instant::now());
+        .insert((identity.to_owned(), peer.to_owned()), Stamp::now());
 }
 
 #[cfg(test)]

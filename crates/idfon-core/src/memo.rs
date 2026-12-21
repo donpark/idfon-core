@@ -14,6 +14,34 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// it can't be dated, so it doesn't count.
 pub const CLOCK_SLACK: Duration = Duration::from_secs(5 * 60);
 
+/// A moment read on both clocks, for windows that run while a process
+/// lives: `Instant` ignores clock changes but stops while an Apple device
+/// sleeps, so a window timed by it alone runs on for as long as the device
+/// slept (a 10-minute spacing that an hour asleep never ends, a 30 s send
+/// deadline that a locked phone stretches to minutes). The wall clock keeps
+/// counting through sleep. [`Stamp::elapsed`] takes the longer of the two;
+/// when the wall clock was set back past the stamp, `Instant`'s alone.
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp {
+    mono: std::time::Instant,
+    wall: SystemTime,
+}
+
+impl Stamp {
+    pub fn now() -> Self {
+        Stamp {
+            mono: std::time::Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// Time since the stamp: the longer of `Instant`'s and the wall clock's.
+    pub fn elapsed(&self) -> Duration {
+        let mono = self.mono.elapsed();
+        self.wall.elapsed().map_or(mono, |wall| mono.max(wall))
+    }
+}
+
 /// A value with the time and the logic version it was written with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memo<T> {
@@ -165,5 +193,23 @@ mod tests {
         );
         let json = serde_json::to_string(&SLOT.write_at(7u32, at(1_000))).unwrap();
         assert_eq!(SLOT.read_json::<u32>(&json, at(1_010)), Some(7));
+    }
+
+    #[test]
+    fn a_stamp_counts_the_longer_clock() {
+        let now = Stamp::now();
+        assert!(now.elapsed() < Duration::from_secs(5));
+        // The wall clock went on while Instant stood still (a device asleep).
+        let slept = Stamp {
+            mono: std::time::Instant::now(),
+            wall: SystemTime::now() - Duration::from_secs(3600),
+        };
+        assert!(slept.elapsed() >= Duration::from_secs(3600));
+        // The wall clock was set back past the stamp: Instant alone.
+        let set_back = Stamp {
+            mono: std::time::Instant::now(),
+            wall: SystemTime::now() + Duration::from_secs(3600),
+        };
+        assert!(set_back.elapsed() < Duration::from_secs(5));
     }
 }

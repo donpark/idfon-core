@@ -21,7 +21,7 @@ const CONNECT_POLL: Duration = Duration::from_millis(100);
 /// a JSON `Response` (see the connection loop in `crates/idfond/src/main.rs`).
 /// The client returns them as ok=true with the raw bytes.
 /// Canonical names; legacy spellings are mapped first (`rpc::canonical_method`).
-const BINARY_RESPONSE_METHODS: [&str; 3] = ["peer.list.compact", "identity.list.compact", "event.list.compact"];
+const BINARY_RESPONSE_METHODS: [&str; 2] = ["peer.list.compact", "identity.list.compact"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -409,8 +409,6 @@ mod tests {
             "peer.list.compact",
             "identities.compact",
             "identity.list.compact",
-            "events.compact",
-            "event.list.compact",
         ] {
             let request = format!(r#"{{"version":2,"id":"x","method":"{method}","params":{{}}}}"#);
             assert!(request_expects_binary_response(request.as_bytes()), "{method}");
