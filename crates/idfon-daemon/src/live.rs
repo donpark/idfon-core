@@ -36,6 +36,8 @@ struct Running {
     file: serde_json::Value,
 }
 
+// carried-state: scope=session, ends=live_stop removes and stops a broadcast; nothing else does (not a run's end,
+// not end of file)
 static LIVE_PUBLISHERS: OnceLock<Mutex<HashMap<String, Running>>> = OnceLock::new();
 
 fn publishers() -> &'static Mutex<HashMap<String, Running>> {

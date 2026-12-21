@@ -706,6 +706,8 @@ fn is_finished(operation: &idfon_protocol::Operation) -> bool {
 /// checkpoints the WAL into the database and deletes it: every save wrote
 /// the whole store twice and ran the open's pragmas again. The data dir's
 /// lock (`DataLock`) keeps other daemons out of it.
+// carried-state: scope=cache, ends=with_state_db reopens a removed or replaced db file on every save,
+// drops it on a failed write
 static STATE_DBS: OnceLock<Mutex<KeptDbs>> = OnceLock::new();
 
 /// Each data dir's connection and the database file it opened.
@@ -778,9 +780,11 @@ fn close_state_db(data_dir: &Path) {
     }
 }
 
+// carried-state: scope=test, ends=thread exit; tests read the count as deltas
 #[cfg(test)]
 thread_local! {
     /// Rows this thread's saves wrote or deleted (records, state, meta).
+    // carried-state: scope=test, ends=thread exit; tests read the count as deltas
     static ROWS_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1568,6 +1572,7 @@ struct Live {
     runtime: tokio::runtime::Handle,
 }
 
+// carried-state: scope=launch, ends=LiveGuard::drop clears it when the daemon run ends (panic included)
 static LIVE: RwLock<Option<Live>> = RwLock::new(None);
 
 /// `identity`'s transport in the daemon running in this process, once its
@@ -3152,6 +3157,7 @@ fn serve_stored_blobs(data_dir: &Path, manager: &idfon_core::transport::Transpor
 
 /// Serializes first binds: two first uses at once would bind an identity
 /// twice.
+// carried-state: scope=process, ends=holds no data: a lock only, released when ensure_identity_live returns
 static IDENTITY_BIND: Mutex<()> = Mutex::new(());
 
 /// Starts `identity`'s endpoint if it isn't running, with everything startup
@@ -5148,6 +5154,7 @@ fn install_gossip_topic<E: Send + 'static>(
     store: Arc<Mutex<Store>>,
     transport: Arc<TransportMode>,
 ) -> u64 {
+    // carried-state: scope=process, ends=process exit; only tells joins apart, steers nothing
     static JOINS: AtomicU64 = AtomicU64::new(0);
     let join = JOINS.fetch_add(1, Ordering::Relaxed);
     let key = format!("{identity}:{room_id}");

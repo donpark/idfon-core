@@ -13,12 +13,16 @@ use std::{
 };
 
 /// Clients connected to this process's daemon socket(s).
+// carried-state: scope=connection, ends=ClientGuard::drop takes each client off when it disconnects
 static CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// The file holding the daemon code and its mtime when the daemon started.
+// carried-state: scope=launch, ends=never reset: record_start's first call wins;
+// the process's own image and start mtime
 static IMAGE: OnceLock<Option<(PathBuf, Option<SystemTime>)>> = OnceLock::new();
 
 /// Set by the `idfon` CLI when it spawns idfond (`IDFON_AUTOSTARTED=1`).
+// carried-state: scope=launch, ends=never reset: record_start reads the process env once
 static AUTOSTARTED: OnceLock<bool> = OnceLock::new();
 
 /// Records the image and how the daemon was started; first call wins.
