@@ -139,6 +139,7 @@ pub(crate) struct Ink {
     mine: Mutex<(u64, Value)>,
     /// Each peer's marks, by endpoint id: from the moment its leg opens,
     /// so the app knows who is in the call before anyone draws.
+    // carried-state: scope=call, ends=drops with its MediaCall; no entry is removed, so a member who left stays listed
     heard: Mutex<BTreeMap<String, Value>>,
     /// The endpoint id our broadcast goes out from (the apps pick each
     /// side's color by the two ids).

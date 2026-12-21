@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 
 use safer_ffi::prelude::*;
 
+// carried-state: scope=process, ends=process exit, by design: the shared runtime media tasks live on
 pub(crate) static TOKIO_EXECUTOR: LazyLock<tokio::runtime::Runtime> =
     LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
 
@@ -14,6 +15,7 @@ pub fn tokio_executor<F: std::future::Future>(future: F) -> F::Output {
 /// queue, the live session, the shared executor). A real-time pipeline there
 /// starves under a concurrent heavy test and reads as a pipeline bug.
 #[cfg(test)]
+// carried-state: scope=test, ends=holds no data: a lock only, released by each test
 pub(crate) static MEDIA_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Text for the shell as a C string. A C string ends at its first NUL and

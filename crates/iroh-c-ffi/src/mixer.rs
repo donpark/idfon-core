@@ -56,6 +56,7 @@ struct Member {
 }
 
 struct Inner {
+    // carried-state: scope=leg, ends=MemberInput::drop removes the member when its leg ends
     members: Mutex<HashMap<u64, Member>>,
     /// Output channels, fixed by the first member (1 or 2).
     channels: Mutex<Option<u32>>,

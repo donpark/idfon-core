@@ -99,12 +99,15 @@ impl Switches {
     }
 }
 
+// carried-state: scope=cache, ends=a yes expires after VALID (24 h, wall clock);
+// refresh() asks again after RECHECK or RETRY
 static SWITCHES: Mutex<Switches> = Mutex::new(Switches {
     hevc_yes_at: None,
     checked: None,
     in_flight: None,
 });
 /// Whether the process's first lookup has finished, answered or not.
+// carried-state: scope=launch, ends=never reset, by design: only says the launch's first lookup finished
 static SETTLED: LazyLock<tokio::sync::watch::Sender<bool>> = LazyLock::new(|| tokio::sync::watch::Sender::new(false));
 
 fn switches() -> std::sync::MutexGuard<'static, Switches> {

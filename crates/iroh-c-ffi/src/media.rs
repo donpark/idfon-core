@@ -53,25 +53,34 @@ use idfon_media::seam::{
 use crate::util::tokio_executor;
 
 const AUDIO_CAPACITY: usize = 48_000 * 2;
+// carried-state: scope=process, ends=process exit, by design: since-launch counters for logs and tests, steer nothing
 static AUDIO_SAMPLES_PUSHED: AtomicU64 = AtomicU64::new(0);
 static AUDIO_FRAMES_ENCODED: AtomicU64 = AtomicU64::new(0);
 static AUDIO_FRAMES_DECODED: AtomicU64 = AtomicU64::new(0);
 /// Samples a send pump had to pad because capture fell behind, every call
 /// since launch. Health reads deltas of it.
+// carried-state: scope=process, ends=process exit,
+// by design: health reads deltas from each call's start (underruns_at_start)
 static AUDIO_UNDERRUN_SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// Mic gaps the send pumps sent ([`MicWatch`]), and their length in
 /// microseconds, every call since launch. Health reads deltas of them.
+// carried-state: scope=process, ends=process exit,
+// by design: health reads deltas from each call's start (mic_gaps_at_start)
 static AUDIO_MIC_GAPS: AtomicU64 = AtomicU64::new(0);
 static AUDIO_MIC_GAP_US: AtomicU64 = AtomicU64::new(0);
 /// Trims of mic audio the send queues made because their pump fell behind
 /// capture, each a cut the far side hears in this side's audio, and how much
 /// they dropped in microseconds, every call since launch. Health reads deltas
 /// of them.
+// carried-state: scope=process, ends=process exit,
+// by design: health reads deltas from each call's start (mic_gaps_at_start)
 static AUDIO_MIC_TRIMS: AtomicU64 = AtomicU64::new(0);
 static AUDIO_MIC_TRIM_US: AtomicU64 = AtomicU64::new(0);
 /// Send-pump wake-ups more than [`PUMP_LATE`] late, and how late they were in
 /// microseconds, every call since launch: how late this device runs the
 /// pump's thread (before 2026-12-20 the queue trimmed that much speech).
+// carried-state: scope=process, ends=process exit,
+// by design: health reads deltas from each call's start (mic_gaps_at_start)
 static AUDIO_PUMP_LATE: AtomicU64 = AtomicU64::new(0);
 static AUDIO_PUMP_LATE_US: AtomicU64 = AtomicU64::new(0);
 /// How late a send-pump wake-up may be before it counts as late: tokio's own
@@ -83,10 +92,14 @@ const PUMP_FRAME: std::time::Duration = std::time::Duration::from_millis(20);
 /// now instead of catching up: capture's audio from that long ago is trimmed
 /// already ([`Capture::push_audio`]), so catching up would only send padding.
 const PUMP_RESYNC: std::time::Duration = std::time::Duration::from_millis(200);
+// carried-state: scope=process, ends=process exit, by design: since-launch counts for logs;
+// video_rate's CameraFlow compares ticks
 static VIDEO_FRAMES_PUSHED: AtomicU64 = AtomicU64::new(0);
 static VIDEO_FRAMES_CONSUMED: AtomicU64 = AtomicU64::new(0);
 /// The camera's clockwise turn in degrees, a quarter turn
 /// (`media_video_set_rotation`). One camera, so one value for every call.
+// carried-state: scope=process, ends=replaced by the shell's next media_video_set_rotation;
+// not reset between calls (one camera)
 static VIDEO_ROTATION: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the shell's camera frames are wider than tall: a Mac pushes its
@@ -100,6 +113,8 @@ static VIDEO_ROTATION: AtomicU32 = AtomicU32::new(0);
 /// every rung was portrait, and the Mac's 1280x720 camera went out squashed
 /// into 720x1280 with no test noticing. Check: the test
 /// `the_ladder_is_shaped_like_the_camera`, and a Mac caller's face on a phone.
+// carried-state: scope=process, ends=replaced by the shell's next media_video_set_camera_shape;
+// the OS default until then
 static CAMERA_LANDSCAPE: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
 
 /// `size` stood the way the camera's frames stand (sizes are written portrait).
@@ -176,9 +191,14 @@ pub(crate) fn video_enabled() -> bool {
 }
 /// The newest pushed camera frame: (width, height, RGBA pixels, pts in µs).
 type PushedFrame = (u32, u32, Vec<u8>, u64);
+// carried-state: scope=leg, ends=taken when a listen leg ends, and by release_playback_if_idle once no call listens
 static PLAYBACK_CONTROL: Mutex<Option<moq_audio::playback::Control>> = Mutex::new(None);
+// carried-state: scope=call, ends=release_playback_if_idle (from unsubscribe) takes it once no call listens
 static PLAYBACK_ENGINE: Mutex<Option<moq_audio::playback::Engine>> = Mutex::new(None);
+// carried-state: scope=setting, ends=replaced by the next media_audio_set_volume; the next call plays at it
 static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
+// carried-state: scope=setting, ends=replaced by the next media_audio_set_bitrate;
+// every later call's encoder starts from it
 static BITRATE: AtomicU64 = AtomicU64::new(36_000);
 
 /// The deep redundancy (DRED) cover, matching the decode `conceal` bound: a
@@ -198,6 +218,8 @@ mod redundancy {
     /// Opus deep redundancy (DRED).
     pub const DRED: u8 = 3;
 }
+// carried-state: scope=process, ends=replaced by the next media_audio_set_fec;
+// never reset when a call ends (follow-up: per call)
 static REDUNDANCY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(redundancy::AUTO);
 /// `MediaCall::audio_redundancy` of a track with no Opus rendition.
 const REDUNDANCY_NONE: u8 = u8::MAX;
@@ -577,6 +599,7 @@ type AudioPlaybackFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u32
 
 /// Optional shell-owned audio playback. When absent, decoded audio goes to the
 /// bundled moq playback device; when set, the shell gets interleaved f32 PCM.
+// carried-state: scope=process, ends=replaced by the next media_audio_set_playback_cb, by design: a registered callback
 static AUDIO_PLAYBACK_CB: Mutex<Option<(usize, AudioPlaybackFn)>> = Mutex::new(None);
 
 /// Register a shell audio renderer before `media_live_subscribe_with_addrs`.
@@ -599,6 +622,8 @@ pub fn media_audio_set_playback_cb(
 
 /// Sums the listen legs of every call for the shell callback (crate::mixer).
 /// Started by the first leg, dropped once no leg feeds it.
+// carried-state: scope=call, ends=release_mixer_if_idle drops it once no leg feeds it;
+// media_audio_set_playback_cb drops it
 static MIXER: Mutex<Option<crate::mixer::Mixer>> = Mutex::new(None);
 
 /// Remote members a call holds at most: 12 people including this one.
@@ -692,6 +717,8 @@ pub(crate) struct MediaCall {
     /// Members added with `media_live_add_member` (group call, G0). Each
     /// leg anchors its own A/V clock (`LegLink::clock`), not the call's: one
     /// anchor serves one picture.
+    // carried-state: scope=call, ends=media_live_remove_member removes one; drain_legs (unsubscribe,
+    // media_call_close) clears all
     group_peers: Mutex<HashSet<EndpointId>>,
     /// A room's group call (`media_call_set_room`): it publishes the group
     /// ladder ([`group_video_rungs`]) and watches members as tiles.
@@ -1082,7 +1109,9 @@ fn admit_test_listener(call: &MediaCall, id: EndpointId, admit: bool) {
 }
 
 /// Every open call by handle; handles grow, so the last is the newest.
+// carried-state: scope=call, ends=media_call_close removes it, then stops its publication, legs and video
 static CALLS: Mutex<BTreeMap<u64, Arc<MediaCall>>> = Mutex::new(BTreeMap::new());
+// carried-state: scope=process, ends=process exit; handles only grow so a stale one names no call
 static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
 fn calls() -> MutexGuard<'static, BTreeMap<u64, Arc<MediaCall>>> {
@@ -1366,9 +1395,12 @@ pub(crate) fn call_publication(call: u64) -> Option<(Node, LocalBroadcast, BTree
 /// Each identity's plane, alive while anything holds it. Calls of one
 /// identity share a plane; two identities never do, so a contact of one
 /// never reaches the other's endpoint through a call.
+// carried-state: scope=call, ends=MediaPlane::drop when its last holder ends;
+// plane() replaces the dead Weak (entry never removed)
 static PLANES: Mutex<BTreeMap<String, Weak<MediaPlane>>> = Mutex::new(BTreeMap::new());
 /// Serializes building a plane: two would mount the same ALPNs twice on the
 /// identity endpoint.
+// carried-state: scope=process, ends=holds no data: a lock only, released when plane() returns
 static PLANE_INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whether any media plane is up.
@@ -1540,6 +1572,7 @@ impl LegLink {
 /// Monotonic ms since the first call (never a wall clock: a clock change
 /// must not make a leg look down for hours).
 fn mono_ms() -> u64 {
+    // carried-state: scope=process, ends=never, by design: a fixed origin; only differences of mono_ms are compared
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
@@ -1700,6 +1733,8 @@ impl MicWatch {
 fn audio_stream(
     call: u64,
     capture: Arc<Capture>,
+    // carried-state: scope=leg, ends=not a field: the pump's handle, dropped with the pump;
+    // stop_live and start_live (pushed audio) empty the call's slot
     queue: Arc<Mutex<VecDeque<f32>>>,
     sample_rate: u32,
     channels: u32,
@@ -2013,7 +2048,10 @@ fn hevc_encoder() -> bool {
 /// the OS-codec reasoning does not cover. Never bundle a software HEVC codec.
 #[cfg(target_vendor = "apple")]
 fn hevc_encoder() -> bool {
+    // carried-state: scope=launch, ends=never reset: a yes is kept for the launch (the device has the encoder);
+    // a no is never kept
     static OPENS: AtomicBool = AtomicBool::new(false);
+    // carried-state: scope=launch, ends=the next yes clears it (probe_once_it_opens); it only words a log line
     static REFUSED: AtomicBool = AtomicBool::new(false);
     probe_once_it_opens(&OPENS, &REFUSED, || {
         let rate = moq_video::FrameRate::new(30, 1).expect("30 fps is a valid rate");
@@ -2519,6 +2557,8 @@ const SUB_FAILED: u8 = 4;
 /// grace window the stall watchdog of an attempt that started before it waits
 /// 1.5 s instead of 2-4 s, so a path switch is caught as it happens rather
 /// than after the old path has been silent that long ([`stall_window`]).
+// carried-state: scope=network, ends=never cleared;
+// stall_window ignores it past PATH_CHANGE_GRACE and for attempts started after it
 static PATH_CHANGED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// How long after a path change an attempt that started before it gets the
 /// short stall window.
@@ -3066,6 +3106,8 @@ fn playback_gain() -> f32 {
     if !cfg!(target_os = "ios") {
         return 1.0;
     }
+    // carried-state: scope=launch, ends=never reset: read once from IDFON_PLAYBACK_GAIN_DB,
+    // which a launch does not change
     static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *GAIN.get_or_init(|| {
         let db = std::env::var("IDFON_PLAYBACK_GAIN_DB")
@@ -3848,11 +3890,13 @@ fn pause_backstop() -> std::time::Duration {
 
 /// A test's pause backstop in ms; 0 for [`PAUSE_BACKSTOP`].
 #[cfg(test)]
+// carried-state: scope=test, ends=ShortBackstop::drop sets it back to 0
 static PAUSE_BACKSTOP_TEST_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Routine refreshes at the pause backstop, for the test that checks the
 /// call reads as playing through them.
 #[cfg(test)]
+// carried-state: scope=test, ends=never reset; the test reads it as a delta
 static PAUSE_REFRESHES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a call connection is dead: closed, or left with no open path.
@@ -4251,6 +4295,7 @@ fn opus_redundancy(mode: u8, codec: AudioCodec, channels: u32, video: bool) -> O
 /// The calls whose audio track was rebuilt, in order, for the test that
 /// checks only changed ones are.
 #[cfg(test)]
+// carried-state: scope=test, ends=never cleared; tests count only their own call's handle, and handles never repeat
 static AUDIO_REBUILT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Replace the call's live audio track with one built from
