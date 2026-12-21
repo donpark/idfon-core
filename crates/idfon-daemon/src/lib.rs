@@ -1250,6 +1250,13 @@ impl Store {
         for peer in &mut self.peers {
             ensure_account_alias(peer);
         }
+        // Media sessions belong to the process that started them (their
+        // handles live in its media service): rows from an earlier one,
+        // `active` or not, describe nothing that runs.
+        if !self.sessions.is_empty() {
+            tracing::info!(target: "idfon.daemon", sessions = self.sessions.len(), "dropped media session rows of an earlier process");
+            self.sessions.clear();
+        }
         // Expiries written before they were checked: one that doesn't read
         // as a time counts as passed (`expired`). Said once, here.
         let unreadable = self
@@ -7995,8 +8002,17 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
             false,
         );
     }
+    // Past the newest id: older rows are dropped (`keep_sessions`), so the
+    // count would name one again.
+    let number = state
+        .sessions
+        .iter()
+        .filter_map(|session| session.session_id.strip_prefix("session_")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
     let session = idfon_protocol::MediaSession {
-        session_id: format!("session_{}", state.sessions.len() + 1),
+        session_id: format!("session_{number}"),
         identity: identity.clone(),
         peer: peer.clone(),
         conversation: request
@@ -8024,6 +8040,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         "media session authorized"
     );
     state.sessions.push(session.clone());
+    keep_sessions(&mut state);
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
         return error_response(
@@ -8040,6 +8057,20 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         "media session started"
     );
     success(request, serde_json::json!({"session": session}))
+}
+
+/// The most media session rows a store keeps. The apps start one per call
+/// and never stop it, so each stayed `active` for good and every save
+/// wrote them all again.
+const MAX_SESSIONS: usize = 32;
+
+/// Drops the oldest session rows past [`MAX_SESSIONS`], stopped ones first.
+fn keep_sessions(state: &mut Store) {
+    while state.sessions.len() > MAX_SESSIONS {
+        let oldest = state.sessions.iter().position(|session| !session.active).unwrap_or(0);
+        let dropped = state.sessions.remove(oldest);
+        state.run.media.remove(&dropped.session_id);
+    }
 }
 
 fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
@@ -15082,6 +15113,51 @@ mod tests {
             });
             assert!(!allowed(subject), "{subject} has passed");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The apps start a media session per call and never stop it: each row
+    /// stayed `active`, piled up, and every save wrote them all again. A
+    /// store keeps the newest few, and none from an earlier process.
+    #[test]
+    fn media_session_rows_stay_few_and_do_not_outlive_their_process() {
+        let dir = temp_dir("media-sessions");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        store
+            .lock()
+            .unwrap()
+            .peers
+            .push(test_peer(&ana, DEFAULT_IDENTITY, "Ana"));
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::LiveAudioSubscribe,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ana.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..MAX_SESSIONS + 8 {
+            let started = rpc_call(
+                &store,
+                "session.start",
+                serde_json::json!({"peer": ana, "kind": "live_audio"}),
+            );
+            let ResponseBody::Success { result, .. } = &started.body else {
+                panic!("{started:?}")
+            };
+            assert!(
+                ids.insert(result["session"]["session_id"].as_str().unwrap().to_owned()),
+                "ids are not reused"
+            );
+        }
+        assert_eq!(store.lock().unwrap().sessions.len(), MAX_SESSIONS);
+        drop(store);
+        let store = Store::load(&dir).unwrap();
+        assert!(store.sessions.is_empty(), "rows of an earlier process are dropped");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

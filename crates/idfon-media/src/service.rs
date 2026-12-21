@@ -149,6 +149,14 @@ impl MediaService {
     pub fn stop(&self, session_id: &str) -> Result<(), MediaServiceError> {
         self.get(session_id)?.stop()
     }
+
+    /// Forgets a session: stopped, and no longer held.
+    pub fn remove(&self, session_id: &str) {
+        let removed = self.sessions.lock().expect("media service poisoned").remove(session_id);
+        if let Some(handle) = removed {
+            let _ = handle.stop();
+        }
+    }
 }
 
 #[cfg(test)]
