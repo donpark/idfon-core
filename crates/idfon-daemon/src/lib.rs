@@ -2927,6 +2927,12 @@ fn send_claimed(
             }
             let status = final_send_status(&result, operation.durable);
             tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, status = ?status, "outbox resume finished");
+            if result.is_ok() {
+                // Delivered: the next wait for them may ring their doorbell
+                // again. Only the first send's worker said so, so a peer
+                // reached through the outbox stayed spaced out.
+                doorbell::delivered(&operation.identity, &peer.id);
+            }
             let _ = update_operation(&store, &operation.operation_id, &operation.identity, status);
         });
     }
@@ -12991,6 +12997,61 @@ mod tests {
         assert_eq!(events_of(&ben_store, "message.received").len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(ben_dir).unwrap();
+    }
+
+    /// A message the outbox delivers lets the contact's doorbell ring again
+    /// at the next wait, as a first send's delivery does: only the send
+    /// worker cleared the spacing, so a contact reached through the outbox
+    /// stayed spaced out for ten minutes.
+    #[test]
+    fn a_delivery_from_the_outbox_lets_the_doorbell_ring_again() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let settle = || runtime.block_on(tokio::time::sleep(Duration::from_millis(600)));
+        let dir = temp_dir("outbox-doorbell");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        let mut peer = test_peer(&ana, DEFAULT_IDENTITY, "Ana");
+        peer.endpoint_id = Some(ana.clone());
+        peer.endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(ana.parse().unwrap())).unwrap());
+        store.lock().unwrap().peers.push(peer);
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ana.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let fake = FakeTransport::default();
+        fake.set_mode(idfon_core::transport::FakeMode::Fail);
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let sent = send_text(
+            &store,
+            &transport,
+            &ana,
+            "are you there",
+            serde_json::json!({"durable": true, "retries": 0}),
+        );
+        let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
+        settle();
+        // Unreachable: their doorbell rang.
+        doorbell::mark_rung(DEFAULT_IDENTITY, &ana);
+        assert!(doorbell::spaced(DEFAULT_IDENTITY, &ana));
+        fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+        assert_eq!(resume_queued(&store, &transport, Some(&ana), None, false, 2), 1);
+        settle();
+        assert_eq!(
+            operation_status(&store, &operation_id),
+            idfon_protocol::OperationStatus::Delivered
+        );
+        assert!(
+            !doorbell::spaced(DEFAULT_IDENTITY, &ana),
+            "the next wait may ring again"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A send that is not durable (a call signal) ends `expired` at its

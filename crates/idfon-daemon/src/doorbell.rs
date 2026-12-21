@@ -369,19 +369,42 @@ pub async fn ring_request(request: &Request, store: &Arc<Mutex<Store>>) -> Respo
             format!("the edge refused the doorbell: {reason}"),
         );
     }
-    last_rung().lock().expect("doorbell mutex").insert(slot, Instant::now());
     let rung = body["rung"].as_u64().unwrap_or(0);
+    // Spaced only when it woke a device: with none registered (`rung: 0`),
+    // the edge pushed nothing, and the next wait may try again.
+    if rung > 0 {
+        last_rung().lock().expect("doorbell mutex").insert(slot, Instant::now());
+    }
     tracing::info!(target: "idfon.daemon", peer = %ring.peer_id, rung, "doorbell rang");
     success(request, serde_json::json!({"rung": rung}))
 }
 
-/// A delivered message to `peer`: the next wait may ring again (the apps do
-/// the same).
+/// A delivered message to `peer`, from a send or the outbox: the next wait
+/// may ring again (the apps do the same).
 pub fn delivered(identity: &str, peer: &str) {
     last_rung()
         .lock()
         .expect("doorbell mutex")
         .remove(&(identity.to_owned(), peer.to_owned()));
+}
+
+/// Whether a ring to `peer` now would be skipped as too soon.
+#[cfg(test)]
+pub(crate) fn spaced(identity: &str, peer: &str) -> bool {
+    last_rung()
+        .lock()
+        .expect("doorbell mutex")
+        .get(&(identity.to_owned(), peer.to_owned()))
+        .is_some_and(|at| at.elapsed() < SPACING)
+}
+
+/// Records a ring to `peer` that woke a device.
+#[cfg(test)]
+pub(crate) fn mark_rung(identity: &str, peer: &str) {
+    last_rung()
+        .lock()
+        .expect("doorbell mutex")
+        .insert((identity.to_owned(), peer.to_owned()), Instant::now());
 }
 
 #[cfg(test)]
@@ -754,6 +777,50 @@ mod tests {
         };
         assert_eq!(result["skipped"], "recent");
         assert_eq!(seen.lock().unwrap().len(), 1, "no second push within ten minutes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A ring that woke no device (`rung: 0`, nothing registered at the
+    /// edge) is not spaced: it used to hold every later ring back for ten
+    /// minutes, though nothing had rung.
+    #[tokio::test]
+    async fn a_ring_that_woke_nothing_may_ring_again() {
+        let (_, public) = keypair();
+        let (dir, store, _) = store_with_phone(Some(public));
+        // Its own id: the spacing is per process, and the other ring test
+        // rings the shared one.
+        store.lock().unwrap().peers[0].id = "3".repeat(64);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let app = axum::Router::new().fallback(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({"rung": 0}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = Request {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: "ring".into(),
+            method: "peer.doorbell".into(),
+            params: serde_json::json!({"peer": "phone", "url": base, "identity": "default"}),
+        };
+        for _ in 0..2 {
+            let response = ring_request(&request, &store).await;
+            let idfon_protocol::ResponseBody::Success { result, .. } = &response.body else {
+                panic!("ring failed: {response:?}");
+            };
+            assert_eq!(result["rung"], 0);
+            assert!(result.get("skipped").is_none(), "{result}");
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both reached the edge"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
