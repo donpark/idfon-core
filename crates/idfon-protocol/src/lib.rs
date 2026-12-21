@@ -301,6 +301,25 @@ pub struct Operation {
     /// other time-bound sends do not (a late call invite is worse than none).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub durable: bool,
+    /// Outbox rounds a durable send has failed so far (reset when it is
+    /// delivered), and when the next may start (Unix seconds): 5 s after
+    /// the first failure, doubling up to an hour. A message from the peer,
+    /// a new send to them or a resume aimed at them makes it due at once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<u64>,
+    /// Why a send ended `failed`: `refused` (the receiver refused it for
+    /// good), `too_old` (a durable send undelivered past the outbox's age
+    /// limit), `peer_gone` (the contact was deleted), `unreachable` (a send
+    /// that could not wait in the outbox). `None` on a failure recorded by
+    /// a build before 2026-12-20, which the daemon heals at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -480,6 +499,9 @@ pub struct PeerDevice {
     pub endpoint_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_addr: Option<String>,
+    /// When `endpoint_addr`'s direct addresses were learned (`Peer::endpoint_addr_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_addr_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Advisory sender-side routing metadata; not an authorization boundary.
@@ -517,6 +539,11 @@ pub struct Peer {
     pub endpoint_id: Option<String>,
     #[serde(default)]
     pub endpoint_addr: Option<String>,
+    /// When `endpoint_addr`'s direct (IP) addresses were learned, Unix
+    /// seconds. Past a week, or unknown, they are dropped at dial and when
+    /// the card is shared; the relay and the id stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_addr_at: Option<u64>,
     /// Additional device endpoints beyond the primary pair above. Empty for
     /// single-device peers (every peer before multi-device enrollment).
     #[serde(default)]
@@ -559,6 +586,11 @@ pub struct Peer {
     /// `IDFON-DOORBELL/2`: `peer.doorbell` seals our name to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doorbell_key: Option<String>,
+    /// When the contact's app issued `doorbell_key` (`issued_at` in their
+    /// `IDFON-DOORBELL/2`, Unix seconds; never later than when it arrived).
+    /// Only a newer key replaces it; `None`: an app that sends no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doorbell_key_issued_at: Option<u64>,
     /// The newest device set this contact's key signed that we have seen (a
     /// `d1.` token, `idfon_core::devices`). `endpoint_id` and `devices` come
     /// from it. `None`: a card from before the account/endpoint split, whose

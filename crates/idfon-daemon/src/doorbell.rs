@@ -53,12 +53,40 @@ fn usable(key: &str) -> bool {
         .is_ok_and(|bytes| idfon_seal::is_public_key(&bytes))
 }
 
-/// A received message from `sender`: keep their doorbell key if it is one.
-/// Returns whether the store changed (the caller saves it).
+/// When an `IDFON-DOORBELL/2`'s key was issued: its optional
+/// `issued_at=<Unix seconds>` line. Apps that send none (all before
+/// 2026-12-20) still ring.
+pub fn issued_at_in(text: &str) -> Option<u64> {
+    let rest = text.strip_prefix(PREFIX)?;
+    rest.lines()
+        .find_map(|line| line.strip_prefix("issued_at="))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether a key issued at `incoming` replaces one issued at `stored`:
+/// only a newer one. A key without a time never replaces a timed one; with
+/// neither timed (apps before 2026-12-20), the last one received wins as it
+/// always did. A delivery reordered by the outbox, or a stale copy arriving
+/// late, used to overwrite a newer key, and the contact's rings went silent.
+fn replaces(stored: Option<u64>, incoming: Option<u64>) -> bool {
+    match (stored, incoming) {
+        (Some(stored), Some(incoming)) => incoming > stored,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+/// A received message from `sender`: keep their doorbell key if it is one
+/// and newer than the one kept ([`replaces`]). An issue time past now
+/// counts as now, so a clock that ran ahead can't hold back the contact's
+/// next keys. Returns whether the store changed (the caller saves it).
 pub fn on_received(state: &mut Store, identity: &str, sender: &str, text: &str) -> bool {
     let Some(key) = key_in(text) else {
         return false;
     };
+    let issued_at = issued_at_in(text).map(|at| at.min(crate::now_secs()));
     let Some(peer) = state
         .peers
         .iter_mut()
@@ -66,10 +94,17 @@ pub fn on_received(state: &mut Store, identity: &str, sender: &str, text: &str) 
     else {
         return false;
     };
-    if peer.doorbell_key.as_deref() == Some(key.as_str()) {
+    if peer.doorbell_key.as_deref() == Some(key.as_str()) && peer.doorbell_key_issued_at == issued_at {
+        return false;
+    }
+    if !replaces(peer.doorbell_key_issued_at, issued_at) {
+        if peer.doorbell_key.as_deref() != Some(key.as_str()) {
+            tracing::info!(target: "idfon.daemon", identity, peer = %sender, stored = ?peer.doorbell_key_issued_at, received = ?issued_at, "an older doorbell key kept out");
+        }
         return false;
     }
     peer.doorbell_key = Some(key);
+    peer.doorbell_key_issued_at = issued_at;
     true
 }
 
@@ -701,6 +736,51 @@ mod tests {
             ),
             "not a contact"
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A key replaces the kept one only when it is newer: a reordered or
+    /// late copy of an older key is kept out, a key without a time never
+    /// replaces a timed one, untimed keys (older apps) still replace each
+    /// other, and a time from the future counts as now.
+    #[test]
+    fn only_a_newer_doorbell_key_replaces_the_kept_one() {
+        let (_, first) = keypair();
+        let (_, second) = keypair();
+        let (_, third) = keypair();
+        let (dir, store, phone) = store_with_phone(None);
+        let mut state = store.lock().unwrap();
+        let mut receive = |key: &str, issued_at: Option<u64>| {
+            let text = match issued_at {
+                Some(at) => format!("IDFON-DOORBELL/2\nkey={key}\nissued_at={at}"),
+                None => format!("IDFON-DOORBELL/2\nkey={key}"),
+            };
+            on_received(&mut state, "default", &phone, &text);
+            let peer = &state.peers[0];
+            (
+                peer.doorbell_key.clone().unwrap_or_default(),
+                peer.doorbell_key_issued_at,
+            )
+        };
+        // Old apps: no times, the last one wins.
+        assert_eq!(receive(&first, None), (first.clone(), None));
+        assert_eq!(receive(&second, None), (second.clone(), None));
+        // A timed key replaces an untimed one.
+        assert_eq!(receive(&first, Some(1_000)), (first.clone(), Some(1_000)));
+        // An older timed key, or an untimed one, is kept out.
+        assert_eq!(receive(&second, Some(999)), (first.clone(), Some(1_000)));
+        assert_eq!(receive(&second, None), (first.clone(), Some(1_000)));
+        // A newer one comes in.
+        assert_eq!(receive(&third, Some(2_000)), (third.clone(), Some(2_000)));
+        // From the future: kept as now, so the next real key still wins.
+        let start = now();
+        let (key, at) = receive(&first, Some(start + 86_400));
+        assert_eq!(key, first);
+        assert!(at.is_some_and(|at| at <= now() && at >= start));
+        // The contact's next key, issued once the clock has moved on.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert_eq!(receive(&second, Some(now())).0, second);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

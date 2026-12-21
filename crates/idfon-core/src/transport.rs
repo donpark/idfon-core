@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -55,6 +55,12 @@ const ROOM_CALL_IDLE: Duration = Duration::from_millis(room_call::REFRESH_MS + 3
 /// restarted, the path went away) falls back to fresh dials, as a hung dial
 /// does; a healthy exchange is well under a second.
 const KEPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The bound on an exchange over a kept connection whose remote has dialed
+/// us anew since (`Kept::suspect`). Dropping the kept connection at once
+/// would make every reply in a two-way chat, and every room-call refresh,
+/// dial fresh: each side's dial evicted the other's kept connection.
+const SUSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Message streams served at once on one connection; the rest wait
 /// unaccepted. A sender flushing its outbox opens one stream per queued
@@ -262,6 +268,18 @@ pub trait MessageTransport: Send + Sync {
     fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a>;
 }
 
+/// The sends a [`FakeTransport`] remembers, newest kept.
+const FAKE_SENT_KEEP: usize = 4096;
+
+/// Push `item`, dropping the oldest past [`FAKE_SENT_KEEP`].
+fn keep_newest<T>(list: &Mutex<VecDeque<T>>, item: T) {
+    let mut list = list.lock().expect("fake transport poisoned");
+    if list.len() >= FAKE_SENT_KEEP {
+        list.pop_front();
+    }
+    list.push_back(item);
+}
+
 /// What [`FakeTransport`] does with a send.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FakeMode {
@@ -279,12 +297,16 @@ pub enum FakeMode {
 /// (unless [`FakeTransport::set_mode`] says otherwise).
 #[derive(Clone, Default)]
 pub struct FakeTransport {
-    // carried-state: scope=test, ends=never cleared;
+    /// The newest [`FAKE_SENT_KEEP`] sends: a daemon run on the fake
+    /// transport (`IDFON_TRANSPORT=fake`) lives as long as any other.
+    // carried-state: scope=test, ends=past FAKE_SENT_KEEP the oldest go;
     // dropped with the FakeTransport (tests and the daemon's "fake" transport)
-    sent: Arc<Mutex<Vec<MessageEnvelope>>>,
-    /// Every send with its target endpoint id, for tests that route between stores.
-    // carried-state: scope=test, ends=take_sent_to drains sent_to; both drop with the FakeTransport
-    sent_to: Arc<Mutex<Vec<(String, MessageEnvelope)>>>,
+    sent: Arc<Mutex<VecDeque<MessageEnvelope>>>,
+    /// Every send with its target endpoint id, for tests that route between
+    /// stores; the newest [`FAKE_SENT_KEEP`].
+    // carried-state: scope=test, ends=take_sent_to drains sent_to, past FAKE_SENT_KEEP the oldest go;
+    // both drop with the FakeTransport
+    sent_to: Arc<Mutex<VecDeque<(String, MessageEnvelope)>>>,
     endpoint_tickets: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     mode: Arc<Mutex<FakeMode>>,
     /// Modes for single endpoints, over `mode`.
@@ -314,12 +336,19 @@ impl FakeTransport {
     }
 
     pub fn messages(&self) -> Vec<MessageEnvelope> {
-        self.sent.lock().expect("fake transport poisoned").clone()
+        self.sent
+            .lock()
+            .expect("fake transport poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Take every send so far, with its target endpoint id.
     pub fn take_sent_to(&self) -> Vec<(String, MessageEnvelope)> {
         std::mem::take(&mut *self.sent_to.lock().expect("fake transport poisoned"))
+            .into_iter()
+            .collect()
     }
 
     /// Test double for `endpoint_ticket`: what `endpoint_ticket_for` returns
@@ -363,11 +392,8 @@ impl MessageTransport for FakeTransport {
             {
                 return Err(TransportError::MessageTooLarge);
             }
-            self.sent.lock().expect("fake transport poisoned").push(message.clone());
-            self.sent_to
-                .lock()
-                .expect("fake transport poisoned")
-                .push((target.id.to_string(), message.clone()));
+            keep_newest(&self.sent, message.clone());
+            keep_newest(&self.sent_to, (target.id.to_string(), message.clone()));
             Ok(MessageAck {
                 message_id: message.message_id.clone(),
                 status: AckStatus::Accepted,
@@ -390,8 +416,8 @@ pub struct IrohTransport {
     gossip: Arc<Mutex<Option<Arc<GossipService>>>>,
     /// Message connections kept for the next send to the same remote, each
     /// closed once idle ([`MESSAGE_IDLE`], [`ROOM_CALL_IDLE`]).
-    // carried-state: scope=connection, ends=keep()'s idle task removes it when idle or closed;
-    // kept() and drop_kept() drop dead ones
+    // carried-state: scope=connection+network, ends=keep()'s idle task removes it when idle or closed;
+    // kept_entry() and drop_kept() drop dead ones; network_change() drops them all
     kept: Arc<Mutex<HashMap<EndpointId, Kept>>>,
     /// [`MESSAGE_IDLE`], shorter in tests.
     idle: Duration,
@@ -406,6 +432,10 @@ pub struct IrohTransport {
 struct Kept {
     connection: Connection,
     until: tokio::time::Instant,
+    /// The remote dialed us anew since this one's last exchange (it may
+    /// have restarted or moved): the next exchange on it gets
+    /// [`SUSPECT_TIMEOUT`], not [`KEPT_TIMEOUT`], before a fresh dial.
+    suspect: bool,
 }
 
 impl IrohTransport {
@@ -500,10 +530,16 @@ impl IrohTransport {
     }
 
     /// The open connection kept for `remote`, if any.
+    #[cfg(test)]
     fn kept(&self, remote: EndpointId) -> Option<Connection> {
+        self.kept_entry(remote).map(|(connection, _)| connection)
+    }
+
+    /// The open connection kept for `remote`, and whether it is suspect.
+    fn kept_entry(&self, remote: EndpointId) -> Option<(Connection, bool)> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         match kept.get(&remote) {
-            Some(entry) if entry.connection.close_reason().is_none() => Some(entry.connection.clone()),
+            Some(entry) if entry.connection.close_reason().is_none() => Some((entry.connection.clone(), entry.suspect)),
             Some(_) => {
                 kept.remove(&remote);
                 None
@@ -532,6 +568,7 @@ impl IrohTransport {
             match kept.get_mut(&remote) {
                 Some(entry) if entry.connection.stable_id() == connection.stable_id() => {
                     entry.until = entry.until.max(until);
+                    entry.suspect = false;
                     return;
                 }
                 Some(entry) if entry.connection.close_reason().is_none() => {
@@ -544,6 +581,7 @@ impl IrohTransport {
                         Kept {
                             connection: connection.clone(),
                             until,
+                            suspect: false,
                         },
                     );
                 }
@@ -555,25 +593,39 @@ impl IrohTransport {
         let id = connection.stable_id();
         tokio::spawn(async move {
             loop {
-                let due = {
+                // Gone from the map (evicted: `forget_kept`, a newer inbound
+                // connection from the remote): it no longer serves sends, and
+                // closes at its idle time, so an exchange still on it finishes.
+                let (due, evicted) = {
                     let Some(kept) = kept.upgrade() else { return };
                     let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
                     match kept.get(&remote) {
-                        Some(entry) if entry.connection.stable_id() == id => entry.until,
-                        _ => return,
+                        Some(entry) if entry.connection.stable_id() == id => (entry.until, false),
+                        _ => (tokio::time::Instant::now() + KEPT_TIMEOUT, true),
                     }
                 };
                 let closed = tokio::select! {
                     _ = tokio::time::sleep_until(due) => false,
                     _ = connection.closed() => true,
                 };
-                let Some(kept) = kept.upgrade() else { return };
-                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(entry) = kept.get(&remote).filter(|entry| entry.connection.stable_id() == id) else {
+                if evicted {
+                    connection.close(0u8.into(), b"idle");
                     return;
+                }
+                let Some(kept) = kept.upgrade() else { return };
+                let done = {
+                    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                    match kept.get(&remote).filter(|entry| entry.connection.stable_id() == id) {
+                        // Evicted while it slept: the next round closes it.
+                        None => false,
+                        Some(entry) if closed || entry.until <= tokio::time::Instant::now() => {
+                            kept.remove(&remote);
+                            true
+                        }
+                        Some(_) => false,
+                    }
                 };
-                if closed || entry.until <= tokio::time::Instant::now() {
-                    kept.remove(&remote);
+                if done {
                     connection.close(0u8.into(), b"idle");
                     return;
                 }
@@ -591,6 +643,26 @@ impl IrohTransport {
             kept.remove(&connection.remote_id());
         }
         connection.close(0u8.into(), b"exchange failed");
+    }
+
+    /// Stop using every kept connection: the next send to each remote dials
+    /// fresh. Each closes once idle, so an exchange still on it finishes.
+    /// For a network change, when a kept connection may hold a path that is
+    /// gone (a dead path stalls an exchange up to [`KEPT_TIMEOUT`] first).
+    pub fn forget_kept(&self) -> usize {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = kept.len();
+        kept.clear();
+        count
+    }
+
+    /// This device's network changed (or may have: the app came back to
+    /// the foreground): kept connections are dropped ([`Self::forget_kept`])
+    /// and iroh re-checks its paths now instead of at its next probe.
+    pub async fn network_change(&self) {
+        let forgotten = self.forget_kept();
+        tracing::debug!(target: "idfon.core", forgotten, "network change: kept connections dropped");
+        self.endpoint.network_change().await;
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -710,6 +782,7 @@ impl IrohTransport {
             let alpn = self.alpn.clone();
             let side_channels = self.side_channels.clone();
             let inbound = self.inbound.clone();
+            let kept = Arc::clone(&self.kept);
             // The handshake is awaited inside the task: a half-open or
             // abandoned handshake (stray UDP, a competing multi-path dial)
             // must not head-of-line block every later connection for its full
@@ -745,6 +818,10 @@ impl IrohTransport {
                     connection.close(1u8.into(), b"message rejected");
                     return;
                 }
+                // The remote dialed us anew: it may have restarted or moved,
+                // and the connection we kept to it may hold a path that is
+                // gone. The next send on it gets a short bound.
+                suspect_kept(&kept, remote_id, connection.stable_id());
                 // One message per stream, as many streams as the sender opens:
                 // a sender keeps its connection for its next message (see
                 // `IrohTransport::kept`). Each message is authorized on its own
@@ -778,6 +855,19 @@ impl IrohTransport {
                 }
             });
         }
+    }
+}
+
+/// Mark the connection kept for `remote` suspect, unless it is `current`
+/// (the inbound one itself): its next exchange gets [`SUSPECT_TIMEOUT`]
+/// before the send dials fresh.
+fn suspect_kept(kept: &Mutex<HashMap<EndpointId, Kept>>, remote: EndpointId, current: usize) {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = kept
+        .get_mut(&remote)
+        .filter(|entry| entry.connection.stable_id() != current)
+    {
+        entry.suspect = true;
     }
 }
 
@@ -1043,6 +1133,28 @@ impl TransportManager {
         serde_json::to_vec(&self.current(identity)?.endpoint().addr()).ok()
     }
 
+    fn transports(&self) -> Vec<Arc<IrohTransport>> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Every identity endpoint's [`IrohTransport::forget_kept`]; how many
+    /// connections were dropped.
+    pub fn forget_kept(&self) -> usize {
+        self.transports().iter().map(|transport| transport.forget_kept()).sum()
+    }
+
+    /// Every identity endpoint's [`IrohTransport::network_change`].
+    pub async fn network_change(&self) {
+        for transport in self.transports() {
+            transport.network_change().await;
+        }
+    }
+
     pub fn current(&self, identity: &str) -> Option<Arc<IrohTransport>> {
         self.current
             .read()
@@ -1152,9 +1264,10 @@ impl MessageTransport for IrohTransport {
         Box::pin(async move {
             let frame = encode_frame(message).map_err(|_| TransportError::MessageTooLarge)?;
             let idle = self.idle_after(message);
-            if let Some(connection) = self.kept(target.id) {
+            if let Some((connection, suspect)) = self.kept_entry(target.id) {
                 let started = std::time::Instant::now();
-                match tokio::time::timeout(KEPT_TIMEOUT, exchange(&connection, &frame, message)).await {
+                let bound = if suspect { SUSPECT_TIMEOUT } else { KEPT_TIMEOUT };
+                match tokio::time::timeout(bound, exchange(&connection, &frame, message)).await {
                     Ok(result @ (Ok(_) | Err(TransportError::Rejected(_)))) => {
                         tracing::debug!(
                             target: "idfon.core",
@@ -1623,6 +1736,85 @@ mod tests {
             task.abort();
             sender.endpoint().close().await;
             second.endpoint().close().await;
+        });
+    }
+
+    /// A remote that dials us anew (it may have restarted or moved) makes
+    /// the connection we keep to it suspect: still used (a reply in a
+    /// two-way chat must not dial fresh), but under a short bound, and an
+    /// exchange that answers clears the mark.
+    #[test]
+    fn an_inbound_connection_from_the_remote_makes_the_kept_one_suspect() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let ours = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let theirs = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let our_task = accept_all(&ours);
+            let their_task = accept_all(&theirs);
+            let (their_addr, their_id) = (theirs.endpoint().addr(), theirs.endpoint().id());
+            ours.send(&their_addr, &text_message("one")).await.unwrap();
+            let kept = ours.kept(their_id).expect("kept").stable_id();
+            theirs
+                .send(&ours.endpoint().addr(), &text_message("two"))
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !ours.kept_entry(their_id).expect("kept").1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the kept connection was not marked"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            ours.send(&their_addr, &text_message("three")).await.unwrap();
+            let (connection, suspect) = ours.kept_entry(their_id).expect("kept");
+            assert_eq!(connection.stable_id(), kept, "a live kept connection still serves");
+            assert!(!suspect, "and its answer cleared the mark");
+            our_task.abort();
+            their_task.abort();
+            ours.endpoint().close().await;
+            theirs.endpoint().close().await;
+        });
+    }
+
+    /// The fake transport keeps only its newest sends.
+    #[test]
+    fn the_fake_transport_keeps_its_newest_sends() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fake = FakeTransport::default();
+        let target = EndpointAddr::new(SecretKey::from_bytes(&[3u8; 32]).public());
+        runtime.block_on(async {
+            for index in 0..FAKE_SENT_KEEP + 3 {
+                fake.send(&target, &text_message(&index.to_string())).await.unwrap();
+            }
+        });
+        let sent = fake.messages();
+        assert_eq!(sent.len(), FAKE_SENT_KEEP);
+        assert_eq!(sent[0].message_id, "3", "the oldest went");
+        assert_eq!(fake.take_sent_to().len(), FAKE_SENT_KEEP);
+    }
+
+    /// A network change drops every kept connection: the next send dials
+    /// fresh instead of trying a path that may be gone.
+    #[test]
+    fn a_network_change_forgets_kept_connections() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let sender = IrohTransport::builder().bind().await.unwrap();
+            let task = accept_all(&receiver);
+            let (addr, remote) = (receiver.endpoint().addr(), receiver.endpoint().id());
+            sender.send(&addr, &text_message("one")).await.unwrap();
+            let old = sender.kept(remote).expect("kept").stable_id();
+            sender.network_change().await;
+            assert!(sender.kept(remote).is_none(), "forgotten");
+            sender.send(&addr, &text_message("two")).await.unwrap();
+            assert_ne!(sender.kept(remote).expect("kept").stable_id(), old);
+            task.abort();
+            sender.endpoint().close().await;
+            receiver.endpoint().close().await;
         });
     }
 

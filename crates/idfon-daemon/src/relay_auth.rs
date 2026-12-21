@@ -541,6 +541,8 @@ mod tests {
         Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: id.into(),
             identity: "default".into(),
             name: name.into(),
@@ -551,6 +553,7 @@ mod tests {
                 .map(|(endpoint, label)| idfon_protocol::PeerDevice {
                     endpoint_id: endpoint.into(),
                     endpoint_addr: None,
+                    endpoint_addr_at: None,
                     label: label.map(Into::into),
                     device_class: None,
                     capabilities: Vec::new(),

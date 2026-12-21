@@ -4,6 +4,7 @@ fn device(id: &str, addr: Option<&str>, class: Option<&str>) -> PeerDevice {
     PeerDevice {
         endpoint_id: id.into(),
         endpoint_addr: addr.map(str::to_owned),
+        endpoint_addr_at: None,
         label: None,
         device_class: class.map(str::to_owned),
         capabilities: vec![],
@@ -14,6 +15,8 @@ fn sample() -> Peer {
     Peer {
         device_set: None,
         doorbell_key: None,
+        doorbell_key_issued_at: None,
+        endpoint_addr_at: None,
         id: "account".into(),
         identity: "default".into(),
         name: "Alice".into(),

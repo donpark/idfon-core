@@ -160,6 +160,7 @@ answered. Not durable. Agents drop both envelopes.
 ```
 IDFON-DOORBELL/2
 key=<base64 of a 1216-byte X-Wing public key>
+issued_at=<Unix seconds>        (optional; when this key was made)
 ```
 
 The key a contact uses to ring your message doorbell. There is no mailbox:
@@ -198,9 +199,17 @@ and shows the phone's own name for that contact.
   its pushes would open once X25519 falls to a quantum computer. Receivers
   ignore it, and a stored X25519 key no longer rings.
 - An app sends its key once to each contact, and again when the key changes.
-  Durable (outbox). A receiver keeps the latest key per contact and ignores a
-  `key` that is not a valid X-Wing public key. The daemon keeps it on the
-  contact (`doorbell_key` in `peer.show`).
+  Durable (outbox). A receiver ignores a `key` that is not a valid X-Wing
+  public key, and keeps a key only if it is newer than the one it holds for
+  that contact: a later `issued_at`. A key without `issued_at` never
+  replaces one that has it; between keys without it (apps before
+  2026-12-20) the last one received wins. An `issued_at` later than the
+  receiver's clock counts as the time it arrived, so a sender's clock that
+  ran ahead can't hold back its next key. Without this, a reordered or late
+  copy of an old key overwrote the new one and rings went silent. Old
+  receivers read only `key=` and ignore the line. The daemon keeps the key
+  on the contact (`doorbell_key` and `doorbell_key_issued_at` in
+  `peer.show`).
 - A sender rings a contact's doorbell at most once every ten minutes while
   messages wait, and not at all without their key. The edge route and its rate
   limits are in idfon-edge (`/_push/doorbell`).

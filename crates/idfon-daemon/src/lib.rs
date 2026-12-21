@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -147,6 +147,12 @@ struct RunScoped {
     ticker: Option<AbortOnDrop>,
     /// The broadcasts `live.publish` started.
     live: live::Publishers,
+    /// The outbox queues a round is sending now (`OutboxRound`).
+    // carried-state: scope=launch, ends=each round removes its queue when it ends (OutboxRound::next,
+    // ::send, ::drop); dropped with the run
+    outbox_rounds: HashSet<OutboxQueue>,
+    /// The outbox clock (`OUTBOX_TICK`), dropped (aborted) with the run.
+    outbox_ticker: Option<AbortOnDrop>,
 }
 
 impl std::fmt::Debug for RunScoped {
@@ -159,6 +165,8 @@ impl std::fmt::Debug for RunScoped {
             .field("sync_guards", &self.sync_guards.len())
             .field("ticker", &self.ticker.is_some())
             .field("live", &self.live.len())
+            .field("outbox_rounds", &self.outbox_rounds.len())
+            .field("outbox_ticker", &self.outbox_ticker.is_some())
             .finish()
     }
 }
@@ -274,7 +282,7 @@ impl TransportMode {
         policy: Option<&idfon_protocol::DeliveryPolicy>,
         deadline: Option<tokio::time::Instant>,
     ) -> io::Result<idfon_protocol::MessageAck> {
-        let targets = peer.dial_targets_with(policy);
+        let targets = dialable(peer).dial_targets_with(policy);
         if targets.is_empty() && matches!(self, Self::Fake(_)) {
             // A test peer without devices: the fake dials a placeholder.
             let placeholder = "0".repeat(64);
@@ -537,15 +545,21 @@ struct Store {
     mcp_command: Option<String>,
     #[serde(default)]
     sessions: Vec<idfon_protocol::MediaSession>,
+    /// Which of the store's migrations have run ([`Store::migrate`]): a
+    /// store at a lower version runs the ones above it at load, once. 0: a
+    /// store from before 2026-12-20, which kept one-shot bool markers
+    /// instead (read below, no longer written).
+    #[serde(default)]
+    schema_version: u32,
     /// Legacy one-shot marker of the D4 preset identities (Work / Personal /
     /// Private). Presets are no longer created (identities are tags,
-    /// 2026-11-24); kept so old stores still parse.
-    #[serde(default)]
+    /// 2026-11-24). Read from old stores, never written.
+    #[serde(default, skip_serializing)]
     presets_v1: bool,
     /// Legacy one-shot marker of the 2026-11-24 collapse into `default`.
     /// The collapse now runs on every load for any identity outside the
-    /// fixed pair (`ensure_identity_pair`); kept so old stores still parse.
-    #[serde(default)]
+    /// fixed pair (`ensure_identity_pair`). Read, never written.
+    #[serde(default, skip_serializing)]
     single_identity_v1: bool,
     /// What contacts with each tag can't see of you (docs/identity.md).
     #[serde(default)]
@@ -554,15 +568,14 @@ struct Store {
     /// otherwise (`None` = shown).
     #[serde(default)]
     visibility: idfon_protocol::Visibility,
-    /// One-shot marker: stored `call_mode: bar` values from before the field
-    /// became optional were the old implicit default, not a choice; they are
-    /// cleared once so each contact kind gets the shell's default (see
-    /// `ensure_call_mode_auto`).
-    #[serde(default)]
+    /// Legacy one-shot marker of migration 1 (`schema_version`): a store
+    /// that set it had already cleared its implicit `call_mode: bar`
+    /// values. Read from old stores, never written.
+    #[serde(default, skip_serializing)]
     call_mode_auto_v1: bool,
-    /// One-shot marker: legacy `call_mode` values are folded into
-    /// `ring_score` once (see `ensure_ring_scores`).
-    #[serde(default)]
+    /// Legacy one-shot marker of migration 2: legacy `call_mode` values
+    /// were folded into `ring_score`. Read, never written.
+    #[serde(default, skip_serializing)]
     ring_score_v1: bool,
     /// The last local message number (`msg_<n>`). Time-bound sends take
     /// numbers but leave no operation, so ids can't come from the count.
@@ -958,8 +971,7 @@ impl Store {
                 let _ = std::fs::remove_file(data_dir.join("state.json"));
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
-                store.ensure_call_mode_auto(data_dir)?;
-                store.ensure_ring_scores(data_dir)?;
+                store.migrate(data_dir);
                 return Ok(store);
             }
         }
@@ -969,8 +981,7 @@ impl Store {
                 let mut store: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
-                store.ensure_call_mode_auto(data_dir)?;
-                store.ensure_ring_scores(data_dir)?;
+                store.migrate(data_dir);
                 Ok(store)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1005,11 +1016,12 @@ impl Store {
                     mcp_discovery: Vec::new(),
                     mcp_command: None,
                     sessions: Vec::new(),
+                    // A fresh store has nothing to migrate.
+                    schema_version: SCHEMA_VERSION,
                     presets_v1: true,
                     single_identity_v1: true,
                     tag_rules: Vec::new(),
                     visibility: Default::default(),
-                    // A fresh store has no legacy implicit `bar` to clear.
                     call_mode_auto_v1: true,
                     ring_score_v1: true,
                     message_counter: 0,
@@ -1029,40 +1041,90 @@ impl Store {
         }
     }
 
-    /// 2026-11-17: `call_mode` used to be stored as `bar` for every peer that
-    /// never chose (the serde default). It is optional now, and unset means
-    /// the shell's default for the contact's kind (people → System call), so
-    /// clear those implicit values once. Explicit `call_kit` choices stay. An
-    /// explicit `bar` chosen before this cannot be told apart and is reset
-    /// too; the user can set it again.
-    fn ensure_call_mode_auto(&mut self, data_dir: &Path) -> io::Result<()> {
-        if self.call_mode_auto_v1 {
-            return Ok(());
+    /// The store's numbered migrations, each run once at load on a store
+    /// whose `schema_version` is below its number, in order; then the store
+    /// is at [`SCHEMA_VERSION`] and saved. A store a newer build wrote (a
+    /// higher version) runs none and keeps its number. Logged.
+    ///
+    /// 1. (2026-11-17) `call_mode` used to be stored as `bar` for every
+    ///    peer that never chose (the serde default). It is optional now,
+    ///    and unset means the shell's default for the contact's kind
+    ///    (people → System call): clear those implicit values. Explicit
+    ///    `call_kit` choices stay; an explicit `bar` can't be told apart
+    ///    and is reset too. Skipped when the old marker says it ran.
+    /// 2. (2026-11-17) Per-contact handling became a ring score: fold any
+    ///    `call_mode` left into `ring_score` (`call_kit` → the person
+    ///    default, `bar` → the agent default) and drop it. An existing
+    ///    `ring_score` wins. Skipped when the old marker says it ran.
+    /// 3. (2026-12-20) Received messages' records took `op_<message id>`
+    ///    before they had their own `op_in_` ids, and a send of ours can
+    ///    hold the same id: rename them (lookups still prefer the send,
+    ///    `operation_index`).
+    /// 4. (2026-12-21) Direct addresses are dated (`endpoint_addr_at`) and
+    ///    not dialed past [`DIRECT_ADDRESS_KEEP_SECS`]; one stored before
+    ///    that has no date, which reads as stale. Date them now, so a
+    ///    contact stored earlier keeps dialing direct for that window (not
+    ///    through the relay until its next direct message).
+    fn migrate(&mut self, data_dir: &Path) {
+        let from = self.schema_version;
+        if from >= SCHEMA_VERSION {
+            return;
         }
-        self.call_mode_auto_v1 = true;
-        for peer in &mut self.peers {
-            if peer.call_mode == Some(idfon_protocol::IncomingCallMode::Bar) {
-                peer.call_mode = None;
+        if from < 1 && !self.call_mode_auto_v1 {
+            for peer in &mut self.peers {
+                if peer.call_mode == Some(idfon_protocol::IncomingCallMode::Bar) {
+                    peer.call_mode = None;
+                }
             }
         }
-        self.save_loaded(data_dir, false)
-    }
-
-    /// 2026-11-17: per-contact handling became a ring score. Fold any legacy
-    /// `call_mode` left after `ensure_call_mode_auto` into `ring_score`
-    /// (`call_kit` → the person default, `bar` → the agent default) and drop
-    /// it. An existing `ring_score` wins.
-    fn ensure_ring_scores(&mut self, data_dir: &Path) -> io::Result<()> {
-        if self.ring_score_v1 {
-            return Ok(());
-        }
-        self.ring_score_v1 = true;
-        for peer in &mut self.peers {
-            if let Some(mode) = peer.call_mode.take() {
-                peer.ring_score.get_or_insert(mode.ring_score());
+        if from < 2 && !self.ring_score_v1 {
+            for peer in &mut self.peers {
+                if let Some(mode) = peer.call_mode.take() {
+                    peer.ring_score.get_or_insert(mode.ring_score());
+                }
             }
         }
-        self.save_loaded(data_dir, false)
+        let mut renamed = 0;
+        if from < 3 {
+            let taken: HashSet<(String, String)> = self
+                .operations
+                .iter()
+                .map(|operation| (operation.identity.clone(), operation.operation_id.clone()))
+                .collect();
+            for mut operation in self.operations.iter_mut() {
+                let Some(rest) = operation.operation_id.strip_prefix("op_") else {
+                    continue;
+                };
+                let renamed_id = format!("op_in_{rest}");
+                if operation.outbound.is_none()
+                    && operation.method == "message.receive"
+                    && !rest.starts_with("in_")
+                    && !taken.contains(&(operation.identity.clone(), renamed_id.clone()))
+                {
+                    operation.operation_id = renamed_id;
+                    renamed += 1;
+                }
+            }
+        }
+        let mut dated = 0;
+        if from < 4 {
+            let now = now_secs();
+            for peer in &mut self.peers {
+                if peer.endpoint_addr.is_some() && peer.endpoint_addr_at.is_none() {
+                    peer.endpoint_addr_at = Some(now);
+                    dated += 1;
+                }
+                for device in &mut peer.devices {
+                    if device.endpoint_addr.is_some() && device.endpoint_addr_at.is_none() {
+                        device.endpoint_addr_at = Some(now);
+                        dated += 1;
+                    }
+                }
+            }
+        }
+        self.schema_version = SCHEMA_VERSION;
+        tracing::info!(target: "idfon.daemon", from, to = SCHEMA_VERSION, renamed, dated, "store migrated");
+        let _ = self.save_loaded(data_dir, false);
     }
 
     /// A save while loading. Unless loading made something that exists
@@ -1299,21 +1361,48 @@ impl Store {
         }
         // Expiries written before they were checked: one that doesn't read
         // as a time counts as passed (`expired`). Said once, here.
-        let unreadable = self
-            .grants
-            .iter()
-            .filter_map(|grant| grant.expires_at.as_deref())
-            .chain(self.policies.iter().filter_map(|policy| policy.expires_at.as_deref()))
-            .filter(|value| idfon_core::expiry_epoch(value).is_none())
-            .count();
-        if unreadable > 0 {
-            tracing::warn!(target: "idfon.daemon", unreadable, "grants or policies with an unreadable expiry read as expired");
-        }
+        self.heal_grant_times();
         self.save_loaded(data_dir, generated)
     }
 
     fn identity_key(&self, identity_id: &str) -> io::Result<idfon_core::IdentityKey> {
         identity_key_in(&self.data_dir, identity_id)
+    }
+
+    /// Grant and policy times older builds stored unchecked, rewritten as
+    /// epoch seconds (the form `access.grant` now stores): milliseconds and
+    /// RFC 3339 values become seconds; an expiry that reads as no time
+    /// becomes `"0"` (expired, as it was already read). An `active_at` that
+    /// reads as no time becomes the end of year 9999: never started, where
+    /// before it was never checked (fail closed; no app sets it). Logged;
+    /// the load saves it.
+    fn heal_grant_times(&mut self) {
+        let mut rewritten = 0;
+        let mut unreadable = 0;
+        let mut heal = |value: &mut String, unknown: &str| {
+            if idfon_core::expiry_epoch(value).is_none() {
+                unreadable += 1;
+                *value = unknown.to_owned();
+            } else if let Some(seconds) = canonical_time(value) {
+                rewritten += 1;
+                *value = seconds;
+            }
+        };
+        let never = "253402300799";
+        for mut grant in self.grants.iter_mut() {
+            heal(&mut grant.active_at, never);
+            if let Some(expires_at) = grant.expires_at.as_mut() {
+                heal(expires_at, "0");
+            }
+        }
+        for policy in self.policies.iter_mut() {
+            if let Some(expires_at) = policy.expires_at.as_mut() {
+                heal(expires_at, "0");
+            }
+        }
+        if rewritten + unreadable > 0 {
+            tracing::warn!(target: "idfon.daemon", rewritten, unreadable, "grant and policy times rewritten as epoch seconds (unreadable: expired, or never started)");
+        }
     }
 
     /// Signs each identity's device set again when its own devices changed
@@ -1828,6 +1917,24 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         }
     }
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
+    if iroh {
+        // The outbox clock: a queue whose head's put-off ran out goes again.
+        let ticker = {
+            let (store, transport) = (Arc::clone(&store), Arc::clone(&transport));
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(OUTBOX_TICK);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    let (store, transport) = (Arc::clone(&store), Arc::clone(&transport));
+                    let _ =
+                        tokio::task::spawn_blocking(move || resume_queued(&store, &transport, None, None, false, 1))
+                            .await;
+                }
+            })
+        };
+        store.lock().expect("store mutex poisoned").run.outbox_ticker = Some(AbortOnDrop::new(ticker));
+    }
     // Used invites whose links the edge didn't delete last run (swaps.rs).
     links::delete_used_invites_later(Arc::clone(&store));
     // Relay auto-enrollment (idfon-edge/docs/relay-auth.md §6): keeps every identity and
@@ -2750,62 +2857,87 @@ fn announce_devices(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
     }
 }
 
+/// The outbox's pace (docs/protocol.md "Outbox"). A round of a peer's
+/// queue that fails puts its head off: 5 s after the first failure,
+/// doubling up to an hour. A message from the peer, a new send to them or a
+/// resume aimed at them makes their queue due at once.
+const OUTBOX_FIRST_RETRY_SECS: u64 = 5;
+const OUTBOX_MAX_RETRY_SECS: u64 = 60 * 60;
+/// How long a durable send may wait undelivered before it ends `failed`
+/// (`failure: too_old`). There is no mailbox: delivery is best effort, and
+/// a message to someone gone for two weeks is news no longer.
+const OUTBOX_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// How recent a send an older build failed must be for the heal to queue
+/// it again ([`heal_failed_sends`]). Older builds never told the daemon a
+/// failed bubble was deleted (a cancel of a failed op is refused), so an
+/// older one may be a message the user gave up on: it is marked `too_old`
+/// instead of going out days late.
+const HEAL_REQUEUE_MAX_AGE_SECS: u64 = 2 * 24 * 60 * 60;
+/// How often the run looks for queues whose head is due again.
+const OUTBOX_TICK: Duration = Duration::from_secs(5);
+
+/// How long the outbox waits before the next round after `attempts` failed.
+fn outbox_retry_after(attempts: u32) -> u64 {
+    (OUTBOX_FIRST_RETRY_SECS << attempts.saturating_sub(1).min(16)).min(OUTBOX_MAX_RETRY_SECS)
+}
+
+/// An outbox item: a durable send waiting to go.
+fn is_outbox_item(operation: &idfon_protocol::Operation) -> bool {
+    operation.durable && operation.outbound.is_some() && operation.status == idfon_protocol::OperationStatus::Queued
+}
+
+/// Past the outbox's age limit at `now`. A send whose age can't be read
+/// counts as past it: unknown is not fresh.
+fn outbox_item_too_old(operation: &idfon_protocol::Operation, now: u64) -> bool {
+    older_than(operation, now, OUTBOX_MAX_AGE_SECS)
+}
+
+/// Created more than `secs` before `now`; an unreadable time counts as
+/// older (unknown is not fresh).
+fn older_than(operation: &idfon_protocol::Operation, now: u64, secs: u64) -> bool {
+    operation
+        .created_at
+        .parse::<u64>()
+        .map_or(true, |queued| now.saturating_sub(queued) > secs)
+}
+
+/// The item's next try is still ahead at `now`. A time further ahead than
+/// the longest backoff can't have come from one (the clock was set back
+/// since): it counts as due, or the queue would wait out the jump.
+fn outbox_item_waits(operation: &idfon_protocol::Operation, now: u64) -> bool {
+    operation
+        .next_attempt_at
+        .is_some_and(|at| at > now && at <= now.saturating_add(OUTBOX_MAX_RETRY_SECS))
+}
+
+/// A peer's outbox, one queue per (identity, peer).
+type OutboxQueue = (String, String);
+
 /// Startup: retry the outbox a previous process left queued or mid-send.
 /// Time-bound sends (call signals; not `durable`) it left behind are failed
 /// instead: delivered now, an invite or hang-up from a call long over would
-/// act on the call the peer is in now. The previous process's sends are
-/// claimed before this start's device announcement is queued (that one is
-/// this process's own) and leave after it.
+/// act on the call the peer is in now. Failed sends an older build left are
+/// healed ([`heal_failed_sends`]). The previous process's sends are queued
+/// ahead of this start's device announcement, so they leave first.
 fn resume_pending_operations(store: Arc<Mutex<Store>>, transport: Arc<TransportMode>) {
-    let claimed = claim_queued(&store, None, None, true);
+    release_interrupted(&store);
+    heal_failed_sends(&store);
     // A new phone (Transfer to New iPhone leaves the endpoint key behind)
     // tells its contacts where it is now.
     announce_devices(&store, &transport);
-    send_claimed(&store, &transport, claimed, 4);
+    resume_queued(&store, &transport, None, None, false, 4);
 }
 
-/// Re-attempt the outbox: queued sends (only `target`'s when given; `stale`
-/// also takes sends a previous process left `Transmitting`). Returns how
-/// many were claimed ([`claim_queued`]).
-fn resume_queued(
-    store: &Arc<Mutex<Store>>,
-    transport: &Arc<TransportMode>,
-    target: Option<&str>,
-    identity: Option<&str>,
-    stale: bool,
-    attempts: usize,
-) -> usize {
-    let claimed = claim_queued(store, target, identity, stale);
-    let count = claimed.len();
-    send_claimed(store, transport, claimed, attempts);
-    count
-}
-
-/// Claims the outbox sends waiting to go (see [`resume_queued`]). Each one
-/// is claimed (→ `Transmitting`) under the store lock before any send, so
-/// overlapping triggers — app foreground, a message from the peer, a path
-/// change — never send one message twice. Only durable sends: a time-bound
-/// one is `Queued` only until its own worker takes it (`send_message`),
-/// which also holds its deadline. Each claimed envelope is brought up to
-/// date first ([`refresh_outbound`]).
-fn claim_queued(
-    store: &Arc<Mutex<Store>>,
-    target: Option<&str>,
-    identity: Option<&str>,
-    stale: bool,
-) -> Vec<idfon_protocol::Operation> {
+/// Sends a previous process left mid-send (`Transmitting`): a durable one
+/// goes back to its queue, due now; a time-bound one is failed.
+fn release_interrupted(store: &Arc<Mutex<Store>>) {
     let mut state = store.lock().expect("store mutex poisoned");
-    let waiting: Vec<(String, String, bool)> = state
+    let left: Vec<(String, String, bool)> = state
         .operations
         .iter()
         .filter(|operation| {
-            let waiting = operation.status == idfon_protocol::OperationStatus::Queued
-                || (stale && operation.status == idfon_protocol::OperationStatus::Transmitting);
-            waiting
-                && (stale || operation.durable)
-                && operation.outbound.is_some()
-                && target.is_none_or(|target| operation.target.as_deref() == Some(target))
-                && identity.is_none_or(|identity| operation.identity == identity)
+            operation.status == idfon_protocol::OperationStatus::Transmitting && operation.outbound.is_some()
         })
         .map(|operation| {
             (
@@ -2815,73 +2947,446 @@ fn claim_queued(
             )
         })
         .collect();
-    let mut ids = Vec::new();
-    let mut expired = 0;
-    for (operation_id, identity, durable) in waiting {
-        if stale && !durable {
-            // Left mid-send by a previous process: too late to deliver
-            // (`resume_pending_operations`).
+    if left.is_empty() {
+        return;
+    }
+    let (mut requeued, mut expired) = (0, 0);
+    for (operation_id, identity, durable) in left {
+        if durable {
             set_operation_status(
                 &mut state,
                 &operation_id,
                 &identity,
-                idfon_protocol::OperationStatus::Failed,
+                idfon_protocol::OperationStatus::Queued,
             );
-            expired += 1;
+            requeued += 1;
         } else {
-            ids.push((operation_id, identity));
+            set_operation_failed(&mut state, &operation_id, &identity, "unreachable");
+            expired += 1;
         }
     }
-    if expired > 0 {
-        tracing::info!(target: "idfon.daemon", expired, "failed time-bound sends left by a previous process");
-        state.save_or_warn();
+    tracing::info!(target: "idfon.daemon", requeued, expired, "sends left by a previous process: durable ones queued again, time-bound ones failed");
+    state.save_or_warn();
+}
+
+/// The message a send's idempotency key stands for: the part before the
+/// first `:`. The apps send a failed bubble again as `<message key>:<uuid>`,
+/// and a group message to each member as `<message key>[:<uuid>]:<member>`
+/// (`room.send`).
+fn message_key(key: &str) -> &str {
+    key.split(':').next().unwrap_or(key)
+}
+
+/// Durable sends an older build failed are healed, at start and on every
+/// resume. A durable send ends `failed` now only for a reason that stays
+/// true (`failure` says which), but older builds failed them for reasons
+/// that didn't (a device set the receiver refused, few attempts), and the
+/// user's message was lost. One the user sent again since (a newer send of
+/// the same message to the same peer, under `<message key>:<uuid>`) is
+/// cancelled as superseded; one made within [`HEAL_REQUEUE_MAX_AGE_SECS`]
+/// goes back to its queue; an older one is marked `too_old`. Logged.
+fn heal_failed_sends(store: &Arc<Mutex<Store>>) {
+    let mut state = store.lock().expect("store mutex poisoned");
+    let now = now_secs();
+    let unexplained: Vec<usize> = state
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, operation)| {
+            operation.status == idfon_protocol::OperationStatus::Failed
+                && operation.durable
+                && operation.outbound.is_some()
+                && operation.failure.is_none()
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if unexplained.is_empty() {
+        return;
     }
-    let mut claimed = Vec::new();
-    for (operation_id, identity) in ids {
-        set_operation_status(
-            &mut state,
-            &operation_id,
-            &identity,
-            idfon_protocol::OperationStatus::Transmitting,
-        );
-        let refreshed = state
-            .operations
-            .iter()
-            .find(|operation| is_send_operation(operation, &operation_id, &identity))
-            .and_then(|operation| refresh_outbound(&state, operation));
-        if let Some(envelope) = refreshed {
-            if let Some(mut operation) = state
-                .operations
-                .iter_mut()
-                .find(|operation| is_send_operation(operation, &operation_id, &identity))
-            {
-                operation.outbound = Some(envelope);
+    let (mut requeued, mut superseded, mut too_old) = (0, 0, 0);
+    for index in unexplained {
+        let Some(operation) = state.operations.iter().nth(index).cloned() else {
+            continue;
+        };
+        let key = operation.idempotency_key.as_deref().map(message_key);
+        let resent = state.operations.iter().skip(index + 1).any(|later| {
+            later.identity == operation.identity
+                && later.target == operation.target
+                && later.outbound.is_some()
+                && key.is_some_and(|key| later.idempotency_key.as_deref().map(message_key) == Some(key))
+        });
+        if resent {
+            set_operation_status(
+                &mut state,
+                &operation.operation_id,
+                &operation.identity,
+                idfon_protocol::OperationStatus::Cancelled,
+            );
+            superseded += 1;
+        } else if older_than(&operation, now, HEAL_REQUEUE_MAX_AGE_SECS) {
+            if let Some(mut stored) = state.operations.get_mut(index) {
+                stored.failure = Some("too_old".into());
+            }
+            too_old += 1;
+        } else {
+            set_operation_status(
+                &mut state,
+                &operation.operation_id,
+                &operation.identity,
+                idfon_protocol::OperationStatus::Queued,
+            );
+            requeued += 1;
+        }
+    }
+    tracing::info!(target: "idfon.daemon", requeued, superseded, too_old, "healed durable sends an older build failed");
+    state.save_or_warn();
+}
+
+/// Retry the outbox: start a round of each queue whose head is due (only
+/// `target`'s and `identity`'s when given). `target` makes that peer's
+/// queue due at once first: a message from them, or a resume aimed at
+/// them. `stale` also takes sends a previous process left `Transmitting`
+/// ([`release_interrupted`]). Returns how many items wait in the queues
+/// whose round this call started.
+fn resume_queued(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    target: Option<&str>,
+    identity: Option<&str>,
+    stale: bool,
+    attempts: usize,
+) -> usize {
+    if stale {
+        release_interrupted(store);
+    }
+    let due: Vec<(OutboxQueue, usize)> = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        if let Some(target) = target {
+            make_due(&mut state, identity, target);
+        }
+        due_queues(&state, now_secs(), target, identity)
+    };
+    due.into_iter()
+        .filter(|(queue, _)| start_round(store, transport, queue, attempts))
+        .map(|(_, waiting)| waiting)
+        .sum()
+}
+
+/// Clears the put-off of every item waiting for `peer` (of `identity`,
+/// when given).
+fn make_due(state: &mut Store, identity: Option<&str>, peer: &str) {
+    for mut operation in state.operations.iter_mut() {
+        if is_outbox_item(&operation)
+            && operation.target.as_deref() == Some(peer)
+            && identity.is_none_or(|identity| operation.identity == identity)
+            && operation.next_attempt_at.is_some()
+        {
+            operation.next_attempt_at = None;
+        }
+    }
+}
+
+/// The queues whose head (first item, queue order) is due at `now`, with
+/// how many items each holds.
+fn due_queues(state: &Store, now: u64, target: Option<&str>, identity: Option<&str>) -> Vec<(OutboxQueue, usize)> {
+    let mut queues: Vec<(OutboxQueue, bool, usize)> = Vec::new();
+    for operation in state.operations.iter().filter(|operation| is_outbox_item(operation)) {
+        let Some(peer) = operation.target.as_deref() else {
+            continue;
+        };
+        if target.is_some_and(|target| target != peer)
+            || identity.is_some_and(|identity| identity != operation.identity)
+        {
+            continue;
+        }
+        match queues
+            .iter_mut()
+            .find(|((owner, queued), _, _)| *owner == operation.identity && queued == peer)
+        {
+            Some((_, _, waiting)) => *waiting += 1,
+            None => {
+                let due = !outbox_item_waits(operation, now) || outbox_item_too_old(operation, now);
+                queues.push(((operation.identity.clone(), peer.to_owned()), due, 1));
             }
         }
-        if let Some(operation) = state
-            .operations
-            .iter()
-            .find(|operation| is_send_operation(operation, &operation_id, &identity))
-        {
-            claimed.push(operation.clone());
+    }
+    queues
+        .into_iter()
+        .filter(|(_, due, _)| *due)
+        .map(|(queue, _, waiting)| (queue, waiting))
+        .collect()
+}
+
+/// Starts a round of `queue` unless one runs: its items go one at a time,
+/// in queue order, so a later control never lands before an earlier one
+/// (last writer wins at the receiver). True when this call started it.
+fn start_round(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    queue: &OutboxQueue,
+    attempts: usize,
+) -> bool {
+    if !store
+        .lock()
+        .expect("store mutex poisoned")
+        .run
+        .outbox_rounds
+        .insert(queue.clone())
+    {
+        return false;
+    }
+    let round = OutboxRound {
+        store: Arc::clone(store),
+        queue: Some(queue.clone()),
+    };
+    let transport = Arc::clone(transport);
+    tokio::spawn(async move { round.run(&transport, attempts).await });
+    true
+}
+
+/// One round of a peer's queue. Its entry in `RunScoped::outbox_rounds`
+/// leaves under the same lock as the look for a next item that found none,
+/// so a send queued meanwhile either is found or starts its own round; and
+/// a round that ends any other way (a panic) still takes it out on drop.
+struct OutboxRound {
+    store: Arc<Mutex<Store>>,
+    queue: Option<OutboxQueue>,
+}
+
+/// How an outbox item's attempt ended for its queue.
+enum Sent {
+    /// Delivered, refused, cancelled or gone: on to the next item.
+    Next,
+    /// Undelivered: the queue waits behind it.
+    Stop,
+}
+
+impl Drop for OutboxRound {
+    /// A round still holding its queue here ended abnormally (a panic, or
+    /// its task dropped mid-send): the item it claimed goes back to
+    /// `Queued` at the head, or later items would overtake it until the
+    /// next process start released it.
+    fn drop(&mut self) {
+        if let Some((identity, peer)) = self.queue.take() {
+            let mut state = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let claimed: Vec<String> = state
+                .operations
+                .iter()
+                .filter(|operation| {
+                    operation.status == idfon_protocol::OperationStatus::Transmitting
+                        && operation.durable
+                        && operation.outbound.is_some()
+                        && operation.identity == identity
+                        && operation.target.as_deref() == Some(peer.as_str())
+                })
+                .map(|operation| operation.operation_id.clone())
+                .collect();
+            for operation_id in &claimed {
+                set_operation_status(
+                    &mut state,
+                    operation_id,
+                    &identity,
+                    idfon_protocol::OperationStatus::Queued,
+                );
+            }
+            state.run.outbox_rounds.remove(&(identity, peer));
+            if !claimed.is_empty() {
+                state.save_or_warn();
+            }
         }
     }
-    if !claimed.is_empty() {
-        state.save_or_warn();
+}
+
+impl OutboxRound {
+    async fn run(mut self, transport: &Arc<TransportMode>, attempts: usize) {
+        while let Some((operation, peer)) = self.next() {
+            if let Sent::Stop = self.send(transport, operation, peer, attempts).await {
+                break;
+            }
+        }
+        // Ended by `next` (nothing due) or by a failed item, under the lock
+        // that recorded it.
+        self.queue = None;
     }
-    claimed
+
+    /// The queue's next item, claimed (`Transmitting`, its envelope brought
+    /// up to date by [`refresh_outbound`]) with the peer to send it to; or
+    /// `None`, ending the round, when the queue is empty or its head waits.
+    /// Items past the outbox's age limit, and items whose peer is gone, end
+    /// `failed` on the way.
+    fn next(&mut self) -> Option<(idfon_protocol::Operation, idfon_protocol::Peer)> {
+        let (identity, peer_id) = self.queue.clone()?;
+        let mut state = self.store.lock().expect("store mutex poisoned");
+        let now = now_secs();
+        let mut changed = false;
+        let found = loop {
+            let Some(head) = state
+                .operations
+                .iter()
+                .find(|operation| {
+                    is_outbox_item(operation)
+                        && operation.identity == identity
+                        && operation.target.as_deref() == Some(peer_id.as_str())
+                })
+                .cloned()
+            else {
+                break None;
+            };
+            if outbox_item_too_old(&head, now) {
+                tracing::info!(target: "idfon.daemon", identity = %identity, operation_id = %head.operation_id, "outbox send undelivered past the age limit; failed");
+                set_operation_failed(&mut state, &head.operation_id, &identity, "too_old");
+                changed = true;
+                continue;
+            }
+            let Some(peer) = state
+                .peers
+                .iter()
+                .find(|peer| peer.identity == identity && peer.id == peer_id)
+                .cloned()
+            else {
+                // The peer is gone (deleted): nothing will ever deliver this.
+                set_operation_failed(&mut state, &head.operation_id, &identity, "peer_gone");
+                changed = true;
+                continue;
+            };
+            if outbox_item_waits(&head, now) {
+                break None;
+            }
+            set_operation_status(
+                &mut state,
+                &head.operation_id,
+                &identity,
+                idfon_protocol::OperationStatus::Transmitting,
+            );
+            let refreshed = refresh_outbound(&state, &head);
+            let mut claimed = head;
+            if let Some(envelope) = refreshed {
+                if let Some(mut stored) = state
+                    .operations
+                    .iter_mut()
+                    .find(|operation| is_send_operation(operation, &claimed.operation_id, &identity))
+                {
+                    stored.outbound = Some(envelope.clone());
+                }
+                claimed.outbound = Some(envelope);
+            }
+            changed = true;
+            break Some((claimed, peer));
+        };
+        if found.is_none() {
+            if let Some(queue) = self.queue.take() {
+                state.run.outbox_rounds.remove(&queue);
+            }
+        }
+        if changed {
+            state.save_or_warn();
+        }
+        found
+    }
+
+    /// Sends one claimed item, up to `attempts` times, and records how it
+    /// ended: delivered; failed (refused for good); or back at the head of
+    /// its queue, put off by [`outbox_retry_after`], which ends the round.
+    async fn send(
+        &mut self,
+        transport: &Arc<TransportMode>,
+        operation: idfon_protocol::Operation,
+        peer: idfon_protocol::Peer,
+        attempts: usize,
+    ) -> Sent {
+        let Some(envelope) = operation.outbound.clone() else {
+            return Sent::Next;
+        };
+        let mut result = Err(io::Error::other("no transport attempt"));
+        for attempt in 0..attempts.max(1) {
+            if is_cancelled(&self.store, &operation.operation_id, &operation.identity) {
+                return Sent::Next;
+            }
+            let transport = Arc::clone(transport);
+            let identity = operation.identity.clone();
+            let peer = peer.clone();
+            let envelope = envelope.clone();
+            let policy = operation.delivery.clone();
+            result =
+                tokio::task::spawn_blocking(move || transport.send(&identity, &peer, &envelope, policy.as_ref(), None))
+                    .await
+                    .unwrap_or_else(|error| Err(io::Error::other(error)));
+            if let Err(error) = &result {
+                if refused(error) {
+                    tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
+                }
+            }
+            if result.as_ref().map_or_else(refused, |_| true) {
+                break;
+            }
+            if attempt + 1 < attempts {
+                tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(3))).await;
+            }
+        }
+        if result.is_ok() {
+            // Delivered: the next wait for them may ring their doorbell
+            // again. Only the first send's worker said so, so a peer
+            // reached through the outbox stayed spaced out.
+            doorbell::delivered(&operation.identity, &peer.id);
+        }
+        let mut state = self.store.lock().expect("store mutex poisoned");
+        let sent = match &result {
+            Ok(_) => {
+                set_operation_status(
+                    &mut state,
+                    &operation.operation_id,
+                    &operation.identity,
+                    idfon_protocol::OperationStatus::Delivered,
+                );
+                Sent::Next
+            }
+            Err(error) if refused(error) => {
+                set_operation_failed(&mut state, &operation.operation_id, &operation.identity, "refused");
+                Sent::Next
+            }
+            Err(_) => {
+                set_operation_status(
+                    &mut state,
+                    &operation.operation_id,
+                    &operation.identity,
+                    idfon_protocol::OperationStatus::Queued,
+                );
+                let now = now_secs();
+                if let Some(mut stored) = state
+                    .operations
+                    .iter_mut()
+                    .find(|stored| is_send_operation(stored, &operation.operation_id, &operation.identity))
+                {
+                    if stored.status == idfon_protocol::OperationStatus::Queued {
+                        stored.attempts = stored.attempts.saturating_add(1);
+                        stored.next_attempt_at = Some(now + outbox_retry_after(stored.attempts));
+                    }
+                }
+                if let Some(queue) = self.queue.take() {
+                    state.run.outbox_rounds.remove(&queue);
+                }
+                Sent::Stop
+            }
+        };
+        tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, delivered = result.is_ok(), "outbox send finished");
+        state.save_or_warn();
+        sent
+    }
 }
 
 /// A queued send's envelope as it leaves now, or `None` when it already
 /// is: what it carries outside its signature (this identity's device set,
-/// the swap token, the introduction) as the store holds them now, and,
-/// when this device's endpoint is no longer the one it was signed for,
-/// signed again for the current one (same id, key and content). A send can
-/// wait in the outbox for days; frozen at queue time, the messages queued
-/// before Transfer to New iPhone left the new phone with the old set, the
+/// the swap token, the introduction) as the store holds them now; the
+/// newest capability ticket a send to this peer carried, when the queued
+/// one expired or was replaced since ([`current_ticket`]); and, when this
+/// device's endpoint is no longer the one it was signed for, or the ticket
+/// changed, signed again (same id, key and content). A send can wait in the
+/// outbox for days; frozen at queue time, the messages queued before
+/// Transfer to New iPhone left the new phone with the old set, the
 /// contact's daemon refused them for good (`devices::vouches`), and the
-/// chat was lost. The receiver's checks are unchanged: the set is the one
-/// this identity's key signed for the devices it runs on now.
+/// chat was lost; one with a ticket that expired meanwhile was refused too.
+/// The receiver's checks are unchanged: the set is the one this identity's
+/// key signed for the devices it runs on now, and a ticket is the peer's.
 fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Option<idfon_protocol::MessageEnvelope> {
     let queued = operation.outbound.as_ref()?;
     let identity = state
@@ -2893,11 +3398,13 @@ fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Opt
     envelope.device_set = identity.device_set.clone();
     envelope.introduction = introductions::pending_token(state, &identity.id, peer);
     envelope.swap = swaps::pending_token(state, &identity.id, peer, introductions::epoch_now());
+    envelope.capability_ticket = current_ticket(state, operation, now_secs());
     let moved = identity
         .endpoint_id
         .as_deref()
         .filter(|endpoint| !endpoint.is_empty() && *endpoint != envelope.sender.endpoint_id);
-    if let Some(endpoint) = moved {
+    if moved.is_some() || envelope.capability_ticket != queued.capability_ticket {
+        let endpoint = moved.unwrap_or(&envelope.sender.endpoint_id).to_owned();
         let resigned = state
             .identity_key(&identity.id)
             .map_err(|error| error.to_string())
@@ -2905,7 +3412,8 @@ fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Opt
         match resigned {
             Ok(resigned) => envelope = resigned,
             Err(error) => {
-                tracing::warn!(target: "idfon.daemon", identity = %identity.id, operation_id = %operation.operation_id, error = %error, "a queued message could not be signed for this device's endpoint")
+                tracing::warn!(target: "idfon.daemon", identity = %identity.id, operation_id = %operation.operation_id, error = %error, "a queued message could not be signed again; it leaves as queued");
+                return None;
             }
         }
     }
@@ -2918,96 +3426,55 @@ fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Opt
         operation_id = %operation.operation_id,
         device_set = envelope.device_set != queued.device_set,
         endpoint = envelope.sender.endpoint_id != queued.sender.endpoint_id,
+        ticket = envelope.capability_ticket != queued.capability_ticket,
         "a queued message leaves with what this device holds now"
     );
     Some(envelope)
 }
 
-/// Sends what [`claim_queued`] claimed, each up to `attempts` times.
-fn send_claimed(
-    store: &Arc<Mutex<Store>>,
-    transport: &Arc<TransportMode>,
-    claimed: Vec<idfon_protocol::Operation>,
-    attempts: usize,
-) {
-    for operation in claimed {
-        let store = Arc::clone(store);
-        let transport = Arc::clone(transport);
-        tokio::spawn(async move {
-            let Some(envelope) = operation.outbound.clone() else {
-                return;
-            };
-            let peer = {
-                let state = store.lock().expect("store mutex poisoned");
-                operation
-                    .target
-                    .as_deref()
-                    .and_then(|target| {
-                        state
-                            .peers
-                            .iter()
-                            .find(|peer| peer.identity == operation.identity && peer.id == target)
-                    })
-                    .cloned()
-            };
-            // The peer is gone (deleted): nothing will ever deliver this.
-            let Some(peer) = peer else {
-                let _ = update_operation(
-                    &store,
-                    &operation.operation_id,
-                    &operation.identity,
-                    idfon_protocol::OperationStatus::Failed,
-                );
-                return;
-            };
-            let mut result = Err(io::Error::other("no transport attempt"));
-            for attempt in 0..attempts.max(1) {
-                if is_cancelled(&store, &operation.operation_id, &operation.identity) {
-                    return;
-                }
-                let transport = Arc::clone(&transport);
-                let identity = operation.identity.clone();
-                let peer = peer.clone();
-                let envelope = envelope.clone();
-                let policy = operation.delivery.clone();
-                result = tokio::task::spawn_blocking(move || {
-                    transport.send(&identity, &peer, &envelope, policy.as_ref(), None)
-                })
-                .await
-                .unwrap_or_else(|error| Err(io::Error::other(error)));
-                if let Err(error) = &result {
-                    if refused(error) {
-                        tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
-                    }
-                }
-                if result.as_ref().map_or_else(refused, |_| true) {
-                    break;
-                }
-                if attempt + 1 < attempts {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(3))).await;
-                }
-            }
-            let status = final_send_status(&result, operation.durable);
-            tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, status = ?status, "outbox resume finished");
-            if result.is_ok() {
-                // Delivered: the next wait for them may ring their doorbell
-                // again. Only the first send's worker said so, so a peer
-                // reached through the outbox stayed spaced out.
-                doorbell::delivered(&operation.identity, &peer.id);
-            }
-            let _ = update_operation(&store, &operation.operation_id, &operation.identity, status);
-        });
+/// The capability ticket a queued send leaves with: the newest one a send
+/// to the same peer carried (the app passes the peer's ticket with every
+/// send, so a later send carries a rotated one) when it is still good at
+/// `now` for this message; else the queued one if still good; else none.
+/// An expired ticket is refused by the receiver even when its grant would
+/// let the message in, so a ticket that expired in the outbox is dropped.
+fn current_ticket(state: &Store, operation: &idfon_protocol::Operation, now: u64) -> Option<String> {
+    let queued = operation.outbound.as_ref()?;
+    let good = |token: &str| {
+        idfon_core::CapabilityTicket::decode(token).is_ok_and(|ticket| {
+            !ticket.is_expired(now)
+                && ticket
+                    .conversation()
+                    .is_none_or(|scope| Some(scope) == queued.conversation.as_deref())
+        })
+    };
+    let newest = state
+        .operations
+        .iter()
+        .rev()
+        .filter(|other| other.identity == operation.identity && other.target == operation.target)
+        .filter_map(|other| other.outbound.as_ref()?.capability_ticket.as_deref())
+        .find(|token| good(token));
+    match (newest, queued.capability_ticket.as_deref()) {
+        (Some(newest), _) => Some(newest.to_owned()),
+        (None, Some(token)) if good(token) => Some(token.to_owned()),
+        (None, _) => None,
     }
 }
 
 /// `operation.resume` — retry the outbox now (all peers, or `target`'s). The
 /// app calls it on its own reachability signals (foreground, network change,
 /// opening a chat); the daemon also retries a peer's sends when that peer
-/// messages us.
+/// messages us, and every [`OUTBOX_TICK`] a queue whose head is due. Aimed
+/// at a peer (or room), it makes their queue due at once. Without a target
+/// it is this device's network signal: kept connections are dropped and
+/// iroh re-checks its paths, and only queues whose head is due go. Either
+/// way, failed sends an older build left are healed first.
 fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
+    heal_failed_sends(store);
     // A peer first; else a room's id or name resumes what waits for each of
     // its members (a durable `room.send` queues one send per member).
     let targets: Option<Vec<String>> = request_text(&request.params, "target").map(|target| {
@@ -3025,7 +3492,15 @@ fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Opt
             .iter()
             .map(|target| resume_queued(store, transport, Some(target), None, false, 2))
             .sum(),
-        None => resume_queued(store, transport, None, None, false, 2),
+        None => {
+            if let TransportMode::Iroh(manager) = transport.as_ref() {
+                let forgotten = manager.forget_kept();
+                tracing::info!(target: "idfon.daemon", forgotten, "resume: kept connections dropped; iroh re-checks its paths");
+                let manager = Arc::clone(manager);
+                tokio::spawn(async move { manager.network_change().await });
+            }
+            resume_queued(store, transport, None, None, false, 2)
+        }
     };
     success(request, serde_json::json!({"resumed": resumed}))
 }
@@ -3338,8 +3813,7 @@ fn live_dial_dispatch(
         grant.identity == identity_id
             && grant.subject == peer.id
             && grant.capability == idfon_protocol::Capability::MessageSend
-            && grant.revoked_at.is_none()
-            && !expired(grant.expires_at.as_deref())
+            && in_force(grant)
     });
     if !has_grant {
         return error_response(
@@ -3367,7 +3841,7 @@ fn live_dial_dispatch(
             false,
         );
     }
-    let targets = peer.dial_targets_with(delivery.as_ref());
+    let targets = dialable(peer).dial_targets_with(delivery.as_ref());
     if targets.is_empty() {
         return error_response(
             request.id.clone(),
@@ -3419,6 +3893,88 @@ fn card_address(endpoint_addr: String, direct: bool) -> String {
     endpoint_addr
 }
 
+/// The store's newest migration ([`Store::migrate`]).
+const SCHEMA_VERSION: u32 = 4;
+
+/// How long a contact's direct (IP) addresses are dialed, and shared on
+/// their card, after we learned them. Phones change networks, and a stored
+/// IP outlives the network it was on: dialing it costs a timeout at best
+/// and reaches whoever has that address now at worst. Past this, or when
+/// it is unknown when they were learned (stored before 2026-12-20), only
+/// the relay and the endpoint id are used, and iroh finds the current
+/// paths through our relays. Every message that comes straight from a
+/// contact's device learns its addresses again ([`learn_address`]).
+const DIRECT_ADDRESS_KEEP_SECS: u64 = 7 * 24 * 3600;
+
+/// `endpoint_addr` without its direct addresses when they were learned more
+/// than [`DIRECT_ADDRESS_KEEP_SECS`] ago, or at an unknown time; the relay
+/// and the id stay. A value that is no endpoint address stays as it is.
+fn fresh_address(endpoint_addr: &str, learned_at: Option<u64>, now: u64) -> String {
+    if learned_at.is_some_and(|at| now.saturating_sub(at) <= DIRECT_ADDRESS_KEEP_SECS) {
+        return endpoint_addr.to_owned();
+    }
+    let Ok(mut addr) = serde_json::from_str::<EndpointAddr>(endpoint_addr) else {
+        return endpoint_addr.to_owned();
+    };
+    if !addr.addrs.iter().any(|addr| addr.is_ip()) {
+        return endpoint_addr.to_owned();
+    }
+    addr.addrs.retain(|addr| !addr.is_ip());
+    serde_json::to_string(&addr).expect("endpoint address serializes")
+}
+
+/// `peer` as it is dialed: each device's address [`fresh_address`].
+fn dialable(peer: &idfon_protocol::Peer) -> idfon_protocol::Peer {
+    let now = now_secs();
+    let mut peer = peer.clone();
+    if let Some(address) = peer.endpoint_addr.as_mut() {
+        *address = fresh_address(address, peer.endpoint_addr_at, now);
+    }
+    for device in &mut peer.devices {
+        if let Some(address) = device.endpoint_addr.as_mut() {
+            *address = fresh_address(address, device.endpoint_addr_at, now);
+        }
+    }
+    peer
+}
+
+/// A message that came straight from `endpoint`, one of `peer_id`'s stored
+/// devices: keep the connection's view of its address (`address`, which
+/// the transport sets only when the QUIC remote is that endpoint), dated,
+/// so its direct addresses stay fresh while the contact is in touch. Never
+/// adds an endpoint (those come only from the signed device set). Rewrites
+/// only a changed address or one learned over a day ago. Returns whether
+/// the store changed.
+fn learn_address(state: &mut Store, peer_id: &str, endpoint: &str, address: &str) -> bool {
+    const RELEARN_SECS: u64 = 24 * 3600;
+    if address.len() > MAX_REQUEST_ADDR_BYTES
+        || !serde_json::from_str::<EndpointAddr>(address).is_ok_and(|parsed| parsed.id.to_string() == endpoint)
+    {
+        return false;
+    }
+    let now = now_secs();
+    let stale = |stored: &Option<String>, at: Option<u64>| {
+        stored.as_deref() != Some(address) || at.is_none_or(|at| now.saturating_sub(at) > RELEARN_SECS)
+    };
+    let mut changed = false;
+    for peer in state.peers.iter_mut().filter(|peer| peer.id == peer_id) {
+        if peer.endpoint_id.as_deref() == Some(endpoint) {
+            if stale(&peer.endpoint_addr, peer.endpoint_addr_at) {
+                peer.endpoint_addr = Some(address.to_owned());
+                peer.endpoint_addr_at = Some(now);
+                changed = true;
+            }
+        } else if let Some(device) = peer.devices.iter_mut().find(|device| device.endpoint_id == endpoint) {
+            if stale(&device.endpoint_addr, device.endpoint_addr_at) {
+                device.endpoint_addr = Some(address.to_owned());
+                device.endpoint_addr_at = Some(now);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// The request's `direct` flag: include our IP addresses in the card.
 fn request_direct(request: &Request) -> bool {
     request
@@ -3462,7 +4018,10 @@ fn peer_card(peer: &idfon_protocol::Peer) -> Option<idfon_protocol::ContactTicke
         version: 1,
         account_id: peer.id.clone(),
         endpoint_id: peer.endpoint_id.clone()?,
-        endpoint_addr: card_address(peer.endpoint_addr.clone()?, false),
+        endpoint_addr: card_address(
+            fresh_address(peer.endpoint_addr.as_deref()?, peer.endpoint_addr_at, now_secs()),
+            false,
+        ),
         label: Some(peer.name.clone()),
         device_class: None,
         capabilities: vec![],
@@ -3834,7 +4393,7 @@ impl AccountResolver for PeerStoreResolver {
                     || peer.aliases.iter().any(|alias| alias == account)
                     || peer.knows_endpoint(account))
         })?;
-        let (_, address) = peer.dial_targets().into_iter().next()?;
+        let (_, address) = dialable(peer).dial_targets().into_iter().next()?;
         serde_json::from_str(&address).ok()
     }
 }
@@ -4607,6 +5166,7 @@ fn dispatch_with_transport(
         "room.call.status" => room_calls::status(&request, store),
         "room.call.peer_lost" => room_calls::peer_lost(&request, store, transport),
         "operation.get" => operation_get(&request, store),
+        "operation.find" => operation_find(&request, store),
         "operation.wait" => operation_wait(&request, store),
         "operation.cancel" => operation_cancel(&request, store),
         "operation.resume" => operation_resume(&request, store, transport),
@@ -5313,8 +5873,7 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
                 grant.identity == identity.id
                     && grant.subject == *member
                     && grant.capability == idfon_protocol::Capability::MessageSend
-                    && grant.revoked_at.is_none()
-                    && !expired(grant.expires_at.as_deref())
+                    && in_force(grant)
             })
         }) {
             return None;
@@ -5369,6 +5928,9 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             outbound: Some(envelope.clone()),
             delivery: None,
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         };
         if !time_bound {
             state.operations.push(operation.clone());
@@ -6154,6 +6716,9 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         outbound: Some(envelope.clone()),
         delivery: delivery_policy.clone(),
         durable,
+        attempts: 0,
+        next_attempt_at: None,
+        failure: None,
     };
     // A time-bound send leaves no operation, and saves only a new grant.
     let result = if !time_bound {
@@ -6187,6 +6752,22 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     );
     let operation_id = operation.operation_id.clone();
     let response_message_id = envelope.message_id.clone();
+    if durable && !time_bound {
+        // An outbox item from the start: it goes in queue order with what
+        // waits for this peer already (`OutboxRound`), and a new send makes
+        // that queue due at once (the user is writing to them now).
+        let queue = (identity.id.clone(), peer.id.clone());
+        make_due(
+            &mut store.lock().expect("store mutex poisoned"),
+            Some(&queue.0),
+            &queue.1,
+        );
+        start_round(store, transport, &queue, retries + 1);
+        return success(
+            request,
+            serde_json::json!({"operation_id": operation.operation_id, "message_id": response_message_id, "status": "queued", "authenticated": true}),
+        );
+    }
     let worker_store = Arc::clone(store);
     let worker_transport = Arc::clone(transport);
     let worker_envelope = envelope.clone();
@@ -6293,9 +6874,18 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         }
         if !time_bound {
             let identity = worker_identity.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
-                    .await;
+            let reason = failure_reason(&delivery);
+            let _ = tokio::task::spawn_blocking(move || {
+                if status == idfon_protocol::OperationStatus::Failed {
+                    let mut state = worker_store.lock().expect("store mutex poisoned");
+                    set_operation_failed(&mut state, &operation_id, &identity, reason);
+                    state.save_or_warn();
+                    Ok(())
+                } else {
+                    update_operation(&worker_store, &operation_id, &identity, status)
+                }
+            })
+            .await;
         }
     });
     success(
@@ -6430,9 +7020,21 @@ fn set_operation_status(
         return;
     }
     tracing::info!(target: "idfon.daemon", identity = %identity, operation_id = %operation_id, message_id = ?operation.message_id, status = ?status, "operation state changed");
+    if status != idfon_protocol::OperationStatus::Failed {
+        operation.failure = None;
+    }
+    if !matches!(
+        status,
+        idfon_protocol::OperationStatus::Queued | idfon_protocol::OperationStatus::Transmitting
+    ) {
+        // Out of the outbox: no round counts for it any more.
+        operation.attempts = 0;
+        operation.next_attempt_at = None;
+    }
     operation.status = status.clone();
     operation.updated_at = now();
     let message_id = operation.message_id.clone();
+    let failure = operation.failure.clone();
     let event_number = next_event_number(&state.events);
     let cursor = format!("cur_{event_number:020}");
     state.events.push(idfon_protocol::Event {
@@ -6441,11 +7043,35 @@ fn set_operation_status(
         r#type: "operation.state_changed".into(),
         timestamp: now(),
         identity: "default".into(),
-        data: serde_json::json!({"operation_id": operation_id, "status": status, "message_id": message_id}),
+        data: serde_json::json!({"operation_id": operation_id, "status": status, "message_id": message_id, "failure": failure}),
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
         state.events.remove_range(..excess);
+    }
+}
+
+/// The send ends `failed` for `reason` (`Operation::failure`), with its
+/// event, under a held store lock (no save).
+fn set_operation_failed(state: &mut Store, operation_id: &str, identity: &str, reason: &str) {
+    if let Some(mut operation) = state
+        .operations
+        .iter_mut()
+        .find(|operation| is_send_operation(operation, operation_id, identity))
+    {
+        if operation.status == idfon_protocol::OperationStatus::Cancelled {
+            return;
+        }
+        operation.failure = Some(reason.to_owned());
+    }
+    set_operation_status(state, operation_id, identity, idfon_protocol::OperationStatus::Failed);
+}
+
+/// Why a send that did not deliver failed (`Operation::failure`).
+fn failure_reason(delivery: &io::Result<idfon_protocol::MessageAck>) -> &'static str {
+    match delivery {
+        Err(error) if refused(error) => "refused",
+        _ => "unreachable",
     }
 }
 
@@ -6546,6 +7172,13 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             remote.as_deref().map(|remote| (remote, address.as_deref())),
         ) {
             tracing::info!(target: "idfon.daemon", sender = %envelope.sender.peer_id, version = set.version(), "contact's devices updated from their signed set");
+            state.save_or_warn();
+        }
+    }
+    // Straight from one of their devices (vouched for above): its current
+    // address, so the direct ones stay fresh (`DIRECT_ADDRESS_KEEP_SECS`).
+    if let (Some(remote), Some(address)) = (remote.as_deref(), transport_remote_addr(&request.params)) {
+        if learn_address(&mut state, &envelope.sender.peer_id, remote, &address) {
             state.save_or_warn();
         }
     }
@@ -6802,6 +7435,9 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         outbound: None,
         delivery: None,
         durable: false,
+        attempts: 0,
+        next_attempt_at: None,
+        failure: None,
     };
     state.received.push(ReceivedKey::new(
         &receiving_identity,
@@ -7049,6 +7685,7 @@ fn admit_by_swap(
             peer_id: sender,
             endpoint_id: &envelope.sender.endpoint_id,
             endpoint_addr: Some(remote_addr),
+            endpoint_addr_at: Some(now_secs()),
             device_set: envelope.device_set.clone(),
             name,
             introduced_by: held
@@ -7348,6 +7985,8 @@ struct Admitted<'a> {
     endpoint_id: &'a str,
     /// The connection's view of their address (JSON text), if any.
     endpoint_addr: Option<String>,
+    /// When the connection showed it (Unix seconds).
+    endpoint_addr_at: Option<u64>,
     /// Their signed device set (a `d1.` token), if their messages brought
     /// one: a new record dials what it names.
     device_set: Option<String>,
@@ -7381,6 +8020,8 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
             let mut peer = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: who.endpoint_addr.as_ref().and(who.endpoint_addr_at),
                 id: who.peer_id.into(),
                 identity: identity.into(),
                 name: who.name,
@@ -7563,6 +8204,11 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             peer_id: &held.peer_id,
             endpoint_id: &held.endpoint_id,
             endpoint_addr: held.endpoint_addr.clone(),
+            // Seen on the connection of their latest message.
+            endpoint_addr_at: held
+                .messages
+                .last()
+                .and_then(|message| message.received_at.parse().ok()),
             device_set: held.device_set.clone(),
             name,
             // Accepting a request that carried an introduction keeps it on
@@ -7770,8 +8416,7 @@ fn has_grant_for_conversation(
                 .conversation
                 .as_deref()
                 .is_none_or(|scope| Some(scope) == conversation)
-            && grant.revoked_at.is_none()
-            && !expired(grant.expires_at.as_deref())
+            && in_force(grant)
     })
 }
 
@@ -7905,8 +8550,10 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
-    let expires_at = match stored_expiry(&request.params) {
-        Ok(expires_at) => expires_at,
+    let times = stored_expiry(&request.params)
+        .and_then(|expires_at| Ok((expires_at, stored_time(&request.params, "active_at")?)));
+    let (expires_at, active_at) = match times {
+        Ok((expires_at, active_at)) => (expires_at, active_at.unwrap_or_else(|| "0".into())),
         Err(message) => {
             return error_response(
                 request.id.clone(),
@@ -7935,12 +8582,7 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             .get("conversation")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
-        active_at: request
-            .params
-            .get("active_at")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("0")
-            .into(),
+        active_at,
         expires_at,
         revision,
         revoked_at: None,
@@ -8119,11 +8761,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
     // pairing time — the callee's Answer button remains the consent gate.
     let granted = |cap: &idfon_protocol::Capability| {
         state.grants.iter().any(|grant| {
-            grant.identity == identity
-                && grant.subject == peer
-                && grant.capability == *cap
-                && grant.revoked_at.is_none()
-                && !expired(grant.expires_at.as_deref())
+            grant.identity == identity && grant.subject == peer && grant.capability == *cap && in_force(grant)
         })
     };
     let allowed = if capability == idfon_protocol::Capability::LiveAudioSubscribe {
@@ -9089,6 +9727,8 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
     let mut peer = idfon_protocol::Peer {
         device_set: None,
         doorbell_key: None,
+        doorbell_key_issued_at: None,
+        endpoint_addr_at: None,
         id,
         identity,
         name,
@@ -9138,6 +9778,12 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         introduced_by: None,
         share: None,
     };
+    // The addresses given here are learned now: the newest we have.
+    let now = now_secs();
+    peer.endpoint_addr_at = peer.endpoint_addr.as_ref().map(|_| now);
+    for device in &mut peer.devices {
+        device.endpoint_addr_at = device.endpoint_addr.as_ref().map(|_| now);
+    }
     // Re-adding keeps who introduced them; a card says their sharing
     // preference (absent = ok), otherwise the last known one stays.
     let existing = state
@@ -9244,6 +9890,8 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             let reciprocal = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: source.public_key.clone().unwrap_or_default(),
                 identity: remote.id.clone(),
                 name: source.name.clone(),
@@ -9616,6 +10264,7 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             );
         }
         peer.endpoint_addr = Some(endpoint_addr.into());
+        peer.endpoint_addr_at = Some(now_secs());
     }
     if let Some(pinned) = request.params.get("pinned").and_then(serde_json::Value::as_bool) {
         peer.pinned = pinned;
@@ -9760,6 +10409,8 @@ fn peer_device_from_params(request: &Request) -> Result<idfon_protocol::PeerDevi
         .unwrap_or_default();
     Ok(idfon_protocol::PeerDevice {
         endpoint_id,
+        // Learned now, from whoever adds the device.
+        endpoint_addr_at: endpoint_addr.as_ref().map(|_| now_secs()),
         endpoint_addr,
         label,
         device_class,
@@ -10076,6 +10727,88 @@ fn operation_get(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     }
 }
 
+/// `operation.find { idempotency_key, to?, identity? }`: this daemon's own
+/// send (a `message.send`, or one member's of a `room.send`, whose key is
+/// `<key>:<member>`) under that key, as `operation.get` returns it, with its
+/// id and status. For a client that kept a message's key but not its
+/// operation id (the apps' failed bubbles from builds before 2026-12-20,
+/// which the daemon may heal: `heal_failed_sends`). `to` (a peer id, name or
+/// alias) and `identity` narrow it; a key that several peers' sends use
+/// without `to` is ambiguous. The newest send under the key wins. Local
+/// only, as `operation.get`.
+fn operation_find(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    let Some(key) = request_text(&request.params, "idempotency_key").filter(|key| !key.is_empty()) else {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "idempotency_key is required".into(),
+            false,
+        );
+    };
+    let identity = request
+        .params
+        .get("identity")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let state = store.lock().expect("store mutex poisoned");
+    let to = request_text(&request.params, "to").map(|to| {
+        let mut targets: Vec<String> = state
+            .peers
+            .iter()
+            .filter(|peer| identity.as_deref().is_none_or(|identity| peer.identity == identity))
+            .filter(|peer| peer_matches(peer, &to))
+            .map(|peer| peer.id.clone())
+            .collect();
+        targets.push(to);
+        targets
+    });
+    let found: Vec<&idfon_protocol::Operation> = state
+        .operations
+        .iter()
+        .filter(|operation| {
+            operation.outbound.is_some()
+                && operation.idempotency_key.as_deref() == Some(key.as_str())
+                && identity
+                    .as_deref()
+                    .is_none_or(|identity| operation.identity == identity)
+                && to
+                    .as_ref()
+                    .is_none_or(|targets| operation.target.as_ref().is_some_and(|target| targets.contains(target)))
+        })
+        .collect();
+    let peers: HashSet<(&str, Option<&str>)> = found
+        .iter()
+        .map(|operation| (operation.identity.as_str(), operation.target.as_deref()))
+        .collect();
+    if peers.len() > 1 {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::AmbiguousPeer,
+            "sends to several peers use this key; give `to`".into(),
+            false,
+        );
+    }
+    match found.last() {
+        Some(operation) => success(
+            request,
+            serde_json::json!({
+                "operation_id": operation.operation_id,
+                "status": operation.status,
+                "operation": operation,
+            }),
+        ),
+        None => error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "operation not found".into(),
+            false,
+        ),
+    }
+}
+
 fn wait_event(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     events_page(request, store, Some(1))
 }
@@ -10292,7 +11025,12 @@ fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
             idfon_core::sign_state_sync(&key, account_id, batch_id, events),
         )
     };
-    let Some(address) = peer.dial_targets().into_iter().next().map(|(_, address)| address) else {
+    let Some(address) = dialable(&peer)
+        .dial_targets()
+        .into_iter()
+        .next()
+        .map(|(_, address)| address)
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -10706,19 +11444,30 @@ fn now() -> String {
 }
 
 /// Whether a stored expiry (a grant's, a policy's) has passed, read as a
-/// time: epoch seconds or RFC 3339 (`idfon_core::expiry_epoch`). They were
-/// compared as strings with `now()`, so an RFC 3339 or millisecond value
-/// never passed. Anything unreadable has passed: unknown is not fresh.
+/// time: epoch seconds, milliseconds or RFC 3339 (`idfon_core::expiry_epoch`).
+/// They were compared as strings with `now()`, so an RFC 3339 or millisecond
+/// value never passed. Anything unreadable has passed: unknown is not fresh.
 fn expired(expires_at: Option<&str>) -> bool {
     expires_at.is_some_and(|value| idfon_core::expiry_passed(value, now_secs()))
 }
 
-/// The `expires_at` param as it is stored: epoch seconds, from epoch
-/// seconds (a string or a number) or an RFC 3339 time. Anything else is
-/// refused before it is stored (a number used to be dropped, which left
-/// the grant without an end).
-fn stored_expiry(params: &serde_json::Value) -> Result<Option<String>, String> {
-    let value = match params.get("expires_at") {
+/// Whether a grant counts now: not revoked, started (`active_at` at or
+/// before now) and not expired. `active_at` was never checked, so a grant
+/// set to start later counted at once; one that doesn't read as a time
+/// hasn't started (fail closed).
+fn in_force(grant: &idfon_protocol::CapabilityGrant) -> bool {
+    let now = now_secs();
+    grant.revoked_at.is_none()
+        && idfon_core::expiry_epoch(&grant.active_at).is_some_and(|start| start <= now)
+        && !expired(grant.expires_at.as_deref())
+}
+
+/// A grant time param (`expires_at`, `active_at`) as it is stored: epoch
+/// seconds, from epoch seconds or milliseconds (a string or a number) or an
+/// RFC 3339 time; `None` when absent. Anything else is refused before it is
+/// stored.
+fn stored_time(params: &serde_json::Value, name: &str) -> Result<Option<String>, String> {
+    let value = match params.get(name) {
         None | Some(serde_json::Value::Null) => return Ok(None),
         Some(serde_json::Value::String(value)) => value.clone(),
         Some(serde_json::Value::Number(value)) => value.to_string(),
@@ -10726,7 +11475,20 @@ fn stored_expiry(params: &serde_json::Value) -> Result<Option<String>, String> {
     };
     idfon_core::expiry_epoch(&value)
         .map(|seconds| Some(seconds.to_string()))
-        .ok_or_else(|| "expires_at must be epoch seconds or an RFC 3339 time".to_owned())
+        .ok_or_else(|| format!("{name} must be epoch seconds, milliseconds or an RFC 3339 time"))
+}
+
+/// A stored grant or policy time in its canonical form (epoch seconds), or
+/// `None` when it already is one, or reads as no time at all.
+fn canonical_time(value: &str) -> Option<String> {
+    let seconds = idfon_core::expiry_epoch(value)?.to_string();
+    (seconds != value).then_some(seconds)
+}
+
+/// The `expires_at` param as it is stored ([`stored_time`]). A number used
+/// to be dropped, which left the grant without an end.
+fn stored_expiry(params: &serde_json::Value) -> Result<Option<String>, String> {
+    stored_time(params, "expires_at")
 }
 
 fn now_secs() -> u64 {
@@ -11438,6 +12200,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let wait = |params: serde_json::Value| -> serde_json::Value {
@@ -11523,6 +12288,8 @@ mod tests {
         idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: id.into(),
             identity: identity.into(),
             name: name.into(),
@@ -11836,6 +12603,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "p1".into(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -12090,6 +12859,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: peer_id.clone(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -12223,6 +12994,8 @@ mod tests {
             let mut peer = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: Some(now_secs()),
                 id: account_id.into(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -12350,6 +13123,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "caller".into(),
                 identity: "default".into(),
                 name: "Caller".into(),
@@ -12483,6 +13258,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "consumer".into(),
                 identity: "e2e".into(),
                 name: "Consumer".into(),
@@ -12549,6 +13326,8 @@ mod tests {
             let mut peer = idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: Some(now_secs()),
                 id: account_id.into(),
                 identity: "default".into(),
                 name: "Producer".into(),
@@ -12693,6 +13472,8 @@ mod tests {
         state.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: peer_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -13345,6 +14126,7 @@ mod tests {
         peer.devices = vec![idfon_protocol::PeerDevice {
             endpoint_id: phone.clone(),
             endpoint_addr: Some(address(&phone)),
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -14000,6 +14782,8 @@ mod tests {
         store.lock().unwrap().peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: sender_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -14176,6 +14960,8 @@ mod tests {
         store.lock().unwrap().peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: sender_id.clone(),
             identity: "default".into(),
             name: "MacApp".into(),
@@ -14238,6 +15024,8 @@ mod tests {
         state.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: sender_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -14346,6 +15134,8 @@ mod tests {
         state.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: peer_id.clone(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -14461,6 +15251,9 @@ mod tests {
                 ..Default::default()
             }),
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         state.save(&dir).unwrap();
         let restored = Store::load(&dir).unwrap();
@@ -14770,6 +15563,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "peer-1".into(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -15018,7 +15813,7 @@ mod tests {
             store.peers.iter().all(|p| p.call_mode.is_none()),
             "legacy field dropped"
         );
-        assert!(store.ring_score_v1);
+        assert_eq!(store.schema_version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -15043,6 +15838,8 @@ mod tests {
                 store.peers.push(idfon_protocol::Peer {
                     device_set: None,
                     doorbell_key: None,
+                    doorbell_key_issued_at: None,
+                    endpoint_addr_at: None,
                     id: id.into(),
                     identity: "default".into(),
                     name: id.into(),
@@ -15074,6 +15871,7 @@ mod tests {
                     _ => {}
                 }
             }
+            json["schema_version"] = 0.into();
             json["ring_score_v1"] = false.into();
             json["call_mode_auto_v1"] = auto_v1.into();
             json.to_string()
@@ -15096,6 +15894,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: identity.public_key.clone().unwrap(),
                 identity: identity.id,
                 name: "Self".into(),
@@ -15209,6 +16009,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         let response = dispatch(
             Request {
@@ -15372,11 +16175,38 @@ mod tests {
             .find(|grant| grant.subject == "future-rfc")
             .and_then(|grant| grant.expires_at.clone());
         assert_eq!(stored.as_deref(), Some("32472144000"), "stored as epoch seconds");
-        for bad in ["soon", "1766000000000", ""] {
+        assert!(
+            grant("millis", (later * 1000).into()).ok,
+            "a large number is milliseconds"
+        );
+        assert!(allowed("millis"));
+        assert!(grant("past-millis", "1600000000000".into()).ok);
+        assert!(!allowed("past-millis"));
+        for bad in ["soon", "253402300800000", ""] {
             let refused = grant("bad", bad.into());
             assert!(!refused.ok, "{bad:?} is no expiry");
         }
+        let refused = rpc_call(
+            &store,
+            "access.grant",
+            serde_json::json!({"subject": "bad", "capability": "message.send", "active_at": "tomorrow"}),
+        );
+        assert!(!refused.ok, "active_at is a time too");
         assert!(!store.lock().unwrap().grants.iter().any(|grant| grant.subject == "bad"));
+        // A grant that starts later doesn't count yet (active_at was never
+        // checked); one that started does.
+        let starts = |subject: &str, active_at: u64| {
+            rpc_call(
+                &store,
+                "access.grant",
+                serde_json::json!({"subject": subject, "capability": "message.send", "active_at": active_at}),
+            )
+            .ok
+        };
+        assert!(starts("later", later));
+        assert!(!allowed("later"), "not started");
+        assert!(starts("started", now_secs() - 60));
+        assert!(allowed("started"));
         // As older builds stored them: a passed RFC 3339 time, milliseconds.
         for (subject, expires_at) in [("old-rfc", "2020-01-01T00:00:00Z"), ("old-ms", "1600000000000")] {
             store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
@@ -15391,6 +16221,38 @@ mod tests {
             });
             assert!(!allowed(subject), "{subject} has passed");
         }
+        // A reload rewrites what older builds stored as epoch seconds,
+        // without changing what any grant means.
+        let mut state = store.lock().unwrap();
+        state.grants.push(idfon_protocol::CapabilityGrant {
+            capability: send.clone(),
+            identity: DEFAULT_IDENTITY.into(),
+            subject: "old-garbage".into(),
+            conversation: None,
+            active_at: "whenever".into(),
+            expires_at: Some("soon".into()),
+            revision: 1,
+            revoked_at: None,
+        });
+        state.save(&dir).unwrap();
+        drop(state);
+        let reloaded = Store::load(&dir).unwrap();
+        let times = |subject: &str| {
+            reloaded
+                .grants
+                .iter()
+                .find(|grant| grant.subject == subject)
+                .map(|grant| (grant.active_at.clone(), grant.expires_at.clone().unwrap_or_default()))
+                .unwrap()
+        };
+        assert_eq!(times("old-rfc"), ("0".into(), "1577836800".into()));
+        assert_eq!(times("old-ms"), ("0".into(), "1600000000".into()));
+        assert_eq!(times("old-garbage"), ("253402300799".into(), "0".into()));
+        assert_eq!(times("future-rfc").1, "32472144000");
+        for subject in ["old-rfc", "old-ms", "old-garbage"] {
+            assert!(!has_grant(&reloaded, DEFAULT_IDENTITY, subject, &send), "{subject}");
+        }
+        assert!(has_grant(&reloaded, DEFAULT_IDENTITY, "future-rfc", &send));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15470,6 +16332,8 @@ mod tests {
         let peer = idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: "alice".into(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -15630,6 +16494,8 @@ mod tests {
         let peer = |id: &str, endpoint: &str| idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: id.into(),
             identity: "default".into(),
             name: id.into(),
@@ -16510,6 +17376,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         }
     }
 
@@ -16808,6 +17677,8 @@ mod tests {
         store.peers.push(idfon_protocol::Peer {
             device_set: None,
             doorbell_key: None,
+            doorbell_key_issued_at: None,
+            endpoint_addr_at: None,
             id: "peer-1".into(),
             identity: "default".into(),
             name: "Alice".into(),
@@ -16850,6 +17721,8 @@ mod tests {
             store.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: id.into(),
                 identity: "default".into(),
                 name: "same".into(),
@@ -16909,6 +17782,7 @@ mod tests {
         bob.devices.push(idfon_protocol::PeerDevice {
             endpoint_id: mac.to_string(),
             endpoint_addr: None,
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -16953,6 +17827,7 @@ mod tests {
         bob.devices.push(idfon_protocol::PeerDevice {
             endpoint_id: mac.to_string(),
             endpoint_addr: None,
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -16991,6 +17866,7 @@ mod tests {
         bob.devices.push(idfon_protocol::PeerDevice {
             endpoint_id: mac.clone(),
             endpoint_addr: None,
+            endpoint_addr_at: None,
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -17043,6 +17919,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: "peer-b".into(),
                 identity: "default".into(),
                 name: "Bob".into(),
@@ -17146,6 +18024,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: bob.clone(),
                 identity: "default".into(),
                 name: "bob".into(),
@@ -17286,6 +18166,8 @@ mod tests {
             state.peers.push(idfon_protocol::Peer {
                 device_set: None,
                 doorbell_key: None,
+                doorbell_key_issued_at: None,
+                endpoint_addr_at: None,
                 id: bob.clone(),
                 identity: "default".into(),
                 name: "bob".into(),
@@ -17365,19 +18247,52 @@ mod tests {
             "plain: fails as before"
         );
         assert!(fake.messages().is_empty());
-        // Still unreachable: a resume tries and puts it back in the outbox.
+        // Put off after the failed round: 5 s, then doubling.
+        let put_off = |operation_id: &str| {
+            let state = store.lock().unwrap();
+            let operation = state
+                .operations
+                .iter()
+                .find(|op| op.operation_id == operation_id)
+                .unwrap()
+                .clone();
+            (
+                operation.attempts,
+                operation.next_attempt_at.map(|at| at.saturating_sub(now_secs())),
+            )
+        };
+        assert!(
+            matches!(put_off(&waiting_id), (1, Some(4..=5))),
+            "{:?}",
+            put_off(&waiting_id)
+        );
+        // A resume without a target leaves a queue that is put off alone.
+        assert_eq!(rpc("operation.resume", serde_json::json!({}))["resumed"], 0);
+        // Still unreachable: a resume aimed at bob tries at once and puts it
+        // back in the outbox, put off longer.
         assert_eq!(
             rpc("operation.resume", serde_json::json!({"target": "bob"}))["resumed"],
             1
         );
         wait_for_attempts(&runtime, &store, &waiting_id, 2);
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Queued);
+        assert!(
+            matches!(put_off(&waiting_id), (2, Some(9..=10))),
+            "{:?}",
+            put_off(&waiting_id)
+        );
 
-        // Bob becomes reachable; two overlapping triggers deliver it once.
+        // Bob becomes reachable, and the put-off has run out; two
+        // overlapping triggers deliver it once.
         {
             let mut state = store.lock().unwrap();
             state.peers[0].endpoint_id = Some(bob_endpoint.to_string());
             state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(bob_endpoint)).unwrap());
+            for mut operation in state.operations.iter_mut() {
+                if operation.next_attempt_at.is_some() {
+                    operation.next_attempt_at = Some(now_secs() - 1);
+                }
+            }
         }
         assert_eq!(
             rpc("operation.resume", serde_json::json!({})),
@@ -17571,7 +18486,7 @@ mod tests {
             state.peers[0].endpoint_id = Some(endpoint.to_string());
             state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
         }
-        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 1);
         wait_for_attempts(&runtime, &store, &operation_id, 2);
         let delivered = fake.messages();
         assert_eq!(delivered.len(), 1, "the queued send was sent");
@@ -17587,6 +18502,9 @@ mod tests {
 
         // A store from before `op_in_`: the received record holds our send's
         // id and comes first. The send is still the one resumed.
+        wait_until(&runtime, "the round ends", || {
+            store.lock().unwrap().run.outbox_rounds.is_empty()
+        });
         {
             let mut state = store.lock().unwrap();
             let mut old = state.operations[0].clone();
@@ -17653,6 +18571,580 @@ mod tests {
         }
     }
 
+    /// Polls `done` until it holds, for at most 10 s.
+    fn wait_until(runtime: &tokio::runtime::Runtime, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}: not within 10 s");
+            runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
+        }
+    }
+
+    /// A store, a fake transport and a contact `bob` we may message.
+    fn outbox_fixture(name: &str) -> (PathBuf, Arc<Mutex<Store>>, FakeTransport, Arc<TransportMode>, String) {
+        let dir = temp_dir(name);
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let fake = FakeTransport::default();
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let bob_key = idfon_core::IdentityKey::generate();
+        let bob = bob_key.peer_id();
+        {
+            let mut state = store.lock().unwrap();
+            let mut peer = test_peer(&bob, DEFAULT_IDENTITY, "bob");
+            let endpoint = endpoint_of(&bob_key);
+            peer.endpoint_id = Some(endpoint.to_string());
+            peer.endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
+            state.peers.push(peer);
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: idfon_protocol::Capability::MessageSend,
+                identity: DEFAULT_IDENTITY.into(),
+                subject: bob.clone(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: None,
+                revision: 1,
+                revoked_at: None,
+            });
+        }
+        (dir, store, fake, transport, bob)
+    }
+
+    /// An outbox item for `target` as an older build may have left it.
+    fn stored_send(
+        id: &str,
+        key: &str,
+        target: &str,
+        status: idfon_protocol::OperationStatus,
+    ) -> idfon_protocol::Operation {
+        let signer = idfon_core::IdentityKey::generate();
+        let envelope = idfon_core::sign_message(
+            &signer,
+            "endpoint-a",
+            id,
+            idfon_protocol::MessageContent::Text { text: id.into() },
+            key,
+            None,
+        )
+        .unwrap();
+        idfon_protocol::Operation {
+            identity: DEFAULT_IDENTITY.into(),
+            operation_id: id.into(),
+            method: "message.send".into(),
+            status,
+            target: Some(target.into()),
+            request_fingerprint: None,
+            created_at: now(),
+            updated_at: now(),
+            idempotency_key: Some(key.into()),
+            message_id: Some(id.into()),
+            outbound: Some(envelope),
+            delivery: None,
+            durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
+        }
+    }
+
+    fn operation_named(store: &Arc<Mutex<Store>>, id: &str) -> idfon_protocol::Operation {
+        store
+            .lock()
+            .unwrap()
+            .operations
+            .iter()
+            .find(|operation| operation.operation_id == id)
+            .unwrap()
+            .clone()
+    }
+
+    /// A peer's outbox goes one item at a time, in queue order. While the
+    /// peer is unreachable only the head is tried (each new send makes the
+    /// queue due and tries the head again; the items behind it wait), and
+    /// once the peer is reachable the items leave in the order they were
+    /// queued: a later control never lands before an earlier one.
+    #[test]
+    fn a_peers_outbox_goes_in_order_one_at_a_time() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-order");
+        fake.set_mode(idfon_core::transport::FakeMode::Fail);
+        let mut ids = Vec::new();
+        for (index, text) in ["one", "two", "three"].into_iter().enumerate() {
+            let sent = dispatch_with_transport(
+                rpc(
+                    "message.send",
+                    serde_json::json!({"to": bob, "text": text, "idempotency_key": format!("k-{text}"), "durable": true, "retries": 0}),
+                ),
+                &store,
+                Some(&transport),
+            );
+            ids.push(result_of(&sent)["operation_id"].as_str().unwrap().to_owned());
+            wait_until(&runtime, "the round ends", || {
+                fake.attempts() == index + 1 && store.lock().unwrap().run.outbox_rounds.is_empty()
+            });
+        }
+        assert_eq!(fake.attempts(), 3, "the head each time, never the items behind it");
+        assert_eq!(operation_named(&store, &ids[0]).attempts, 3);
+        for id in &ids[1..] {
+            let operation = operation_named(&store, id);
+            assert_eq!(
+                (operation.status, operation.attempts),
+                (idfon_protocol::OperationStatus::Queued, 0)
+            );
+        }
+        fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 3);
+        wait_until(&runtime, "all delivered", || {
+            ids.iter()
+                .all(|id| operation_named(&store, id).status == idfon_protocol::OperationStatus::Delivered)
+        });
+        let texts: Vec<String> = fake
+            .messages()
+            .into_iter()
+            .map(|message| {
+                let idfon_protocol::MessageContent::Text { text } = message.content;
+                text
+            })
+            .collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+        let head = operation_named(&store, &ids[0]);
+        assert_eq!(
+            (head.attempts, head.next_attempt_at),
+            (0, None),
+            "delivered: no round counts"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A durable send undelivered past the outbox's age limit ends failed
+    /// (`too_old`) instead of being tried for ever, and the next one goes.
+    #[test]
+    fn an_outbox_item_past_the_age_limit_ends_failed() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-age");
+        {
+            let mut state = store.lock().unwrap();
+            let mut old = stored_send("old", "k-old", &bob, idfon_protocol::OperationStatus::Queued);
+            old.created_at = (now_secs() - OUTBOX_MAX_AGE_SECS - 60).to_string();
+            state.operations.push(old);
+            let mut unreadable = stored_send(
+                "unreadable",
+                "k-unreadable",
+                &bob,
+                idfon_protocol::OperationStatus::Queued,
+            );
+            unreadable.created_at = "yesterday".into();
+            state.operations.push(unreadable);
+            state.operations.push(stored_send(
+                "fresh",
+                "k-fresh",
+                &bob,
+                idfon_protocol::OperationStatus::Queued,
+            ));
+        }
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 3);
+        wait_until(&runtime, "the fresh one delivered", || {
+            operation_named(&store, "fresh").status == idfon_protocol::OperationStatus::Delivered
+        });
+        for id in ["old", "unreadable"] {
+            let operation = operation_named(&store, id);
+            assert_eq!(operation.status, idfon_protocol::OperationStatus::Failed);
+            assert_eq!(operation.failure.as_deref(), Some("too_old"));
+        }
+        assert_eq!(fake.messages().len(), 1, "only the fresh one left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Durable sends an older build failed (no `failure`) are healed at
+    /// start and on resume: one the user sent again since (the apps resend a
+    /// failed bubble as `<message key>:<uuid>`) is cancelled as superseded,
+    /// one made within two days goes back to its queue and is delivered, an
+    /// older one is marked `too_old` (the user may have deleted it: older
+    /// builds never told the daemon). A failure with a reason stays.
+    #[test]
+    fn failed_sends_an_older_build_left_are_healed() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-heal");
+        let failed = idfon_protocol::OperationStatus::Failed;
+        {
+            let mut state = store.lock().unwrap();
+            state
+                .operations
+                .push(stored_send("lost", "ios-a", &bob, failed.clone()));
+            state
+                .operations
+                .push(stored_send("retried", "ios-b", &bob, failed.clone()));
+            let mut old = stored_send("old", "ios-c", &bob, failed.clone());
+            old.created_at = (now_secs() - HEAL_REQUEUE_MAX_AGE_SECS - 60).to_string();
+            state.operations.push(old);
+            let mut refused = stored_send("refused", "ios-d", &bob, failed.clone());
+            refused.failure = Some("refused".into());
+            state.operations.push(refused);
+            // The user tapped "try again" on the second: a new send of it.
+            state.operations.push(stored_send(
+                "retry",
+                "ios-b:6F9619FF-8B86-D011-B42D-00C04FC964FF",
+                &bob,
+                idfon_protocol::OperationStatus::Delivered,
+            ));
+        }
+        let resumed = dispatch_with_transport(
+            rpc("operation.resume", serde_json::json!({"target": bob})),
+            &store,
+            Some(&transport),
+        );
+        assert_eq!(result_of(&resumed)["resumed"], 1, "the lost one goes back to its queue");
+        wait_until(&runtime, "the lost one delivered", || {
+            operation_named(&store, "lost").status == idfon_protocol::OperationStatus::Delivered
+        });
+        assert_eq!(
+            operation_named(&store, "retried").status,
+            idfon_protocol::OperationStatus::Cancelled,
+            "superseded by the user's own retry"
+        );
+        let old = operation_named(&store, "old");
+        assert_eq!((old.status, old.failure.as_deref()), (failed.clone(), Some("too_old")));
+        assert_eq!(operation_named(&store, "refused").status, failed);
+        assert_eq!(fake.messages().len(), 1);
+        // Healed once: nothing left to heal.
+        let before = fake.messages().len();
+        heal_failed_sends(&store);
+        assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 0);
+        assert_eq!(fake.messages().len(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A next try further ahead than the longest backoff came from a clock
+    /// since set back: it is due now, not after the jump.
+    #[test]
+    fn a_next_try_past_the_longest_backoff_is_due() {
+        let now = now_secs();
+        let mut item = stored_send("a", "ios-a", "bob", idfon_protocol::OperationStatus::Queued);
+        assert!(!outbox_item_waits(&item, now), "never tried");
+        item.next_attempt_at = Some(now + 60);
+        assert!(outbox_item_waits(&item, now));
+        item.next_attempt_at = Some(now + OUTBOX_MAX_RETRY_SECS);
+        assert!(outbox_item_waits(&item, now), "the longest backoff");
+        item.next_attempt_at = Some(now + OUTBOX_MAX_RETRY_SECS + 1);
+        assert!(!outbox_item_waits(&item, now), "the clock went back");
+        item.next_attempt_at = Some(now - 1);
+        assert!(!outbox_item_waits(&item, now));
+    }
+
+    /// A round that ends abnormally (a panic, or its task dropped mid-send)
+    /// puts the item it claimed back at the head of its queue, so later
+    /// items don't overtake it; another queue's claim stays.
+    #[test]
+    fn a_round_dropped_mid_send_puts_its_item_back() {
+        let dir = temp_dir("outbox-drop");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transmitting = idfon_protocol::OperationStatus::Transmitting;
+        {
+            let mut state = store.lock().unwrap();
+            state
+                .operations
+                .push(stored_send("claimed", "ios-a", "bob", transmitting.clone()));
+            state
+                .operations
+                .push(stored_send("other", "ios-b", "carol", transmitting.clone()));
+            state.run.outbox_rounds.insert((DEFAULT_IDENTITY.into(), "bob".into()));
+        }
+        drop(OutboxRound {
+            store: Arc::clone(&store),
+            queue: Some((DEFAULT_IDENTITY.into(), "bob".into())),
+        });
+        assert_eq!(
+            operation_named(&store, "claimed").status,
+            idfon_protocol::OperationStatus::Queued
+        );
+        assert_eq!(operation_named(&store, "other").status, transmitting);
+        assert!(store.lock().unwrap().run.outbox_rounds.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A queued send leaves with the peer's newest good capability ticket:
+    /// one a later send carried (the app passes the current ticket with
+    /// every send) replaces the queued one, and one that expired in the
+    /// outbox is dropped (the receiver refuses an expired ticket even when
+    /// its grant would let the message in). Signed again either way.
+    #[test]
+    fn a_queued_send_leaves_with_a_current_capability_ticket() {
+        let dir = temp_dir("outbox-ticket");
+        let store = Store::load(&dir).unwrap();
+        let ours = store.identity_key(DEFAULT_IDENTITY).unwrap();
+        let bob_key = idfon_core::IdentityKey::generate();
+        let bob = bob_key.peer_id();
+        let ticket = |id: &str, expires: &str| {
+            idfon_core::TicketSpec::new(id)
+                .subject(ours.peer_id())
+                .grant(idfon_protocol::Capability::MessageReceive)
+                .expires_at(expires)
+                .issue(&bob_key)
+                .unwrap()
+        };
+        let send = |id: &str, ticket: Option<idfon_core::CapabilityTicket>, status| {
+            let envelope = idfon_core::sign_message_with_ticket(
+                &ours,
+                "endpoint-a",
+                id,
+                idfon_protocol::MessageContent::Text { text: id.into() },
+                id,
+                None,
+                ticket,
+            )
+            .unwrap();
+            idfon_protocol::Operation {
+                outbound: Some(envelope),
+                ..stored_send(id, id, &bob, status)
+            }
+        };
+        let mut state = store;
+        let expired = ticket("t-old", "2001-01-01T00:00:00Z");
+        let queued = send("queued", Some(expired), idfon_protocol::OperationStatus::Queued);
+        state.operations.push(queued.clone());
+        let refreshed = refresh_outbound(&state, &queued).expect("the expired ticket goes");
+        assert_eq!(refreshed.capability_ticket, None);
+        idfon_core::verify_message(&refreshed).expect("signed again");
+        let fresh = ticket("t-new", "2999-01-01T00:00:00Z");
+        state.operations.push(send(
+            "later",
+            Some(fresh.clone()),
+            idfon_protocol::OperationStatus::Delivered,
+        ));
+        let refreshed = refresh_outbound(&state, &queued).expect("the newer ticket comes in");
+        assert_eq!(refreshed.capability_ticket, Some(fresh.token()));
+        idfon_core::verify_message(&refreshed).expect("signed again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A contact's direct (IP) addresses are dialed and shared for a week
+    /// after we learned them, and not at all when that time is unknown
+    /// (stored by an older build); the relay and the id always stay. A
+    /// message straight from one of their stored devices learns its address
+    /// again; one from an endpoint we don't store, or naming another
+    /// endpoint, changes nothing.
+    #[test]
+    fn stale_direct_addresses_are_not_dialed_and_fresh_ones_are_learned() {
+        const RELAY: &str = "https://relay.example.test/";
+        let key = idfon_core::IdentityKey::generate();
+        let endpoint = endpoint_of(&key);
+        let address = |ip: &str| {
+            serde_json::to_string(
+                &EndpointAddr::new(endpoint)
+                    .with_relay_url(RELAY.parse().unwrap())
+                    .with_ip_addr(ip.parse().unwrap()),
+            )
+            .unwrap()
+        };
+        let has_ip = |address: &str| {
+            serde_json::from_str::<EndpointAddr>(address)
+                .unwrap()
+                .addrs
+                .iter()
+                .any(|addr| addr.is_ip())
+        };
+        let has_relay = |address: &str| {
+            serde_json::from_str::<EndpointAddr>(address)
+                .unwrap()
+                .addrs
+                .iter()
+                .any(|addr| addr.is_relay())
+        };
+        let now = now_secs();
+        let old = address("203.0.113.7:4433");
+        assert!(has_ip(&fresh_address(&old, Some(now - 3600), now)), "an hour old");
+        for at in [None, Some(now - DIRECT_ADDRESS_KEEP_SECS - 1)] {
+            let dialed = fresh_address(&old, at, now);
+            assert!(!has_ip(&dialed) && has_relay(&dialed), "{at:?}");
+        }
+        assert_eq!(fresh_address("not an address", None, now), "not an address");
+
+        let dir = temp_dir("direct-addresses");
+        let mut state = Store::load(&dir).unwrap();
+        let mut peer = test_peer(&key.peer_id(), DEFAULT_IDENTITY, "ana");
+        peer.endpoint_id = Some(endpoint.to_string());
+        peer.endpoint_addr = Some(old.clone());
+        state.peers.push(peer);
+        let dialed = |state: &Store| dialable(&state.peers[0]).dial_targets()[0].1.clone();
+        assert!(!has_ip(&dialed(&state)), "stored before addresses were dated");
+        assert!(
+            !has_ip(&peer_card(&state.peers[0]).unwrap().endpoint_addr),
+            "nor shared"
+        );
+        let fresh = address("198.51.100.9:4433");
+        assert!(learn_address(&mut state, &key.peer_id(), &endpoint.to_string(), &fresh));
+        assert_eq!(state.peers[0].endpoint_addr.as_deref(), Some(fresh.as_str()));
+        assert!(has_ip(&dialed(&state)));
+        assert!(
+            !learn_address(&mut state, &key.peer_id(), &endpoint.to_string(), &fresh),
+            "just learned"
+        );
+        let stranger = endpoint_of(&idfon_core::IdentityKey::generate()).to_string();
+        assert!(
+            !learn_address(&mut state, &key.peer_id(), &stranger, &fresh),
+            "names another endpoint"
+        );
+        let theirs = serde_json::to_string(&EndpointAddr::new(stranger.parse().unwrap())).unwrap();
+        assert!(
+            !learn_address(&mut state, &key.peer_id(), &stranger, &theirs),
+            "not a stored device"
+        );
+        assert_eq!(state.peers[0].endpoint_addr.as_deref(), Some(fresh.as_str()));
+        state.peers[0].endpoint_addr_at = Some(now - DIRECT_ADDRESS_KEEP_SECS - 1);
+        assert!(!has_ip(&dialed(&state)), "a week later");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A store from before numbered migrations runs them once: its received
+    /// records under a send's `op_` id are renamed `op_in_`, it ends at the
+    /// newest version, and the old markers are no longer written.
+    #[test]
+    fn an_old_store_migrates_once_to_the_newest_version() {
+        let dir = temp_dir("migrate");
+        let mut state = Store::load(&dir).unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION, "fresh");
+        let bob = idfon_core::IdentityKey::generate().peer_id();
+        let mut received = stored_send("op_msg_1", "theirs", &bob, idfon_protocol::OperationStatus::Delivered);
+        received.outbound = None;
+        received.method = "message.receive".into();
+        state.operations.push(received);
+        state.operations.push(stored_send(
+            "op_msg_1",
+            "ours",
+            &bob,
+            idfon_protocol::OperationStatus::Queued,
+        ));
+        state.schema_version = 0;
+        state.save(&dir).unwrap();
+        drop(state);
+        let state = Store::load(&dir).unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
+        let ids: Vec<(String, bool)> = state
+            .operations
+            .iter()
+            .map(|operation| (operation.operation_id.clone(), operation.outbound.is_some()))
+            .collect();
+        assert!(ids.contains(&("op_in_msg_1".into(), false)), "{ids:?}");
+        assert!(ids.contains(&("op_msg_1".into(), true)), "{ids:?}");
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("ring_score_v1").is_none() && json.get("presets_v1").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Addresses stored before they were dated get the migration's time,
+    /// so a contact stored earlier keeps dialing direct for a week.
+    #[test]
+    fn addresses_stored_before_dates_keep_a_week_from_the_migration() {
+        let dir = temp_dir("migrate-addr");
+        let key = idfon_core::IdentityKey::generate();
+        let endpoint = endpoint_of(&key);
+        let has_ip = |addr: &str| {
+            serde_json::from_str::<EndpointAddr>(addr)
+                .unwrap()
+                .addrs
+                .iter()
+                .any(|a| a.is_ip())
+        };
+        let old = serde_json::to_string(
+            &EndpointAddr::new(endpoint)
+                .with_relay_url("https://relay.example.test/".parse().unwrap())
+                .with_ip_addr("198.51.100.7:4433".parse().unwrap()),
+        )
+        .unwrap();
+        let mut state = Store::load(&dir).unwrap();
+        let mut peer = test_peer(&key.peer_id(), DEFAULT_IDENTITY, "ana");
+        peer.endpoint_id = Some(endpoint.to_string());
+        peer.endpoint_addr = Some(old);
+        state.peers.push(peer);
+        state.schema_version = 3;
+        state.save(&dir).unwrap();
+        drop(state);
+        let state = Store::load(&dir).unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
+        assert!(state.peers[0].endpoint_addr_at.is_some(), "dated by the migration");
+        assert!(
+            has_ip(&dialable(&state.peers[0]).dial_targets()[0].1),
+            "still dialed direct"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `operation.find` maps a send's idempotency key back to its operation
+    /// (the apps' failed bubbles from older builds kept only the key): this
+    /// daemon's own sends only, narrowed by `to`, ambiguous across peers.
+    #[test]
+    fn operation_find_maps_a_key_to_its_send() {
+        let (dir, store, _, _, bob) = outbox_fixture("operation-find");
+        let carol = idfon_core::IdentityKey::generate().peer_id();
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer(&carol, DEFAULT_IDENTITY, "carol"));
+            state.operations.push(stored_send(
+                "to-bob",
+                "ios-1",
+                &bob,
+                idfon_protocol::OperationStatus::Failed,
+            ));
+            state.operations.push(stored_send(
+                "to-carol",
+                "ios-1",
+                &carol,
+                idfon_protocol::OperationStatus::Queued,
+            ));
+            let mut received = stored_send("received", "ios-2", &bob, idfon_protocol::OperationStatus::Delivered);
+            received.outbound = None;
+            state.operations.push(received);
+        }
+        let find = |params: serde_json::Value| dispatch(rpc("operation.find", params), &store);
+        let found = find(serde_json::json!({"idempotency_key": "ios-1", "to": "bob"}));
+        let found = result_of(&found);
+        assert_eq!(found["operation_id"], "to-bob");
+        assert_eq!(found["status"], "failed");
+        assert_eq!(found["operation"]["operation_id"], "to-bob");
+        let by_peer_param = find(serde_json::json!({"idempotency_key": "ios-1", "peer": carol}));
+        assert_eq!(result_of(&by_peer_param)["operation_id"], "to-carol");
+        let ambiguous = find(serde_json::json!({"idempotency_key": "ios-1"}));
+        assert!(
+            matches!(&ambiguous.body, ResponseBody::Failure { error, .. } if error.code == ErrorCode::AmbiguousPeer)
+        );
+        for missing in [
+            serde_json::json!({"idempotency_key": "ios-2"}),
+            serde_json::json!({"idempotency_key": "ios-1", "to": "nobody"}),
+            serde_json::json!({}),
+        ] {
+            assert!(!find(missing.clone()).ok, "{missing}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A message from the peer (or a resume aimed at them) makes their
+    /// queue due at once, however long it was put off.
+    #[test]
+    fn a_message_from_the_peer_makes_their_queue_due() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-due");
+        {
+            let mut state = store.lock().unwrap();
+            let mut waiting = stored_send("waiting", "k-waiting", &bob, idfon_protocol::OperationStatus::Queued);
+            waiting.attempts = 9;
+            waiting.next_attempt_at = Some(now_secs() + 3600);
+            state.operations.push(waiting);
+        }
+        assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 0, "put off");
+        assert_eq!(
+            resume_queued(&store, &transport, Some(&bob), Some(DEFAULT_IDENTITY), false, 1),
+            1
+        );
+        wait_until(&runtime, "delivered", || {
+            operation_named(&store, "waiting").status == idfon_protocol::OperationStatus::Delivered
+        });
+        assert_eq!(fake.messages().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A queued send that is cancelled (deleted before it was sent) is never
     /// resumed.
     #[test]
@@ -17686,6 +19178,9 @@ mod tests {
             outbound: Some(envelope),
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         assert_eq!(resume_queued(&store, &transport, None, None, true, 1), 0);
         std::fs::remove_dir_all(dir).unwrap();
@@ -17726,6 +19221,9 @@ mod tests {
                 outbound: Some(envelope),
                 delivery: None,
                 durable,
+                attempts: 0,
+                next_attempt_at: None,
+                failure: None,
             });
         }
         assert_eq!(
@@ -17945,6 +19443,8 @@ mod tests {
                 state.peers.push(idfon_protocol::Peer {
                     device_set: None,
                     doorbell_key: None,
+                    doorbell_key_issued_at: None,
+                    endpoint_addr_at: None,
                     id: other.peer_id.clone(),
                     identity: "default".into(),
                     name: other.peer_id[..8].to_string(),
@@ -18183,6 +19683,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: false,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         });
         // A store saved before the counter existed: continue past its operations.
         assert_eq!(state.next_message_id(), "msg_2");
@@ -18217,6 +19720,9 @@ mod tests {
             outbound: None,
             delivery: None,
             durable: true,
+            attempts: 0,
+            next_attempt_at: None,
+            failure: None,
         };
         let key = |n: usize, at: u64| ReceivedKey {
             at,

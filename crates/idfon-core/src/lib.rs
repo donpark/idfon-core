@@ -584,17 +584,23 @@ pub fn expiry_passed(expires_at: &str, now_epoch: u64) -> bool {
     expiry_epoch(expires_at).is_none_or(|seconds| seconds <= now_epoch)
 }
 
-/// The latest expiry [`expiry_epoch`] reads as epoch seconds: the end of
-/// year 9999. A number past it is no time in seconds (most likely
-/// milliseconds), and read as seconds it would never pass.
+/// The latest time [`expiry_epoch`] reads as epoch seconds: the end of
+/// year 9999. A number past it is no time in seconds: up to the same date
+/// in milliseconds it is read as milliseconds (JavaScript's `Date.now()`),
+/// and past that it is no time at all.
 const MAX_EXPIRY_SECS: u64 = 253_402_300_799;
 
-/// Parses an expiry into epoch seconds: plain epoch seconds (up to the end
-/// of year 9999) or RFC 3339. `None` when unparseable: callers refuse it
-/// when it is written and treat it as passed when it is read.
+/// Parses a time (a grant's expiry or start) into epoch seconds: epoch
+/// seconds (up to the end of year 9999), epoch milliseconds (any larger
+/// number up to the same date), or RFC 3339. `None` when unparseable:
+/// callers refuse it when it is written and fail closed when it is read.
 pub fn expiry_epoch(value: &str) -> Option<u64> {
-    if let Ok(seconds) = value.parse::<u64>() {
-        return (seconds <= MAX_EXPIRY_SECS).then_some(seconds);
+    if let Ok(number) = value.parse::<u64>() {
+        return match number {
+            seconds @ 0..=MAX_EXPIRY_SECS => Some(seconds),
+            millis if millis <= MAX_EXPIRY_SECS.saturating_mul(1000) + 999 => Some(millis / 1000),
+            _ => None,
+        };
     }
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
@@ -962,11 +968,16 @@ mod tests {
         assert!(!expiry_passed("2099-01-01T00:00:00Z", 100));
         // Unparseable is treated as expired.
         assert!(expiry_passed("soon", 100));
-        // Milliseconds are no time in seconds: read as seconds they would
-        // never pass.
-        assert!(expiry_passed("1766000000000", 100));
-        assert_eq!(expiry_epoch("1766000000000"), None);
+        // Milliseconds are read as milliseconds: as seconds they would never
+        // pass.
+        assert_eq!(expiry_epoch("1766000000000"), Some(1_766_000_000));
+        assert!(expiry_passed("1766000000000", 1_766_000_000));
+        assert!(!expiry_passed("1766000000000", 1_765_999_999));
         assert_eq!(expiry_epoch("253402300799"), Some(253_402_300_799));
+        assert_eq!(expiry_epoch("253402300800"), Some(253_402_300));
+        // Past year 9999 in milliseconds: no time.
+        assert_eq!(expiry_epoch("253402300800000"), None);
+        assert!(expiry_passed("253402300800000", 100));
     }
 
     #[test]

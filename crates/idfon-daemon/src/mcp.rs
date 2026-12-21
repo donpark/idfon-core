@@ -129,7 +129,7 @@ pub fn listen(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&A
                 false,
             );
         };
-        let Some(address) = peer.endpoint_addr.clone() else {
+        let Some(address) = crate::dialable(peer).endpoint_addr else {
             return error_response(
                 request.id.clone(),
                 method,
