@@ -109,15 +109,30 @@ impl MemberWatch {
 
 /// Where a call's video settled, and where the next call with the same
 /// contact on the same network starts: the rung their video played on and
-/// the rate ours went out at. The shell keeps it as it comes
-/// (`media_video_settled_start`, `media_video_set_start`).
+/// the rate ours went out at. The shell keeps it as it comes, for up to 30
+/// days (`media_video_settled_start`, `media_video_set_start`).
+///
+/// It carries the [`START_VERSION`] of the logic that wrote it; a start
+/// without one, or with another, is ignored, so what an older build settled
+/// on never steers this one's video.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Start {
+    /// The logic version that wrote it ([`START_VERSION`]); 0 = none.
+    #[serde(default)]
+    v: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rung: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bps: Option<u64>,
 }
+
+/// The logic version of a [`Start`]. Bump it whenever what a start means
+/// changes: the rung names or ladder, how a rung or rate counts as
+/// settled, or how the rate controller or rung policy uses it
+/// (`idfon_adapt::video_rate::start_from`, `crate::video_rate`). A start
+/// the app kept from older logic is then ignored, and the next call starts
+/// fresh and settles anew.
+const START_VERSION: u32 = 1;
 
 impl CallVideo {
     pub(crate) const fn new() -> Self {
@@ -126,7 +141,11 @@ impl CallVideo {
             render: Mutex::new(None),
             error: Mutex::new(String::new()),
             info: Mutex::new(VideoInfo::new()),
-            start: Mutex::new(Start { rung: None, bps: None }),
+            start: Mutex::new(Start {
+                v: 0,
+                rung: None,
+                bps: None,
+            }),
             settled_rung: Mutex::new(None),
             sent: Mutex::new(RateMemory::new()),
             members: Mutex::new(BTreeMap::new()),
@@ -155,11 +174,13 @@ impl CallVideo {
 
     /// Where this call's video settled; `None` when nothing did.
     fn settled_start(&self, now: Instant) -> Option<Start> {
-        let start = Start {
-            rung: lock(&self.settled_rung).clone(),
-            bps: lock(&self.sent).settled(now),
-        };
-        (start != Start::default()).then_some(start)
+        let rung = lock(&self.settled_rung).clone();
+        let bps = lock(&self.sent).settled(now);
+        (rung.is_some() || bps.is_some()).then_some(Start {
+            v: START_VERSION,
+            rung,
+            bps,
+        })
     }
 
     fn set_error(&self, message: impl Into<String>) {
@@ -441,25 +462,32 @@ pub fn media_video_start(call: u64, ticket: char_p::Ref<'_>) -> char_p::Box {
 /// Where the call's video starts: what `media_video_settled_start` returned
 /// at the end of the last call with this contact on this network. Set it
 /// before `media_video_start` and `media_live_start`. Empty clears it.
-/// Returns 0, 1 for an unknown call, or 2 for a value it cannot read (which
-/// clears it).
+/// Returns 0, 1 for an unknown call, or 2 for a value it cannot read or
+/// that older logic wrote (no [`START_VERSION`], or another), which clears
+/// it: the call starts fresh, and its own settled start replaces the old
+/// one in the app.
 #[ffi_export]
 pub fn media_video_set_start(call: u64, start: char_p::Ref<'_>) -> u8 {
     let Some(call) = lookup(call) else {
         return 1;
     };
-    let text = start.to_str();
-    let parsed = if text.is_empty() {
-        Ok(Start::default())
-    } else {
-        serde_json::from_str(text)
-    };
-    let (start, status) = match parsed {
-        Ok(start) => (start, 0),
-        Err(_) => (Start::default(), 2),
-    };
+    let (start, status) = read_start(start.to_str());
+    if status == 2 {
+        tracing::info!(target: "quality", call = call.id, "video start unreadable or from older logic: ignored, starting fresh");
+    }
     *lock(&call.video.start) = start;
     status
+}
+
+/// The start `text` holds, and `media_video_set_start`'s status for it.
+fn read_start(text: &str) -> (Start, u8) {
+    if text.is_empty() {
+        return (Start::default(), 0);
+    }
+    match serde_json::from_str::<Start>(text) {
+        Ok(start) if start.v == START_VERSION => (start, 0),
+        _ => (Start::default(), 2),
+    }
 }
 
 /// Where the call's video settled: the last rung their video played 10 s on
@@ -1541,16 +1569,44 @@ mod tests {
         }
         let settled = video.settled_start(start + Duration::from_secs(20)).expect("settled");
         let text = serde_json::to_string(&settled).expect("encodes");
-        let back: Start = serde_json::from_str(&text).expect("decodes");
+        let (back, status) = read_start(&text);
+        assert_eq!(status, 0, "{text}");
         assert_eq!(
             back,
             Start {
+                v: START_VERSION,
                 rung: Some("high".into()),
                 bps: Some(600_000)
             }
         );
-        let rung_only: Start = serde_json::from_str(r#"{"rung":"low"}"#).expect("a rung alone");
-        assert_eq!(rung_only.bps, None);
+        let (rung_only, status) = read_start(&format!(r#"{{"v":{START_VERSION},"rung":"low"}}"#));
+        assert_eq!((status, rung_only.bps), (0, None), "a rung alone");
+    }
+
+    /// A start older logic wrote (none of a version, or another) is
+    /// ignored: the call starts fresh, as with no start at all.
+    #[test]
+    fn a_start_from_older_logic_is_ignored() {
+        assert_eq!(read_start(""), (Start::default(), 0), "no start");
+        assert_eq!(
+            read_start(r#"{"rung":"low","bps":150000}"#),
+            (Start::default(), 2),
+            "unversioned, as builds before the version wrote it"
+        );
+        let other = format!(r#"{{"v":{},"rung":"low","bps":150000}}"#, START_VERSION + 1);
+        assert_eq!(read_start(&other), (Start::default(), 2), "another version");
+        assert_eq!(read_start("not json"), (Start::default(), 2));
+
+        let handle = crate::media::media_call_open(c"test".into());
+        let call = lookup(handle).expect("just opened");
+        assert_eq!(
+            media_video_set_start(handle, c"{\"rung\":\"low\",\"bps\":150000}".into()),
+            2
+        );
+        assert_eq!(call.video.start_bps(), None, "the old rate steers nothing");
+        assert_eq!(lock(&call.video.start).rung, None, "nor the old rung");
+        drop(call);
+        crate::media::media_call_close(handle);
     }
 
     /// A 1:1 call opens the top rung whatever the last call kept; a group
