@@ -1011,16 +1011,11 @@ impl TransportManager {
         F: Fn(MessageEnvelope) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Result<MessageAck, TransportError>> + Send + 'static,
     {
-        loop {
-            let current = self
-                .current(identity)
-                .ok_or_else(|| TransportError::Failed("identity transport not found".into()))?;
-            match current.serve(handler.clone()).await {
-                // A rebind closed the old endpoint: serve the new one.
-                Err(TransportError::Closed) => continue,
-                result => return result,
-            }
-        }
+        self.serve_current(identity, move |transport| {
+            let handler = handler.clone();
+            async move { transport.serve(handler).await }
+        })
+        .await
     }
 
     /// [`Self::serve`] with the sender's dial address
@@ -1030,13 +1025,39 @@ impl TransportManager {
         F: Fn(MessageEnvelope, EndpointAddr) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Result<MessageAck, TransportError>> + Send + 'static,
     {
+        self.serve_current(identity, move |transport| {
+            let handler = handler.clone();
+            async move { transport.serve_with_remote_addr(handler).await }
+        })
+        .await
+    }
+
+    /// Runs `serve` on `identity`'s endpoint, and again on the next one
+    /// after a rebind. [`Self::rebind`] installs the new endpoint before it
+    /// closes the old one, so an endpoint that closed while still installed
+    /// closed for good (daemon or runtime shutdown): that ends with
+    /// [`TransportError::Closed`]. Serving it again would spin, since its
+    /// `accept` returns at once, and a task that never yields holds up the
+    /// runtime's shutdown forever.
+    async fn serve_current<S, Fut>(&self, identity: &str, serve: S) -> Result<(), TransportError>
+    where
+        S: Fn(Arc<IrohTransport>) -> Fut,
+        Fut: Future<Output = Result<(), TransportError>>,
+    {
+        let installed = || {
+            self.current(identity)
+                .ok_or_else(|| TransportError::Failed("identity transport not found".into()))
+        };
+        let mut current = installed()?;
         loop {
-            let current = self
-                .current(identity)
-                .ok_or_else(|| TransportError::Failed("identity transport not found".into()))?;
-            match current.serve_with_remote_addr(handler.clone()).await {
-                // A rebind closed the old endpoint: serve the new one.
-                Err(TransportError::Closed) => continue,
+            match serve(Arc::clone(&current)).await {
+                Err(TransportError::Closed) => {
+                    let next = installed()?;
+                    if Arc::ptr_eq(&next, &current) {
+                        return Err(TransportError::Closed);
+                    }
+                    current = next;
+                }
                 result => return result,
             }
         }
@@ -1210,6 +1231,74 @@ mod tests {
             assert_ne!(first, second);
             manager.rebind("default", Some([1; 32])).await.unwrap();
         });
+    }
+
+    /// An identity's serve loop moves to the new endpoint after a rebind,
+    /// and ends when its endpoint closes without one (shutdown). It used to
+    /// serve the closed endpoint again, whose `accept` returns at once: a
+    /// task that spun without yielding, so dropping the runtime never
+    /// finished (a daemon test hung 25 minutes, 2026-12-20).
+    #[test]
+    fn identity_serving_follows_a_rebind_and_ends_when_the_endpoint_closes() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let outcome = runtime.block_on(async {
+            let manager = Arc::new(TransportManager::bind(None, None).await.unwrap());
+            let accept = |message: MessageEnvelope| async move {
+                Ok(MessageAck {
+                    message_id: message.message_id,
+                    status: AckStatus::Accepted,
+                })
+            };
+            let served = {
+                let manager = Arc::clone(&manager);
+                tokio::spawn(async move {
+                    manager
+                        .serve_with_remote_addr("default", move |message, _| accept(message))
+                        .await
+                })
+            };
+            let served_plain = {
+                let manager = Arc::clone(&manager);
+                tokio::spawn(async move { manager.serve("default", accept).await })
+            };
+            let sender = IrohTransport::builder().bind().await.unwrap();
+            // An answer from the first endpoint: a loop is serving it.
+            let first = manager.current("default").unwrap();
+            let before = tokio::time::timeout(
+                Duration::from_secs(10),
+                sender.send(&first.endpoint().addr(), &text_message("before-rebind")),
+            )
+            .await;
+            manager.rebind("default", None).await.unwrap();
+            let rebound = manager.current("default").unwrap();
+            let after = tokio::time::timeout(
+                Duration::from_secs(10),
+                sender.send(&rebound.endpoint().addr(), &text_message("after-rebind")),
+            )
+            .await;
+            sender.endpoint().close().await;
+            rebound.endpoint().close().await;
+            let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                (served.await.ok(), served_plain.await.ok())
+            })
+            .await;
+            (before, after, ended)
+        });
+        // A serve loop that spins never yields: give up on it instead of
+        // waiting for it forever, so a regression fails instead of hanging.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        let (before, after, ended) = outcome;
+        let before = before.expect("the first endpoint answered in time").unwrap();
+        assert_eq!(before.status, AckStatus::Accepted);
+        let after = after.expect("the rebound endpoint answered in time").unwrap();
+        assert_eq!(after.status, AckStatus::Accepted);
+        let (served, served_plain) = ended.expect("both serve loops ended once the endpoint closed");
+        assert!(matches!(served, Some(Err(TransportError::Closed))), "{served:?}");
+        assert!(
+            matches!(served_plain, Some(Err(TransportError::Closed))),
+            "{served_plain:?}"
+        );
     }
 
     #[test]
