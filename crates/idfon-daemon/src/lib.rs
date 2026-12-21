@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
@@ -84,22 +84,80 @@ const EVENT_RETENTION: usize = 1000;
 // client's error path never advances its cursor). The client drains the rest
 // via its cursor on the next 1s poll.
 const COMPACT_EVENTS_MAX_BYTES: usize = 128 * 1024;
-static SYNC_GUARDS: OnceLock<Mutex<Vec<SideChannelGuard>>> = OnceLock::new();
 const MAX_RESOURCE_BYTES: usize = 512 * 1024;
 /// Cap on the unsigned per-turn `context` a sender may attach. Pushed by the
 /// UI for active caller-side state; receivers treat it as untrusted data.
 const MAX_CONTEXT_CHARS: usize = 4096;
-static MEDIA_SERVICE: OnceLock<MediaService> = OnceLock::new();
+/// A joined room topic: its sender and the task reading it.
 struct GossipTopicHandle {
     sender: GossipSender,
-    task: tokio::task::JoinHandle<()>,
+    task: AbortOnDrop,
+    /// Which join made it: a task that ends removes only its own entry.
+    join: u64,
 }
 
-static GOSSIP_TOPICS: OnceLock<Mutex<HashMap<String, GossipTopicHandle>>> = OnceLock::new();
 const GOSSIP_ROOM_MEMBER_THRESHOLD: usize = 5;
 
-fn gossip_topics() -> &'static Mutex<HashMap<String, GossipTopicHandle>> {
-    GOSSIP_TOPICS.get_or_init(|| Mutex::new(HashMap::new()))
+/// A task that ends when its handle goes: dropped with a store's
+/// [`RunScoped`], or replaced.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(task))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// Lets the task run on without the handle: for a task removing its
+    /// own entry, which aborting would stop half way.
+    fn detach(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// What one `run` started on a store's endpoints, kept with that store and
+/// cleared when the run ends ([`LiveGuard`]). These were process statics:
+/// iOS calls `idfon_daemon_run` again in the same process when it returns,
+/// and the second run found the first one's (a group-call ticker marked
+/// started, room topics, providers and gateways on closed endpoints, the
+/// old media service), so it had no group-call clock and skipped every
+/// room join and provider start it was asked for.
+#[derive(Default)]
+struct RunScoped {
+    /// A `run` owns the store: background work may start more of its own.
+    active: bool,
+    media: MediaService,
+    /// Joined room topics, by `identity:room`.
+    gossip: HashMap<String, GossipTopicHandle>,
+    gateways: HashMap<String, GatewayInstance>,
+    providers: HashMap<String, ProviderInstance>,
+    sync_guards: Vec<SideChannelGuard>,
+    /// The group-call clock (`room_calls::tick_all`).
+    ticker: Option<AbortOnDrop>,
+}
+
+impl std::fmt::Debug for RunScoped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunScoped")
+            .field("active", &self.active)
+            .field("gossip", &self.gossip.len())
+            .field("gateways", &self.gateways.len())
+            .field("providers", &self.providers.len())
+            .field("sync_guards", &self.sync_guards.len())
+            .field("ticker", &self.ticker.is_some())
+            .finish()
+    }
 }
 
 enum TransportMode {
@@ -489,6 +547,9 @@ struct Store {
     /// What the last save (or the load) left in the database.
     #[serde(skip)]
     persisted: Mutex<Option<Persisted>>,
+    /// What this store's run started (`RunScoped`).
+    #[serde(skip)]
+    run: RunScoped,
 }
 
 /// What a store's last save wrote, or its load read: the base of the next
@@ -918,6 +979,7 @@ impl Store {
                     direct_gates: None,
                     known_remotes: None,
                     persisted: Mutex::new(None),
+                    run: RunScoped::default(),
                 };
                 let mut store = store;
                 store.ensure_identity_pair(data_dir)?;
@@ -1472,17 +1534,19 @@ pub fn in_process_transport(identity: &str) -> Option<Arc<IrohTransport>> {
 }
 
 /// Registers [`LIVE`] while a `run` is active and clears it on exit (panic
-/// included), so `request_json` never serves a stopped runtime.
-struct LiveGuard;
+/// included), so `request_json` never serves a stopped runtime. The run's
+/// own handles (`RunScoped`) end with it too.
+struct LiveGuard(Arc<Mutex<Store>>);
 
 impl LiveGuard {
     fn install(store: Arc<Mutex<Store>>) -> Self {
+        store.lock().expect("store mutex poisoned").run.active = true;
         *LIVE.write().expect("live lock poisoned") = Some(Live {
-            store,
+            store: Arc::clone(&store),
             transport: None,
             runtime: tokio::runtime::Handle::current(),
         });
-        Self
+        Self(store)
     }
 
     fn bind(&self, transport: Arc<TransportMode>) {
@@ -1494,7 +1558,11 @@ impl LiveGuard {
 
 impl Drop for LiveGuard {
     fn drop(&mut self) {
-        *LIVE.write().expect("live lock poisoned") = None;
+        *LIVE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // Out of the lock before they drop: their tasks and servers stop.
+        let ended = std::mem::take(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).run);
+        tracing::info!(target: "idfon.daemon", run = ?ended, "run ended; its handles stop");
+        drop(ended);
     }
 }
 
@@ -1603,8 +1671,6 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // The feature set serves in-process callers the moment the store is open:
     // local reads (contacts, identities, rooms) never wait on endpoint binds.
     let live = LiveGuard::install(Arc::clone(&store));
-    let media_service = Arc::new(MediaService::default());
-    let _ = MEDIA_SERVICE.set((*media_service).clone());
     let default_endpoint_key = store.lock().expect("store mutex poisoned").endpoint_key("default")?;
     // Bind endpoints ASAP — concurrent with whatever the first requests
     // need, not serialized before them (the key material comes from the
@@ -1640,6 +1706,21 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // are served from here on, and one handing the anonymous card out now
     // would otherwise bind its endpoint a second time.
     let iroh = matches!(transport.as_ref(), TransportMode::Iroh(_));
+    if iroh {
+        // Group-call clock: refreshes and expiry, one per run.
+        let ticker = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    interval.tick().await;
+                    let store = Arc::clone(&store);
+                    let _ = tokio::task::spawn_blocking(move || room_calls::tick_all(&store)).await;
+                }
+            })
+        };
+        store.lock().expect("store mutex poisoned").run.ticker = Some(AbortOnDrop::new(ticker));
+    }
     let (wired_here, started_live): (Vec<_>, Vec<_>) = bound_keys.iter().partition(|(id, _)| !iroh || id == "default");
     for (identity, key) in wired_here.iter().filter(|(id, _)| id != "default") {
         transport.add_identity(identity, *key).await?;
@@ -2303,7 +2384,7 @@ async fn handle_request(
     }
     if request.method == "gateway.stop" {
         let identity = request_identity(&request);
-        return encode_json(&gateway_stop(&request, &identity)).map_err(io::Error::other);
+        return encode_json(&gateway_stop(&request, store, &identity)).map_err(io::Error::other);
     }
     if request.method == "web.url" {
         return encode_json(&web_url(&request, store)).map_err(io::Error::other);
@@ -2330,7 +2411,7 @@ async fn handle_request(
     }
     if request.method == "provider.stop" {
         let identity = request_identity(&request);
-        return encode_json(&provider_stop(&request, &identity)).map_err(io::Error::other);
+        return encode_json(&provider_stop(&request, store, &identity)).map_err(io::Error::other);
     }
     let response = dispatch_with_transport(request, store, transport);
     encode_json(&response).map_err(io::Error::other)
@@ -2345,11 +2426,7 @@ async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Stor
     };
     let (tx, mut rx) = mpsc::channel::<Connection>(16);
     let guard = endpoint.add_side_channel(SYNC_ALPN, tx);
-    SYNC_GUARDS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .expect("sync guards poisoned")
-        .push(guard);
+    store.lock().expect("store mutex poisoned").run.sync_guards.push(guard);
     tokio::spawn(async move {
         let slots = Arc::new(tokio::sync::Semaphore::new(SYNC_CONNECTIONS));
         while let Some(connection) = rx.recv().await {
@@ -2959,19 +3036,6 @@ fn wire_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identi
         return;
     };
     room_calls::set_live_transport(&store, Arc::clone(&transport));
-    // Group-call clock: refreshes and expiry, one ticker per daemon.
-    static ROOM_CALL_TICKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !ROOM_CALL_TICKER.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        let store = Arc::clone(&store);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                interval.tick().await;
-                let store = Arc::clone(&store);
-                let _ = tokio::task::spawn_blocking(move || room_calls::tick_all(&store)).await;
-            }
-        });
-    }
     let manager = Arc::clone(manager);
     spawn_receiver(
         Arc::clone(&manager),
@@ -3557,12 +3621,6 @@ struct GatewayInstance {
     _handle: GatewayHandle,
 }
 
-static GATEWAYS: OnceLock<Mutex<HashMap<String, GatewayInstance>>> = OnceLock::new();
-
-fn gateways() -> &'static Mutex<HashMap<String, GatewayInstance>> {
-    GATEWAYS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Direct-vs-edge routing for the loopback gateway. `Auto` is direct-first with
 /// an edge fallback when `IDFON_EDGE_URL` is set (P2 hybrid).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3822,11 +3880,19 @@ async fn gateway_start(
         );
     }
     let prefer = Prefer::parse(request_text(&request.params, "prefer").as_deref());
-    if let Some(instance) = gateways().lock().expect("gateway registry poisoned").get(identity) {
-        if instance.prefer == prefer.as_str() {
+    let running = {
+        let state = store.lock().expect("store mutex poisoned");
+        state
+            .run
+            .gateways
+            .get(identity)
+            .map(|instance| (instance.prefer.clone(), instance.addr, instance.token.clone()))
+    };
+    if let Some((instance_prefer, instance_addr, instance_token)) = running {
+        if instance_prefer == prefer.as_str() {
             let token = scoped_to.as_ref().map_or_else(
-                || Some(instance.token.clone()),
-                |(account, path)| scoped_gateway_token(&instance.token, account, path),
+                || Some(instance_token.clone()),
+                |(account, path)| scoped_gateway_token(&instance_token, account, path),
             );
             let Some(token) = token else {
                 return error_response(
@@ -3839,12 +3905,17 @@ async fn gateway_start(
             };
             return success(
                 request,
-                gateway_value(identity, instance.addr, &token, &instance.prefer),
+                gateway_value(identity, instance_addr, &token, &instance_prefer),
             );
         }
     }
     // A different preference rebuilds the backend; drop the stale instance.
-    gateways().lock().expect("gateway registry poisoned").remove(identity);
+    store
+        .lock()
+        .expect("store mutex poisoned")
+        .run
+        .gateways
+        .remove(identity);
     let Some(iroh) = transport.current_transport(identity) else {
         return error_response(
             request.id.clone(),
@@ -3870,9 +3941,11 @@ async fn gateway_start(
                 );
             };
             let value = gateway_value(identity, instance.addr, &token, &instance.prefer);
-            gateways()
+            store
                 .lock()
-                .expect("gateway registry poisoned")
+                .expect("store mutex poisoned")
+                .run
+                .gateways
                 .insert(identity.to_owned(), instance);
             success(request, value)
         }
@@ -3886,10 +3959,12 @@ async fn gateway_start(
     }
 }
 
-fn gateway_stop(request: &Request, identity: &str) -> Response {
-    let stopped = gateways()
+fn gateway_stop(request: &Request, store: &Arc<Mutex<Store>>, identity: &str) -> Response {
+    let stopped = store
         .lock()
-        .expect("gateway registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .gateways
         .remove(identity)
         .is_some();
     success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
@@ -4130,12 +4205,6 @@ struct ProviderInstance {
     _h3: H3Server,
 }
 
-static PROVIDERS: OnceLock<Mutex<HashMap<String, ProviderInstance>>> = OnceLock::new();
-
-fn providers() -> &'static Mutex<HashMap<String, ProviderInstance>> {
-    PROVIDERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 #[derive(Clone)]
 struct ProviderState {
     store: Arc<Mutex<Store>>,
@@ -4310,9 +4379,11 @@ async fn provider_start(
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
-    if providers()
+    if store
         .lock()
-        .expect("provider registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .providers
         .contains_key(identity)
     {
         return success(request, serde_json::json!({"identity": identity, "serving": true}));
@@ -4363,9 +4434,11 @@ async fn provider_start(
             root,
         }),
     );
-    providers()
+    store
         .lock()
-        .expect("provider registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .providers
         .insert(identity.to_owned(), ProviderInstance { _h3: h3 });
     success(
         request,
@@ -4373,10 +4446,12 @@ async fn provider_start(
     )
 }
 
-fn provider_stop(request: &Request, identity: &str) -> Response {
-    let stopped = providers()
+fn provider_stop(request: &Request, store: &Arc<Mutex<Store>>, identity: &str) -> Response {
+    let stopped = store
         .lock()
-        .expect("provider registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .providers
         .remove(identity)
         .is_some();
     success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
@@ -4937,10 +5012,14 @@ async fn join_gossip_room(
         return;
     };
     let key = format!("{identity}:{room_id}");
-    if gossip_topics()
+    // A topic whose reader ended is no join: take it again.
+    if store
         .lock()
-        .expect("gossip topics poisoned")
-        .contains_key(&key)
+        .expect("store mutex poisoned")
+        .run
+        .gossip
+        .get(&key)
+        .is_some_and(|topic| !topic.task.is_finished())
     {
         return;
     }
@@ -4970,21 +5049,72 @@ async fn join_gossip_room(
         }
     };
     let (sender, mut receiver) = topic.split();
-    let task = tokio::spawn(async move {
-        while let Some(Ok(event)) = receiver.next().await {
-            let GossipEvent::Received(message) = event else {
-                continue;
+    static JOINS: AtomicU64 = AtomicU64::new(0);
+    let join = JOINS.fetch_add(1, Ordering::Relaxed);
+    let task = {
+        let (store, key) = (Arc::clone(&store), key.clone());
+        tokio::spawn(async move {
+            while let Some(Ok(event)) = receiver.next().await {
+                let GossipEvent::Received(message) = event else {
+                    continue;
+                };
+                let Some(request) = gossip_receive_request(&message.content, &identity) else {
+                    continue;
+                };
+                let _ = receive_message(&request, &store);
+            }
+            // The topic ended under us (its endpoint closed, gossip gave
+            // up). Its entry stayed: sends went to a dead topic and every
+            // join skipped the room until a restart. Drop it (only this
+            // join's), and join again while the run lasts and the room is
+            // still ours.
+            let members = {
+                let mut state = store.lock().expect("store mutex poisoned");
+                if state.run.gossip.get(&key).is_some_and(|topic| topic.join == join) {
+                    if let Some(topic) = state.run.gossip.remove(&key) {
+                        topic.task.detach();
+                    }
+                }
+                let room = state
+                    .rooms
+                    .iter()
+                    .find(|room| room.identity == identity && room.id == room_id);
+                room.filter(|_| state.run.active).map(|room| room.members.clone())
             };
-            let Some(request) = gossip_receive_request(&message.content, &identity) else {
-                continue;
-            };
-            let _ = receive_message(&request, &store);
-        }
+            tracing::info!(target: "idfon.daemon", room = %room_id, rejoin = members.is_some(), "a room's gossip topic ended");
+            if let Some(members) = members {
+                rejoin_gossip_room_later(identity, room_id, members, store, transport);
+            }
+        })
+    };
+    let replaced = store.lock().expect("store mutex poisoned").run.gossip.insert(
+        key,
+        GossipTopicHandle {
+            sender,
+            task: AbortOnDrop::new(task),
+            join,
+        },
+    );
+    // A join that raced this one: its reader stops.
+    drop(replaced);
+}
+
+/// How long a room whose topic ended waits before it is joined again.
+const GOSSIP_REJOIN_PAUSE: Duration = Duration::from_secs(5);
+
+/// Joins a room again after [`GOSSIP_REJOIN_PAUSE`]. A plain function, so
+/// the join's future doesn't hold itself.
+fn rejoin_gossip_room_later(
+    identity: String,
+    room_id: String,
+    members: Vec<String>,
+    store: Arc<Mutex<Store>>,
+    transport: Arc<TransportMode>,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(GOSSIP_REJOIN_PAUSE).await;
+        join_gossip_room(identity, room_id, members, store, transport).await;
     });
-    gossip_topics()
-        .lock()
-        .expect("gossip topics poisoned")
-        .insert(key, GossipTopicHandle { sender, task });
 }
 
 fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) -> Option<Response> {
@@ -5006,10 +5136,13 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             .map(|room| room.id.clone())?;
         (identity_id, room_id)
     };
-    let sender = gossip_topics()
+    let sender = store
         .lock()
-        .expect("gossip topics poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .gossip
         .get(&format!("{identity_id}:{room_id}"))
+        .filter(|topic| !topic.task.is_finished())
         .map(|topic| topic.sender.clone())?;
     let capability_ticket = request
         .params
@@ -5383,9 +5516,9 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
     drop(state);
     if members_changed {
         let key = format!("{}:{}", room.identity, room.id);
-        if let Some(topic) = gossip_topics().lock().expect("gossip topics poisoned").remove(&key) {
-            topic.task.abort();
-        }
+        // Dropped: its reader stops.
+        let left = store.lock().expect("store mutex poisoned").run.gossip.remove(&key);
+        drop(left);
         if let (Some(transport), Ok(handle)) = (transport, tokio::runtime::Handle::try_current()) {
             let (identity, room_id, members) = (room.identity.clone(), room.id.clone(), room.members.clone());
             let store = Arc::clone(store);
@@ -5418,9 +5551,9 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     drop(state);
     if let Some(room_id) = topic_room_id {
         let key = format!("{identity_id}:{room_id}");
-        if let Some(topic) = gossip_topics().lock().expect("gossip topics poisoned").remove(&key) {
-            topic.task.abort();
-        }
+        // Dropped: its reader stops.
+        let left = store.lock().expect("store mutex poisoned").run.gossip.remove(&key);
+        drop(left);
     }
     success(request, serde_json::json!({ "removed": removed }))
 }
@@ -7862,15 +7995,13 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         active: true,
         created_at: now(),
     };
-    if let Some(service) = MEDIA_SERVICE.get() {
-        service.start(
-            session.session_id.clone(),
-            session.identity.clone(),
-            session.peer.clone(),
-            session.kind.clone(),
-            session.capability.clone(),
-        );
-    }
+    state.run.media.start(
+        session.session_id.clone(),
+        session.identity.clone(),
+        session.peer.clone(),
+        session.kind.clone(),
+        session.capability.clone(),
+    );
     tracing::info!(
         target: "idfon.daemon",
         session_id = %session.session_id,
@@ -7930,13 +8061,12 @@ fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         "media session stopping"
     );
     session.active = false;
-    if let Some(service) = MEDIA_SERVICE.get() {
-        let _ = service.stop(id);
-    }
+    let session_identity = session.identity.clone();
+    let _ = state.run.media.stop(id);
     tracing::info!(
         target: "idfon.daemon",
-        identity = %session.identity,
-        session_id = %session.session_id,
+        identity = %session_identity,
+        session_id = %id,
         "media session stopped"
     );
     let data_dir = state.data_dir.clone();
@@ -10356,7 +10486,9 @@ fn unknown_cursor(after: &str, events: &Records<idfon_protocol::Event>) -> Optio
     }
     if events.last().is_none_or(|newest| after > newest.cursor.as_str()) {
         tracing::warn!(target: "idfon.daemon", after, newest = ?events.last().map(|event| &event.cursor), "an event cursor from another store; the reader starts over");
-        return Some("event cursor is newer than any event of this store (another store's cursor); read again without one");
+        return Some(
+            "event cursor is newer than any event of this store (another store's cursor); read again without one",
+        );
     }
     None
 }
@@ -11911,7 +12043,7 @@ mod tests {
             http_get_with_credential(addr, &format!("/{handle}/fs/hello.txt"), &token, true, addr.port()).await;
         assert_eq!(status, 401);
 
-        gateways().lock().unwrap().remove("default");
+        store.lock().unwrap().run.gateways.remove("default");
         accept.abort();
         drop(_h3);
         server.endpoint().close().await;
@@ -12041,7 +12173,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 403);
 
-        providers().lock().unwrap().remove("default");
+        store.lock().unwrap().run.providers.remove("default");
         accept.abort();
         caller.endpoint().close().await;
         std::fs::remove_dir_all(dir).unwrap();
@@ -12064,8 +12196,6 @@ mod tests {
         )
         .await;
 
-        // This test gets its own identity so its global PROVIDERS entry cannot
-        // collide with the other provider test when the suite runs in parallel.
         producer_transport.add_identity("e2e", [43; 32]).await.unwrap();
         let producer = producer_transport
             .current_transport("e2e")
@@ -12190,7 +12320,7 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, "<h1>chart</h1>");
 
-        providers().lock().unwrap().remove("e2e");
+        producer_store.lock().unwrap().run.providers.remove("e2e");
         accept.abort();
         drop(handle);
         consumer_transport.endpoint().close().await;
@@ -15357,8 +15487,124 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `run` registers itself in the one [`LIVE`] slot: tests that start it
+    /// take turns.
+    static RUN_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// iOS calls `idfon_daemon_run` again in the same process when it
+    /// returns. What the first run started was process-wide (a group-call
+    /// ticker marked started, side channels, room topics, providers and
+    /// gateways on closed endpoints, the media service), so the second run
+    /// came back without a group-call clock and skipped every room join and
+    /// provider start. Each run now keeps its own with its store, and they
+    /// stop when it ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_run_in_one_process_comes_back_fully_wired() {
+        let _turn = RUN_TEST.lock().await;
+        no_relay();
+        let dir = temp_dir("run-again");
+        let live_store = || LIVE.read().unwrap().clone().map(|live| live.store);
+        let wired = |store: &Arc<Mutex<Store>>| {
+            let state = store.lock().unwrap();
+            state.run.active
+                && state.run.ticker.as_ref().is_some_and(|ticker| !ticker.is_finished())
+                && !state.run.sync_guards.is_empty()
+        };
+        let mut stores = Vec::new();
+        for _ in 0..2 {
+            let daemon = tokio::spawn(run(DaemonConfig {
+                socket: dir.join("idfond.sock"),
+                data_dir: dir.clone(),
+                transport: Some("iroh".into()),
+                idle_exit: Some(Duration::from_millis(1500)),
+            }));
+            let started = std::time::Instant::now();
+            let store = loop {
+                if let Some(store) = live_store().filter(|store| wired(store)) {
+                    break store;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "run {} never came up wired",
+                    stores.len() + 1
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(20), daemon)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(ended.is_ok(), "{ended:?}");
+            // What it started stopped with it.
+            let state = store.lock().unwrap();
+            assert!(!state.run.active);
+            assert!(state.run.ticker.is_none() && state.run.sync_guards.is_empty());
+            drop(state);
+            stores.push(store);
+        }
+        assert!(!Arc::ptr_eq(&stores[0], &stores[1]), "each run has its own store");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A room topic whose reader ended stayed registered: sends went to a
+    /// dead topic and every join skipped the room until a restart. Its
+    /// entry is no join now: the room is joined again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_whose_topic_ended_is_joined_again() {
+        no_relay();
+        let dir = temp_dir("gossip-rejoin");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transport = Arc::new(TransportMode::new("iroh", Some([51; 32]), None).await.unwrap());
+        let room: idfon_protocol::Room =
+            serde_json::from_value(serde_json::json!({"id": "room-x", "identity": DEFAULT_IDENTITY, "members": []}))
+                .unwrap();
+        store.lock().unwrap().rooms.push(room);
+        let TransportMode::Iroh(manager) = transport.as_ref() else {
+            unreachable!()
+        };
+        let iroh = manager.current(DEFAULT_IDENTITY).unwrap();
+        let (sender, _receiver) = iroh
+            .enable_gossip()
+            .subscribe(room_topic("room-x"), Vec::new())
+            .await
+            .unwrap()
+            .split();
+        let ended = tokio::spawn(async {});
+        while !ended.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let key = format!("{DEFAULT_IDENTITY}:room-x");
+        store.lock().unwrap().run.gossip.insert(
+            key.clone(),
+            GossipTopicHandle {
+                sender,
+                task: AbortOnDrop::new(ended),
+                join: u64::MAX,
+            },
+        );
+        join_gossip_room(
+            DEFAULT_IDENTITY.into(),
+            "room-x".into(),
+            Vec::new(),
+            Arc::clone(&store),
+            Arc::clone(&transport),
+        )
+        .await;
+        {
+            let state = store.lock().unwrap();
+            let topic = state.run.gossip.get(&key).expect("joined again");
+            assert_ne!(topic.join, u64::MAX, "a new join");
+            assert!(!topic.task.is_finished());
+        }
+        // Gone with the store's run: its reader stops.
+        let topic = store.lock().unwrap().run.gossip.remove(&key).unwrap();
+        drop(topic);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn idle_exit_shuts_down_daemon_with_no_clients() {
+        let _turn = RUN_TEST.lock().await;
         let dir = temp_dir("idle-exit");
         let socket = dir.join("idfond.sock");
         let handle = tokio::spawn(run(DaemonConfig {
