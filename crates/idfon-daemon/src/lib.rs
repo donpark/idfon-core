@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
@@ -84,22 +84,80 @@ const EVENT_RETENTION: usize = 1000;
 // client's error path never advances its cursor). The client drains the rest
 // via its cursor on the next 1s poll.
 const COMPACT_EVENTS_MAX_BYTES: usize = 128 * 1024;
-static SYNC_GUARDS: OnceLock<Mutex<Vec<SideChannelGuard>>> = OnceLock::new();
 const MAX_RESOURCE_BYTES: usize = 512 * 1024;
 /// Cap on the unsigned per-turn `context` a sender may attach. Pushed by the
 /// UI for active caller-side state; receivers treat it as untrusted data.
 const MAX_CONTEXT_CHARS: usize = 4096;
-static MEDIA_SERVICE: OnceLock<MediaService> = OnceLock::new();
+/// A joined room topic: its sender and the task reading it.
 struct GossipTopicHandle {
     sender: GossipSender,
-    task: tokio::task::JoinHandle<()>,
+    task: AbortOnDrop,
+    /// Which join made it: a task that ends removes only its own entry.
+    join: u64,
 }
 
-static GOSSIP_TOPICS: OnceLock<Mutex<HashMap<String, GossipTopicHandle>>> = OnceLock::new();
 const GOSSIP_ROOM_MEMBER_THRESHOLD: usize = 5;
 
-fn gossip_topics() -> &'static Mutex<HashMap<String, GossipTopicHandle>> {
-    GOSSIP_TOPICS.get_or_init(|| Mutex::new(HashMap::new()))
+/// A task that ends when its handle goes: dropped with a store's
+/// [`RunScoped`], or replaced.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(task))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// Lets the task run on without the handle: for a task removing its
+    /// own entry, which aborting would stop half way.
+    fn detach(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// What one `run` started on a store's endpoints, kept with that store and
+/// cleared when the run ends ([`LiveGuard`]). These were process statics:
+/// iOS calls `idfon_daemon_run` again in the same process when it returns,
+/// and the second run found the first one's (a group-call ticker marked
+/// started, room topics, providers and gateways on closed endpoints, the
+/// old media service), so it had no group-call clock and skipped every
+/// room join and provider start it was asked for.
+#[derive(Default)]
+struct RunScoped {
+    /// A `run` owns the store: background work may start more of its own.
+    active: bool,
+    media: MediaService,
+    /// Joined room topics, by `identity:room`.
+    gossip: HashMap<String, GossipTopicHandle>,
+    gateways: HashMap<String, GatewayInstance>,
+    providers: HashMap<String, ProviderInstance>,
+    sync_guards: Vec<SideChannelGuard>,
+    /// The group-call clock (`room_calls::tick_all`).
+    ticker: Option<AbortOnDrop>,
+}
+
+impl std::fmt::Debug for RunScoped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunScoped")
+            .field("active", &self.active)
+            .field("gossip", &self.gossip.len())
+            .field("gateways", &self.gateways.len())
+            .field("providers", &self.providers.len())
+            .field("sync_guards", &self.sync_guards.len())
+            .field("ticker", &self.ticker.is_some())
+            .finish()
+    }
 }
 
 enum TransportMode {
@@ -188,31 +246,41 @@ impl TransportMode {
             .map_err(io::Error::other)
     }
 
+    /// One delivery attempt to `peer`'s devices, from a sync handler: see
+    /// [`Self::send_async`].
     fn send(
         &self,
         identity: &str,
         peer: &idfon_protocol::Peer,
         message: &idfon_protocol::MessageEnvelope,
         policy: Option<&idfon_protocol::DeliveryPolicy>,
+        deadline: Option<tokio::time::Instant>,
     ) -> io::Result<idfon_protocol::MessageAck> {
-        // The fake transport dials a fixed placeholder; the real one tries
-        // each device of the peer's account until one acknowledges.
-        if matches!(self, Self::Fake(_)) {
-            // The peer's first device when it has one, so tests can route by
-            // target; otherwise the placeholder.
-            let target = peer
-                .dial_targets_with(policy)
-                .into_iter()
-                .next()
-                .map(|(_, address)| address)
-                .unwrap_or_else(|| "0000000000000000000000000000000000000000000000000000000000000000".to_string());
-            return self.send_to(identity, &target, message);
-        }
+        block_on_runtime(self.send_async(identity, peer, message, policy, deadline))
+    }
+
+    /// One delivery attempt to `peer`'s devices (`deliver`). With a
+    /// `deadline`, every dial and exchange ends when it passes, finished or
+    /// not (a call signal must not land after its moment, `send_message`),
+    /// and the devices are dialed together, each with the whole window.
+    async fn send_async(
+        &self,
+        identity: &str,
+        peer: &idfon_protocol::Peer,
+        message: &idfon_protocol::MessageEnvelope,
+        policy: Option<&idfon_protocol::DeliveryPolicy>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> io::Result<idfon_protocol::MessageAck> {
         let targets = peer.dial_targets_with(policy);
+        if targets.is_empty() && matches!(self, Self::Fake(_)) {
+            // A test peer without devices: the fake dials a placeholder.
+            let placeholder = "0".repeat(64);
+            return self.send_to(identity, &placeholder, message, deadline).await;
+        }
         let quiet = is_time_bound_envelope(message);
-        deliver(policy, targets, |endpoint_id, address| {
+        deliver(policy, targets, deadline.is_some(), |endpoint_id, address| async move {
             info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, telemetry = ?message.telemetry, target_bytes = address.len(), "transport send attempt");
-            let result = self.send_to(identity, address, message);
+            let result = self.send_to(identity, &address, message, deadline).await;
             match &result {
                 Ok(ack) => {
                     info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, status = ?ack.status, "transport send acknowledged")
@@ -223,23 +291,40 @@ impl TransportMode {
             }
             result
         })
+        .await
     }
 
-    /// One dial attempt against a single serialized `EndpointAddr`.
-    fn send_to(
+    /// One dial attempt against a single serialized `EndpointAddr`, cut off
+    /// at `deadline` (`ErrorKind::TimedOut`).
+    async fn send_to(
         &self,
         identity: &str,
         address: &str,
         message: &idfon_protocol::MessageEnvelope,
+        deadline: Option<tokio::time::Instant>,
     ) -> io::Result<idfon_protocol::MessageAck> {
         let target = serde_json::from_str(address)
             .map_err(|error| io::Error::other(format!("invalid endpoint address: {error}")))?;
-        match self {
-            Self::Fake(transport) => block_on_runtime(transport.send(&target, message)),
-            Self::Iroh(transport) => block_on_runtime(transport.send(identity, &target, message)),
+        let send = async {
+            match self {
+                Self::Fake(transport) => transport.send(&target, message).await,
+                Self::Iroh(transport) => transport.send(identity, &target, message).await,
+            }
+        };
+        match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, send).await {
+                Ok(result) => result.map_err(io::Error::other),
+                Err(_) => Err(deadline_passed()),
+            },
+            None => send.await.map_err(io::Error::other),
         }
-        .map_err(io::Error::other)
     }
+}
+
+/// A send its deadline cut off: no ack came in time (the frame may have
+/// been written all the same).
+fn deadline_passed() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "its deadline passed")
 }
 
 /// Runs `future` to completion from a sync handler on the daemon runtime that
@@ -266,13 +351,23 @@ fn peer_path_for(transport: Option<&Arc<TransportMode>>, identity: &str, endpoin
 
 /// The device-delivery loop (`docs/multi-device.md`): no policy or `One`
 /// dials the first target only; `Failover` walks the device list until one
-/// acknowledges; `All` delivers to every device. Extracted so the policy
-/// semantics are host-testable.
-fn deliver(
+/// acknowledges; `All` delivers to every device. `together` (a send with a
+/// deadline) dials them all at once instead, so each device has the whole
+/// window: walked in turn, one unreachable device (a sleeping Mac listed
+/// first, 3 dials of 10 s) used it all up, and the phone was never tried.
+/// Together, `Failover` takes the first ack and drops the other dials, so a
+/// second device may get it too. Extracted so the policy semantics are
+/// host-testable.
+async fn deliver<Fut>(
     policy: Option<&idfon_protocol::DeliveryPolicy>,
     mut targets: Vec<(String, String)>,
-    mut send_to: impl FnMut(&str, &str) -> io::Result<idfon_protocol::MessageAck>,
-) -> io::Result<idfon_protocol::MessageAck> {
+    together: bool,
+    mut send_to: impl FnMut(String, String) -> Fut,
+) -> io::Result<idfon_protocol::MessageAck>
+where
+    Fut: std::future::Future<Output = io::Result<idfon_protocol::MessageAck>>,
+{
+    use futures_util::StreamExt as _;
     let mode = policy.map(|policy| &policy.mode);
     if matches!(mode, Some(idfon_protocol::DeliveryMode::One) | None) {
         targets.truncate(1);
@@ -283,21 +378,35 @@ fn deliver(
     let all = matches!(mode, Some(idfon_protocol::DeliveryMode::All));
     let mut last_error = None;
     let mut last_ack = None;
-    for (endpoint_id, address) in targets {
-        match send_to(&endpoint_id, &address) {
-            Ok(ack) => {
-                if !all {
-                    return Ok(ack);
-                }
-                last_ack = Some(ack);
+    if together {
+        let mut dials = targets
+            .into_iter()
+            .map(|(endpoint_id, address)| send_to(endpoint_id, address))
+            .collect::<futures_util::stream::FuturesUnordered<_>>();
+        while let Some(result) = dials.next().await {
+            match result {
+                Ok(ack) if !all => return Ok(ack),
+                Ok(ack) => last_ack = Some(ack),
+                Err(error) => last_error = Some(error),
             }
-            Err(error) => {
-                last_error = Some(error);
-                // Failover keeps walking the device list; only `One` (a
-                // single target anyway) stops at the first failure. Breaking
-                // here used to disable failover entirely (C17).
-                if matches!(mode, Some(idfon_protocol::DeliveryMode::One)) {
-                    break;
+        }
+    } else {
+        for (endpoint_id, address) in targets {
+            match send_to(endpoint_id, address).await {
+                Ok(ack) => {
+                    if !all {
+                        return Ok(ack);
+                    }
+                    last_ack = Some(ack);
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    // Failover keeps walking the device list; only `One` (a
+                    // single target anyway) stops at the first failure. Breaking
+                    // here used to disable failover entirely (C17).
+                    if matches!(mode, Some(idfon_protocol::DeliveryMode::One)) {
+                        break;
+                    }
                 }
             }
         }
@@ -471,6 +580,9 @@ struct Store {
     /// What the last save (or the load) left in the database.
     #[serde(skip)]
     persisted: Mutex<Option<Persisted>>,
+    /// What this store's run started (`RunScoped`).
+    #[serde(skip)]
+    run: RunScoped,
 }
 
 /// What a store's last save wrote, or its load read: the base of the next
@@ -900,6 +1012,7 @@ impl Store {
                     direct_gates: None,
                     known_remotes: None,
                     persisted: Mutex::new(None),
+                    run: RunScoped::default(),
                 };
                 let mut store = store;
                 store.ensure_identity_pair(data_dir)?;
@@ -1169,6 +1282,25 @@ impl Store {
         // Backfill the derived account handle for peers stored before it existed.
         for peer in &mut self.peers {
             ensure_account_alias(peer);
+        }
+        // Media sessions belong to the process that started them (their
+        // handles live in its media service): rows from an earlier one,
+        // `active` or not, describe nothing that runs.
+        if !self.sessions.is_empty() {
+            tracing::info!(target: "idfon.daemon", sessions = self.sessions.len(), "dropped media session rows of an earlier process");
+            self.sessions.clear();
+        }
+        // Expiries written before they were checked: one that doesn't read
+        // as a time counts as passed (`expired`). Said once, here.
+        let unreadable = self
+            .grants
+            .iter()
+            .filter_map(|grant| grant.expires_at.as_deref())
+            .chain(self.policies.iter().filter_map(|policy| policy.expires_at.as_deref()))
+            .filter(|value| idfon_core::expiry_epoch(value).is_none())
+            .count();
+        if unreadable > 0 {
+            tracing::warn!(target: "idfon.daemon", unreadable, "grants or policies with an unreadable expiry read as expired");
         }
         self.save_loaded(data_dir, generated)
     }
@@ -1454,17 +1586,19 @@ pub fn in_process_transport(identity: &str) -> Option<Arc<IrohTransport>> {
 }
 
 /// Registers [`LIVE`] while a `run` is active and clears it on exit (panic
-/// included), so `request_json` never serves a stopped runtime.
-struct LiveGuard;
+/// included), so `request_json` never serves a stopped runtime. The run's
+/// own handles (`RunScoped`) end with it too.
+struct LiveGuard(Arc<Mutex<Store>>);
 
 impl LiveGuard {
     fn install(store: Arc<Mutex<Store>>) -> Self {
+        store.lock().expect("store mutex poisoned").run.active = true;
         *LIVE.write().expect("live lock poisoned") = Some(Live {
-            store,
+            store: Arc::clone(&store),
             transport: None,
             runtime: tokio::runtime::Handle::current(),
         });
-        Self
+        Self(store)
     }
 
     fn bind(&self, transport: Arc<TransportMode>) {
@@ -1476,7 +1610,11 @@ impl LiveGuard {
 
 impl Drop for LiveGuard {
     fn drop(&mut self) {
-        *LIVE.write().expect("live lock poisoned") = None;
+        *LIVE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // Out of the lock before they drop: their tasks and servers stop.
+        let ended = std::mem::take(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).run);
+        tracing::info!(target: "idfon.daemon", run = ?ended, "run ended; its handles stop");
+        drop(ended);
     }
 }
 
@@ -1585,8 +1723,6 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // The feature set serves in-process callers the moment the store is open:
     // local reads (contacts, identities, rooms) never wait on endpoint binds.
     let live = LiveGuard::install(Arc::clone(&store));
-    let media_service = Arc::new(MediaService::default());
-    let _ = MEDIA_SERVICE.set((*media_service).clone());
     let default_endpoint_key = store.lock().expect("store mutex poisoned").endpoint_key("default")?;
     // Bind endpoints ASAP — concurrent with whatever the first requests
     // need, not serialized before them (the key material comes from the
@@ -1622,6 +1758,21 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // are served from here on, and one handing the anonymous card out now
     // would otherwise bind its endpoint a second time.
     let iroh = matches!(transport.as_ref(), TransportMode::Iroh(_));
+    if iroh {
+        // Group-call clock: refreshes and expiry, one per run.
+        let ticker = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    interval.tick().await;
+                    let store = Arc::clone(&store);
+                    let _ = tokio::task::spawn_blocking(move || room_calls::tick_all(&store)).await;
+                }
+            })
+        };
+        store.lock().expect("store mutex poisoned").run.ticker = Some(AbortOnDrop::new(ticker));
+    }
     let (wired_here, started_live): (Vec<_>, Vec<_>) = bound_keys.iter().partition(|(id, _)| !iroh || id == "default");
     for (identity, key) in wired_here.iter().filter(|(id, _)| id != "default") {
         transport.add_identity(identity, *key).await?;
@@ -1669,9 +1820,6 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         }
     }
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
-    // A new phone (Transfer to New iPhone leaves the endpoint key behind)
-    // tells its contacts where it is now.
-    announce_devices(&store, &transport);
     // Used invites whose links the edge didn't delete last run (swaps.rs).
     links::delete_used_invites_later(Arc::clone(&store));
     // Relay auto-enrollment (idfon-edge/docs/relay-auth.md §6): keeps every identity and
@@ -2241,7 +2389,9 @@ async fn handle_request(
         loop {
             let response = dispatch_with_transport(request.clone(), store, transport);
             let found = matches!(&response.body, ResponseBody::Success { result, .. } if result.get("events").and_then(serde_json::Value::as_array).is_some_and(|events| !events.is_empty()));
-            if found || tokio::time::Instant::now() >= deadline {
+            // A refusal (a cursor from another store) is the answer now: it
+            // waited out the timeout first, and the reader's reset with it.
+            if found || !response.ok || tokio::time::Instant::now() >= deadline {
                 return encode_json(&response).map_err(io::Error::other);
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2288,7 +2438,7 @@ async fn handle_request(
     }
     if request.method == "gateway.stop" {
         let identity = request_identity(&request);
-        return encode_json(&gateway_stop(&request, &identity)).map_err(io::Error::other);
+        return encode_json(&gateway_stop(&request, store, &identity)).map_err(io::Error::other);
     }
     if request.method == "web.url" {
         return encode_json(&web_url(&request, store)).map_err(io::Error::other);
@@ -2315,7 +2465,7 @@ async fn handle_request(
     }
     if request.method == "provider.stop" {
         let identity = request_identity(&request);
-        return encode_json(&provider_stop(&request, &identity)).map_err(io::Error::other);
+        return encode_json(&provider_stop(&request, store, &identity)).map_err(io::Error::other);
     }
     let response = dispatch_with_transport(request, store, transport);
     encode_json(&response).map_err(io::Error::other)
@@ -2330,11 +2480,7 @@ async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Stor
     };
     let (tx, mut rx) = mpsc::channel::<Connection>(16);
     let guard = endpoint.add_side_channel(SYNC_ALPN, tx);
-    SYNC_GUARDS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .expect("sync guards poisoned")
-        .push(guard);
+    store.lock().expect("store mutex poisoned").run.sync_guards.push(guard);
     tokio::spawn(async move {
         let slots = Arc::new(tokio::sync::Semaphore::new(SYNC_CONNECTIONS));
         while let Some(connection) = rx.recv().await {
@@ -2494,6 +2640,20 @@ fn merge_state_events(
     Ok(added)
 }
 
+/// How long a send that is not `durable` (call signals, presence, typing)
+/// has, unless it names its own (`deadline_ms`): past it no attempt starts,
+/// one under way is cut off, and the send ends `expired`. Its retries used
+/// to run for minutes (each attempt dials every device up to three times
+/// for 10 s), so the invite of a call the caller had hung up on could ring
+/// minutes later, and a start and a stop, retried apart, could land
+/// reversed. The apps' signal-age check reads the receiving daemon's clock
+/// at arrival, so it can't catch that. Durable sends wait in the outbox
+/// instead and have none.
+const SEND_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The longest `deadline_ms` a send may ask for.
+const MAX_SEND_DEADLINE_MS: u64 = 10 * 60 * 1000;
+
 /// Where a send ends: delivered; back in the outbox (`Queued`, "not sent
 /// yet") for a durable send that failed, unless the receiver refused it for
 /// good; or failed.
@@ -2585,16 +2745,20 @@ fn announce_devices(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
 /// Startup: retry the outbox a previous process left queued or mid-send.
 /// Time-bound sends (call signals; not `durable`) it left behind are failed
 /// instead: delivered now, an invite or hang-up from a call long over would
-/// act on the call the peer is in now.
+/// act on the call the peer is in now. The previous process's sends are
+/// claimed before this start's device announcement is queued (that one is
+/// this process's own) and leave after it.
 fn resume_pending_operations(store: Arc<Mutex<Store>>, transport: Arc<TransportMode>) {
-    resume_queued(&store, &transport, None, None, true, 4);
+    let claimed = claim_queued(&store, None, None, true);
+    // A new phone (Transfer to New iPhone leaves the endpoint key behind)
+    // tells its contacts where it is now.
+    announce_devices(&store, &transport);
+    send_claimed(&store, &transport, claimed, 4);
 }
 
 /// Re-attempt the outbox: queued sends (only `target`'s when given; `stale`
-/// also takes sends a previous process left `Transmitting`). Each one is
-/// claimed (→ `Transmitting`) under the store lock before any send, so
-/// overlapping triggers — app foreground, a message from the peer, a path
-/// change — never send one message twice. Returns how many were claimed.
+/// also takes sends a previous process left `Transmitting`). Returns how
+/// many were claimed ([`claim_queued`]).
 fn resume_queued(
     store: &Arc<Mutex<Store>>,
     transport: &Arc<TransportMode>,
@@ -2603,70 +2767,161 @@ fn resume_queued(
     stale: bool,
     attempts: usize,
 ) -> usize {
-    let claimed = {
-        let mut state = store.lock().expect("store mutex poisoned");
-        let waiting: Vec<(String, String, bool)> = state
-            .operations
-            .iter()
-            .filter(|operation| {
-                let waiting = operation.status == idfon_protocol::OperationStatus::Queued
-                    || (stale && operation.status == idfon_protocol::OperationStatus::Transmitting);
-                waiting
-                    && operation.outbound.is_some()
-                    && target.is_none_or(|target| operation.target.as_deref() == Some(target))
-                    && identity.is_none_or(|identity| operation.identity == identity)
-            })
-            .map(|operation| {
-                (
-                    operation.operation_id.clone(),
-                    operation.identity.clone(),
-                    operation.durable,
-                )
-            })
-            .collect();
-        let mut ids = Vec::new();
-        let mut expired = 0;
-        for (operation_id, identity, durable) in waiting {
-            if stale && !durable {
-                // Left mid-send by a previous process: too late to deliver
-                // (`resume_pending_operations`).
-                set_operation_status(
-                    &mut state,
-                    &operation_id,
-                    &identity,
-                    idfon_protocol::OperationStatus::Failed,
-                );
-                expired += 1;
-            } else {
-                ids.push((operation_id, identity));
-            }
-        }
-        if expired > 0 {
-            tracing::info!(target: "idfon.daemon", expired, "failed time-bound sends left by a previous process");
-            state.save_or_warn();
-        }
-        let mut claimed = Vec::new();
-        for (operation_id, identity) in ids {
+    let claimed = claim_queued(store, target, identity, stale);
+    let count = claimed.len();
+    send_claimed(store, transport, claimed, attempts);
+    count
+}
+
+/// Claims the outbox sends waiting to go (see [`resume_queued`]). Each one
+/// is claimed (→ `Transmitting`) under the store lock before any send, so
+/// overlapping triggers — app foreground, a message from the peer, a path
+/// change — never send one message twice. Only durable sends: a time-bound
+/// one is `Queued` only until its own worker takes it (`send_message`),
+/// which also holds its deadline. Each claimed envelope is brought up to
+/// date first ([`refresh_outbound`]).
+fn claim_queued(
+    store: &Arc<Mutex<Store>>,
+    target: Option<&str>,
+    identity: Option<&str>,
+    stale: bool,
+) -> Vec<idfon_protocol::Operation> {
+    let mut state = store.lock().expect("store mutex poisoned");
+    let waiting: Vec<(String, String, bool)> = state
+        .operations
+        .iter()
+        .filter(|operation| {
+            let waiting = operation.status == idfon_protocol::OperationStatus::Queued
+                || (stale && operation.status == idfon_protocol::OperationStatus::Transmitting);
+            waiting
+                && (stale || operation.durable)
+                && operation.outbound.is_some()
+                && target.is_none_or(|target| operation.target.as_deref() == Some(target))
+                && identity.is_none_or(|identity| operation.identity == identity)
+        })
+        .map(|operation| {
+            (
+                operation.operation_id.clone(),
+                operation.identity.clone(),
+                operation.durable,
+            )
+        })
+        .collect();
+    let mut ids = Vec::new();
+    let mut expired = 0;
+    for (operation_id, identity, durable) in waiting {
+        if stale && !durable {
+            // Left mid-send by a previous process: too late to deliver
+            // (`resume_pending_operations`).
             set_operation_status(
                 &mut state,
                 &operation_id,
                 &identity,
-                idfon_protocol::OperationStatus::Transmitting,
+                idfon_protocol::OperationStatus::Failed,
             );
-            if let Some(operation) = state
+            expired += 1;
+        } else {
+            ids.push((operation_id, identity));
+        }
+    }
+    if expired > 0 {
+        tracing::info!(target: "idfon.daemon", expired, "failed time-bound sends left by a previous process");
+        state.save_or_warn();
+    }
+    let mut claimed = Vec::new();
+    for (operation_id, identity) in ids {
+        set_operation_status(
+            &mut state,
+            &operation_id,
+            &identity,
+            idfon_protocol::OperationStatus::Transmitting,
+        );
+        let refreshed = state
+            .operations
+            .iter()
+            .find(|operation| is_send_operation(operation, &operation_id, &identity))
+            .and_then(|operation| refresh_outbound(&state, operation));
+        if let Some(envelope) = refreshed {
+            if let Some(mut operation) = state
                 .operations
-                .iter()
+                .iter_mut()
                 .find(|operation| is_send_operation(operation, &operation_id, &identity))
             {
-                claimed.push(operation.clone());
+                operation.outbound = Some(envelope);
             }
         }
-        if !claimed.is_empty() {
-            state.save_or_warn();
+        if let Some(operation) = state
+            .operations
+            .iter()
+            .find(|operation| is_send_operation(operation, &operation_id, &identity))
+        {
+            claimed.push(operation.clone());
         }
-        claimed
-    };
-    let count = claimed.len();
+    }
+    if !claimed.is_empty() {
+        state.save_or_warn();
+    }
+    claimed
+}
+
+/// A queued send's envelope as it leaves now, or `None` when it already
+/// is: what it carries outside its signature (this identity's device set,
+/// the swap token, the introduction) as the store holds them now, and,
+/// when this device's endpoint is no longer the one it was signed for,
+/// signed again for the current one (same id, key and content). A send can
+/// wait in the outbox for days; frozen at queue time, the messages queued
+/// before Transfer to New iPhone left the new phone with the old set, the
+/// contact's daemon refused them for good (`devices::vouches`), and the
+/// chat was lost. The receiver's checks are unchanged: the set is the one
+/// this identity's key signed for the devices it runs on now.
+fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Option<idfon_protocol::MessageEnvelope> {
+    let queued = operation.outbound.as_ref()?;
+    let identity = state
+        .identities
+        .iter()
+        .find(|identity| identity.id == operation.identity)?;
+    let peer = operation.target.as_deref()?;
+    let mut envelope = queued.clone();
+    envelope.device_set = identity.device_set.clone();
+    envelope.introduction = introductions::pending_token(state, &identity.id, peer);
+    envelope.swap = swaps::pending_token(state, &identity.id, peer, introductions::epoch_now());
+    let moved = identity
+        .endpoint_id
+        .as_deref()
+        .filter(|endpoint| !endpoint.is_empty() && *endpoint != envelope.sender.endpoint_id);
+    if let Some(endpoint) = moved {
+        let resigned = state
+            .identity_key(&identity.id)
+            .map_err(|error| error.to_string())
+            .and_then(|key| idfon_core::resign_message(&key, endpoint, &envelope).map_err(|error| error.to_string()));
+        match resigned {
+            Ok(resigned) => envelope = resigned,
+            Err(error) => {
+                tracing::warn!(target: "idfon.daemon", identity = %identity.id, operation_id = %operation.operation_id, error = %error, "a queued message could not be signed for this device's endpoint")
+            }
+        }
+    }
+    if envelope == *queued {
+        return None;
+    }
+    tracing::info!(
+        target: "idfon.daemon",
+        identity = %identity.id,
+        operation_id = %operation.operation_id,
+        device_set = envelope.device_set != queued.device_set,
+        endpoint = envelope.sender.endpoint_id != queued.sender.endpoint_id,
+        "a queued message leaves with what this device holds now"
+    );
+    Some(envelope)
+}
+
+/// Sends what [`claim_queued`] claimed, each up to `attempts` times.
+fn send_claimed(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    claimed: Vec<idfon_protocol::Operation>,
+    attempts: usize,
+) {
     for operation in claimed {
         let store = Arc::clone(store);
         let transport = Arc::clone(transport);
@@ -2707,10 +2962,11 @@ fn resume_queued(
                 let peer = peer.clone();
                 let envelope = envelope.clone();
                 let policy = operation.delivery.clone();
-                result =
-                    tokio::task::spawn_blocking(move || transport.send(&identity, &peer, &envelope, policy.as_ref()))
-                        .await
-                        .unwrap_or_else(|error| Err(io::Error::other(error)));
+                result = tokio::task::spawn_blocking(move || {
+                    transport.send(&identity, &peer, &envelope, policy.as_ref(), None)
+                })
+                .await
+                .unwrap_or_else(|error| Err(io::Error::other(error)));
                 if let Err(error) = &result {
                     if refused(error) {
                         tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
@@ -2725,10 +2981,15 @@ fn resume_queued(
             }
             let status = final_send_status(&result, operation.durable);
             tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, status = ?status, "outbox resume finished");
+            if result.is_ok() {
+                // Delivered: the next wait for them may ring their doorbell
+                // again. Only the first send's worker said so, so a peer
+                // reached through the outbox stayed spaced out.
+                doorbell::delivered(&operation.identity, &peer.id);
+            }
             let _ = update_operation(&store, &operation.operation_id, &operation.identity, status);
         });
     }
-    count
 }
 
 /// `operation.resume` — retry the outbox now (all peers, or `target`'s). The
@@ -2835,19 +3096,6 @@ fn wire_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Store>>, identi
         return;
     };
     room_calls::set_live_transport(&store, Arc::clone(&transport));
-    // Group-call clock: refreshes and expiry, one ticker per daemon.
-    static ROOM_CALL_TICKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !ROOM_CALL_TICKER.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        let store = Arc::clone(&store);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                interval.tick().await;
-                let store = Arc::clone(&store);
-                let _ = tokio::task::spawn_blocking(move || room_calls::tick_all(&store)).await;
-            }
-        });
-    }
     let manager = Arc::clone(manager);
     spawn_receiver(
         Arc::clone(&manager),
@@ -3082,10 +3330,7 @@ fn live_dial_dispatch(
             && grant.subject == peer.id
             && grant.capability == idfon_protocol::Capability::MessageSend
             && grant.revoked_at.is_none()
-            && grant
-                .expires_at
-                .as_deref()
-                .is_none_or(|expires| expires > now().as_str())
+            && !expired(grant.expires_at.as_deref())
     });
     if !has_grant {
         return error_response(
@@ -3433,12 +3678,6 @@ struct GatewayInstance {
     _handle: GatewayHandle,
 }
 
-static GATEWAYS: OnceLock<Mutex<HashMap<String, GatewayInstance>>> = OnceLock::new();
-
-fn gateways() -> &'static Mutex<HashMap<String, GatewayInstance>> {
-    GATEWAYS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Direct-vs-edge routing for the loopback gateway. `Auto` is direct-first with
 /// an edge fallback when `IDFON_EDGE_URL` is set (P2 hybrid).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3698,11 +3937,19 @@ async fn gateway_start(
         );
     }
     let prefer = Prefer::parse(request_text(&request.params, "prefer").as_deref());
-    if let Some(instance) = gateways().lock().expect("gateway registry poisoned").get(identity) {
-        if instance.prefer == prefer.as_str() {
+    let running = {
+        let state = store.lock().expect("store mutex poisoned");
+        state
+            .run
+            .gateways
+            .get(identity)
+            .map(|instance| (instance.prefer.clone(), instance.addr, instance.token.clone()))
+    };
+    if let Some((instance_prefer, instance_addr, instance_token)) = running {
+        if instance_prefer == prefer.as_str() {
             let token = scoped_to.as_ref().map_or_else(
-                || Some(instance.token.clone()),
-                |(account, path)| scoped_gateway_token(&instance.token, account, path),
+                || Some(instance_token.clone()),
+                |(account, path)| scoped_gateway_token(&instance_token, account, path),
             );
             let Some(token) = token else {
                 return error_response(
@@ -3715,12 +3962,17 @@ async fn gateway_start(
             };
             return success(
                 request,
-                gateway_value(identity, instance.addr, &token, &instance.prefer),
+                gateway_value(identity, instance_addr, &token, &instance_prefer),
             );
         }
     }
     // A different preference rebuilds the backend; drop the stale instance.
-    gateways().lock().expect("gateway registry poisoned").remove(identity);
+    store
+        .lock()
+        .expect("store mutex poisoned")
+        .run
+        .gateways
+        .remove(identity);
     let Some(iroh) = transport.current_transport(identity) else {
         return error_response(
             request.id.clone(),
@@ -3746,9 +3998,11 @@ async fn gateway_start(
                 );
             };
             let value = gateway_value(identity, instance.addr, &token, &instance.prefer);
-            gateways()
+            store
                 .lock()
-                .expect("gateway registry poisoned")
+                .expect("store mutex poisoned")
+                .run
+                .gateways
                 .insert(identity.to_owned(), instance);
             success(request, value)
         }
@@ -3762,10 +4016,12 @@ async fn gateway_start(
     }
 }
 
-fn gateway_stop(request: &Request, identity: &str) -> Response {
-    let stopped = gateways()
+fn gateway_stop(request: &Request, store: &Arc<Mutex<Store>>, identity: &str) -> Response {
+    let stopped = store
         .lock()
-        .expect("gateway registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .gateways
         .remove(identity)
         .is_some();
     success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
@@ -4006,12 +4262,6 @@ struct ProviderInstance {
     _h3: H3Server,
 }
 
-static PROVIDERS: OnceLock<Mutex<HashMap<String, ProviderInstance>>> = OnceLock::new();
-
-fn providers() -> &'static Mutex<HashMap<String, ProviderInstance>> {
-    PROVIDERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 #[derive(Clone)]
 struct ProviderState {
     store: Arc<Mutex<Store>>,
@@ -4186,9 +4436,11 @@ async fn provider_start(
     let Some(transport) = transport else {
         return transport_not_ready(request);
     };
-    if providers()
+    if store
         .lock()
-        .expect("provider registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .providers
         .contains_key(identity)
     {
         return success(request, serde_json::json!({"identity": identity, "serving": true}));
@@ -4239,9 +4491,11 @@ async fn provider_start(
             root,
         }),
     );
-    providers()
+    store
         .lock()
-        .expect("provider registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .providers
         .insert(identity.to_owned(), ProviderInstance { _h3: h3 });
     success(
         request,
@@ -4249,10 +4503,12 @@ async fn provider_start(
     )
 }
 
-fn provider_stop(request: &Request, identity: &str) -> Response {
-    let stopped = providers()
+fn provider_stop(request: &Request, store: &Arc<Mutex<Store>>, identity: &str) -> Response {
+    let stopped = store
         .lock()
-        .expect("provider registry poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .providers
         .remove(identity)
         .is_some();
     success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
@@ -4802,6 +5058,8 @@ fn gossip_receive_request(content: &[u8], identity: &str) -> Option<Request> {
     })
 }
 
+/// Joins a room's gossip topic; one that can't be joined now (no endpoint
+/// yet, the subscribe failed) is tried again later (`rejoin_gossip_room_later`).
 async fn join_gossip_room(
     identity: String,
     room_id: String,
@@ -4809,19 +5067,47 @@ async fn join_gossip_room(
     store: Arc<Mutex<Store>>,
     transport: Arc<TransportMode>,
 ) {
+    let joined = try_join_gossip_room(
+        identity.clone(),
+        room_id.clone(),
+        members,
+        Arc::clone(&store),
+        Arc::clone(&transport),
+    )
+    .await;
+    if !joined {
+        rejoin_gossip_room_later(identity, room_id, store, transport);
+    }
+}
+
+/// One join: false when the room couldn't be joined now and is worth
+/// trying again; true when it is joined (or already was, or the transport
+/// has no gossip).
+async fn try_join_gossip_room(
+    identity: String,
+    room_id: String,
+    members: Vec<String>,
+    store: Arc<Mutex<Store>>,
+    transport: Arc<TransportMode>,
+) -> bool {
     let TransportMode::Iroh(manager) = transport.as_ref() else {
-        return;
+        return true;
     };
     let key = format!("{identity}:{room_id}");
-    if gossip_topics()
+    // A topic whose reader ended is no join: take it again.
+    if store
         .lock()
-        .expect("gossip topics poisoned")
-        .contains_key(&key)
+        .expect("store mutex poisoned")
+        .run
+        .gossip
+        .get(&key)
+        .is_some_and(|topic| !topic.task.is_finished())
     {
-        return;
+        return true;
     }
     let Some(iroh) = manager.current(&identity) else {
-        return;
+        tracing::info!(target: "idfon.daemon", room = %room_id, "gossip room join waits for the identity's endpoint");
+        return false;
     };
     let service = iroh.enable_gossip();
     let bootstrap = {
@@ -4842,25 +5128,131 @@ async fn join_gossip_room(
         Ok(topic) => topic,
         Err(error) => {
             tracing::warn!(target: "idfon.daemon", room = %room_id, error = %error, "gossip room join failed");
-            return;
+            return false;
         }
     };
-    let (sender, mut receiver) = topic.split();
-    let task = tokio::spawn(async move {
-        while let Some(Ok(event)) = receiver.next().await {
-            let GossipEvent::Received(message) = event else {
-                continue;
+    let (sender, receiver) = topic.split();
+    install_gossip_topic(identity, room_id, sender, receiver, store, transport);
+    true
+}
+
+/// Registers a joined topic with a task reading `receiver`. When the topic
+/// ends under it (its endpoint closed, gossip gave up), the task drops its
+/// own entry and, while the run lasts and the room is still ours, the room
+/// is joined again. Returns the join's number.
+fn install_gossip_topic<E: Send + 'static>(
+    identity: String,
+    room_id: String,
+    sender: GossipSender,
+    mut receiver: impl futures_util::Stream<Item = Result<GossipEvent, E>> + Send + Unpin + 'static,
+    store: Arc<Mutex<Store>>,
+    transport: Arc<TransportMode>,
+) -> u64 {
+    static JOINS: AtomicU64 = AtomicU64::new(0);
+    let join = JOINS.fetch_add(1, Ordering::Relaxed);
+    let key = format!("{identity}:{room_id}");
+    let task = {
+        let (store, key) = (Arc::clone(&store), key.clone());
+        tokio::spawn(async move {
+            while let Some(Ok(event)) = receiver.next().await {
+                let GossipEvent::Received(message) = event else {
+                    continue;
+                };
+                let Some(request) = gossip_receive_request(&message.content, &identity) else {
+                    continue;
+                };
+                let _ = receive_message(&request, &store);
+            }
+            // Its entry stayed: sends went to a dead topic and every join
+            // skipped the room until a restart. Drop it (only this join's).
+            let rejoin = {
+                let mut state = store.lock().expect("store mutex poisoned");
+                if state.run.gossip.get(&key).is_some_and(|topic| topic.join == join) {
+                    if let Some(topic) = state.run.gossip.remove(&key) {
+                        topic.task.detach();
+                    }
+                }
+                state.run.active && room_members(&state, &identity, &room_id).is_some()
             };
-            let Some(request) = gossip_receive_request(&message.content, &identity) else {
-                continue;
+            tracing::info!(target: "idfon.daemon", room = %room_id, rejoin, "a room's gossip topic ended");
+            if rejoin {
+                rejoin_gossip_room_later(identity, room_id, store, transport);
+            }
+        })
+    };
+    let replaced = store.lock().expect("store mutex poisoned").run.gossip.insert(
+        key,
+        GossipTopicHandle {
+            sender,
+            task: AbortOnDrop::new(task),
+            join,
+        },
+    );
+    // A join that raced this one: its reader stops.
+    drop(replaced);
+    join
+}
+
+/// The members of `identity`'s room `room_id`, while it exists.
+fn room_members(state: &Store, identity: &str, room_id: &str) -> Option<Vec<String>> {
+    state
+        .rooms
+        .iter()
+        .find(|room| room.identity == identity && room.id == room_id)
+        .map(|room| room.members.clone())
+}
+
+/// How long a room that couldn't be joined (or whose topic ended) waits
+/// before the next try; each failed try doubles it, up to
+/// [`GOSSIP_REJOIN_MAX_PAUSE`].
+const GOSSIP_REJOIN_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
+
+/// The longest wait between two joins of a room that keeps failing.
+const GOSSIP_REJOIN_MAX_PAUSE: Duration = Duration::from_secs(300);
+
+/// Joins a room again after [`GOSSIP_REJOIN_PAUSE`], and keeps trying, each
+/// wait twice the last, until it is joined, the room is gone or the run
+/// ended. It used to try once: a join that found no endpoint or whose
+/// subscribe failed left the room off gossip until a restart. A plain
+/// function, so the join's future doesn't hold itself.
+fn rejoin_gossip_room_later(
+    identity: String,
+    room_id: String,
+    store: Arc<Mutex<Store>>,
+    transport: Arc<TransportMode>,
+) {
+    tokio::spawn(async move {
+        let mut pause = GOSSIP_REJOIN_PAUSE;
+        for tries in 1u32.. {
+            tokio::time::sleep(pause).await;
+            // The members as they are now; none once the room or the run is gone.
+            let members = {
+                let state = store.lock().expect("store mutex poisoned");
+                room_members(&state, &identity, &room_id).filter(|_| state.run.active)
             };
-            let _ = receive_message(&request, &store);
+            let Some(members) = members else {
+                return;
+            };
+            let joined = try_join_gossip_room(
+                identity.clone(),
+                room_id.clone(),
+                members,
+                Arc::clone(&store),
+                Arc::clone(&transport),
+            )
+            .await;
+            if joined {
+                tracing::info!(target: "idfon.daemon", room = %room_id, tries, "room joined again");
+                return;
+            }
+            pause = (pause * 2).min(GOSSIP_REJOIN_MAX_PAUSE);
+            tracing::info!(target: "idfon.daemon", room = %room_id, tries, next_in = ?pause, "room join failed; trying again");
         }
     });
-    gossip_topics()
-        .lock()
-        .expect("gossip topics poisoned")
-        .insert(key, GossipTopicHandle { sender, task });
 }
 
 fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) -> Option<Response> {
@@ -4882,10 +5274,13 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             .map(|room| room.id.clone())?;
         (identity_id, room_id)
     };
-    let sender = gossip_topics()
+    let sender = store
         .lock()
-        .expect("gossip topics poisoned")
+        .expect("store mutex poisoned")
+        .run
+        .gossip
         .get(&format!("{identity_id}:{room_id}"))
+        .filter(|topic| !topic.task.is_finished())
         .map(|topic| topic.sender.clone())?;
     let capability_ticket = request
         .params
@@ -4909,10 +5304,7 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
                     && grant.subject == *member
                     && grant.capability == idfon_protocol::Capability::MessageSend
                     && grant.revoked_at.is_none()
-                    && grant
-                        .expires_at
-                        .as_deref()
-                        .is_none_or(|expires| expires > now().as_str())
+                    && !expired(grant.expires_at.as_deref())
             })
         }) {
             return None;
@@ -4979,6 +5371,7 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
     let identity = operation.identity.clone();
     let worker_store = Arc::clone(store);
     let worker_transport = Arc::clone(transport);
+    let deadline = tokio::time::Instant::now() + SEND_DEADLINE;
     tokio::spawn(async move {
         let result = sender
             .broadcast(serde_json::to_vec(&envelope).unwrap_or_default().into())
@@ -4993,19 +5386,15 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
                     .filter_map(|member| state.peers.iter().find(|peer| peer.id == *member).cloned())
                     .collect::<Vec<_>>()
             };
-            let transport = Arc::clone(&worker_transport);
-            let envelope = envelope.clone();
-            let identity = identity.clone();
-            match tokio::task::spawn_blocking(move || {
+            // Every member at once, each with the whole window: in turn, the
+            // first unreachable one used it up and stopped the rest.
+            let results = futures_util::future::join_all(
                 peers
                     .iter()
-                    .all(|peer| transport.send(&identity, peer, &envelope, None).is_ok())
-            })
-            .await
-            {
-                Ok(true) => idfon_protocol::OperationStatus::Delivered,
-                _ => idfon_protocol::OperationStatus::Failed,
-            }
+                    .map(|peer| worker_transport.send_async(&identity, peer, &envelope, None, Some(deadline))),
+            )
+            .await;
+            fan_out_status(&results)
         };
         if !time_bound {
             let _ =
@@ -5017,6 +5406,23 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
         request,
         serde_json::json!({"room": operation.target, "operation_ids": [operation.operation_id], "transport": "gossip", "status": "queued"}),
     ))
+}
+
+/// How a room message sent to each member directly ended: `delivered` when
+/// every member acked, `expired` when the deadline cut an attempt off (its
+/// ack didn't come in time), else `failed`.
+fn fan_out_status(results: &[io::Result<idfon_protocol::MessageAck>]) -> idfon_protocol::OperationStatus {
+    if results.iter().all(Result::is_ok) {
+        idfon_protocol::OperationStatus::Delivered
+    } else if results.iter().any(|result| {
+        result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+    }) {
+        idfon_protocol::OperationStatus::Expired
+    } else {
+        idfon_protocol::OperationStatus::Failed
+    }
 }
 
 /// `room.create { id?, name?, members? }`. `id` defaults to a random topic id;
@@ -5258,9 +5664,9 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
     drop(state);
     if members_changed {
         let key = format!("{}:{}", room.identity, room.id);
-        if let Some(topic) = gossip_topics().lock().expect("gossip topics poisoned").remove(&key) {
-            topic.task.abort();
-        }
+        // Dropped: its reader stops.
+        let left = store.lock().expect("store mutex poisoned").run.gossip.remove(&key);
+        drop(left);
         if let (Some(transport), Ok(handle)) = (transport, tokio::runtime::Handle::try_current()) {
             let (identity, room_id, members) = (room.identity.clone(), room.id.clone(), room.members.clone());
             let store = Arc::clone(store);
@@ -5293,9 +5699,9 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     drop(state);
     if let Some(room_id) = topic_room_id {
         let key = format!("{identity_id}:{room_id}");
-        if let Some(topic) = gossip_topics().lock().expect("gossip topics poisoned").remove(&key) {
-            topic.task.abort();
-        }
+        // Dropped: its reader stops.
+        let left = store.lock().expect("store mutex poisoned").run.gossip.remove(&key);
+        drop(left);
     }
     success(request, serde_json::json!({ "removed": removed }))
 }
@@ -5493,6 +5899,16 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         // a few backoff-paced retries.
         .unwrap_or(4)
         .min(5) as usize;
+    // A send that can't wait in the outbox has until its deadline
+    // ([`SEND_DEADLINE`]), counted from now.
+    let deadline = (!durable).then(|| {
+        let after = request
+            .params
+            .get("deadline_ms")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(SEND_DEADLINE, |ms| Duration::from_millis(ms.min(MAX_SEND_DEADLINE_MS)));
+        tokio::time::Instant::now() + after
+    });
     if to.is_none()
         || text.is_none()
         || key.is_none()
@@ -5788,7 +6204,15 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             }
         }
         let mut delivery = Err(io::Error::other("no transport attempt"));
+        let past = |deadline: Option<tokio::time::Instant>, pause: Duration| {
+            deadline.is_some_and(|deadline| tokio::time::Instant::now() + pause >= deadline)
+        };
+        let mut expired = false;
         for attempt in 0..=retries {
+            if past(deadline, Duration::ZERO) {
+                expired = true;
+                break;
+            }
             info_unless!(time_bound, target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, attempt, "message send transport attempt");
             if !time_bound && is_cancelled(&worker_store, &operation_id, &worker_identity) {
                 let _ = update_operation(
@@ -5804,13 +6228,14 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             let envelope = worker_envelope.clone();
             let identity = worker_identity.clone();
             let policy = worker_policy.clone();
-            delivery =
-                match tokio::task::spawn_blocking(move || transport.send(&identity, &peer, &envelope, policy.as_ref()))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => Err(io::Error::other(error)),
-                };
+            delivery = match tokio::task::spawn_blocking(move || {
+                transport.send(&identity, &peer, &envelope, policy.as_ref(), deadline)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(io::Error::other(error)),
+            };
             match &delivery {
                 Ok(ack) => {
                     info_unless!(time_bound, target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, status = ?ack.status, "message send delivered")
@@ -5827,10 +6252,22 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             }
             if attempt < retries {
                 // Backoff: the peer may just be waking (transport cold).
-                tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(3))).await;
+                let pause = Duration::from_millis(500 << attempt.min(3));
+                if past(deadline, pause) {
+                    expired = true;
+                    break;
+                }
+                tokio::time::sleep(pause).await;
             }
         }
-        let status = final_send_status(&delivery, durable);
+        // Undelivered at its deadline (a last attempt cut off by it too).
+        let expired =
+            (expired || past(deadline, Duration::ZERO)) && delivery.as_ref().is_err_and(|error| !refused(error));
+        let status = if expired {
+            idfon_protocol::OperationStatus::Expired
+        } else {
+            final_send_status(&delivery, durable)
+        };
         info_unless!(
             time_bound,
             target: "idfon.daemon",
@@ -7324,10 +7761,7 @@ fn has_grant_for_conversation(
                 .as_deref()
                 .is_none_or(|scope| Some(scope) == conversation)
             && grant.revoked_at.is_none()
-            && grant
-                .expires_at
-                .as_deref()
-                .is_none_or(|expires| expires > now().as_str())
+            && !expired(grant.expires_at.as_deref())
     })
 }
 
@@ -7461,6 +7895,18 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
+    let expires_at = match stored_expiry(&request.params) {
+        Ok(expires_at) => expires_at,
+        Err(message) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                message,
+                false,
+            )
+        }
+    };
     let mut state = store.lock().expect("store mutex poisoned");
     let revision = state
         .grants
@@ -7485,11 +7931,7 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("0")
             .into(),
-        expires_at: request
-            .params
-            .get("expires_at")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        expires_at,
         revision,
         revoked_at: None,
     };
@@ -7671,10 +8113,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
                 && grant.subject == peer
                 && grant.capability == *cap
                 && grant.revoked_at.is_none()
-                && grant
-                    .expires_at
-                    .as_deref()
-                    .is_none_or(|expires| expires > now().as_str())
+                && !expired(grant.expires_at.as_deref())
         })
     };
     let allowed = if capability == idfon_protocol::Capability::LiveAudioSubscribe {
@@ -7692,8 +8131,17 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
             false,
         );
     }
+    // Past the newest id: older rows are dropped (`keep_sessions`), so the
+    // count would name one again.
+    let number = state
+        .sessions
+        .iter()
+        .filter_map(|session| session.session_id.strip_prefix("session_")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
     let session = idfon_protocol::MediaSession {
-        session_id: format!("session_{}", state.sessions.len() + 1),
+        session_id: format!("session_{number}"),
         identity: identity.clone(),
         peer: peer.clone(),
         conversation: request
@@ -7706,15 +8154,13 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         active: true,
         created_at: now(),
     };
-    if let Some(service) = MEDIA_SERVICE.get() {
-        service.start(
-            session.session_id.clone(),
-            session.identity.clone(),
-            session.peer.clone(),
-            session.kind.clone(),
-            session.capability.clone(),
-        );
-    }
+    state.run.media.start(
+        session.session_id.clone(),
+        session.identity.clone(),
+        session.peer.clone(),
+        session.kind.clone(),
+        session.capability.clone(),
+    );
     tracing::info!(
         target: "idfon.daemon",
         session_id = %session.session_id,
@@ -7723,6 +8169,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         "media session authorized"
     );
     state.sessions.push(session.clone());
+    keep_sessions(&mut state);
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
         return error_response(
@@ -7739,6 +8186,20 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         "media session started"
     );
     success(request, serde_json::json!({"session": session}))
+}
+
+/// The most media session rows a store keeps. The apps start one per call
+/// and never stop it, so each stayed `active` for good and every save
+/// wrote them all again.
+const MAX_SESSIONS: usize = 32;
+
+/// Drops the oldest session rows past [`MAX_SESSIONS`], stopped ones first.
+fn keep_sessions(state: &mut Store) {
+    while state.sessions.len() > MAX_SESSIONS {
+        let oldest = state.sessions.iter().position(|session| !session.active).unwrap_or(0);
+        let dropped = state.sessions.remove(oldest);
+        state.run.media.remove(&dropped.session_id);
+    }
 }
 
 fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
@@ -7774,13 +8235,12 @@ fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         "media session stopping"
     );
     session.active = false;
-    if let Some(service) = MEDIA_SERVICE.get() {
-        let _ = service.stop(id);
-    }
+    let session_identity = session.identity.clone();
+    let _ = state.run.media.stop(id);
     tracing::info!(
         target: "idfon.daemon",
-        identity = %session.identity,
-        session_id = %session.session_id,
+        identity = %session_identity,
+        session_id = %id,
         "media session stopped"
     );
     let data_dir = state.data_dir.clone();
@@ -8280,6 +8740,18 @@ fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     }
+    let expires_at = match stored_expiry(&request.params) {
+        Ok(expires_at) => expires_at,
+        Err(message) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                message,
+                false,
+            )
+        }
+    };
     let mut state = store.lock().expect("store mutex poisoned");
     let id = request.params["id"].as_str().unwrap();
     let revision = state
@@ -8316,11 +8788,7 @@ fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             .get("record")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
-        expires_at: request
-            .params
-            .get("expires_at")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        expires_at,
         schedule_start: start,
         schedule_end: end,
         revision,
@@ -8362,12 +8830,7 @@ fn policy_dry_run(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0) as u8;
     let decision = policy
-        .filter(|policy| {
-            policy
-                .expires_at
-                .as_deref()
-                .is_none_or(|expires| expires > now().as_str())
-        })
+        .filter(|policy| !expired(policy.expires_at.as_deref()))
         .filter(|policy| {
             policy
                 .schedule_start
@@ -9660,6 +10123,10 @@ fn compact_peers(store: &Arc<Mutex<Store>>, identity: Option<&str>) -> Vec<u8> {
 
 fn compact_events(store: &Arc<Mutex<Store>>, after: Option<&str>, identity: Option<&str>) -> Vec<u8> {
     let state = store.lock().expect("store mutex poisoned");
+    // The compact answer has no error to send: a cursor this store never
+    // gave (another store's, `unknown_cursor`) reads from the start, as no
+    // cursor does, so the reader starts over instead of waiting at it.
+    let after = after.filter(|cursor| !cursor.is_empty() && unknown_cursor(cursor, &state.events).is_none());
     let identity_id = identity
         .and_then(|value| state.find_identity(value))
         .map(|item| item.id.as_str());
@@ -10125,13 +10592,13 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
         .map(|list| list.iter().filter_map(serde_json::Value::as_str).collect());
     let peer = request.params.get("peer").and_then(serde_json::Value::as_str);
     let state = store.lock().expect("store mutex poisoned");
-    if let (Some(after), Some(oldest)) = (after, state.events.first()) {
-        if !after.is_empty() && after < oldest.cursor.as_str() {
+    if let Some(after) = after.filter(|after| !after.is_empty()) {
+        if let Some(message) = unknown_cursor(after, &state.events) {
             return error_response(
                 request.id.clone(),
                 &request.method,
                 ErrorCode::CursorTooOld,
-                "event cursor is older than retained history".into(),
+                message.into(),
                 false,
             );
         }
@@ -10186,6 +10653,27 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
     success(request, result)
 }
 
+/// Why `after` names no point in this store's retained events, if it
+/// doesn't: older than the oldest, or newer than the newest. A newer one
+/// came from another store: the app's saved cursor survives an iCloud
+/// restore or a lost save while the daemon's store (kept out of backups)
+/// starts over at 1, and read as "after" it hid every new event until the
+/// store passed it. Both answers are `cursor_too_old` with "cursor" in the
+/// message: the apps reset their cursor on that and read on from the
+/// retained history.
+fn unknown_cursor(after: &str, events: &Records<idfon_protocol::Event>) -> Option<&'static str> {
+    if events.first().is_some_and(|oldest| after < oldest.cursor.as_str()) {
+        return Some("event cursor is older than retained history");
+    }
+    if events.last().is_none_or(|newest| after > newest.cursor.as_str()) {
+        tracing::warn!(target: "idfon.daemon", after, newest = ?events.last().map(|event| &event.cursor), "an event cursor from another store; the reader starts over");
+        return Some(
+            "event cursor is newer than any event of this store (another store's cursor); read again without one",
+        );
+    }
+    None
+}
+
 /// `event` as a page can carry it, and its JSON size. One too large for any
 /// response goes without its data (`{"oversized": true}`): a reader that
 /// can never be handed the event would wait at its cursor for ever.
@@ -10205,6 +10693,30 @@ fn deliverable(event: &idfon_protocol::Event) -> (idfon_protocol::Event, usize) 
 
 fn now() -> String {
     now_secs().to_string()
+}
+
+/// Whether a stored expiry (a grant's, a policy's) has passed, read as a
+/// time: epoch seconds or RFC 3339 (`idfon_core::expiry_epoch`). They were
+/// compared as strings with `now()`, so an RFC 3339 or millisecond value
+/// never passed. Anything unreadable has passed: unknown is not fresh.
+fn expired(expires_at: Option<&str>) -> bool {
+    expires_at.is_some_and(|value| idfon_core::expiry_passed(value, now_secs()))
+}
+
+/// The `expires_at` param as it is stored: epoch seconds, from epoch
+/// seconds (a string or a number) or an RFC 3339 time. Anything else is
+/// refused before it is stored (a number used to be dropped, which left
+/// the grant without an end).
+fn stored_expiry(params: &serde_json::Value) -> Result<Option<String>, String> {
+    let value = match params.get("expires_at") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(value)) => value.clone(),
+        Some(serde_json::Value::Number(value)) => value.to_string(),
+        Some(_) => String::new(),
+    };
+    idfon_core::expiry_epoch(&value)
+        .map(|seconds| Some(seconds.to_string()))
+        .ok_or_else(|| "expires_at must be epoch seconds or an RFC 3339 time".to_owned())
 }
 
 fn now_secs() -> u64 {
@@ -10398,8 +10910,8 @@ mod tests {
     /// A send before the transport binds fails closed, retryably, and records
     /// nothing: a queued operation would end up marked Failed for good
     /// instead of waiting for the bind to finish.
-    #[test]
-    fn delivery_policy_walks_the_device_list() {
+    #[tokio::test]
+    async fn delivery_policy_walks_the_device_list() {
         use idfon_protocol::{AckStatus, DeliveryMode, DeliveryPolicy, MessageAck};
         let targets = || {
             vec![
@@ -10413,69 +10925,131 @@ mod tests {
                 status: AckStatus::Accepted,
             })
         };
+        let policy = |mode| DeliveryPolicy {
+            mode,
+            ..Default::default()
+        };
 
         // Failover (the call path): a dead first device must not stop the
         // second from ringing (C17).
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::Failover,
-            ..Default::default()
-        };
         let mut tried = Vec::new();
-        let result = deliver(Some(&policy), targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            if device == "dev-a" {
-                Err(io::Error::other("connect timed out"))
-            } else {
-                ok("m1")
-            }
-        });
+        let result = deliver(
+            Some(&policy(DeliveryMode::Failover)),
+            targets(),
+            false,
+            |device, _addr| {
+                tried.push(device.clone());
+                std::future::ready(if device == "dev-a" {
+                    Err(io::Error::other("connect timed out"))
+                } else {
+                    ok("m1")
+                })
+            },
+        )
+        .await;
         assert!(result.is_ok(), "failover must try the next device");
         assert_eq!(tried, ["dev-a", "dev-b"]);
 
         // One: the first target only.
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::One,
-            ..Default::default()
-        };
         let mut tried = Vec::new();
-        let result = deliver(Some(&policy), targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            Err(io::Error::other("connect timed out"))
-        });
+        let result = deliver(Some(&policy(DeliveryMode::One)), targets(), false, |device, _addr| {
+            tried.push(device);
+            std::future::ready(Err(io::Error::other("connect timed out")))
+        })
+        .await;
         assert!(result.is_err());
         assert_eq!(tried, ["dev-a"]);
 
         // All: every device; any ack wins.
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::All,
-            ..Default::default()
-        };
         let mut tried = Vec::new();
-        let result = deliver(Some(&policy), targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            if device == "dev-a" {
+        let result = deliver(Some(&policy(DeliveryMode::All)), targets(), false, |device, _addr| {
+            tried.push(device.clone());
+            std::future::ready(if device == "dev-a" {
                 Err(io::Error::other("connect timed out"))
             } else {
                 ok("m1")
-            }
-        });
+            })
+        })
+        .await;
         assert!(result.is_ok());
         assert_eq!(tried, ["dev-a", "dev-b"]);
 
         // Failover with every device dead: fail.
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::Failover,
-            ..Default::default()
-        };
-        assert!(deliver(Some(&policy), targets(), |_, _| Err(io::Error::other("down"))).is_err());
+        let dead = |_, _| std::future::ready(Err(io::Error::other("down")));
+        assert!(deliver(Some(&policy(DeliveryMode::Failover)), targets(), false, dead)
+            .await
+            .is_err());
         // No policy keeps the classic single-target default.
         let mut tried = Vec::new();
-        assert!(deliver(None, targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            ok("m1")
+        assert!(deliver(None, targets(), false, |device, _addr| {
+            tried.push(device);
+            std::future::ready(ok("m1"))
         })
+        .await
         .is_ok());
         assert_eq!(tried, ["dev-a"]);
+    }
+
+    /// A room message sent to each member directly ends `expired` when the
+    /// deadline cut an attempt off (it ended `failed`), `failed` when a
+    /// member refused or couldn't be dialed, `delivered` when all acked.
+    #[test]
+    fn a_room_fan_out_cut_off_by_its_deadline_ends_expired() {
+        use idfon_protocol::{AckStatus, MessageAck, OperationStatus};
+        let ack = || {
+            Ok(MessageAck {
+                message_id: "m".into(),
+                status: AckStatus::Accepted,
+            })
+        };
+        assert_eq!(fan_out_status(&[ack(), ack()]), OperationStatus::Delivered);
+        assert_eq!(
+            fan_out_status(&[ack(), Err(deadline_passed())]),
+            OperationStatus::Expired
+        );
+        assert_eq!(
+            fan_out_status(&[Err(io::Error::other("refused")), ack()]),
+            OperationStatus::Failed
+        );
+    }
+
+    /// With a deadline the devices are dialed together: a first device that
+    /// never answers (a sleeping Mac) no longer holds the second (the phone)
+    /// back until the deadline has passed.
+    #[tokio::test]
+    async fn a_device_that_never_answers_does_not_hold_back_the_next() {
+        use idfon_protocol::{AckStatus, DeliveryMode, DeliveryPolicy, MessageAck};
+        let targets = || {
+            vec![
+                ("mac".to_owned(), "addr-mac".to_owned()),
+                ("phone".to_owned(), "addr-phone".to_owned()),
+            ]
+        };
+        for mode in [DeliveryMode::All, DeliveryMode::Failover] {
+            let policy = DeliveryPolicy {
+                mode: mode.clone(),
+                ..Default::default()
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                deliver(Some(&policy), targets(), true, |device, _addr| async move {
+                    if device == "mac" {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(MessageAck {
+                        message_id: device,
+                        status: AckStatus::Accepted,
+                    })
+                }),
+            )
+            .await;
+            match mode {
+                // `All` waits for every device: the stalled one is cut off
+                // by the send's deadline (`send_to`), not here.
+                DeliveryMode::All => assert!(result.is_err(), "all waits on every device"),
+                _ => assert_eq!(result.unwrap().unwrap().message_id, "phone", "{mode:?}"),
+            }
+        }
     }
 
     #[test]
@@ -11736,7 +12310,7 @@ mod tests {
             http_get_with_credential(addr, &format!("/{handle}/fs/hello.txt"), &token, true, addr.port()).await;
         assert_eq!(status, 401);
 
-        gateways().lock().unwrap().remove("default");
+        store.lock().unwrap().run.gateways.remove("default");
         accept.abort();
         drop(_h3);
         server.endpoint().close().await;
@@ -11866,7 +12440,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 403);
 
-        providers().lock().unwrap().remove("default");
+        store.lock().unwrap().run.providers.remove("default");
         accept.abort();
         caller.endpoint().close().await;
         std::fs::remove_dir_all(dir).unwrap();
@@ -11889,8 +12463,6 @@ mod tests {
         )
         .await;
 
-        // This test gets its own identity so its global PROVIDERS entry cannot
-        // collide with the other provider test when the suite runs in parallel.
         producer_transport.add_identity("e2e", [43; 32]).await.unwrap();
         let producer = producer_transport
             .current_transport("e2e")
@@ -12015,7 +12587,7 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, "<h1>chart</h1>");
 
-        providers().lock().unwrap().remove("e2e");
+        producer_store.lock().unwrap().run.providers.remove("e2e");
         accept.abort();
         drop(handle);
         consumer_transport.endpoint().close().await;
@@ -12505,6 +13077,403 @@ mod tests {
         assert!(ben_store.lock().unwrap().contact_requests.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(ben_dir).unwrap();
+    }
+
+    /// `message.send` as the apps call it, through the given transport.
+    fn send_text(
+        store: &Arc<Mutex<Store>>,
+        transport: &Arc<TransportMode>,
+        to: &str,
+        text: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut params = serde_json::json!({"to": to, "text": text, "idempotency_key": text});
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: text.into(),
+            method: "message.send".into(),
+            params,
+        };
+        match send_message(&request, store, Some(transport)).body {
+            ResponseBody::Success { result, .. } => result,
+            ResponseBody::Failure { error, .. } => panic!("message.send failed: {}", error.message),
+        }
+    }
+
+    fn operation_status(store: &Arc<Mutex<Store>>, operation_id: &str) -> idfon_protocol::OperationStatus {
+        let state = store.lock().unwrap();
+        state
+            .operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .map(|operation| operation.status.clone())
+            .unwrap()
+    }
+
+    /// A chat message that waited in the outbox across a move (Transfer to
+    /// New iPhone: a new endpoint key, a new signed set) leaves the new
+    /// phone with the new set and endpoint, so the contact takes it. Frozen
+    /// as it was queued, it carried the old set, and the contact refused it
+    /// for good: the message was lost. The receiver's check is unchanged.
+    #[test]
+    fn a_message_queued_before_a_move_leaves_with_the_new_devices() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+        // What `run` does after binding: the identity names its endpoint.
+        let bind = |store: &Arc<Mutex<Store>>| {
+            let mut state = store.lock().unwrap();
+            let endpoint = state.endpoint_key(DEFAULT_IDENTITY).unwrap().peer_id();
+            let identity = state
+                .identities
+                .iter_mut()
+                .find(|identity| identity.id == DEFAULT_IDENTITY)
+                .unwrap();
+            identity.endpoint_id = Some(endpoint.clone());
+            (
+                identity.public_key.clone().unwrap(),
+                endpoint,
+                identity.device_set.clone().unwrap(),
+            )
+        };
+        let (dir, ben_dir) = (temp_dir("queued-move-me"), temp_dir("queued-move-ben"));
+        let ben_store = Arc::new(Mutex::new(Store::load(&ben_dir).unwrap()));
+        let (ben, ben_phone, ben_set) = bind(&ben_store);
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (me, old_phone, old_set) = bind(&store);
+        let added = rpc_call(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": ben, "name": "Ben", "endpoint_id": ben_phone, "device_set": ben_set}),
+        );
+        assert!(added.ok, "{added:?}");
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ben.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let mine = rpc_call(
+            &ben_store,
+            "peer.add",
+            serde_json::json!({"id": me, "name": "Me", "endpoint_id": old_phone, "device_set": old_set}),
+        );
+        assert!(mine.ok, "{mine:?}");
+        chat_grant(&ben_store, &me);
+
+        // Ben is out of reach: the message waits in the outbox.
+        let fake = FakeTransport::default();
+        fake.set_mode(idfon_core::transport::FakeMode::Fail);
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let sent = send_text(
+            &store,
+            &transport,
+            &ben,
+            "see you at six",
+            serde_json::json!({"durable": true, "retries": 0}),
+        );
+        let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
+        settle();
+        assert_eq!(
+            operation_status(&store, &operation_id),
+            idfon_protocol::OperationStatus::Queued
+        );
+        let frozen = {
+            let state = store.lock().unwrap();
+            let operation = state
+                .operations
+                .iter()
+                .find(|operation| operation.operation_id == operation_id)
+                .unwrap();
+            operation.outbound.clone().unwrap()
+        };
+
+        // The move: my profile on a new phone, without its endpoint key.
+        drop(store);
+        std::fs::remove_file(dir.join("endpoint-default.key")).unwrap();
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (_, new_phone, new_set) = bind(&store);
+        assert_ne!(new_phone, old_phone);
+        let receive = |envelope: &idfon_protocol::MessageEnvelope, id: &str| {
+            let mut params = serde_json::to_value(envelope).unwrap();
+            params["identity"] = DEFAULT_IDENTITY.into();
+            params[REMOTE_ID_PARAM] = new_phone.clone().into();
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: id.into(),
+                method: "message.receive".into(),
+                params,
+            };
+            dispatch(request, &ben_store)
+        };
+        // What used to leave the new phone: refused, for good.
+        let refused = receive(&frozen, "frozen");
+        let ResponseBody::Failure { error, .. } = &refused.body else {
+            panic!("the frozen envelope was taken: {refused:?}")
+        };
+        assert!(!error.retryable, "{error:?}");
+
+        // Startup on the new phone, Ben back in reach.
+        fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+        resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
+        settle();
+        let sent = fake.take_sent_to();
+        let texts: Vec<&str> = sent
+            .iter()
+            .map(|(_, envelope)| match &envelope.content {
+                idfon_protocol::MessageContent::Text { text } => text.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            texts.iter().filter(|text| **text == "see you at six").count(),
+            1,
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|text| **text == devices::ANNOUNCEMENT).count(),
+            1,
+            "the announcement is this start's own send, not resumed too: {texts:?}"
+        );
+        let (_, resent) = sent
+            .iter()
+            .find(|(_, envelope)| envelope.message_id == frozen.message_id)
+            .unwrap();
+        assert_eq!(resent.device_set.as_deref(), Some(new_set.as_str()));
+        assert_eq!(resent.sender.endpoint_id, new_phone);
+        assert_eq!(resent.idempotency_key, frozen.idempotency_key);
+        assert_eq!(
+            operation_status(&store, &operation_id),
+            idfon_protocol::OperationStatus::Delivered
+        );
+        // Ben's daemon takes it from the new phone.
+        let received = receive(resent, "resent");
+        assert!(received.ok, "{received:?}");
+        assert_eq!(events_of(&ben_store, "message.received").len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(ben_dir).unwrap();
+    }
+
+    /// A message the outbox delivers lets the contact's doorbell ring again
+    /// at the next wait, as a first send's delivery does: only the send
+    /// worker cleared the spacing, so a contact reached through the outbox
+    /// stayed spaced out for ten minutes.
+    #[test]
+    fn a_delivery_from_the_outbox_lets_the_doorbell_ring_again() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let settle = || runtime.block_on(tokio::time::sleep(Duration::from_millis(600)));
+        let dir = temp_dir("outbox-doorbell");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        let mut peer = test_peer(&ana, DEFAULT_IDENTITY, "Ana");
+        peer.endpoint_id = Some(ana.clone());
+        peer.endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(ana.parse().unwrap())).unwrap());
+        store.lock().unwrap().peers.push(peer);
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ana.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let fake = FakeTransport::default();
+        fake.set_mode(idfon_core::transport::FakeMode::Fail);
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let sent = send_text(
+            &store,
+            &transport,
+            &ana,
+            "are you there",
+            serde_json::json!({"durable": true, "retries": 0}),
+        );
+        let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
+        settle();
+        // Unreachable: their doorbell rang.
+        doorbell::mark_rung(DEFAULT_IDENTITY, &ana);
+        assert!(doorbell::spaced(DEFAULT_IDENTITY, &ana));
+        fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+        assert_eq!(resume_queued(&store, &transport, Some(&ana), None, false, 2), 1);
+        settle();
+        assert_eq!(
+            operation_status(&store, &operation_id),
+            idfon_protocol::OperationStatus::Delivered
+        );
+        assert!(
+            !doorbell::spaced(DEFAULT_IDENTITY, &ana),
+            "the next wait may ring again"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A call signal to a contact with two devices reaches the second while
+    /// the first never answers (a sleeping Mac listed first): the devices
+    /// were dialed in turn under one deadline, so the first used it all up
+    /// and the phone never rang.
+    #[test]
+    fn a_call_signal_reaches_the_phone_while_the_mac_sleeps() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("send-two-devices");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let address = |id: &str| serde_json::to_string(&EndpointAddr::new(id.parse().unwrap())).unwrap();
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        let mac = idfon_core::IdentityKey::generate().peer_id();
+        let phone = idfon_core::IdentityKey::generate().peer_id();
+        let mut peer = test_peer(&ana, DEFAULT_IDENTITY, "Ana");
+        peer.endpoint_id = Some(mac.clone());
+        peer.endpoint_addr = Some(address(&mac));
+        peer.devices = vec![idfon_protocol::PeerDevice {
+            endpoint_id: phone.clone(),
+            endpoint_addr: Some(address(&phone)),
+            label: None,
+            device_class: None,
+            capabilities: Vec::new(),
+        }];
+        store.lock().unwrap().peers.push(peer);
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ana.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let fake = FakeTransport::default();
+        fake.set_mode_for(&mac, idfon_core::transport::FakeMode::Stall);
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let sent = send_text(
+            &store,
+            &transport,
+            &ana,
+            "IDFON-LIVE/1 start",
+            serde_json::json!({"retries": 2, "deadline_ms": 3000, "delivery": {"mode": "all"}}),
+        );
+        let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
+        let started = std::time::Instant::now();
+        let mut reached = Vec::new();
+        while reached.is_empty() && started.elapsed() < Duration::from_secs(1) {
+            runtime.block_on(tokio::time::sleep(Duration::from_millis(20)));
+            reached = fake.take_sent_to();
+        }
+        assert_eq!(
+            reached.iter().map(|(device, _)| device.as_str()).collect::<Vec<_>>(),
+            [phone.as_str()],
+            "the phone has it well before the deadline"
+        );
+        // `all` waits out the Mac until the deadline; the phone's ack counts.
+        loop {
+            let status = operation_status(&store, &operation_id);
+            if !matches!(
+                status,
+                idfon_protocol::OperationStatus::Queued | idfon_protocol::OperationStatus::Transmitting
+            ) {
+                assert_eq!(status, idfon_protocol::OperationStatus::Delivered);
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "still {status:?}");
+            runtime.block_on(tokio::time::sleep(Duration::from_millis(50)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A send that is not durable (a call signal) ends `expired` at its
+    /// deadline: no attempt starts past it, and one that hangs is cut off
+    /// there. Its retries used to run for minutes, so a call's start could
+    /// land long after the caller hung up.
+    #[test]
+    fn a_call_signal_stops_trying_at_its_deadline() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("send-deadline");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        let mut peer = test_peer(&ana, DEFAULT_IDENTITY, "Ana");
+        peer.endpoint_id = Some(ana.clone());
+        peer.endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(ana.parse().unwrap())).unwrap());
+        store.lock().unwrap().peers.push(peer);
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ana.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let fake = FakeTransport::default();
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let wait_for_end = |operation_id: &str| {
+            let started = std::time::Instant::now();
+            loop {
+                let status = operation_status(&store, operation_id);
+                if !matches!(
+                    status,
+                    idfon_protocol::OperationStatus::Queued | idfon_protocol::OperationStatus::Transmitting
+                ) {
+                    return (status, started.elapsed());
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "still {status:?}");
+                runtime.block_on(tokio::time::sleep(Duration::from_millis(20)));
+            }
+        };
+
+        // Unreachable: the retries' pauses (0.5 s, 1 s, 2 s, 4 s) stop at the
+        // deadline rather than running out after 7.5 s.
+        fake.set_mode(idfon_core::transport::FakeMode::Fail);
+        let sent = send_text(
+            &store,
+            &transport,
+            &ana,
+            "IDFON-LIVE/1 start",
+            serde_json::json!({"retries": 4, "deadline_ms": 1200}),
+        );
+        let (status, took) = wait_for_end(sent["operation_id"].as_str().unwrap());
+        assert_eq!(status, idfon_protocol::OperationStatus::Expired);
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert_eq!(fake.attempts(), 2, "no attempt starts past the deadline");
+
+        // A dial that hangs is cut off at the deadline.
+        fake.set_mode(idfon_core::transport::FakeMode::Stall);
+        let sent = send_text(
+            &store,
+            &transport,
+            &ana,
+            "IDFON-LIVE/1 stop",
+            serde_json::json!({"retries": 4, "deadline_ms": 300}),
+        );
+        let (status, took) = wait_for_end(sent["operation_id"].as_str().unwrap());
+        assert_eq!(status, idfon_protocol::OperationStatus::Expired);
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert_eq!(fake.attempts(), 3);
+
+        // Durable sends have no deadline: undelivered, they wait in the outbox.
+        fake.set_mode(idfon_core::transport::FakeMode::Fail);
+        let sent = send_text(
+            &store,
+            &transport,
+            &ana,
+            "chat",
+            serde_json::json!({"retries": 0, "durable": true, "deadline_ms": 0}),
+        );
+        runtime.block_on(tokio::time::sleep(Duration::from_millis(600)));
+        assert_eq!(
+            operation_status(&store, sent["operation_id"].as_str().unwrap()),
+            idfon_protocol::OperationStatus::Queued
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Security invariant: a card (or a `peer.add`) naming an endpoint its
@@ -14296,6 +15265,194 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A cursor newer than every event here came from another store (the
+    /// app's saved cursor survives an iCloud restore; the daemon's store,
+    /// kept out of backups, starts over at 1). Taken as "after", it hid
+    /// every new event until the store passed it. It is refused as
+    /// `cursor_too_old` with "cursor" in the message, which the apps'
+    /// message loops reset on, and reading without one starts over.
+    #[test]
+    fn a_cursor_from_another_store_is_refused_so_the_reader_starts_over() {
+        let dir = temp_dir("events-other-store");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let event = |number: u64| idfon_protocol::Event {
+            event_id: format!("evt-{number}"),
+            cursor: format!("cur_{number:020}"),
+            r#type: "message.received".into(),
+            timestamp: now(),
+            identity: "default".into(),
+            data: serde_json::json!({"peer_id": "alice"}),
+        };
+        let read = |method: &str, after: Option<&str>| {
+            let mut params = serde_json::json!({"type": "message.received", "timeout_ms": 0});
+            if let Some(after) = after {
+                params["after"] = after.into();
+            }
+            dispatch(
+                Request {
+                    version: PROTOCOL_VERSION,
+                    id: "read".into(),
+                    method: method.into(),
+                    params,
+                },
+                &store,
+            )
+        };
+        let refused = |response: &Response| match &response.body {
+            ResponseBody::Failure { error, .. } => {
+                error.code == ErrorCode::CursorTooOld && error.message.contains("cursor")
+            }
+            ResponseBody::Success { .. } => false,
+        };
+        // A store that has no events yet knows no cursor at all.
+        store.lock().unwrap().events = Vec::new().into();
+        let saved = "cur_00000000000000012345";
+        for method in ["event.list", "event.wait"] {
+            assert!(refused(&read(method, Some(saved))), "{method}");
+        }
+        store.lock().unwrap().events = vec![event(1), event(2)].into();
+        for method in ["event.list", "event.wait"] {
+            let response = read(method, Some(saved));
+            assert!(refused(&response), "{method}: {response:?}");
+        }
+        // Its own newest cursor is fine: nothing after it yet.
+        let current = read("event.list", Some("cur_00000000000000000002"));
+        let ResponseBody::Success { result, .. } = &current.body else {
+            panic!("{current:?}")
+        };
+        assert_eq!(result["events"].as_array().unwrap().len(), 0);
+        // The reader starts over without a cursor and sees the events.
+        let ResponseBody::Success { result, .. } = &read("event.wait", None).body else {
+            panic!("reading without a cursor failed")
+        };
+        assert_eq!(result["events"][0]["cursor"], "cur_00000000000000000001");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A grant's expiry is a time: epoch seconds or RFC 3339, refused when
+    /// it is neither, stored as seconds, compared as a number. Compared as
+    /// strings, an RFC 3339 or millisecond expiry never passed; one already
+    /// stored that way now passes when it should, and one that doesn't read
+    /// as a time has passed.
+    #[test]
+    fn grant_expiry_is_read_as_a_time() {
+        let dir = temp_dir("grant-expiry");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let send = idfon_protocol::Capability::MessageSend;
+        let grant = |subject: &str, expires_at: serde_json::Value| {
+            rpc_call(
+                &store,
+                "access.grant",
+                serde_json::json!({"subject": subject, "capability": "message.send", "expires_at": expires_at}),
+            )
+        };
+        let allowed = |subject: &str| has_grant(&store.lock().unwrap(), DEFAULT_IDENTITY, subject, &send);
+        let later = now_secs() + 3600;
+        assert!(grant("past-rfc", "2020-01-01T00:00:00Z".into()).ok);
+        assert!(!allowed("past-rfc"), "an RFC 3339 expiry passes");
+        assert!(grant("future-rfc", "2999-01-01T00:00:00Z".into()).ok);
+        assert!(allowed("future-rfc"));
+        assert!(grant("number", later.into()).ok, "a JSON number is seconds");
+        assert!(allowed("number"));
+        let stored = store
+            .lock()
+            .unwrap()
+            .grants
+            .iter()
+            .find(|grant| grant.subject == "future-rfc")
+            .and_then(|grant| grant.expires_at.clone());
+        assert_eq!(stored.as_deref(), Some("32472144000"), "stored as epoch seconds");
+        for bad in ["soon", "1766000000000", ""] {
+            let refused = grant("bad", bad.into());
+            assert!(!refused.ok, "{bad:?} is no expiry");
+        }
+        assert!(!store.lock().unwrap().grants.iter().any(|grant| grant.subject == "bad"));
+        // As older builds stored them: a passed RFC 3339 time, milliseconds.
+        for (subject, expires_at) in [("old-rfc", "2020-01-01T00:00:00Z"), ("old-ms", "1600000000000")] {
+            store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+                capability: send.clone(),
+                identity: DEFAULT_IDENTITY.into(),
+                subject: subject.into(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: Some(expires_at.into()),
+                revision: 1,
+                revoked_at: None,
+            });
+            assert!(!allowed(subject), "{subject} has passed");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The apps start a media session per call and never stop it: each row
+    /// stayed `active`, piled up, and every save wrote them all again. A
+    /// store keeps the newest few, and none from an earlier process.
+    #[test]
+    fn media_session_rows_stay_few_and_do_not_outlive_their_process() {
+        let dir = temp_dir("media-sessions");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        store
+            .lock()
+            .unwrap()
+            .peers
+            .push(test_peer(&ana, DEFAULT_IDENTITY, "Ana"));
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::LiveAudioSubscribe,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ana.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..MAX_SESSIONS + 8 {
+            let started = rpc_call(
+                &store,
+                "session.start",
+                serde_json::json!({"peer": ana, "kind": "live_audio"}),
+            );
+            let ResponseBody::Success { result, .. } = &started.body else {
+                panic!("{started:?}")
+            };
+            assert!(
+                ids.insert(result["session"]["session_id"].as_str().unwrap().to_owned()),
+                "ids are not reused"
+            );
+        }
+        assert_eq!(store.lock().unwrap().sessions.len(), MAX_SESSIONS);
+        drop(store);
+        let store = Store::load(&dir).unwrap();
+        assert!(store.sessions.is_empty(), "rows of an earlier process are dropped");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `event.wait` answers a refused cursor at once: it waited out its
+    /// whole timeout first, and the app's reset waited with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_wait_answers_a_refused_cursor_at_once() {
+        let dir = temp_dir("events-wait-refused");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: "wait".into(),
+            method: "event.wait".into(),
+            params: serde_json::json!({"after": "cur_00000000000000099999", "timeout_ms": 20_000}),
+        };
+        let started = std::time::Instant::now();
+        let frame = handle_request(request, &store, None).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        let response: Response = serde_json::from_slice(&frame).unwrap();
+        assert!(!response.ok, "{response:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn events_merge_applies_peer_snapshot_and_deduplicates() {
         let dir = temp_dir("events-merge");
@@ -14614,6 +15771,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `event.list.compact` with a cursor from another store (newer than
+    /// any here) reads from the start: it used to answer no events until
+    /// this store passed that cursor.
+    #[test]
+    fn a_compact_reader_with_another_stores_cursor_reads_from_the_start() {
+        let dir = temp_dir("compact-foreign-cursor");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            for index in 1..=3 {
+                state.events.push(idfon_protocol::Event {
+                    event_id: format!("evt-{index}"),
+                    cursor: format!("cur_{index:020}"),
+                    r#type: "message.received".into(),
+                    timestamp: now(),
+                    identity: "default".into(),
+                    data: serde_json::json!({"text": "hi"}),
+                });
+            }
+        }
+        let count = |after: Option<&str>| {
+            let payload = compact_events(&store, after, None);
+            u16::from_be_bytes([payload[0], payload[1]])
+        };
+        assert_eq!(
+            count(Some("cur_00000000000000099999")),
+            3,
+            "another store's cursor reads from the start"
+        );
+        assert_eq!(
+            count(Some("cur_00000000000000000002")),
+            1,
+            "this store's cursor reads after it"
+        );
+        assert_eq!(count(Some("cur_00000000000000000003")), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn compact_events_pages_large_histories() {
         fn read_u16_field(payload: &[u8], offset: &mut usize) -> Vec<u8> {
@@ -14849,8 +16044,243 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `run` registers itself in the one [`LIVE`] slot: tests that start it
+    /// take turns.
+    static RUN_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// iOS calls `idfon_daemon_run` again in the same process when it
+    /// returns. What the first run started was process-wide (a group-call
+    /// ticker marked started, side channels, room topics, providers and
+    /// gateways on closed endpoints, the media service), so the second run
+    /// came back without a group-call clock and skipped every room join and
+    /// provider start. Each run now keeps its own with its store, and they
+    /// stop when it ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_run_in_one_process_comes_back_fully_wired() {
+        let _turn = RUN_TEST.lock().await;
+        no_relay();
+        let dir = temp_dir("run-again");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        // A room each run joins at start.
+        {
+            let mut state = Store::load(&dir).unwrap();
+            state.rooms.push(
+                serde_json::from_value(
+                    serde_json::json!({"id": "room-r", "identity": DEFAULT_IDENTITY, "members": []}),
+                )
+                .unwrap(),
+            );
+            state.save(&dir).unwrap();
+        }
+        let room_key = format!("{DEFAULT_IDENTITY}:room-r");
+        let live = || LIVE.read().unwrap().clone().map(|live| (live.store, live.transport));
+        let wired = |store: &Arc<Mutex<Store>>| {
+            let state = store.lock().unwrap();
+            state.run.active
+                && state.run.ticker.as_ref().is_some_and(|ticker| !ticker.is_finished())
+                && !state.run.sync_guards.is_empty()
+                && state
+                    .run
+                    .gossip
+                    .get(&room_key)
+                    .is_some_and(|topic| !topic.task.is_finished())
+        };
+        let mut stores = Vec::new();
+        for _ in 0..2 {
+            let daemon = tokio::spawn(run(DaemonConfig {
+                socket: dir.join("idfond.sock"),
+                data_dir: dir.clone(),
+                transport: Some("iroh".into()),
+                idle_exit: Some(Duration::from_millis(3000)),
+            }));
+            let started = std::time::Instant::now();
+            let (store, transport) = loop {
+                if let Some((store, transport)) = live().filter(|(store, _)| wired(store)) {
+                    break (store, transport.expect("iroh transport"));
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "run {} never came up wired",
+                    stores.len() + 1
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            // A gateway and a file provider start on this run's endpoint;
+            // with process-wide maps the second run found the first's.
+            let request = |method: &str, params: serde_json::Value| Request {
+                version: PROTOCOL_VERSION,
+                id: method.into(),
+                method: method.into(),
+                params,
+            };
+            let gateway = request("gateway.start", serde_json::json!({"identity": DEFAULT_IDENTITY}));
+            assert!(
+                gateway_start(&gateway, &store, Some(&transport), DEFAULT_IDENTITY)
+                    .await
+                    .ok
+            );
+            let provider = request(
+                "provider.start",
+                serde_json::json!({"identity": DEFAULT_IDENTITY, "root": shared.display().to_string()}),
+            );
+            assert!(
+                provider_start(&provider, &store, Some(&transport), DEFAULT_IDENTITY)
+                    .await
+                    .ok
+            );
+            {
+                let state = store.lock().unwrap();
+                assert!(state.run.gateways.contains_key(DEFAULT_IDENTITY), "gateway on this run");
+                assert!(
+                    state.run.providers.contains_key(DEFAULT_IDENTITY),
+                    "provider on this run"
+                );
+            }
+            drop(transport);
+            let ended = tokio::time::timeout(Duration::from_secs(20), daemon)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(ended.is_ok(), "{ended:?}");
+            // What it started stopped with it.
+            let state = store.lock().unwrap();
+            assert!(!state.run.active);
+            assert!(state.run.ticker.is_none() && state.run.sync_guards.is_empty());
+            assert!(state.run.gossip.is_empty() && state.run.gateways.is_empty() && state.run.providers.is_empty());
+            drop(state);
+            stores.push(store);
+        }
+        assert!(!Arc::ptr_eq(&stores[0], &stores[1]), "each run has its own store");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Polls `done` every 20 ms for up to `limit`.
+    async fn eventually(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < limit {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        done()
+    }
+
+    /// A room topic whose reader ended stayed registered: sends went to a
+    /// dead topic and every join skipped the room until a restart. The
+    /// reader that ends drops its own entry and the room is joined again,
+    /// while the run lasts; after it, the entry is only dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_whose_topic_ended_is_joined_again() {
+        no_relay();
+        let dir = temp_dir("gossip-rejoin");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transport = Arc::new(TransportMode::new("iroh", Some([51; 32]), None).await.unwrap());
+        let room: idfon_protocol::Room =
+            serde_json::from_value(serde_json::json!({"id": "room-x", "identity": DEFAULT_IDENTITY, "members": []}))
+                .unwrap();
+        store.lock().unwrap().rooms.push(room);
+        store.lock().unwrap().run.active = true;
+        let TransportMode::Iroh(manager) = transport.as_ref() else {
+            unreachable!()
+        };
+        let iroh = manager.current(DEFAULT_IDENTITY).unwrap();
+        let (sender, _receiver) = iroh
+            .enable_gossip()
+            .subscribe(room_topic("room-x"), Vec::new())
+            .await
+            .unwrap()
+            .split();
+        let key = format!("{DEFAULT_IDENTITY}:room-x");
+        // A topic that ends at once, as a closed endpoint's does.
+        let ended = || futures_util::stream::empty::<Result<GossipEvent, ()>>();
+        let first = install_gossip_topic(
+            DEFAULT_IDENTITY.into(),
+            "room-x".into(),
+            sender.clone(),
+            ended(),
+            Arc::clone(&store),
+            Arc::clone(&transport),
+        );
+        let rejoined = eventually(Duration::from_secs(10), || {
+            let state = store.lock().unwrap();
+            state
+                .run
+                .gossip
+                .get(&key)
+                .is_some_and(|topic| topic.join != first && !topic.task.is_finished())
+        })
+        .await;
+        assert!(rejoined, "the room is joined again");
+
+        // The run is over: an ended topic is dropped, and nothing joins.
+        store.lock().unwrap().run.active = false;
+        install_gossip_topic(
+            DEFAULT_IDENTITY.into(),
+            "room-x".into(),
+            sender,
+            ended(),
+            Arc::clone(&store),
+            Arc::clone(&transport),
+        );
+        assert!(
+            eventually(Duration::from_secs(2), || !store
+                .lock()
+                .unwrap()
+                .run
+                .gossip
+                .contains_key(&key))
+            .await
+        );
+        tokio::time::sleep(GOSSIP_REJOIN_PAUSE * 4).await;
+        assert!(
+            !store.lock().unwrap().run.gossip.contains_key(&key),
+            "no join after the run"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A room join that found no endpoint (or whose subscribe failed) was
+    /// not tried again: the room stayed off gossip until a restart. It is
+    /// tried again, each wait longer, until it joins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_join_that_failed_is_tried_again() {
+        no_relay();
+        let dir = temp_dir("gossip-retry");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transport = Arc::new(TransportMode::new("iroh", Some([52; 32]), None).await.unwrap());
+        let room: idfon_protocol::Room =
+            serde_json::from_value(serde_json::json!({"id": "room-y", "identity": "later", "members": []})).unwrap();
+        store.lock().unwrap().rooms.push(room);
+        store.lock().unwrap().run.active = true;
+        let key = "later:room-y";
+        // No endpoint for "later" yet: the join fails.
+        join_gossip_room(
+            "later".into(),
+            "room-y".into(),
+            Vec::new(),
+            Arc::clone(&store),
+            Arc::clone(&transport),
+        )
+        .await;
+        assert!(!store.lock().unwrap().run.gossip.contains_key(key));
+        // Its endpoint comes up a few retries later.
+        tokio::time::sleep(GOSSIP_REJOIN_PAUSE * 4).await;
+        transport.add_identity("later", [53; 32]).await.unwrap();
+        let joined = eventually(Duration::from_secs(10), || {
+            let state = store.lock().unwrap();
+            state.run.gossip.get(key).is_some_and(|topic| !topic.task.is_finished())
+        })
+        .await;
+        assert!(joined, "joined once it could be");
+        store.lock().unwrap().run = RunScoped::default();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn idle_exit_shuts_down_daemon_with_no_clients() {
+        let _turn = RUN_TEST.lock().await;
         let dir = temp_dir("idle-exit");
         let socket = dir.join("idfond.sock");
         let handle = tokio::spawn(run(DaemonConfig {

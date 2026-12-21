@@ -225,7 +225,10 @@ contacts that get no presence, the daemon also tells them: at start, an
 identity whose set is newer than the one its contacts were told
 (`devices_announced`) sends `IDFON-DEVICES/1` to every contact it holds a
 set for. It goes in the outbox (`durable`), so a contact offline now hears
-it on a later retry, and each set is told once. The receiving daemon takes
+it on a later retry, and each set is told once. Messages already waiting in
+the outbox leave with the set this device signs when they are sent, not the
+one they were queued with (and are signed again for the new endpoint):
+frozen, they were refused from the new phone and lost. The receiving daemon takes
 the set in and drops the message: no event, no chat row, no contact request,
 and no doorbell (the apps ring only for their own sends). A sender you
 blocked gets the refusal their messages get. Agent holders and

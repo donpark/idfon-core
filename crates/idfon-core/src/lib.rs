@@ -205,6 +205,25 @@ pub fn sign_message_with_ticket(
     })
 }
 
+/// `message` signed again for `endpoint_id`, the endpoint it leaves from
+/// now: the same message id, key, content, ticket and conversation, and the
+/// same unsigned fields. For a message queued before this device's endpoint
+/// changed (a new phone): its signature named the old endpoint. Fails when
+/// `key` is not the message's signer.
+pub fn resign_message(
+    key: &IdentityKey,
+    endpoint_id: impl Into<String>,
+    message: &MessageEnvelope,
+) -> Result<MessageEnvelope, AuthError> {
+    if key.peer_id() != message.sender.peer_id {
+        return Err(AuthError::InvalidPeerId);
+    }
+    let mut resigned = message.clone();
+    resigned.sender.endpoint_id = endpoint_id.into();
+    resigned.sender.signature = hex::encode(key.sign(&auth_bytes(&resigned)?).to_bytes());
+    Ok(resigned)
+}
+
 /// The signed document inside a capability ticket: everything the issuer
 /// vouches for. The `rcan` envelope carries the issuer, the subject (as the
 /// audience) and the expiry.
@@ -563,11 +582,17 @@ pub fn expiry_passed(expires_at: &str, now_epoch: u64) -> bool {
     expiry_epoch(expires_at).is_none_or(|seconds| seconds <= now_epoch)
 }
 
-/// Parses an expiry into epoch seconds: plain epoch seconds or RFC 3339.
-/// `None` when unparseable (callers treat that as expired).
-fn expiry_epoch(value: &str) -> Option<u64> {
+/// The latest expiry [`expiry_epoch`] reads as epoch seconds: the end of
+/// year 9999. A number past it is no time in seconds (most likely
+/// milliseconds), and read as seconds it would never pass.
+const MAX_EXPIRY_SECS: u64 = 253_402_300_799;
+
+/// Parses an expiry into epoch seconds: plain epoch seconds (up to the end
+/// of year 9999) or RFC 3339. `None` when unparseable: callers refuse it
+/// when it is written and treat it as passed when it is read.
+pub fn expiry_epoch(value: &str) -> Option<u64> {
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(seconds);
+        return (seconds <= MAX_EXPIRY_SECS).then_some(seconds);
     }
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
@@ -935,6 +960,36 @@ mod tests {
         assert!(!expiry_passed("2099-01-01T00:00:00Z", 100));
         // Unparseable is treated as expired.
         assert!(expiry_passed("soon", 100));
+        // Milliseconds are no time in seconds: read as seconds they would
+        // never pass.
+        assert!(expiry_passed("1766000000000", 100));
+        assert_eq!(expiry_epoch("1766000000000"), None);
+        assert_eq!(expiry_epoch("253402300799"), Some(253_402_300_799));
+    }
+
+    #[test]
+    fn a_resigned_message_names_its_new_endpoint_and_keeps_the_rest() {
+        let key = IdentityKey::generate();
+        let mut message = sign_message(
+            &key,
+            "old-endpoint",
+            "msg_1",
+            MessageContent::Text { text: "hi".into() },
+            "key-1",
+            Some("room".into()),
+        )
+        .unwrap();
+        message.device_set = Some("d1.set".into());
+        let resigned = resign_message(&key, "new-endpoint", &message).unwrap();
+        verify_message(&resigned).unwrap();
+        assert_eq!(resigned.sender.endpoint_id, "new-endpoint");
+        assert_eq!(
+            (&resigned.message_id, &resigned.idempotency_key, &resigned.conversation),
+            (&message.message_id, &message.idempotency_key, &message.conversation)
+        );
+        assert_eq!(resigned.device_set, message.device_set);
+        // Only its signer can sign it again.
+        assert!(resign_message(&IdentityKey::generate(), "new-endpoint", &message).is_err());
     }
 
     #[test]
