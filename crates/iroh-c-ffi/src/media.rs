@@ -333,10 +333,18 @@ fn audio_renditions(catalog: &iroh_live::media::Catalog) -> Vec<crate::audio_ren
             .audio
             .renditions
             .iter()
-            .map(|(name, config)| crate::audio_rendition::Rendition {
-                name: name.clone(),
-                codec: config.codec.to_string(),
-                bitrate: config.bitrate,
+            .map(|(name, config)| {
+                let codec = config.codec.to_string();
+                let model = (codec == "liquid")
+                    .then(|| crate::audio_rendition::liquid_model(name))
+                    .flatten()
+                    .map(str::to_owned);
+                crate::audio_rendition::Rendition {
+                    name: name.clone(),
+                    codec,
+                    bitrate: config.bitrate,
+                    model,
+                }
             })
             .collect(),
     )
@@ -567,11 +575,17 @@ fn call_renditions(
     Ok(renditions)
 }
 
-/// The track name of the `index`th call rendition: `{index}.{codec}` (`0.opus`, `1.liquid`).
+/// The track name of the `index`th call rendition: `{index}.{codec}` (`0.opus`, `1.liquid`), and
+/// for LiquidCodec the model the shell loaded when it named one (`1.liquid.pack-3`,
+/// `crate::audio_rendition::liquid_model`), read now: the encoder opens with the implementation
+/// registered now.
 ///
 /// The catalog lists renditions in a map keyed by name, so the publisher's order (its chosen codec
 /// first) survives only in the names; a subscriber sorts by name to recover it.
 fn rendition_name(index: usize, options: &AudioOptions) -> String {
+    if options.codec == AudioCodec::Liquid {
+        return crate::audio_rendition::liquid_name(index, crate::liquid::model().as_deref());
+    }
     let codec = iroh_live::media::AudioRendition::from_encoding(options.clone()).name;
     format!("{index}.{codec}")
 }
@@ -2811,10 +2825,11 @@ fn codec_fault(error: &moq_audio::Error) -> bool {
 }
 
 impl LegRetry {
-    /// Whether this leg may choose `codec` now: decodable here, and not a
-    /// LiquidCodec this leg has given up on.
-    fn can_decode(&self, codec: &str) -> bool {
-        crate::audio_rendition::decodable(codec) && !(codec == "liquid" && self.liquid_gave_up())
+    /// Whether this leg may choose `rendition` now: decodable here (for
+    /// LiquidCodec, from the model this side loaded), and not a LiquidCodec
+    /// this leg has given up on.
+    fn can_decode(&self, rendition: &crate::audio_rendition::Rendition) -> bool {
+        crate::audio_rendition::decodable(rendition) && !(rendition.codec == "liquid" && self.liquid_gave_up())
     }
 
     fn liquid_gave_up(&self) -> bool {
@@ -3472,7 +3487,7 @@ async fn subscribe_decode_once(
         let mut incoming_loss = crate::audio_rendition::IncomingLoss::default();
         let renditions = audio_renditions(&catalog);
         let Some((chosen, reason)) = policy
-            .choose_with_reason(&renditions, preferred.as_deref(), |codec| leg.can_decode(codec))
+            .choose_with_reason(&renditions, preferred.as_deref(), |rendition| leg.can_decode(rendition))
             .map(|(chosen, reason)| (chosen.clone(), reason))
         else {
             anyhow::bail!("broadcast has no audio track this side can decode");
@@ -3481,6 +3496,7 @@ async fn subscribe_decode_once(
             target: "idfon.media",
             offered = ?renditions.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             preference = preferred.as_deref().unwrap_or("none"),
+            liquid_model = crate::liquid::model().as_deref().unwrap_or("none"),
             chosen = %chosen.name,
             %reason,
             attempt,
@@ -3747,7 +3763,7 @@ async fn subscribe_decode_once(
                 };
                 let renditions = audio_renditions(&catalog);
                 let want = policy
-                    .choose(&renditions, preferred.as_deref(), |codec| leg.can_decode(codec))
+                    .choose(&renditions, preferred.as_deref(), |rendition| leg.can_decode(rendition))
                     .filter(|want| want.name != current.name)
                     .cloned();
                 let want_config = want
@@ -6491,6 +6507,135 @@ mod tests {
         );
     }
 
+    /// A LiquidCodec rendition names the model its publisher loaded, and a subscriber on another
+    /// model plays the call's Opus rendition instead of decoding with the wrong model; on the same
+    /// model it plays LiquidCodec.
+    #[test]
+    fn a_liquid_rendition_from_another_model_plays_opus() {
+        use std::ffi::c_void;
+
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        unsafe extern "C" fn new(_: *const c_void) -> *const c_void {
+            Box::into_raw(Box::new(0f32)) as *const c_void
+        }
+        unsafe extern "C" fn free(h: *const c_void) {
+            drop(unsafe { Box::from_raw(h as *mut f32) });
+        }
+        unsafe extern "C" fn encode(_: *const c_void, _: *const f32, _: usize, out: *mut u8, _: usize) -> i32 {
+            unsafe { std::ptr::copy_nonoverlapping(0f32.to_le_bytes().as_ptr(), out, 4) };
+            4
+        }
+        unsafe extern "C" fn decode(_: *const c_void, _: *const u8, _: usize, out: *mut f32, cap: usize) -> i32 {
+            let out = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+            out[..1920].fill(0.0);
+            1920
+        }
+        unsafe extern "C" fn recover(
+            _: *const c_void,
+            _: *const u8,
+            _: usize,
+            _: u32,
+            out: *mut f32,
+            cap: usize,
+        ) -> i32 {
+            let out = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+            out[..1920].fill(0.0);
+            1920
+        }
+        unsafe extern "C" fn discard(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(
+            crate::liquid::media_liquid_set_model(c"pack-1".into()),
+            1,
+            "no codec registered yet"
+        );
+        crate::liquid::media_liquid_register(std::ptr::null(), new, encode, free, new, decode, recover, free, 400);
+        assert_eq!(
+            crate::liquid::media_liquid_set_model(c"pack 1".into()),
+            1,
+            "not a model id"
+        );
+        assert_eq!(crate::liquid::media_liquid_set_model(c"pack-1".into()), 0);
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        super::media_live_set_audio_preference(call.handle, c"liquid".into());
+
+        let ticket: super::BroadcastTicket = call.publish(AudioCodec::Liquid, 24_000, 1).parse().expect("ticket");
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
+        let status = call.call.state().publication.as_ref().unwrap().broadcast().status();
+        let published: Vec<String> = status.borrow().renditions.keys().cloned().collect();
+        assert_eq!(
+            published,
+            ["0.liquid.pack-1", "1.opus"],
+            "the LiquidCodec track names its model"
+        );
+
+        // The rendition this side's leg chooses, read as soon as it chose.
+        let chosen = |listener: &Arc<super::MediaPlane>| {
+            *call.call.incoming_codec.lock().unwrap() = None;
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (mut decoded_total, mut channels, mut leg) = (0, 0u32, super::LegRetry::default());
+            super::tokio_executor(async {
+                let decode = super::subscribe_decode_once(
+                    &call.call,
+                    listener.clone(),
+                    ticket.clone(),
+                    Some(addr.clone()),
+                    &stop,
+                    None,
+                    None,
+                    &mut decoded_total,
+                    std::time::Instant::now(),
+                    1,
+                    &mut channels,
+                    &mut leg,
+                );
+                tokio::pin!(decode);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut codec = None;
+                loop {
+                    tokio::select! {
+                        _ = &mut decode => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                            codec = codec.or_else(|| call.call.incoming_codec.lock().unwrap().clone());
+                            if codec.is_some() || tokio::time::Instant::now() >= deadline {
+                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                codec
+            })
+        };
+        // This side now runs another pack: the publisher's LiquidCodec is not for it.
+        assert_eq!(crate::liquid::media_liquid_set_model(c"pack-2".into()), 0);
+        assert_eq!(chosen(&listener).as_deref(), Some("opus"), "another model plays Opus");
+        // No model named here while the publisher names one: Opus too.
+        assert_eq!(crate::liquid::media_liquid_set_model(c"".into()), 0);
+        assert_eq!(
+            chosen(&listener).as_deref(),
+            Some("opus"),
+            "one side unnamed plays Opus"
+        );
+        assert_eq!(crate::liquid::media_liquid_set_model(c"pack-1".into()), 0);
+        assert_eq!(
+            chosen(&listener).as_deref(),
+            Some("liquid"),
+            "the same model plays LiquidCodec"
+        );
+
+        super::media_live_stop(call.handle);
+        clear_playback_cb();
+        moq_audio::external::register_liquid(None);
+        assert_eq!(crate::liquid::media_liquid_set_model(c"".into()), 0);
+        super::tokio_executor(async move {
+            listener.node.shutdown().await;
+            listener.endpoint.close().await;
+        });
+    }
+
     /// Two audio renditions through the real MoQ path: the publisher offers LiquidCodec (a stand-in that
     /// carries each frame's RMS) and Opus; the subscriber prefers LiquidCodec, then — when the codec goes
     /// away mid-call — switches to Opus on its own, without a gap the listener would hear.
@@ -6919,8 +7064,14 @@ mod tests {
         leg.liquid_decoded(start + super::LIQUID_PROVEN * 4);
         leg.liquid_decoded(start + super::LIQUID_PROVEN * 6);
         assert!(leg.liquid_gave_up(), "a leg that gave up stays off LiquidCodec");
-        assert!(!leg.can_decode("liquid"));
-        assert!(leg.can_decode("opus"));
+        let rendition = |name: &str, codec: &str| crate::audio_rendition::Rendition {
+            name: name.into(),
+            codec: codec.into(),
+            bitrate: None,
+            model: None,
+        };
+        assert!(!leg.can_decode(&rendition("0.liquid", "liquid")));
+        assert!(leg.can_decode(&rendition("1.opus", "opus")));
     }
 
     /// The two-iPhone test of 2026-11-18 played LiquidCodec on a call whose publisher offered
