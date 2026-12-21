@@ -149,7 +149,9 @@ def sites(path, lang, lines):
             if in_tests:
                 continue
             m = RUST_STATIC.match(line)
-            if m and (m.group(1) or RUST_MUTABLE.search(m.group(3))):
+            # A lock that guards nothing (`Mutex<()>`) holds no state.
+            lock_only = m and re.match(r"(?:std::sync::|tokio::sync::)?(?:Mutex|RwLock)<\(\)>", m.group(3).strip())
+            if m and not lock_only and (m.group(1) or RUST_MUTABLE.search(m.group(3))):
                 out.append((i, "static " + m.group(2), False))
             elif RUST_MACRO.match(line):
                 out.append((i, RUST_MACRO.match(line).group(1) + "!", False))
