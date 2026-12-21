@@ -71,11 +71,11 @@ RUST_SHARED_FIELD = re.compile(
 RUST_TEST_ATTR = re.compile(r"^\s*#\[cfg\((?:all\()?test")
 
 SWIFT_STATIC_VAR = re.compile(
-    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:private|fileprivate|internal|public|open)(?:\(set\))?\s+)*"
-    r"(?:nonisolated\(unsafe\)\s+)?(?:static|class)\s+var\s+(\w+)(.*)$")
+    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:(?:private|fileprivate|internal|public|open)(?:\(set\))?|nonisolated(?:\(unsafe\))?|final|override)\s+)*"
+    r"(?:static|class)\s+(?:(?:weak|unowned|lazy)\s+)*var\s+(\w+)(.*)$")
 SWIFT_GLOBAL_VAR = re.compile(
     r"^(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:private|fileprivate|internal|public)\s+)?(?:nonisolated\(unsafe\)\s+)?var\s+(\w+)")
-SWIFT_SHARED = re.compile(r"^\s*(?:(?:private|fileprivate|internal|public|open)\s+)*(?:nonisolated\(unsafe\)\s+)?"
+SWIFT_SHARED = re.compile(r"^\s*(?:(?:(?:private|fileprivate|internal|public|open)(?:\(set\))?|nonisolated(?:\(unsafe\))?|final|override)\s+)*"
                           r"static\s+let\s+shared\b")
 SWIFT_DEFAULTS_WRITE = re.compile(r"\.set\(.*forKey:")
 SWIFT_DEFAULTS_KEY = re.compile(r"forKey:\s*([^)]+?)\s*\)")
