@@ -2867,6 +2867,13 @@ const OUTBOX_MAX_RETRY_SECS: u64 = 60 * 60;
 /// (`failure: too_old`). There is no mailbox: delivery is best effort, and
 /// a message to someone gone for two weeks is news no longer.
 const OUTBOX_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// How recent a send an older build failed must be for the heal to queue
+/// it again ([`heal_failed_sends`]). Older builds never told the daemon a
+/// failed bubble was deleted (a cancel of a failed op is refused), so an
+/// older one may be a message the user gave up on: it is marked `too_old`
+/// instead of going out days late.
+const HEAL_REQUEUE_MAX_AGE_SECS: u64 = 2 * 24 * 60 * 60;
 /// How often the run looks for queues whose head is due again.
 const OUTBOX_TICK: Duration = Duration::from_secs(5);
 
@@ -2883,10 +2890,25 @@ fn is_outbox_item(operation: &idfon_protocol::Operation) -> bool {
 /// Past the outbox's age limit at `now`. A send whose age can't be read
 /// counts as past it: unknown is not fresh.
 fn outbox_item_too_old(operation: &idfon_protocol::Operation, now: u64) -> bool {
+    older_than(operation, now, OUTBOX_MAX_AGE_SECS)
+}
+
+/// Created more than `secs` before `now`; an unreadable time counts as
+/// older (unknown is not fresh).
+fn older_than(operation: &idfon_protocol::Operation, now: u64, secs: u64) -> bool {
     operation
         .created_at
         .parse::<u64>()
-        .map_or(true, |queued| now.saturating_sub(queued) > OUTBOX_MAX_AGE_SECS)
+        .map_or(true, |queued| now.saturating_sub(queued) > secs)
+}
+
+/// The item's next try is still ahead at `now`. A time further ahead than
+/// the longest backoff can't have come from one (the clock was set back
+/// since): it counts as due, or the queue would wait out the jump.
+fn outbox_item_waits(operation: &idfon_protocol::Operation, now: u64) -> bool {
+    operation
+        .next_attempt_at
+        .is_some_and(|at| at > now && at <= now.saturating_add(OUTBOX_MAX_RETRY_SECS))
 }
 
 /// A peer's outbox, one queue per (identity, peer).
@@ -2961,8 +2983,8 @@ fn message_key(key: &str) -> &str {
 /// that didn't (a device set the receiver refused, few attempts), and the
 /// user's message was lost. One the user sent again since (a newer send of
 /// the same message to the same peer, under `<message key>:<uuid>`) is
-/// cancelled as superseded; one within the outbox's age limit goes back to
-/// its queue; an older one is marked `too_old`. Logged.
+/// cancelled as superseded; one made within [`HEAL_REQUEUE_MAX_AGE_SECS`]
+/// goes back to its queue; an older one is marked `too_old`. Logged.
 fn heal_failed_sends(store: &Arc<Mutex<Store>>) {
     let mut state = store.lock().expect("store mutex poisoned");
     let now = now_secs();
@@ -3001,7 +3023,7 @@ fn heal_failed_sends(store: &Arc<Mutex<Store>>) {
                 idfon_protocol::OperationStatus::Cancelled,
             );
             superseded += 1;
-        } else if outbox_item_too_old(&operation, now) {
+        } else if older_than(&operation, now, HEAL_REQUEUE_MAX_AGE_SECS) {
             if let Some(mut stored) = state.operations.get_mut(index) {
                 stored.failure = Some("too_old".into());
             }
@@ -3083,7 +3105,7 @@ fn due_queues(state: &Store, now: u64, target: Option<&str>, identity: Option<&s
         {
             Some((_, _, waiting)) => *waiting += 1,
             None => {
-                let due = operation.next_attempt_at.is_none_or(|at| at <= now) || outbox_item_too_old(operation, now);
+                let due = !outbox_item_waits(operation, now) || outbox_item_too_old(operation, now);
                 queues.push(((operation.identity.clone(), peer.to_owned()), due, 1));
             }
         }
@@ -3140,14 +3162,37 @@ enum Sent {
 }
 
 impl Drop for OutboxRound {
+    /// A round still holding its queue here ended abnormally (a panic, or
+    /// its task dropped mid-send): the item it claimed goes back to
+    /// `Queued` at the head, or later items would overtake it until the
+    /// next process start released it.
     fn drop(&mut self) {
-        if let Some(queue) = self.queue.take() {
-            self.store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .run
-                .outbox_rounds
-                .remove(&queue);
+        if let Some((identity, peer)) = self.queue.take() {
+            let mut state = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let claimed: Vec<String> = state
+                .operations
+                .iter()
+                .filter(|operation| {
+                    operation.status == idfon_protocol::OperationStatus::Transmitting
+                        && operation.durable
+                        && operation.outbound.is_some()
+                        && operation.identity == identity
+                        && operation.target.as_deref() == Some(peer.as_str())
+                })
+                .map(|operation| operation.operation_id.clone())
+                .collect();
+            for operation_id in &claimed {
+                set_operation_status(
+                    &mut state,
+                    operation_id,
+                    &identity,
+                    idfon_protocol::OperationStatus::Queued,
+                );
+            }
+            state.run.outbox_rounds.remove(&(identity, peer));
+            if !claimed.is_empty() {
+                state.save_or_warn();
+            }
         }
     }
 }
@@ -3204,7 +3249,7 @@ impl OutboxRound {
                 changed = true;
                 continue;
             };
-            if head.next_attempt_at.is_some_and(|at| at > now) {
+            if outbox_item_waits(&head, now) {
                 break None;
             }
             set_operation_status(
@@ -18714,8 +18759,9 @@ mod tests {
     /// Durable sends an older build failed (no `failure`) are healed at
     /// start and on resume: one the user sent again since (the apps resend a
     /// failed bubble as `<message key>:<uuid>`) is cancelled as superseded,
-    /// one within the age limit goes back to its queue and is delivered, an
-    /// older one is marked `too_old`. A failure with a reason stays.
+    /// one made within two days goes back to its queue and is delivered, an
+    /// older one is marked `too_old` (the user may have deleted it: older
+    /// builds never told the daemon). A failure with a reason stays.
     #[test]
     fn failed_sends_an_older_build_left_are_healed() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -18731,7 +18777,7 @@ mod tests {
                 .operations
                 .push(stored_send("retried", "ios-b", &bob, failed.clone()));
             let mut old = stored_send("old", "ios-c", &bob, failed.clone());
-            old.created_at = (now_secs() - OUTBOX_MAX_AGE_SECS - 60).to_string();
+            old.created_at = (now_secs() - HEAL_REQUEUE_MAX_AGE_SECS - 60).to_string();
             state.operations.push(old);
             let mut refused = stored_send("refused", "ios-d", &bob, failed.clone());
             refused.failure = Some("refused".into());
@@ -18767,6 +18813,54 @@ mod tests {
         heal_failed_sends(&store);
         assert_eq!(resume_queued(&store, &transport, Some(&bob), None, false, 1), 0);
         assert_eq!(fake.messages().len(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A next try further ahead than the longest backoff came from a clock
+    /// since set back: it is due now, not after the jump.
+    #[test]
+    fn a_next_try_past_the_longest_backoff_is_due() {
+        let now = now_secs();
+        let mut item = stored_send("a", "ios-a", "bob", idfon_protocol::OperationStatus::Queued);
+        assert!(!outbox_item_waits(&item, now), "never tried");
+        item.next_attempt_at = Some(now + 60);
+        assert!(outbox_item_waits(&item, now));
+        item.next_attempt_at = Some(now + OUTBOX_MAX_RETRY_SECS);
+        assert!(outbox_item_waits(&item, now), "the longest backoff");
+        item.next_attempt_at = Some(now + OUTBOX_MAX_RETRY_SECS + 1);
+        assert!(!outbox_item_waits(&item, now), "the clock went back");
+        item.next_attempt_at = Some(now - 1);
+        assert!(!outbox_item_waits(&item, now));
+    }
+
+    /// A round that ends abnormally (a panic, or its task dropped mid-send)
+    /// puts the item it claimed back at the head of its queue, so later
+    /// items don't overtake it; another queue's claim stays.
+    #[test]
+    fn a_round_dropped_mid_send_puts_its_item_back() {
+        let dir = temp_dir("outbox-drop");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let transmitting = idfon_protocol::OperationStatus::Transmitting;
+        {
+            let mut state = store.lock().unwrap();
+            state
+                .operations
+                .push(stored_send("claimed", "ios-a", "bob", transmitting.clone()));
+            state
+                .operations
+                .push(stored_send("other", "ios-b", "carol", transmitting.clone()));
+            state.run.outbox_rounds.insert((DEFAULT_IDENTITY.into(), "bob".into()));
+        }
+        drop(OutboxRound {
+            store: Arc::clone(&store),
+            queue: Some((DEFAULT_IDENTITY.into(), "bob".into())),
+        });
+        assert_eq!(
+            operation_named(&store, "claimed").status,
+            idfon_protocol::OperationStatus::Queued
+        );
+        assert_eq!(operation_named(&store, "other").status, transmitting);
+        assert!(store.lock().unwrap().run.outbox_rounds.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
