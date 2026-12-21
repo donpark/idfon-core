@@ -15618,7 +15618,6 @@ mod tests {
     fn durable_room_sends_wait_per_member_until_reachable() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
         let dir = temp_dir("room-outbox");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let fake = FakeTransport::default();
@@ -15712,7 +15711,8 @@ mod tests {
         let waiting_id = sent["deliveries"][0]["operation_id"].as_str().unwrap().to_owned();
         assert_eq!(sent["operation_ids"][0], waiting_id.as_str());
         let plain_id = plain["operation_ids"][0].as_str().unwrap().to_owned();
-        settle();
+        wait_for_attempts(&runtime, &store, &waiting_id, 1);
+        wait_for_attempts(&runtime, &store, &plain_id, 1);
         assert_eq!(
             status(&waiting_id),
             idfon_protocol::OperationStatus::Queued,
@@ -15739,7 +15739,7 @@ mod tests {
             serde_json::json!({"resumed": 0}),
             "claimed once"
         );
-        settle();
+        wait_for_attempts(&runtime, &store, &waiting_id, 2);
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Delivered);
         let delivered = fake.messages();
         assert_eq!(delivered.len(), 1);
@@ -15758,7 +15758,6 @@ mod tests {
     fn durable_sends_wait_in_the_outbox_until_the_peer_is_reachable() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
         let dir = temp_dir("outbox");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let fake = FakeTransport::default();
@@ -15842,7 +15841,8 @@ mod tests {
         );
         let waiting_id = waiting["operation_id"].as_str().unwrap().to_owned();
         let plain_id = plain["operation_id"].as_str().unwrap().to_owned();
-        settle();
+        wait_for_attempts(&runtime, &store, &waiting_id, 1);
+        wait_for_attempts(&runtime, &store, &plain_id, 1);
         assert_eq!(
             status(&waiting_id),
             idfon_protocol::OperationStatus::Queued,
@@ -15859,7 +15859,7 @@ mod tests {
             rpc("operation.resume", serde_json::json!({"target": "bob"}))["resumed"],
             1
         );
-        runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(1200)));
+        wait_for_attempts(&runtime, &store, &waiting_id, 2);
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Queued);
 
         // Bob becomes reachable; two overlapping triggers deliver it once.
@@ -15877,7 +15877,7 @@ mod tests {
             serde_json::json!({"resumed": 0}),
             "claimed once"
         );
-        settle();
+        wait_for_attempts(&runtime, &store, &waiting_id, 3);
         assert_eq!(status(&waiting_id), idfon_protocol::OperationStatus::Delivered);
         assert_eq!(
             status(&plain_id),
@@ -16003,7 +16003,6 @@ mod tests {
     fn a_received_message_never_shadows_a_queued_send() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let settle = || runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
         let dir = temp_dir("outbox-collision");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let fake = FakeTransport::default();
@@ -16051,7 +16050,7 @@ mod tests {
         assert_eq!(sent["message_id"], theirs.as_str(), "the ids collide");
         let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
         assert_ne!(operation_id, received_operation, "but the operations do not");
-        settle();
+        wait_for_attempts(&runtime, &store, &operation_id, 1);
         assert!(fake.messages().is_empty(), "queued: bob has no address yet");
 
         // Bob becomes reachable: the queued send goes out.
@@ -16062,7 +16061,7 @@ mod tests {
             state.peers[0].endpoint_addr = Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap());
         }
         assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
-        settle();
+        wait_for_attempts(&runtime, &store, &operation_id, 2);
         let delivered = fake.messages();
         assert_eq!(delivered.len(), 1, "the queued send was sent");
         assert!(matches!(&delivered[0].content, idfon_protocol::MessageContent::Text { text } if text == "hello back"));
@@ -16088,7 +16087,7 @@ mod tests {
             state.operations = vec![old, queued].into();
         }
         assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 1);
-        settle();
+        wait_for_attempts(&runtime, &store, "op_msg_9", 1);
         assert_eq!(fake.messages().len(), 2, "sent despite the older record");
         let state = store.lock().unwrap();
         assert_eq!(state.operations[0].status, idfon_protocol::OperationStatus::Delivered);
@@ -16105,6 +16104,42 @@ mod tests {
             .find(|operation| operation.operation_id == operation_id)
             .unwrap()
             .clone()
+    }
+
+    /// How many send attempts on `operation_id` have ended. Each one leaves
+    /// `Transmitting` with an `operation.state_changed` event; a new send's
+    /// first `Queued` has none, so a durable send back in the outbox is told
+    /// apart from one not tried yet.
+    fn ended_attempts(store: &Arc<Mutex<Store>>, operation_id: &str) -> usize {
+        let state = store.lock().unwrap();
+        state
+            .events
+            .iter()
+            .filter(|event| {
+                event.r#type == "operation.state_changed"
+                    && event.data["operation_id"] == operation_id
+                    && event.data["status"] != "transmitting"
+            })
+            .count()
+    }
+
+    /// Waits until `attempts` send attempts on `operation_id` have ended,
+    /// then the caller checks how they ended. A fixed sleep was too short
+    /// under the parallel suite.
+    fn wait_for_attempts(
+        runtime: &tokio::runtime::Runtime,
+        store: &Arc<Mutex<Store>>,
+        operation_id: &str,
+        attempts: usize,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ended_attempts(store, operation_id) < attempts {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{operation_id}: {attempts} send attempt(s) did not end in 10 s"
+            );
+            runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
+        }
     }
 
     /// A queued send that is cancelled (deleted before it was sent) is never
