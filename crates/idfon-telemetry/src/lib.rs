@@ -145,6 +145,7 @@ fn open_log(path: &Path, cap: u64, keep: u64) -> std::io::Result<std::fs::File> 
         return Ok(file);
     }
     drop(file);
+    // carried-state: scope=process, ends=holds no data: a lock only, released when open_log returns
     static CUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _cutting = CUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Another writer may have cut it while this one waited.
@@ -219,6 +220,8 @@ where
 }
 
 #[cfg(feature = "otlp")]
+// carried-state: scope=process, ends=process exit, by design: set once from IDFON_OTEL_ENDPOINT;
+// shutdown() stops it in place
 static OTLP_PROVIDER: std::sync::OnceLock<opentelemetry_sdk::trace::SdkTracerProvider> = std::sync::OnceLock::new();
 
 #[cfg(feature = "otlp")]

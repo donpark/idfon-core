@@ -102,6 +102,8 @@ impl MediaSessionHandle {
 /// Owns logical media sessions and their current iroh-live resources.
 #[derive(Clone, Default)]
 pub struct MediaService {
+    // carried-state: scope=call, ends=remove(), which the daemon calls only when keep_sessions trims past MAX_SESSIONS;
+    // stop() keeps the entry; the map drops with the daemon run
     sessions: Arc<Mutex<HashMap<String, MediaSessionHandle>>>,
 }
 

@@ -1221,6 +1221,8 @@ impl IrohBackend {
 /// is not re-read on every request. A miss re-resolves; `None` is not cached.
 struct ResolveCache {
     ttl: Duration,
+    // carried-state: scope=cache, ends=resolve() re-resolves an entry older than its ttl (RESOLVE_TTL, 30 s);
+    // never removed
     entries: Mutex<HashMap<String, (EndpointAddr, Instant)>>,
 }
 
