@@ -545,15 +545,21 @@ struct Store {
     mcp_command: Option<String>,
     #[serde(default)]
     sessions: Vec<idfon_protocol::MediaSession>,
+    /// Which of the store's migrations have run ([`Store::migrate`]): a
+    /// store at a lower version runs the ones above it at load, once. 0: a
+    /// store from before 2026-12-20, which kept one-shot bool markers
+    /// instead (read below, no longer written).
+    #[serde(default)]
+    schema_version: u32,
     /// Legacy one-shot marker of the D4 preset identities (Work / Personal /
     /// Private). Presets are no longer created (identities are tags,
-    /// 2026-11-24); kept so old stores still parse.
-    #[serde(default)]
+    /// 2026-11-24). Read from old stores, never written.
+    #[serde(default, skip_serializing)]
     presets_v1: bool,
     /// Legacy one-shot marker of the 2026-11-24 collapse into `default`.
     /// The collapse now runs on every load for any identity outside the
-    /// fixed pair (`ensure_identity_pair`); kept so old stores still parse.
-    #[serde(default)]
+    /// fixed pair (`ensure_identity_pair`). Read, never written.
+    #[serde(default, skip_serializing)]
     single_identity_v1: bool,
     /// What contacts with each tag can't see of you (docs/identity.md).
     #[serde(default)]
@@ -562,15 +568,14 @@ struct Store {
     /// otherwise (`None` = shown).
     #[serde(default)]
     visibility: idfon_protocol::Visibility,
-    /// One-shot marker: stored `call_mode: bar` values from before the field
-    /// became optional were the old implicit default, not a choice; they are
-    /// cleared once so each contact kind gets the shell's default (see
-    /// `ensure_call_mode_auto`).
-    #[serde(default)]
+    /// Legacy one-shot marker of migration 1 (`schema_version`): a store
+    /// that set it had already cleared its implicit `call_mode: bar`
+    /// values. Read from old stores, never written.
+    #[serde(default, skip_serializing)]
     call_mode_auto_v1: bool,
-    /// One-shot marker: legacy `call_mode` values are folded into
-    /// `ring_score` once (see `ensure_ring_scores`).
-    #[serde(default)]
+    /// Legacy one-shot marker of migration 2: legacy `call_mode` values
+    /// were folded into `ring_score`. Read, never written.
+    #[serde(default, skip_serializing)]
     ring_score_v1: bool,
     /// The last local message number (`msg_<n>`). Time-bound sends take
     /// numbers but leave no operation, so ids can't come from the count.
@@ -966,8 +971,7 @@ impl Store {
                 let _ = std::fs::remove_file(data_dir.join("state.json"));
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
-                store.ensure_call_mode_auto(data_dir)?;
-                store.ensure_ring_scores(data_dir)?;
+                store.migrate(data_dir);
                 return Ok(store);
             }
         }
@@ -977,8 +981,7 @@ impl Store {
                 let mut store: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
-                store.ensure_call_mode_auto(data_dir)?;
-                store.ensure_ring_scores(data_dir)?;
+                store.migrate(data_dir);
                 Ok(store)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1013,11 +1016,12 @@ impl Store {
                     mcp_discovery: Vec::new(),
                     mcp_command: None,
                     sessions: Vec::new(),
+                    // A fresh store has nothing to migrate.
+                    schema_version: SCHEMA_VERSION,
                     presets_v1: true,
                     single_identity_v1: true,
                     tag_rules: Vec::new(),
                     visibility: Default::default(),
-                    // A fresh store has no legacy implicit `bar` to clear.
                     call_mode_auto_v1: true,
                     ring_score_v1: true,
                     message_counter: 0,
@@ -1037,40 +1041,69 @@ impl Store {
         }
     }
 
-    /// 2026-11-17: `call_mode` used to be stored as `bar` for every peer that
-    /// never chose (the serde default). It is optional now, and unset means
-    /// the shell's default for the contact's kind (people → System call), so
-    /// clear those implicit values once. Explicit `call_kit` choices stay. An
-    /// explicit `bar` chosen before this cannot be told apart and is reset
-    /// too; the user can set it again.
-    fn ensure_call_mode_auto(&mut self, data_dir: &Path) -> io::Result<()> {
-        if self.call_mode_auto_v1 {
-            return Ok(());
+    /// The store's numbered migrations, each run once at load on a store
+    /// whose `schema_version` is below its number, in order; then the store
+    /// is at [`SCHEMA_VERSION`] and saved. A store a newer build wrote (a
+    /// higher version) runs none and keeps its number. Logged.
+    ///
+    /// 1. (2026-11-17) `call_mode` used to be stored as `bar` for every
+    ///    peer that never chose (the serde default). It is optional now,
+    ///    and unset means the shell's default for the contact's kind
+    ///    (people → System call): clear those implicit values. Explicit
+    ///    `call_kit` choices stay; an explicit `bar` can't be told apart
+    ///    and is reset too. Skipped when the old marker says it ran.
+    /// 2. (2026-11-17) Per-contact handling became a ring score: fold any
+    ///    `call_mode` left into `ring_score` (`call_kit` → the person
+    ///    default, `bar` → the agent default) and drop it. An existing
+    ///    `ring_score` wins. Skipped when the old marker says it ran.
+    /// 3. (2026-12-20) Received messages' records took `op_<message id>`
+    ///    before they had their own `op_in_` ids, and a send of ours can
+    ///    hold the same id: rename them (lookups still prefer the send,
+    ///    `operation_index`).
+    fn migrate(&mut self, data_dir: &Path) {
+        let from = self.schema_version;
+        if from >= SCHEMA_VERSION {
+            return;
         }
-        self.call_mode_auto_v1 = true;
-        for peer in &mut self.peers {
-            if peer.call_mode == Some(idfon_protocol::IncomingCallMode::Bar) {
-                peer.call_mode = None;
+        if from < 1 && !self.call_mode_auto_v1 {
+            for peer in &mut self.peers {
+                if peer.call_mode == Some(idfon_protocol::IncomingCallMode::Bar) {
+                    peer.call_mode = None;
+                }
             }
         }
-        self.save_loaded(data_dir, false)
-    }
-
-    /// 2026-11-17: per-contact handling became a ring score. Fold any legacy
-    /// `call_mode` left after `ensure_call_mode_auto` into `ring_score`
-    /// (`call_kit` → the person default, `bar` → the agent default) and drop
-    /// it. An existing `ring_score` wins.
-    fn ensure_ring_scores(&mut self, data_dir: &Path) -> io::Result<()> {
-        if self.ring_score_v1 {
-            return Ok(());
-        }
-        self.ring_score_v1 = true;
-        for peer in &mut self.peers {
-            if let Some(mode) = peer.call_mode.take() {
-                peer.ring_score.get_or_insert(mode.ring_score());
+        if from < 2 && !self.ring_score_v1 {
+            for peer in &mut self.peers {
+                if let Some(mode) = peer.call_mode.take() {
+                    peer.ring_score.get_or_insert(mode.ring_score());
+                }
             }
         }
-        self.save_loaded(data_dir, false)
+        let mut renamed = 0;
+        if from < 3 {
+            let taken: HashSet<(String, String)> = self
+                .operations
+                .iter()
+                .map(|operation| (operation.identity.clone(), operation.operation_id.clone()))
+                .collect();
+            for mut operation in self.operations.iter_mut() {
+                let Some(rest) = operation.operation_id.strip_prefix("op_") else {
+                    continue;
+                };
+                let renamed_id = format!("op_in_{rest}");
+                if operation.outbound.is_none()
+                    && operation.method == "message.receive"
+                    && !rest.starts_with("in_")
+                    && !taken.contains(&(operation.identity.clone(), renamed_id.clone()))
+                {
+                    operation.operation_id = renamed_id;
+                    renamed += 1;
+                }
+            }
+        }
+        self.schema_version = SCHEMA_VERSION;
+        tracing::info!(target: "idfon.daemon", from, to = SCHEMA_VERSION, renamed, "store migrated");
+        let _ = self.save_loaded(data_dir, false);
     }
 
     /// A save while loading. Unless loading made something that exists
@@ -3742,7 +3775,7 @@ fn live_dial_dispatch(
             false,
         );
     }
-    let targets = dialable(&peer).dial_targets_with(delivery.as_ref());
+    let targets = dialable(peer).dial_targets_with(delivery.as_ref());
     if targets.is_empty() {
         return error_response(
             request.id.clone(),
@@ -3793,6 +3826,9 @@ fn card_address(endpoint_addr: String, direct: bool) -> String {
     let _ = direct;
     endpoint_addr
 }
+
+/// The store's newest migration ([`Store::migrate`]).
+const SCHEMA_VERSION: u32 = 3;
 
 /// How long a contact's direct (IP) addresses are dialed, and shared on
 /// their card, after we learned them. Phones change networks, and a stored
@@ -15711,7 +15747,7 @@ mod tests {
             store.peers.iter().all(|p| p.call_mode.is_none()),
             "legacy field dropped"
         );
-        assert!(store.ring_score_v1);
+        assert_eq!(store.schema_version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -15769,6 +15805,7 @@ mod tests {
                     _ => {}
                 }
             }
+            json["schema_version"] = 0.into();
             json["ring_score_v1"] = false.into();
             json["call_mode_auto_v1"] = auto_v1.into();
             json.to_string()
@@ -18399,6 +18436,9 @@ mod tests {
 
         // A store from before `op_in_`: the received record holds our send's
         // id and comes first. The send is still the one resumed.
+        wait_until(&runtime, "the round ends", || {
+            store.lock().unwrap().run.outbox_rounds.is_empty()
+        });
         {
             let mut state = store.lock().unwrap();
             let mut old = state.operations[0].clone();
@@ -18839,6 +18879,42 @@ mod tests {
         assert_eq!(state.peers[0].endpoint_addr.as_deref(), Some(fresh.as_str()));
         state.peers[0].endpoint_addr_at = Some(now - DIRECT_ADDRESS_KEEP_SECS - 1);
         assert!(!has_ip(&dialed(&state)), "a week later");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A store from before numbered migrations runs them once: its received
+    /// records under a send's `op_` id are renamed `op_in_`, it ends at the
+    /// newest version, and the old markers are no longer written.
+    #[test]
+    fn an_old_store_migrates_once_to_the_newest_version() {
+        let dir = temp_dir("migrate");
+        let mut state = Store::load(&dir).unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION, "fresh");
+        let bob = idfon_core::IdentityKey::generate().peer_id();
+        let mut received = stored_send("op_msg_1", "theirs", &bob, idfon_protocol::OperationStatus::Delivered);
+        received.outbound = None;
+        received.method = "message.receive".into();
+        state.operations.push(received);
+        state.operations.push(stored_send(
+            "op_msg_1",
+            "ours",
+            &bob,
+            idfon_protocol::OperationStatus::Queued,
+        ));
+        state.schema_version = 0;
+        state.save(&dir).unwrap();
+        drop(state);
+        let state = Store::load(&dir).unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
+        let ids: Vec<(String, bool)> = state
+            .operations
+            .iter()
+            .map(|operation| (operation.operation_id.clone(), operation.outbound.is_some()))
+            .collect();
+        assert!(ids.contains(&("op_in_msg_1".into(), false)), "{ids:?}");
+        assert!(ids.contains(&("op_msg_1".into(), true)), "{ids:?}");
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("ring_score_v1").is_none() && json.get("presets_v1").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
