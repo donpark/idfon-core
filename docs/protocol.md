@@ -482,7 +482,7 @@ then.
 | method | params | result |
 |---|---|---|
 | `operation.get` | `{ operation_id, timeout_ms? }` | `{ operation: { status, ... } }` |
-| `operation.find` | `{ idempotency_key, to?, identity? }` (`to` = peer id, name or alias; `peer` also accepted) | `{ operation_id, status, operation }` — this daemon's own send under that key (the newest), for a client that kept a message's key but not its operation id; `ambiguous_peer` when sends to several peers use the key and `to` is missing; `invalid_request` "operation not found" when none |
+| `operation.find` | `{ idempotency_key, to?, identity? }` (`to` = peer id, name or alias; `peer` also accepted) | `{ operation_id, status, operation }` — this daemon's own send under that key (the newest), for a client that kept a message's key but not its operation id; a bare message key (no `:`) stands for the whole message, its first send and its retries (`<key>:<uuid>`), the newest winning; a key with a `:` matches only itself; `ambiguous_peer` when sends to several peers use the key and `to` is missing; `invalid_request` "operation not found" when none |
 | `operation.wait` | `{ operation_id, timeout_ms? }` | polls server-side until a terminal status or `timeout_ms` passes (capped at 300000), then returns the operation; without `timeout_ms` it answers at once |
 | `operation.cancel` | `{ operation_id }` | `{}` |
 | `operation.resume` | `{ target? }` (peer id, name or alias; else a room id or name) | `{ resumed }` — retries queued sends now (all peers, `target`'s, or each member's of a room); returns how many it claimed |
