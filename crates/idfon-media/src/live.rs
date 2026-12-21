@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use iroh::protocol::{ProtocolHandler as _, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_live::layout::LiveLayout;
-use iroh_live::media::{AudioEncoding, LocalBroadcast, RemoteBroadcast, SubscriptionExt as _};
+use iroh_live::media::{AudioEncoding, LocalBroadcast, RemoteBroadcast, SlotState, SubscriptionExt as _};
 use iroh_live::{Audience, BroadcastTicket, Node, Reach};
 use moq_audio::decode::{Consumer as AudioConsumer, Options as AudioDecodeOptions, Read as AudioRead};
 use moq_audio::Format;
@@ -95,12 +95,15 @@ pub struct LivePublisher {
     runtime: tokio::runtime::Runtime,
     task: tokio::task::JoinHandle<()>,
     live: Arc<MountedNode>,
+    /// Becomes true once the broadcast's audio ended ([`Self::when_ended`]).
+    ended: tokio::sync::watch::Receiver<bool>,
 }
 
 impl LivePublisher {
     /// Publishes `path` (WAV/MP3/FLAC) as a live broadcast. `loop_playback`
     /// repeats the file indefinitely; otherwise the broadcast ends when the
-    /// file does (the publisher stays reachable until stopped). With
+    /// file does (the publisher stays reachable until stopped, and
+    /// [`Self::when_ended`] says when). With
     /// `relay` set, the endpoint uses the configured relays as a fallback
     /// transport; without it, subscribers must reach the endpoint directly
     /// (loopback/LAN) and no relay traffic is generated at all.
@@ -118,6 +121,7 @@ impl LivePublisher {
     fn start_blocking(path: PathBuf, loop_playback: bool, name: String, relay: bool) -> anyhow::Result<(Self, String)> {
         let runtime = tokio::runtime::Runtime::new()?;
         let (tx, rx) = std::sync::mpsc::channel();
+        let (ended_tx, ended) = tokio::sync::watch::channel(false);
         // The task owns the node AND LocalBroadcast and holds them across the
         // pending().await below: dropping the broadcast tears down its
         // producer/catalog, so it must outlive the publish call.
@@ -146,6 +150,17 @@ impl LivePublisher {
                 Err(err) => return fail(format!("ticket: {err:#}")),
             };
             let _ = tx.send(Ok((live.clone(), ticket)));
+            // The audio ends with a file that does not loop, or with its
+            // source's failure (a failed slot stays failed: nothing sets the
+            // source again).
+            let mut status = broadcast.status();
+            let end = status
+                .wait_for(|status| matches!(status.audio, SlotState::Ended | SlotState::Failed(_)))
+                .await
+                .is_ok();
+            if end {
+                let _ = ended_tx.send(true);
+            }
             let _broadcast = broadcast;
             // Hold the broadcast open until stop()/shutdown.
             std::future::pending::<()>().await;
@@ -154,7 +169,28 @@ impl LivePublisher {
             .recv()
             .map_err(|_| anyhow::anyhow!("publisher task died before answering"))?
             .map_err(|err| anyhow::anyhow!(err))?;
-        Ok((Self { runtime, task, live }, ticket))
+        Ok((
+            Self {
+                runtime,
+                task,
+                live,
+                ended,
+            },
+            ticket,
+        ))
+    }
+
+    /// Runs `then` once the broadcast's audio has ended: a file that does
+    /// not loop played to its end, or its source failed. At once if it has
+    /// already; never once [`Self::stop`] has run. On a thread of its own,
+    /// so `then` may stop this publisher.
+    pub fn when_ended(&self, then: impl FnOnce() + Send + 'static) {
+        let mut ended = self.ended.clone();
+        self.runtime.spawn(async move {
+            if ended.wait_for(|ended| *ended).await.is_ok() {
+                std::thread::spawn(then);
+            }
+        });
     }
 
     /// Graceful shutdown: keeps the endpoint alive until the router drains.

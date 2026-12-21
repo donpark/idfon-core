@@ -1,19 +1,21 @@
 //! Live-audio publish/subscribe over iroh-live, driven by daemon methods
 //! (`media.live.*`). The daemon owns the Live endpoints; the CLI drives them
-//! over IPC. Publishers stay alive in an in-memory registry until stopped —
-//! live sessions are not persisted.
+//! over IPC. Publishers stay alive in the run's registry ([`Publishers`])
+//! until stopped, until an audio file that does not loop ends, or until the
+//! daemon run ends — live sessions are not persisted.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
-use crate::TransportMode;
+use crate::{Store, TransportMode};
 use idfon_media::live::{listen_to_wav, LivePublisher};
 use idfon_media::video::{listen_to_h264, VideoPublisher};
 use idfon_protocol::{ErrorCode, Request, Response};
 
 /// A running file-source publisher, audio or video. Live sessions are not
-/// persisted; entries live in an in-memory registry until stopped.
+/// persisted; entries live in the run's registry until they end.
 enum Publisher {
     Audio(LivePublisher),
     Video(Box<VideoPublisher>),
@@ -28,20 +30,70 @@ impl Publisher {
     }
 }
 
-/// A registered publisher plus what `live.list` reports about it.
+/// A registered publisher plus what `live.list` reports about it. Stopped
+/// when it drops: a publisher owns a tokio runtime, which must not drop on a
+/// runtime's thread, and a graceful stop lets subscribers finish.
 struct Running {
-    publisher: Publisher,
+    /// Taken by the drop, which stops it.
+    publisher: Option<Publisher>,
+    /// Which publish made it: an end removes only its own entry.
+    publish: u64,
     ticket: String,
     kind: &'static str,
     file: serde_json::Value,
 }
 
-// carried-state: scope=session, ends=live_stop removes and stops a broadcast; nothing else does (not a run's end,
-// not end of file)
-static LIVE_PUBLISHERS: OnceLock<Mutex<HashMap<String, Running>>> = OnceLock::new();
+impl Running {
+    /// Graceful stop, as its drop does. Never under the store's lock: it
+    /// waits for the session to drain.
+    fn stop(self) {
+        drop(self);
+    }
+}
 
-fn publishers() -> &'static Mutex<HashMap<String, Running>> {
-    LIVE_PUBLISHERS.get_or_init(|| Mutex::new(HashMap::new()))
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(publisher) = self.publisher.take() {
+            publisher.stop();
+        }
+    }
+}
+
+/// The broadcasts one daemon run publishes, by id (`RunScoped::live`).
+/// These were a process static: they outlived the run (iOS runs the daemon
+/// again in the same process), and an audio file that played to its end
+/// stayed listed and held its endpoint until `live.stop`.
+#[derive(Default)]
+pub(crate) struct Publishers(HashMap<String, Running>);
+
+impl Publishers {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+// carried-state: scope=process, ends=process exit; only tells publishes apart, steers nothing
+static PUBLISHES: AtomicU64 = AtomicU64::new(0);
+
+/// Publish `publish` of broadcast `id` ended by itself: drop its entry, if
+/// it is still that publish's, and stop it.
+fn drop_ended(store: &Weak<Mutex<Store>>, id: &str, publish: u64) {
+    let Some(store) = store.upgrade() else {
+        return;
+    };
+    let ended = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        let live = &mut state.run.live.0;
+        if live.get(id).is_some_and(|running| running.publish == publish) {
+            live.remove(id)
+        } else {
+            None
+        }
+    };
+    if let Some(ended) = ended {
+        tracing::info!(target: "idfon.daemon", id, file = %ended.file, "live broadcast ended; dropped from the list");
+        ended.stop();
+    }
 }
 
 fn error(id: &str, method: &str, message: impl Into<String>) -> Response {
@@ -53,7 +105,7 @@ fn error(id: &str, method: &str, message: impl Into<String>) -> Response {
 /// `name` (optional), `video` (bool, default false), `presets`
 /// (optional video quality ladder, e.g. ["180p", "360p", "720p"]).
 /// Result: `{id, ticket}` — the live ticket is the subscriber capability.
-pub fn live_publish(request: &Request) -> Response {
+pub(crate) fn live_publish(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let method = &request.method;
     let Some(file) = request
         .params
@@ -113,15 +165,31 @@ pub fn live_publish(request: &Request) -> Response {
         }
     };
     let id = format!("live-{}", name.trim_start_matches("idfon-live-"));
-    publishers().lock().expect("live publishers poisoned").insert(
-        id.clone(),
-        Running {
-            publisher,
-            ticket: ticket.to_string(),
-            kind,
-            file: serde_json::json!(file),
-        },
-    );
+    let publish = PUBLISHES.fetch_add(1, Ordering::Relaxed);
+    let replaced = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        // Under the lock the end takes: an end that came already waits for
+        // the entry. Video files go out whole (unpaced), so their source's
+        // end says nothing of the subscribers': they stay until stopped.
+        if let Publisher::Audio(audio) = &publisher {
+            let (store, id) = (Arc::downgrade(store), id.clone());
+            audio.when_ended(move || drop_ended(&store, &id, publish));
+        }
+        state.run.live.0.insert(
+            id.clone(),
+            Running {
+                publisher: Some(publisher),
+                publish,
+                ticket: ticket.to_string(),
+                kind,
+                file: serde_json::json!(file),
+            },
+        )
+    };
+    // A publish under a name already live replaces that broadcast.
+    if let Some(replaced) = replaced {
+        replaced.stop();
+    }
     ok(
         &request.id,
         serde_json::json!({"id": id, "name": name, "ticket": ticket, "file": file, "kind": kind,
@@ -154,12 +222,13 @@ fn video_presets(request: &Request) -> Result<Vec<idfon_media::video::VideoPrese
 }
 
 /// `media.live.stop` — stop a publisher and remove it from the registry.
-pub fn live_stop(request: &Request) -> Response {
+pub(crate) fn live_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let Some(id) = request.params.get("id").and_then(serde_json::Value::as_str) else {
         return error(&request.id, &request.method, "id is required");
     };
-    match publishers().lock().expect("live publishers poisoned").remove(id) {
-        Some(running) => running.publisher.stop(),
+    let removed = store.lock().expect("store mutex poisoned").run.live.0.remove(id);
+    match removed {
+        Some(running) => running.stop(),
         None => {
             return crate::error_response(
                 request.id.clone(),
@@ -442,9 +511,9 @@ pub fn live_answer(
 /// `media.live.publishers` — list running publishers.
 /// `live.list`: running broadcasts. `ids` stays for older clients;
 /// `publishers` carries each one's ticket, kind and source file.
-pub fn live_publishers(request: &Request) -> Response {
-    let registry = publishers().lock().expect("live publishers poisoned");
-    let mut entries: Vec<(&String, &Running)> = registry.iter().collect();
+pub(crate) fn live_publishers(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    let state = store.lock().expect("store mutex poisoned");
+    let mut entries: Vec<(&String, &Running)> = state.run.live.0.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let ids: Vec<&String> = entries.iter().map(|(id, _)| *id).collect();
     let publishers: Vec<serde_json::Value> = entries
