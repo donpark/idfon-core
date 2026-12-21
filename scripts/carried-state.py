@@ -18,7 +18,10 @@ each has an annotation in the comment just above it (or on its line):
 a date or a time also needs `version=` (use the MemoSlot type, which writes
 the version and the expiry for you, rather than a bare date). Declarations
 on consecutive lines share the first one's annotation, and so do defaults
-writes of the same key in one file (annotate one of them).
+writes of the same key in one file (annotate one of them). A key written as
+a string literal is the same key anywhere in the file; one written as a name
+(`key`, `Self.key`) is the same key only inside one type, since two types
+can each have their own `key`.
 
 What it looks for:
   Rust   statics with interior mutability (Mutex, RwLock, atomics, OnceLock,
@@ -79,6 +82,31 @@ SWIFT_SHARED = re.compile(r"^\s*(?:(?:(?:private|fileprivate|internal|public|ope
                           r"static\s+let\s+shared\b")
 SWIFT_DEFAULTS_WRITE = re.compile(r"\.set\(.*forKey:")
 SWIFT_DEFAULTS_KEY = re.compile(r"forKey:\s*([^)]+?)\s*\)")
+SWIFT_TYPE_DECL = re.compile(
+    r"^(\s*)(?:(?:public|private|fileprivate|internal|open|final|nonisolated|@\w+(?:\([^)]*\))?)\s+)*"
+    r"(class|struct|enum|extension|actor)\s+([\w.]+)"
+)
+
+
+def enclosing_type(lines, index):
+    """The type declaration (kind and name) that encloses line `index`: the
+    nearest one above it that is indented less; None at file level."""
+    indent = len(lines[index]) - len(lines[index].lstrip())
+    for i in range(index - 1, -1, -1):
+        match = SWIFT_TYPE_DECL.match(lines[i])
+        if match and len(match.group(1)) < indent:
+            return f"{match.group(2)} {match.group(3)}"
+    return None
+
+
+def defaults_key(lines, index):
+    """The key a defaults write on line `index` writes, as the check groups
+    writes: a string literal is one key file-wide, a name one per type."""
+    key = SWIFT_DEFAULTS_KEY.search(lines[index])
+    if not key:
+        return None
+    text = key.group(1)
+    return text if text.startswith('"') else (enclosing_type(lines, index), text)
 SWIFT_TIME_VALUE = re.compile(r"\.set\(\s*(Date\(|Date\.now|.*timeIntervalSince1970|.*timeIntervalSinceReferenceDate|"
                               r"[A-Za-z_.]*(?:date|Date|At|at|stamp|Stamp|time|Time)\b\s*,)")
 
@@ -229,18 +257,18 @@ def main(argv):
         for index, kind, _ in found:
             if kind == "defaults write":
                 text = annotation_for(lines, index, lang)
-                key = SWIFT_DEFAULTS_KEY.search(lines[index])
+                key = defaults_key(lines, index)
                 if text is not None and key:
-                    by_key.setdefault(key.group(1), parse(text))
+                    by_key.setdefault(key, parse(text))
         previous = None  # (line index, fields) of the last site, for runs
         for index, kind, needs_version in found:
             count += 1
             text = annotation_for(lines, index, lang)
-            key = SWIFT_DEFAULTS_KEY.search(lines[index]) if kind == "defaults write" else None
+            key = defaults_key(lines, index) if kind == "defaults write" else None
             if text is None and previous and previous[0] == index - 1:
                 fields = previous[1]
-            elif text is None and key and key.group(1) in by_key:
-                fields = by_key[key.group(1)]
+            elif text is None and key and key in by_key:
+                fields = by_key[key]
             else:
                 fields = parse(text) if text is not None else None
             where = f"{path}:{index + 1}"
