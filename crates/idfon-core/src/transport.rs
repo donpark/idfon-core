@@ -283,6 +283,8 @@ pub struct FakeTransport {
     sent_to: Arc<Mutex<Vec<(String, MessageEnvelope)>>>,
     endpoint_tickets: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     mode: Arc<Mutex<FakeMode>>,
+    /// Modes for single endpoints, over `mode`.
+    modes: Arc<Mutex<std::collections::HashMap<String, FakeMode>>>,
     attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -290,6 +292,15 @@ impl FakeTransport {
     /// What the sends from here on do.
     pub fn set_mode(&self, mode: FakeMode) {
         *self.mode.lock().expect("fake transport poisoned") = mode;
+    }
+
+    /// What the sends to endpoint `endpoint_id` do from here on, whatever
+    /// [`Self::set_mode`] says for the others.
+    pub fn set_mode_for(&self, endpoint_id: &str, mode: FakeMode) {
+        self.modes
+            .lock()
+            .expect("fake transport poisoned")
+            .insert(endpoint_id.to_owned(), mode);
     }
 
     /// How many sends were attempted so far, whatever became of them.
@@ -328,7 +339,13 @@ impl MessageTransport for FakeTransport {
     fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a> {
         Box::pin(async move {
             self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mode = *self.mode.lock().expect("fake transport poisoned");
+            let own = self
+                .modes
+                .lock()
+                .expect("fake transport poisoned")
+                .get(&target.id.to_string())
+                .copied();
+            let mode = own.unwrap_or_else(|| *self.mode.lock().expect("fake transport poisoned"));
             match mode {
                 FakeMode::Deliver => {}
                 FakeMode::Fail => return Err(TransportError::Failed("fake: unreachable".into())),

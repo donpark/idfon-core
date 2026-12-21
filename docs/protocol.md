@@ -374,7 +374,7 @@ count in a receiver's own rules; agents drop notices and preferences) are in
 
 | method | params | result |
 |---|---|---|
-| `message.send` | `{ to, text, idempotency_key, capability_ticket?, retries?, durable?, deadline_ms? }` (`capability_ticket` is the holder's rcan token string) | `{ authenticated, message_id, operation_id, status: "queued" }` — returns immediately; delivery proceeds in the daemon (retries per `retries`), confirm via `operation.wait`. Sender needs a `message.send` grant for the peer (own daemon); the receiver needs `message.receive` for the sender. A successful send auto-establishes the local receive side of the reply path. `durable: true` makes it an outbox item: if every attempt fails it goes back to `queued` ("not sent yet") instead of `failed`, and is retried later (see `operation.resume`). Chat messages set it; time-bound sends (call signaling) must not. A send that is not durable has until `deadline_ms` (default 30000, at most 600000) from the request: past it no attempt starts, one under way is cut off, and the operation ends `expired`. A queued send leaves with the sender's device set, swap token and introduction as they are when it is sent, and is signed again when the sending device's endpoint changed (a new phone). |
+| `message.send` | `{ to, text, idempotency_key, capability_ticket?, retries?, durable?, deadline_ms? }` (`capability_ticket` is the holder's rcan token string) | `{ authenticated, message_id, operation_id, status: "queued" }` — returns immediately; delivery proceeds in the daemon (retries per `retries`), confirm via `operation.wait`. Sender needs a `message.send` grant for the peer (own daemon); the receiver needs `message.receive` for the sender. A successful send auto-establishes the local receive side of the reply path. `durable: true` makes it an outbox item: if every attempt fails it goes back to `queued` ("not sent yet") instead of `failed`, and is retried later (see `operation.resume`). Chat messages set it; time-bound sends (call signaling) must not. A send that is not durable has until `deadline_ms` (default 30000, at most 600000) from the request: past it no attempt starts, one under way is cut off, and the operation ends `expired` (not confirmed in time; see Operations). Its devices are dialed together, each with the whole window; with `delivery.mode` `failover` the first ack wins, so a second device may get it too. A queued send leaves with the sender's device set, swap token and introduction as they are when it is sent, and is signed again when the sending device's endpoint changed (a new phone). |
 | `message.receive` | — | receive-side helper used by the transport; not called by shells. A sender who isn't a peer is held as a contact request (see "Contact requests"). |
 
 **Refusals.** A receiver that reads a message and refuses it (bad
@@ -431,6 +431,14 @@ terminal statuses `delivered | failed | expired | cancelled`. A durable send
 (the outbox) that cannot be delivered yet rests at `queued`, which is not
 terminal: `operation.wait` on it runs to its timeout. Every status change is
 an `operation.state_changed` event `{ operation_id, status, message_id }`.
+
+`expired` (a send that is not durable, past its `deadline_ms`) means "not
+confirmed within the deadline", not "not delivered": the deadline can cut
+off the wait for the receiver's ack after the message was written, so the
+receiver may still have it. Each of the contact's devices is dialed at the
+same time and has the whole window. A room message that goes to each member
+directly (gossip unavailable) ends `expired` the same way when the deadline
+cut an attempt off.
 
 **Outbox retries.** Queued sends are retried at daemon start, whenever a
 peer's message arrives (proof it is reachable: its queued sends go), and on

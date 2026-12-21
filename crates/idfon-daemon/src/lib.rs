@@ -246,9 +246,8 @@ impl TransportMode {
             .map_err(io::Error::other)
     }
 
-    /// One delivery attempt to `peer`'s devices. With a `deadline`, every
-    /// dial and exchange ends when it passes, finished or not: a call
-    /// signal must not land after its moment (`send_message`).
+    /// One delivery attempt to `peer`'s devices, from a sync handler: see
+    /// [`Self::send_async`].
     fn send(
         &self,
         identity: &str,
@@ -257,24 +256,31 @@ impl TransportMode {
         policy: Option<&idfon_protocol::DeliveryPolicy>,
         deadline: Option<tokio::time::Instant>,
     ) -> io::Result<idfon_protocol::MessageAck> {
-        // The fake transport dials a fixed placeholder; the real one tries
-        // each device of the peer's account until one acknowledges.
-        if matches!(self, Self::Fake(_)) {
-            // The peer's first device when it has one, so tests can route by
-            // target; otherwise the placeholder.
-            let target = peer
-                .dial_targets_with(policy)
-                .into_iter()
-                .next()
-                .map(|(_, address)| address)
-                .unwrap_or_else(|| "0000000000000000000000000000000000000000000000000000000000000000".to_string());
-            return self.send_to(identity, &target, message, deadline);
-        }
+        block_on_runtime(self.send_async(identity, peer, message, policy, deadline))
+    }
+
+    /// One delivery attempt to `peer`'s devices (`deliver`). With a
+    /// `deadline`, every dial and exchange ends when it passes, finished or
+    /// not (a call signal must not land after its moment, `send_message`),
+    /// and the devices are dialed together, each with the whole window.
+    async fn send_async(
+        &self,
+        identity: &str,
+        peer: &idfon_protocol::Peer,
+        message: &idfon_protocol::MessageEnvelope,
+        policy: Option<&idfon_protocol::DeliveryPolicy>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> io::Result<idfon_protocol::MessageAck> {
         let targets = peer.dial_targets_with(policy);
+        if targets.is_empty() && matches!(self, Self::Fake(_)) {
+            // A test peer without devices: the fake dials a placeholder.
+            let placeholder = "0".repeat(64);
+            return self.send_to(identity, &placeholder, message, deadline).await;
+        }
         let quiet = is_time_bound_envelope(message);
-        deliver(policy, targets, |endpoint_id, address| {
+        deliver(policy, targets, deadline.is_some(), |endpoint_id, address| async move {
             info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, telemetry = ?message.telemetry, target_bytes = address.len(), "transport send attempt");
-            let result = self.send_to(identity, address, message, deadline);
+            let result = self.send_to(identity, &address, message, deadline).await;
             match &result {
                 Ok(ack) => {
                     info_unless!(quiet, target: "idfon.daemon", identity = %identity, peer = %peer.id, device = %endpoint_id, message_id = %message.message_id, trace = ?message.trace, status = ?ack.status, "transport send acknowledged")
@@ -285,11 +291,12 @@ impl TransportMode {
             }
             result
         })
+        .await
     }
 
     /// One dial attempt against a single serialized `EndpointAddr`, cut off
-    /// at `deadline`.
-    fn send_to(
+    /// at `deadline` (`ErrorKind::TimedOut`).
+    async fn send_to(
         &self,
         identity: &str,
         address: &str,
@@ -304,18 +311,20 @@ impl TransportMode {
                 Self::Iroh(transport) => transport.send(identity, &target, message).await,
             }
         };
-        block_on_runtime(async {
-            match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, send).await.unwrap_or_else(|_| {
-                    Err(idfon_core::transport::TransportError::Failed(
-                        "its deadline passed".into(),
-                    ))
-                }),
-                None => send.await,
-            }
-        })
-        .map_err(io::Error::other)
+        match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, send).await {
+                Ok(result) => result.map_err(io::Error::other),
+                Err(_) => Err(deadline_passed()),
+            },
+            None => send.await.map_err(io::Error::other),
+        }
     }
+}
+
+/// A send its deadline cut off: no ack came in time (the frame may have
+/// been written all the same).
+fn deadline_passed() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "its deadline passed")
 }
 
 /// Runs `future` to completion from a sync handler on the daemon runtime that
@@ -342,13 +351,23 @@ fn peer_path_for(transport: Option<&Arc<TransportMode>>, identity: &str, endpoin
 
 /// The device-delivery loop (`docs/multi-device.md`): no policy or `One`
 /// dials the first target only; `Failover` walks the device list until one
-/// acknowledges; `All` delivers to every device. Extracted so the policy
-/// semantics are host-testable.
-fn deliver(
+/// acknowledges; `All` delivers to every device. `together` (a send with a
+/// deadline) dials them all at once instead, so each device has the whole
+/// window: walked in turn, one unreachable device (a sleeping Mac listed
+/// first, 3 dials of 10 s) used it all up, and the phone was never tried.
+/// Together, `Failover` takes the first ack and drops the other dials, so a
+/// second device may get it too. Extracted so the policy semantics are
+/// host-testable.
+async fn deliver<Fut>(
     policy: Option<&idfon_protocol::DeliveryPolicy>,
     mut targets: Vec<(String, String)>,
-    mut send_to: impl FnMut(&str, &str) -> io::Result<idfon_protocol::MessageAck>,
-) -> io::Result<idfon_protocol::MessageAck> {
+    together: bool,
+    mut send_to: impl FnMut(String, String) -> Fut,
+) -> io::Result<idfon_protocol::MessageAck>
+where
+    Fut: std::future::Future<Output = io::Result<idfon_protocol::MessageAck>>,
+{
+    use futures_util::StreamExt as _;
     let mode = policy.map(|policy| &policy.mode);
     if matches!(mode, Some(idfon_protocol::DeliveryMode::One) | None) {
         targets.truncate(1);
@@ -359,21 +378,35 @@ fn deliver(
     let all = matches!(mode, Some(idfon_protocol::DeliveryMode::All));
     let mut last_error = None;
     let mut last_ack = None;
-    for (endpoint_id, address) in targets {
-        match send_to(&endpoint_id, &address) {
-            Ok(ack) => {
-                if !all {
-                    return Ok(ack);
-                }
-                last_ack = Some(ack);
+    if together {
+        let mut dials = targets
+            .into_iter()
+            .map(|(endpoint_id, address)| send_to(endpoint_id, address))
+            .collect::<futures_util::stream::FuturesUnordered<_>>();
+        while let Some(result) = dials.next().await {
+            match result {
+                Ok(ack) if !all => return Ok(ack),
+                Ok(ack) => last_ack = Some(ack),
+                Err(error) => last_error = Some(error),
             }
-            Err(error) => {
-                last_error = Some(error);
-                // Failover keeps walking the device list; only `One` (a
-                // single target anyway) stops at the first failure. Breaking
-                // here used to disable failover entirely (C17).
-                if matches!(mode, Some(idfon_protocol::DeliveryMode::One)) {
-                    break;
+        }
+    } else {
+        for (endpoint_id, address) in targets {
+            match send_to(endpoint_id, address).await {
+                Ok(ack) => {
+                    if !all {
+                        return Ok(ack);
+                    }
+                    last_ack = Some(ack);
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    // Failover keeps walking the device list; only `One` (a
+                    // single target anyway) stops at the first failure. Breaking
+                    // here used to disable failover entirely (C17).
+                    if matches!(mode, Some(idfon_protocol::DeliveryMode::One)) {
+                        break;
+                    }
                 }
             }
         }
@@ -5272,19 +5305,15 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
                     .filter_map(|member| state.peers.iter().find(|peer| peer.id == *member).cloned())
                     .collect::<Vec<_>>()
             };
-            let transport = Arc::clone(&worker_transport);
-            let envelope = envelope.clone();
-            let identity = identity.clone();
-            match tokio::task::spawn_blocking(move || {
+            // Every member at once, each with the whole window: in turn, the
+            // first unreachable one used it up and stopped the rest.
+            let results = futures_util::future::join_all(
                 peers
                     .iter()
-                    .all(|peer| transport.send(&identity, peer, &envelope, None, Some(deadline)).is_ok())
-            })
-            .await
-            {
-                Ok(true) => idfon_protocol::OperationStatus::Delivered,
-                _ => idfon_protocol::OperationStatus::Failed,
-            }
+                    .map(|peer| worker_transport.send_async(&identity, peer, &envelope, None, Some(deadline))),
+            )
+            .await;
+            fan_out_status(&results)
         };
         if !time_bound {
             let _ =
@@ -5296,6 +5325,23 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
         request,
         serde_json::json!({"room": operation.target, "operation_ids": [operation.operation_id], "transport": "gossip", "status": "queued"}),
     ))
+}
+
+/// How a room message sent to each member directly ended: `delivered` when
+/// every member acked, `expired` when the deadline cut an attempt off (its
+/// ack didn't come in time), else `failed`.
+fn fan_out_status(results: &[io::Result<idfon_protocol::MessageAck>]) -> idfon_protocol::OperationStatus {
+    if results.iter().all(Result::is_ok) {
+        idfon_protocol::OperationStatus::Delivered
+    } else if results.iter().any(|result| {
+        result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+    }) {
+        idfon_protocol::OperationStatus::Expired
+    } else {
+        idfon_protocol::OperationStatus::Failed
+    }
 }
 
 /// `room.create { id?, name?, members? }`. `id` defaults to a random topic id;
@@ -10779,8 +10825,8 @@ mod tests {
     /// A send before the transport binds fails closed, retryably, and records
     /// nothing: a queued operation would end up marked Failed for good
     /// instead of waiting for the bind to finish.
-    #[test]
-    fn delivery_policy_walks_the_device_list() {
+    #[tokio::test]
+    async fn delivery_policy_walks_the_device_list() {
         use idfon_protocol::{AckStatus, DeliveryMode, DeliveryPolicy, MessageAck};
         let targets = || {
             vec![
@@ -10794,69 +10840,131 @@ mod tests {
                 status: AckStatus::Accepted,
             })
         };
+        let policy = |mode| DeliveryPolicy {
+            mode,
+            ..Default::default()
+        };
 
         // Failover (the call path): a dead first device must not stop the
         // second from ringing (C17).
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::Failover,
-            ..Default::default()
-        };
         let mut tried = Vec::new();
-        let result = deliver(Some(&policy), targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            if device == "dev-a" {
-                Err(io::Error::other("connect timed out"))
-            } else {
-                ok("m1")
-            }
-        });
+        let result = deliver(
+            Some(&policy(DeliveryMode::Failover)),
+            targets(),
+            false,
+            |device, _addr| {
+                tried.push(device.clone());
+                std::future::ready(if device == "dev-a" {
+                    Err(io::Error::other("connect timed out"))
+                } else {
+                    ok("m1")
+                })
+            },
+        )
+        .await;
         assert!(result.is_ok(), "failover must try the next device");
         assert_eq!(tried, ["dev-a", "dev-b"]);
 
         // One: the first target only.
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::One,
-            ..Default::default()
-        };
         let mut tried = Vec::new();
-        let result = deliver(Some(&policy), targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            Err(io::Error::other("connect timed out"))
-        });
+        let result = deliver(Some(&policy(DeliveryMode::One)), targets(), false, |device, _addr| {
+            tried.push(device);
+            std::future::ready(Err(io::Error::other("connect timed out")))
+        })
+        .await;
         assert!(result.is_err());
         assert_eq!(tried, ["dev-a"]);
 
         // All: every device; any ack wins.
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::All,
-            ..Default::default()
-        };
         let mut tried = Vec::new();
-        let result = deliver(Some(&policy), targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            if device == "dev-a" {
+        let result = deliver(Some(&policy(DeliveryMode::All)), targets(), false, |device, _addr| {
+            tried.push(device.clone());
+            std::future::ready(if device == "dev-a" {
                 Err(io::Error::other("connect timed out"))
             } else {
                 ok("m1")
-            }
-        });
+            })
+        })
+        .await;
         assert!(result.is_ok());
         assert_eq!(tried, ["dev-a", "dev-b"]);
 
         // Failover with every device dead: fail.
-        let policy = DeliveryPolicy {
-            mode: DeliveryMode::Failover,
-            ..Default::default()
-        };
-        assert!(deliver(Some(&policy), targets(), |_, _| Err(io::Error::other("down"))).is_err());
+        let dead = |_, _| std::future::ready(Err(io::Error::other("down")));
+        assert!(deliver(Some(&policy(DeliveryMode::Failover)), targets(), false, dead)
+            .await
+            .is_err());
         // No policy keeps the classic single-target default.
         let mut tried = Vec::new();
-        assert!(deliver(None, targets(), |device, _addr| {
-            tried.push(device.to_owned());
-            ok("m1")
+        assert!(deliver(None, targets(), false, |device, _addr| {
+            tried.push(device);
+            std::future::ready(ok("m1"))
         })
+        .await
         .is_ok());
         assert_eq!(tried, ["dev-a"]);
+    }
+
+    /// A room message sent to each member directly ends `expired` when the
+    /// deadline cut an attempt off (it ended `failed`), `failed` when a
+    /// member refused or couldn't be dialed, `delivered` when all acked.
+    #[test]
+    fn a_room_fan_out_cut_off_by_its_deadline_ends_expired() {
+        use idfon_protocol::{AckStatus, MessageAck, OperationStatus};
+        let ack = || {
+            Ok(MessageAck {
+                message_id: "m".into(),
+                status: AckStatus::Accepted,
+            })
+        };
+        assert_eq!(fan_out_status(&[ack(), ack()]), OperationStatus::Delivered);
+        assert_eq!(
+            fan_out_status(&[ack(), Err(deadline_passed())]),
+            OperationStatus::Expired
+        );
+        assert_eq!(
+            fan_out_status(&[Err(io::Error::other("refused")), ack()]),
+            OperationStatus::Failed
+        );
+    }
+
+    /// With a deadline the devices are dialed together: a first device that
+    /// never answers (a sleeping Mac) no longer holds the second (the phone)
+    /// back until the deadline has passed.
+    #[tokio::test]
+    async fn a_device_that_never_answers_does_not_hold_back_the_next() {
+        use idfon_protocol::{AckStatus, DeliveryMode, DeliveryPolicy, MessageAck};
+        let targets = || {
+            vec![
+                ("mac".to_owned(), "addr-mac".to_owned()),
+                ("phone".to_owned(), "addr-phone".to_owned()),
+            ]
+        };
+        for mode in [DeliveryMode::All, DeliveryMode::Failover] {
+            let policy = DeliveryPolicy {
+                mode: mode.clone(),
+                ..Default::default()
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                deliver(Some(&policy), targets(), true, |device, _addr| async move {
+                    if device == "mac" {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(MessageAck {
+                        message_id: device,
+                        status: AckStatus::Accepted,
+                    })
+                }),
+            )
+            .await;
+            match mode {
+                // `All` waits for every device: the stalled one is cut off
+                // by the send's deadline (`send_to`), not here.
+                DeliveryMode::All => assert!(result.is_err(), "all waits on every device"),
+                _ => assert_eq!(result.unwrap().unwrap().message_id, "phone", "{mode:?}"),
+            }
+        }
     }
 
     #[test]
@@ -13119,6 +13227,79 @@ mod tests {
             !doorbell::spaced(DEFAULT_IDENTITY, &ana),
             "the next wait may ring again"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A call signal to a contact with two devices reaches the second while
+    /// the first never answers (a sleeping Mac listed first): the devices
+    /// were dialed in turn under one deadline, so the first used it all up
+    /// and the phone never rang.
+    #[test]
+    fn a_call_signal_reaches_the_phone_while_the_mac_sleeps() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("send-two-devices");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let address = |id: &str| serde_json::to_string(&EndpointAddr::new(id.parse().unwrap())).unwrap();
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        let mac = idfon_core::IdentityKey::generate().peer_id();
+        let phone = idfon_core::IdentityKey::generate().peer_id();
+        let mut peer = test_peer(&ana, DEFAULT_IDENTITY, "Ana");
+        peer.endpoint_id = Some(mac.clone());
+        peer.endpoint_addr = Some(address(&mac));
+        peer.devices = vec![idfon_protocol::PeerDevice {
+            endpoint_id: phone.clone(),
+            endpoint_addr: Some(address(&phone)),
+            label: None,
+            device_class: None,
+            capabilities: Vec::new(),
+        }];
+        store.lock().unwrap().peers.push(peer);
+        store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::MessageSend,
+            identity: DEFAULT_IDENTITY.into(),
+            subject: ana.clone(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+        });
+        let fake = FakeTransport::default();
+        fake.set_mode_for(&mac, idfon_core::transport::FakeMode::Stall);
+        let transport = Arc::new(TransportMode::Fake(fake.clone()));
+        let sent = send_text(
+            &store,
+            &transport,
+            &ana,
+            "IDFON-LIVE/1 start",
+            serde_json::json!({"retries": 2, "deadline_ms": 3000, "delivery": {"mode": "all"}}),
+        );
+        let operation_id = sent["operation_id"].as_str().unwrap().to_owned();
+        let started = std::time::Instant::now();
+        let mut reached = Vec::new();
+        while reached.is_empty() && started.elapsed() < Duration::from_secs(1) {
+            runtime.block_on(tokio::time::sleep(Duration::from_millis(20)));
+            reached = fake.take_sent_to();
+        }
+        assert_eq!(
+            reached.iter().map(|(device, _)| device.as_str()).collect::<Vec<_>>(),
+            [phone.as_str()],
+            "the phone has it well before the deadline"
+        );
+        // `all` waits out the Mac until the deadline; the phone's ack counts.
+        loop {
+            let status = operation_status(&store, &operation_id);
+            if !matches!(
+                status,
+                idfon_protocol::OperationStatus::Queued | idfon_protocol::OperationStatus::Transmitting
+            ) {
+                assert_eq!(status, idfon_protocol::OperationStatus::Delivered);
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "still {status:?}");
+            runtime.block_on(tokio::time::sleep(Duration::from_millis(50)));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
