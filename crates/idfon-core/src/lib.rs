@@ -582,11 +582,17 @@ pub fn expiry_passed(expires_at: &str, now_epoch: u64) -> bool {
     expiry_epoch(expires_at).is_none_or(|seconds| seconds <= now_epoch)
 }
 
-/// Parses an expiry into epoch seconds: plain epoch seconds or RFC 3339.
-/// `None` when unparseable (callers treat that as expired).
-fn expiry_epoch(value: &str) -> Option<u64> {
+/// The latest expiry [`expiry_epoch`] reads as epoch seconds: the end of
+/// year 9999. A number past it is no time in seconds (most likely
+/// milliseconds), and read as seconds it would never pass.
+const MAX_EXPIRY_SECS: u64 = 253_402_300_799;
+
+/// Parses an expiry into epoch seconds: plain epoch seconds (up to the end
+/// of year 9999) or RFC 3339. `None` when unparseable: callers refuse it
+/// when it is written and treat it as passed when it is read.
+pub fn expiry_epoch(value: &str) -> Option<u64> {
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(seconds);
+        return (seconds <= MAX_EXPIRY_SECS).then_some(seconds);
     }
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
@@ -954,6 +960,11 @@ mod tests {
         assert!(!expiry_passed("2099-01-01T00:00:00Z", 100));
         // Unparseable is treated as expired.
         assert!(expiry_passed("soon", 100));
+        // Milliseconds are no time in seconds: read as seconds they would
+        // never pass.
+        assert!(expiry_passed("1766000000000", 100));
+        assert_eq!(expiry_epoch("1766000000000"), None);
+        assert_eq!(expiry_epoch("253402300799"), Some(253_402_300_799));
     }
 
     #[test]

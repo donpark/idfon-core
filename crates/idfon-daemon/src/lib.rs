@@ -1250,6 +1250,18 @@ impl Store {
         for peer in &mut self.peers {
             ensure_account_alias(peer);
         }
+        // Expiries written before they were checked: one that doesn't read
+        // as a time counts as passed (`expired`). Said once, here.
+        let unreadable = self
+            .grants
+            .iter()
+            .filter_map(|grant| grant.expires_at.as_deref())
+            .chain(self.policies.iter().filter_map(|policy| policy.expires_at.as_deref()))
+            .filter(|value| idfon_core::expiry_epoch(value).is_none())
+            .count();
+        if unreadable > 0 {
+            tracing::warn!(target: "idfon.daemon", unreadable, "grants or policies with an unreadable expiry read as expired");
+        }
         self.save_loaded(data_dir, generated)
     }
 
@@ -3276,10 +3288,7 @@ fn live_dial_dispatch(
             && grant.subject == peer.id
             && grant.capability == idfon_protocol::Capability::MessageSend
             && grant.revoked_at.is_none()
-            && grant
-                .expires_at
-                .as_deref()
-                .is_none_or(|expires| expires > now().as_str())
+            && !expired(grant.expires_at.as_deref())
     });
     if !has_grant {
         return error_response(
@@ -5172,10 +5181,7 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
                     && grant.subject == *member
                     && grant.capability == idfon_protocol::Capability::MessageSend
                     && grant.revoked_at.is_none()
-                    && grant
-                        .expires_at
-                        .as_deref()
-                        .is_none_or(|expires| expires > now().as_str())
+                    && !expired(grant.expires_at.as_deref())
             })
         }) {
             return None;
@@ -7619,10 +7625,7 @@ fn has_grant_for_conversation(
                 .as_deref()
                 .is_none_or(|scope| Some(scope) == conversation)
             && grant.revoked_at.is_none()
-            && grant
-                .expires_at
-                .as_deref()
-                .is_none_or(|expires| expires > now().as_str())
+            && !expired(grant.expires_at.as_deref())
     })
 }
 
@@ -7756,6 +7759,18 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     };
+    let expires_at = match stored_expiry(&request.params) {
+        Ok(expires_at) => expires_at,
+        Err(message) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                message,
+                false,
+            )
+        }
+    };
     let mut state = store.lock().expect("store mutex poisoned");
     let revision = state
         .grants
@@ -7780,11 +7795,7 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("0")
             .into(),
-        expires_at: request
-            .params
-            .get("expires_at")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        expires_at,
         revision,
         revoked_at: None,
     };
@@ -7966,10 +7977,7 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
                 && grant.subject == peer
                 && grant.capability == *cap
                 && grant.revoked_at.is_none()
-                && grant
-                    .expires_at
-                    .as_deref()
-                    .is_none_or(|expires| expires > now().as_str())
+                && !expired(grant.expires_at.as_deref())
         })
     };
     let allowed = if capability == idfon_protocol::Capability::LiveAudioSubscribe {
@@ -8572,6 +8580,18 @@ fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     }
+    let expires_at = match stored_expiry(&request.params) {
+        Ok(expires_at) => expires_at,
+        Err(message) => {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                message,
+                false,
+            )
+        }
+    };
     let mut state = store.lock().expect("store mutex poisoned");
     let id = request.params["id"].as_str().unwrap();
     let revision = state
@@ -8608,11 +8628,7 @@ fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             .get("record")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
-        expires_at: request
-            .params
-            .get("expires_at")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        expires_at,
         schedule_start: start,
         schedule_end: end,
         revision,
@@ -8654,12 +8670,7 @@ fn policy_dry_run(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0) as u8;
     let decision = policy
-        .filter(|policy| {
-            policy
-                .expires_at
-                .as_deref()
-                .is_none_or(|expires| expires > now().as_str())
-        })
+        .filter(|policy| !expired(policy.expires_at.as_deref()))
         .filter(|policy| {
             policy
                 .schedule_start
@@ -10518,6 +10529,30 @@ fn deliverable(event: &idfon_protocol::Event) -> (idfon_protocol::Event, usize) 
 
 fn now() -> String {
     now_secs().to_string()
+}
+
+/// Whether a stored expiry (a grant's, a policy's) has passed, read as a
+/// time: epoch seconds or RFC 3339 (`idfon_core::expiry_epoch`). They were
+/// compared as strings with `now()`, so an RFC 3339 or millisecond value
+/// never passed. Anything unreadable has passed: unknown is not fresh.
+fn expired(expires_at: Option<&str>) -> bool {
+    expires_at.is_some_and(|value| idfon_core::expiry_passed(value, now_secs()))
+}
+
+/// The `expires_at` param as it is stored: epoch seconds, from epoch
+/// seconds (a string or a number) or an RFC 3339 time. Anything else is
+/// refused before it is stored (a number used to be dropped, which left
+/// the grant without an end).
+fn stored_expiry(params: &serde_json::Value) -> Result<Option<String>, String> {
+    let value = match params.get("expires_at") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(value)) => value.clone(),
+        Some(serde_json::Value::Number(value)) => value.to_string(),
+        Some(_) => String::new(),
+    };
+    idfon_core::expiry_epoch(&value)
+        .map(|seconds| Some(seconds.to_string()))
+        .ok_or_else(|| "expires_at must be epoch seconds or an RFC 3339 time".to_owned())
 }
 
 fn now_secs() -> u64 {
@@ -14992,6 +15027,61 @@ mod tests {
             panic!("reading without a cursor failed")
         };
         assert_eq!(result["events"][0]["cursor"], "cur_00000000000000000001");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A grant's expiry is a time: epoch seconds or RFC 3339, refused when
+    /// it is neither, stored as seconds, compared as a number. Compared as
+    /// strings, an RFC 3339 or millisecond expiry never passed; one already
+    /// stored that way now passes when it should, and one that doesn't read
+    /// as a time has passed.
+    #[test]
+    fn grant_expiry_is_read_as_a_time() {
+        let dir = temp_dir("grant-expiry");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let send = idfon_protocol::Capability::MessageSend;
+        let grant = |subject: &str, expires_at: serde_json::Value| {
+            rpc_call(
+                &store,
+                "access.grant",
+                serde_json::json!({"subject": subject, "capability": "message.send", "expires_at": expires_at}),
+            )
+        };
+        let allowed = |subject: &str| has_grant(&store.lock().unwrap(), DEFAULT_IDENTITY, subject, &send);
+        let later = now_secs() + 3600;
+        assert!(grant("past-rfc", "2020-01-01T00:00:00Z".into()).ok);
+        assert!(!allowed("past-rfc"), "an RFC 3339 expiry passes");
+        assert!(grant("future-rfc", "2999-01-01T00:00:00Z".into()).ok);
+        assert!(allowed("future-rfc"));
+        assert!(grant("number", later.into()).ok, "a JSON number is seconds");
+        assert!(allowed("number"));
+        let stored = store
+            .lock()
+            .unwrap()
+            .grants
+            .iter()
+            .find(|grant| grant.subject == "future-rfc")
+            .and_then(|grant| grant.expires_at.clone());
+        assert_eq!(stored.as_deref(), Some("32472144000"), "stored as epoch seconds");
+        for bad in ["soon", "1766000000000", ""] {
+            let refused = grant("bad", bad.into());
+            assert!(!refused.ok, "{bad:?} is no expiry");
+        }
+        assert!(!store.lock().unwrap().grants.iter().any(|grant| grant.subject == "bad"));
+        // As older builds stored them: a passed RFC 3339 time, milliseconds.
+        for (subject, expires_at) in [("old-rfc", "2020-01-01T00:00:00Z"), ("old-ms", "1600000000000")] {
+            store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
+                capability: send.clone(),
+                identity: DEFAULT_IDENTITY.into(),
+                subject: subject.into(),
+                conversation: None,
+                active_at: "0".into(),
+                expires_at: Some(expires_at.into()),
+                revision: 1,
+                revoked_at: None,
+            });
+            assert!(!allowed(subject), "{subject} has passed");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
