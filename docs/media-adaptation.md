@@ -2079,6 +2079,23 @@ Measure first — everything below needs the same instrumentation to prove out.
       calls with no wait, with no dropout beside them (a group skipped
       before the first frame or at a pause edge counts as one).
 
+32. **Playout pacing after a short take: tried, rejected (2026-12-20).**
+    Opus trims its 6.5 ms pre-skip from a stream's first frame, so its
+    queue runs off the 20 ms chunk grid. When the queue runs down to less
+    than a chunk, the drain plays what is left and waits a whole chunk
+    before the next tick: a 6.5 ms hole even if the next packet arrives
+    in time (most of the lab's `starvations` of 10 ms or less on clean Opus
+    links). The change we tried timed the next tick by what was played.
+    It passed a unit test that fails on main. In the lab it was worse
+    (Opus, 4 seeds per cell, 8 sides): lte-fades +123 ms starved per side,
+    90% CI [+49, +200]; clean, rand1 and rand3 were also higher, but their
+    CIs include zero. Likely cause: the earlier tick often finds the queue
+    still empty, and an empty queue makes the drain prebuffer again (a
+    full target), where the old wait would have let the packet land.
+    A fix must keep the wait when the queue is empty and play on early
+    only when audio is already queued. The 5 ms fade (item 31) already
+    softens the hole, so this is left for now.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.
