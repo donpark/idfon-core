@@ -199,6 +199,10 @@ mod redundancy {
     pub const DRED: u8 = 3;
 }
 static REDUNDANCY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(redundancy::AUTO);
+/// `MediaCall::audio_redundancy` of a track with no Opus rendition.
+const REDUNDANCY_NONE: u8 = u8::MAX;
+/// `MediaCall::audio_redundancy` before the call built a track.
+const REDUNDANCY_UNKNOWN: u8 = u8::MAX - 1;
 
 /// The redundancy mode in effect for a call: an explicit override (the
 /// ladder's `media_audio_set_fec`), else the automatic §D7.1 split — DRED for
@@ -220,14 +224,21 @@ fn redundancy_for(override_mode: u8, codec: AudioCodec, channels: u32, video: bo
     }
 }
 
-/// The call's audio encoding with the redundancy mode applied — the one place
-/// both construction sites (`start_live` and the track rebuild) mirror.
-fn call_options(codec: AudioCodec, sample_rate: u32, channels: u32, video: bool) -> anyhow::Result<AudioOptions> {
+/// The call's audio encoding with redundancy override `redundancy` (what
+/// [`REDUNDANCY`] held when the build began) applied — the one place both
+/// construction sites (`start_live` and the track rebuild) mirror.
+fn call_options(
+    redundancy: u8,
+    codec: AudioCodec,
+    sample_rate: u32,
+    channels: u32,
+    video: bool,
+) -> anyhow::Result<AudioOptions> {
     let layout = moq_audio::Layout::from_channels(channels)
         .map_err(|err| anyhow::anyhow!("audio channels {channels}: {err}"))?;
     let mut options = AudioOptions::new(sample_rate, layout);
     options.codec = codec;
-    let mode = redundancy_for(REDUNDANCY.load(Ordering::Relaxed), codec, channels, video);
+    let mode = redundancy_for(redundancy, codec, channels, video);
     // BITRATE is per channel: stereo speech wants ~64 kbps at the 32 kbps
     // default (music wants `media_audio_set_bitrate`). DRED and the stereo
     // image both need the 48 kbps per channel floor (docs/media-adaptation.md
@@ -497,15 +508,23 @@ impl DecodeWait {
 /// position and codec (`rendition_name`); one source feeds every encoder,
 /// resampled per rendition by moq-audio.
 fn call_renditions(
+    redundancy: u8,
     codec: AudioCodec,
     sample_rate: u32,
     channels: u32,
     video: bool,
 ) -> anyhow::Result<Vec<AudioOptions>> {
-    let mut renditions = vec![call_options(codec, sample_rate, channels, video)?];
+    let mut renditions = vec![call_options(redundancy, codec, sample_rate, channels, video)?];
     match codec {
-        AudioCodec::Liquid => renditions.push(call_options(AudioCodec::Opus, sample_rate, channels, video)?),
+        AudioCodec::Liquid => renditions.push(call_options(
+            redundancy,
+            AudioCodec::Opus,
+            sample_rate,
+            channels,
+            video,
+        )?),
         AudioCodec::Opus if moq_audio::external::liquid_available() => renditions.push(call_options(
+            redundancy,
             AudioCodec::Liquid,
             moq_audio::external::liquid::SAMPLE_RATE,
             1,
@@ -647,6 +666,10 @@ pub(crate) struct MediaCall {
     /// which the next call's hang-up would otherwise ship as its own. A
     /// republish on the handle (the stereo toggle) clears it.
     record_folded: AtomicBool,
+    /// The redundancy mode its live audio track's Opus rendition was built
+    /// with ([`opus_redundancy`]): [`REDUNDANCY_NONE`] for a track with no
+    /// Opus rendition, [`REDUNDANCY_UNKNOWN`] before the first.
+    audio_redundancy: AtomicU8,
     state: Mutex<CallState>,
     capture: Arc<Capture>,
     /// The broadcast name, random per call so a path cannot be guessed;
@@ -902,6 +925,7 @@ impl MediaCall {
             call_id: call_id.to_string(),
             closed: AtomicBool::new(false),
             record_folded: AtomicBool::new(false),
+            audio_redundancy: AtomicU8::new(REDUNDANCY_UNKNOWN),
             state: Mutex::new(CallState {
                 publication: None,
                 subscribers: HashMap::new(),
@@ -956,6 +980,21 @@ impl MediaCall {
     /// Whether the call's health record was folded at its stop.
     pub(crate) fn record_folded(&self) -> bool {
         self.record_folded.load(Ordering::Relaxed)
+    }
+
+    /// What its live audio track's Opus rendition was built with: `None`
+    /// before any track, `Some(None)` for a track without Opus.
+    fn applied_redundancy(&self) -> Option<Option<u8>> {
+        match self.audio_redundancy.load(Ordering::Relaxed) {
+            REDUNDANCY_UNKNOWN => None,
+            REDUNDANCY_NONE => Some(None),
+            mode => Some(Some(mode)),
+        }
+    }
+
+    fn set_applied_redundancy(&self, mode: Option<u8>) {
+        self.audio_redundancy
+            .store(mode.unwrap_or(REDUNDANCY_NONE), Ordering::Relaxed);
     }
 
     /// The call published again: its record may resume. Whether it was
@@ -2083,7 +2122,8 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         )?;
         tracing::info!(target: "idfon.media", "live broadcast created");
         if audio {
-            let renditions = call_renditions(codec, sample_rate, channels, video)?;
+            let redundancy = REDUNDANCY.load(Ordering::Relaxed);
+            let renditions = call_renditions(redundancy, codec, sample_rate, channels, video)?;
             // Audio ABR (docs/media-adaptation.md §C5): the Opus rendition follows the
             // sessions' send estimates (crate::abr). Started after the audio is set.
             let abr = opus_abr_target(&renditions);
@@ -2102,6 +2142,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
                 Box::new(DeviceAudioCapture::new(None))
             };
             broadcast.set_audio_renditions(source.into_source(), audio_renditions_of(renditions))?;
+            call.set_applied_redundancy(opus_redundancy(redundancy, codec, channels, video));
             if let Some((rendition, total, channels)) = abr {
                 crate::abr::start(call.id, rendition, total, channels);
             }
@@ -4167,33 +4208,43 @@ pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
 /// sets the mode on every call start, which used to rebuild every call's
 /// track (the new call's just after its publish) for nothing. Returns 0 on
 /// success, 1 when no call has a live audio track (or a rebuild failed).
+///
+/// Each call's track is compared with what it was built with
+/// (`MediaCall::audio_redundancy`), not with the last setting: a rebuild
+/// that failed leaves the track on its old mode, and the next call of this
+/// entry, the same mode or not, tries it again.
 #[ffi_export]
 pub fn media_audio_set_fec(fec: u8) -> u8 {
     let mode = if fec != 0 { redundancy::INBAND } else { redundancy::AUTO };
-    let previous = REDUNDANCY.swap(mode, Ordering::Relaxed);
+    REDUNDANCY.store(mode, Ordering::Relaxed);
     let mut ok = false;
     for call in every_call() {
         let Some(config) = lock(&call.live_config).clone().filter(|config| config.audio) else {
             continue;
         };
-        let (was, now) = (opus_redundancy(previous, &config), opus_redundancy(mode, &config));
-        if was == now {
+        let want = opus_redundancy(mode, config.codec, config.channels, config.video);
+        let have = call.applied_redundancy();
+        if have == Some(want) {
             ok = true;
             continue;
         }
-        tracing::info!(target: "idfon.media", call = call.id, ?was, ?now, "audio redundancy changes: rebuilding the track");
-        ok |= rebuild_audio_track(&call);
+        tracing::info!(target: "idfon.media", call = call.id, ?have, ?want, "audio redundancy differs: rebuilding the track");
+        if rebuild_audio_track(&call, mode) {
+            ok = true;
+        } else {
+            tracing::warn!(target: "idfon.media", call = call.id, "audio track rebuild failed; the next set tries again");
+        }
     }
     u8::from(!ok)
 }
 
-/// The redundancy mode `mode` gives `config`'s Opus rendition, if the call
-/// has one: the only encoding the mode changes (LiquidCodec carries its own
-/// redundancy, PCM none). Follows [`call_renditions`]: an Opus call's first
-/// rendition, a LiquidCodec call's Opus alternate.
-fn opus_redundancy(mode: u8, config: &LiveConfig) -> Option<u8> {
-    matches!(config.codec, AudioCodec::Opus | AudioCodec::Liquid)
-        .then(|| redundancy_for(mode, AudioCodec::Opus, config.channels, config.video))
+/// The redundancy mode override `mode` gives a call's Opus rendition, if
+/// the call has one: the only encoding the mode changes (LiquidCodec carries
+/// its own redundancy, PCM none). Follows [`call_renditions`]: an Opus
+/// call's first rendition, a LiquidCodec call's Opus alternate.
+fn opus_redundancy(mode: u8, codec: AudioCodec, channels: u32, video: bool) -> Option<u8> {
+    matches!(codec, AudioCodec::Opus | AudioCodec::Liquid)
+        .then(|| redundancy_for(mode, AudioCodec::Opus, channels, video))
 }
 
 /// The calls whose audio track was rebuilt, in order, for the test that
@@ -4201,13 +4252,13 @@ fn opus_redundancy(mode: u8, config: &LiveConfig) -> Option<u8> {
 #[cfg(test)]
 static AUDIO_REBUILT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Replace the call's live audio track with one built from the current
-/// [`call_options`]. Replacing restarts the encoder, which the ladder's
+/// Replace the call's live audio track with one built from
+/// [`call_options`] with redundancy override `redundancy`. Replacing restarts the encoder, which the ladder's
 /// channel change costs anyway. Runs inside the shared executor: the shells
 /// call the FFI entries from bare threads (Swift `Task.detached`), where tokio
 /// timers panic with "there is no reactor running" — `into_source` builds a
 /// time-based stream. Returns whether the call had a live audio track.
-fn rebuild_audio_track(call: &MediaCall) -> bool {
+fn rebuild_audio_track(call: &MediaCall, redundancy: u8) -> bool {
     tokio_executor(async move {
         let setup = lock(&call.live_config).clone();
         let Some(LiveConfig {
@@ -4222,7 +4273,7 @@ fn rebuild_audio_track(call: &MediaCall) -> bool {
         else {
             return false;
         };
-        let Ok(renditions) = call_renditions(codec, sample_rate, channels, video) else {
+        let Ok(renditions) = call_renditions(redundancy, codec, sample_rate, channels, video) else {
             return false;
         };
         // The shell queue is shared across replaces, so a push source keeps
@@ -4256,6 +4307,7 @@ fn rebuild_audio_track(call: &MediaCall) -> bool {
             return false;
         }
         drop(state);
+        call.set_applied_redundancy(opus_redundancy(redundancy, codec, channels, video));
         #[cfg(test)]
         lock(&AUDIO_REBUILT).push(call.id);
         // The replaced encoders start at their configured rates: restart ABR from there.
@@ -5323,6 +5375,19 @@ mod tests {
         assert_eq!(super::media_audio_set_fec(0), 0);
         assert_eq!(rebuilds(&stereo), 2, "back to auto: the stereo call returns to DRED");
         assert_eq!(rebuilds(&mono), 0);
+
+        // A rebuild that fails (here: no publication to put the track on)
+        // leaves the track on its old mode, and the next set, the same mode
+        // or not, tries again.
+        let held = stereo.call.state().publication.take();
+        assert_eq!(super::media_audio_set_fec(1), 0, "the mono call is fine");
+        assert_eq!(rebuilds(&stereo), 2, "the rebuild failed");
+        stereo.call.state().publication = held;
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 3, "the same mode again retries the failed rebuild");
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 3, "and once applied, changes nothing");
+        assert_eq!(super::media_audio_set_fec(0), 0);
         super::media_live_stop(mono.handle);
         super::media_live_stop(stereo.handle);
         super::media_call_close(mono.handle);
@@ -6906,7 +6971,8 @@ mod tests {
             let node = super::Node::new(endpoint.clone(), layout.config());
             let router = node.mount(iroh::protocol::Router::builder(endpoint.clone())).spawn();
             let broadcast: super::LocalBroadcast = layout.publish(&node, "tone").expect("publish");
-            let renditions = super::call_renditions(AudioCodec::Opus, 48_000, 1, false).expect("renditions");
+            let renditions = super::call_renditions(super::redundancy::AUTO, AudioCodec::Opus, 48_000, 1, false)
+                .expect("renditions");
             broadcast
                 .set_audio_renditions(
                     super::AudioSource::tone(hz, moq_audio::Layout::from_channels(1).unwrap()).expect("tone"),
