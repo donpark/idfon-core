@@ -237,7 +237,7 @@ pub(crate) fn apply(peer: &mut Peer, set: &DeviceSet, via: Option<(&str, Option<
         known.push(PeerDevice {
             endpoint_id,
             endpoint_addr: peer.endpoint_addr.take(),
-            endpoint_addr_at: None,
+            endpoint_addr_at: peer.endpoint_addr_at.take(),
             label: None,
             device_class: None,
             capabilities: Vec::new(),
@@ -268,6 +268,7 @@ pub(crate) fn apply(peer: &mut Peer, set: &DeviceSet, via: Option<(&str, Option<
             .find(|device| device.endpoint_id.eq_ignore_ascii_case(endpoint))
         {
             device.endpoint_addr = Some(address.to_owned());
+            device.endpoint_addr_at = Some(crate::now_secs());
         }
     }
     let primary = known
@@ -285,6 +286,7 @@ pub(crate) fn apply(peer: &mut Peer, set: &DeviceSet, via: Option<(&str, Option<
         .position(|device| device.endpoint_id.eq_ignore_ascii_case(&primary))
         .expect("the primary is one of the set's");
     let primary = devices.remove(index);
+    peer.endpoint_addr_at = primary.endpoint_addr.as_ref().and(primary.endpoint_addr_at);
     peer.endpoint_addr = primary.endpoint_addr.or_else(|| id_only_addr(&primary.endpoint_id));
     peer.endpoint_id = Some(primary.endpoint_id);
     peer.devices = devices;

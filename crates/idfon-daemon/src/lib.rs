@@ -282,7 +282,7 @@ impl TransportMode {
         policy: Option<&idfon_protocol::DeliveryPolicy>,
         deadline: Option<tokio::time::Instant>,
     ) -> io::Result<idfon_protocol::MessageAck> {
-        let targets = peer.dial_targets_with(policy);
+        let targets = dialable(peer).dial_targets_with(policy);
         if targets.is_empty() && matches!(self, Self::Fake(_)) {
             // A test peer without devices: the fake dials a placeholder.
             let placeholder = "0".repeat(64);
@@ -3742,7 +3742,7 @@ fn live_dial_dispatch(
             false,
         );
     }
-    let targets = peer.dial_targets_with(delivery.as_ref());
+    let targets = dialable(&peer).dial_targets_with(delivery.as_ref());
     if targets.is_empty() {
         return error_response(
             request.id.clone(),
@@ -3794,6 +3794,85 @@ fn card_address(endpoint_addr: String, direct: bool) -> String {
     endpoint_addr
 }
 
+/// How long a contact's direct (IP) addresses are dialed, and shared on
+/// their card, after we learned them. Phones change networks, and a stored
+/// IP outlives the network it was on: dialing it costs a timeout at best
+/// and reaches whoever has that address now at worst. Past this, or when
+/// it is unknown when they were learned (stored before 2026-12-20), only
+/// the relay and the endpoint id are used, and iroh finds the current
+/// paths through our relays. Every message that comes straight from a
+/// contact's device learns its addresses again ([`learn_address`]).
+const DIRECT_ADDRESS_KEEP_SECS: u64 = 7 * 24 * 3600;
+
+/// `endpoint_addr` without its direct addresses when they were learned more
+/// than [`DIRECT_ADDRESS_KEEP_SECS`] ago, or at an unknown time; the relay
+/// and the id stay. A value that is no endpoint address stays as it is.
+fn fresh_address(endpoint_addr: &str, learned_at: Option<u64>, now: u64) -> String {
+    if learned_at.is_some_and(|at| now.saturating_sub(at) <= DIRECT_ADDRESS_KEEP_SECS) {
+        return endpoint_addr.to_owned();
+    }
+    let Ok(mut addr) = serde_json::from_str::<EndpointAddr>(endpoint_addr) else {
+        return endpoint_addr.to_owned();
+    };
+    if !addr.addrs.iter().any(|addr| addr.is_ip()) {
+        return endpoint_addr.to_owned();
+    }
+    addr.addrs.retain(|addr| !addr.is_ip());
+    serde_json::to_string(&addr).expect("endpoint address serializes")
+}
+
+/// `peer` as it is dialed: each device's address [`fresh_address`].
+fn dialable(peer: &idfon_protocol::Peer) -> idfon_protocol::Peer {
+    let now = now_secs();
+    let mut peer = peer.clone();
+    if let Some(address) = peer.endpoint_addr.as_mut() {
+        *address = fresh_address(address, peer.endpoint_addr_at, now);
+    }
+    for device in &mut peer.devices {
+        if let Some(address) = device.endpoint_addr.as_mut() {
+            *address = fresh_address(address, device.endpoint_addr_at, now);
+        }
+    }
+    peer
+}
+
+/// A message that came straight from `endpoint`, one of `peer_id`'s stored
+/// devices: keep the connection's view of its address (`address`, which
+/// the transport sets only when the QUIC remote is that endpoint), dated,
+/// so its direct addresses stay fresh while the contact is in touch. Never
+/// adds an endpoint (those come only from the signed device set). Rewrites
+/// only a changed address or one learned over a day ago. Returns whether
+/// the store changed.
+fn learn_address(state: &mut Store, peer_id: &str, endpoint: &str, address: &str) -> bool {
+    const RELEARN_SECS: u64 = 24 * 3600;
+    if address.len() > MAX_REQUEST_ADDR_BYTES
+        || !serde_json::from_str::<EndpointAddr>(address).is_ok_and(|parsed| parsed.id.to_string() == endpoint)
+    {
+        return false;
+    }
+    let now = now_secs();
+    let stale = |stored: &Option<String>, at: Option<u64>| {
+        stored.as_deref() != Some(address) || at.is_none_or(|at| now.saturating_sub(at) > RELEARN_SECS)
+    };
+    let mut changed = false;
+    for peer in state.peers.iter_mut().filter(|peer| peer.id == peer_id) {
+        if peer.endpoint_id.as_deref() == Some(endpoint) {
+            if stale(&peer.endpoint_addr, peer.endpoint_addr_at) {
+                peer.endpoint_addr = Some(address.to_owned());
+                peer.endpoint_addr_at = Some(now);
+                changed = true;
+            }
+        } else if let Some(device) = peer.devices.iter_mut().find(|device| device.endpoint_id == endpoint) {
+            if stale(&device.endpoint_addr, device.endpoint_addr_at) {
+                device.endpoint_addr = Some(address.to_owned());
+                device.endpoint_addr_at = Some(now);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// The request's `direct` flag: include our IP addresses in the card.
 fn request_direct(request: &Request) -> bool {
     request
@@ -3837,7 +3916,10 @@ fn peer_card(peer: &idfon_protocol::Peer) -> Option<idfon_protocol::ContactTicke
         version: 1,
         account_id: peer.id.clone(),
         endpoint_id: peer.endpoint_id.clone()?,
-        endpoint_addr: card_address(peer.endpoint_addr.clone()?, false),
+        endpoint_addr: card_address(
+            fresh_address(peer.endpoint_addr.as_deref()?, peer.endpoint_addr_at, now_secs()),
+            false,
+        ),
         label: Some(peer.name.clone()),
         device_class: None,
         capabilities: vec![],
@@ -4209,7 +4291,7 @@ impl AccountResolver for PeerStoreResolver {
                     || peer.aliases.iter().any(|alias| alias == account)
                     || peer.knows_endpoint(account))
         })?;
-        let (_, address) = peer.dial_targets().into_iter().next()?;
+        let (_, address) = dialable(peer).dial_targets().into_iter().next()?;
         serde_json::from_str(&address).ok()
     }
 }
@@ -6991,6 +7073,13 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             state.save_or_warn();
         }
     }
+    // Straight from one of their devices (vouched for above): its current
+    // address, so the direct ones stay fresh (`DIRECT_ADDRESS_KEEP_SECS`).
+    if let (Some(remote), Some(address)) = (remote.as_deref(), transport_remote_addr(&request.params)) {
+        if learn_address(&mut state, &envelope.sender.peer_id, remote, &address) {
+            state.save_or_warn();
+        }
+    }
     // The sender's endpoint as far as this message proves it: the
     // connection's, or a claim its signed devices back (room gossip).
     let sender_endpoint = remote.clone().or_else(|| {
@@ -7494,6 +7583,7 @@ fn admit_by_swap(
             peer_id: sender,
             endpoint_id: &envelope.sender.endpoint_id,
             endpoint_addr: Some(remote_addr),
+            endpoint_addr_at: Some(now_secs()),
             device_set: envelope.device_set.clone(),
             name,
             introduced_by: held
@@ -7793,6 +7883,8 @@ struct Admitted<'a> {
     endpoint_id: &'a str,
     /// The connection's view of their address (JSON text), if any.
     endpoint_addr: Option<String>,
+    /// When the connection showed it (Unix seconds).
+    endpoint_addr_at: Option<u64>,
     /// Their signed device set (a `d1.` token), if their messages brought
     /// one: a new record dials what it names.
     device_set: Option<String>,
@@ -7827,7 +7919,7 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
                 device_set: None,
                 doorbell_key: None,
                 doorbell_key_issued_at: None,
-                endpoint_addr_at: None,
+                endpoint_addr_at: who.endpoint_addr.as_ref().and(who.endpoint_addr_at),
                 id: who.peer_id.into(),
                 identity: identity.into(),
                 name: who.name,
@@ -8010,6 +8102,11 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             peer_id: &held.peer_id,
             endpoint_id: &held.endpoint_id,
             endpoint_addr: held.endpoint_addr.clone(),
+            // Seen on the connection of their latest message.
+            endpoint_addr_at: held
+                .messages
+                .last()
+                .and_then(|message| message.received_at.parse().ok()),
             device_set: held.device_set.clone(),
             name,
             // Accepting a request that carried an introduction keeps it on
@@ -9579,6 +9676,12 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         introduced_by: None,
         share: None,
     };
+    // The addresses given here are learned now: the newest we have.
+    let now = now_secs();
+    peer.endpoint_addr_at = peer.endpoint_addr.as_ref().map(|_| now);
+    for device in &mut peer.devices {
+        device.endpoint_addr_at = device.endpoint_addr.as_ref().map(|_| now);
+    }
     // Re-adding keeps who introduced them; a card says their sharing
     // preference (absent = ok), otherwise the last known one stays.
     let existing = state
@@ -10059,6 +10162,7 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             );
         }
         peer.endpoint_addr = Some(endpoint_addr.into());
+        peer.endpoint_addr_at = Some(now_secs());
     }
     if let Some(pinned) = request.params.get("pinned").and_then(serde_json::Value::as_bool) {
         peer.pinned = pinned;
@@ -10819,7 +10923,12 @@ fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
             idfon_core::sign_state_sync(&key, account_id, batch_id, events),
         )
     };
-    let Some(address) = peer.dial_targets().into_iter().next().map(|(_, address)| address) else {
+    let Some(address) = dialable(&peer)
+        .dial_targets()
+        .into_iter()
+        .next()
+        .map(|(_, address)| address)
+    else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -12784,7 +12893,7 @@ mod tests {
                 device_set: None,
                 doorbell_key: None,
                 doorbell_key_issued_at: None,
-                endpoint_addr_at: None,
+                endpoint_addr_at: Some(now_secs()),
                 id: account_id.into(),
                 identity: "default".into(),
                 name: "Alice".into(),
@@ -13116,7 +13225,7 @@ mod tests {
                 device_set: None,
                 doorbell_key: None,
                 doorbell_key_issued_at: None,
-                endpoint_addr_at: None,
+                endpoint_addr_at: Some(now_secs()),
                 id: account_id.into(),
                 identity: "default".into(),
                 name: "Producer".into(),
@@ -18652,6 +18761,84 @@ mod tests {
         let refreshed = refresh_outbound(&state, &queued).expect("the newer ticket comes in");
         assert_eq!(refreshed.capability_ticket, Some(fresh.token()));
         idfon_core::verify_message(&refreshed).expect("signed again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A contact's direct (IP) addresses are dialed and shared for a week
+    /// after we learned them, and not at all when that time is unknown
+    /// (stored by an older build); the relay and the id always stay. A
+    /// message straight from one of their stored devices learns its address
+    /// again; one from an endpoint we don't store, or naming another
+    /// endpoint, changes nothing.
+    #[test]
+    fn stale_direct_addresses_are_not_dialed_and_fresh_ones_are_learned() {
+        const RELAY: &str = "https://relay.example.test/";
+        let key = idfon_core::IdentityKey::generate();
+        let endpoint = endpoint_of(&key);
+        let address = |ip: &str| {
+            serde_json::to_string(
+                &EndpointAddr::new(endpoint)
+                    .with_relay_url(RELAY.parse().unwrap())
+                    .with_ip_addr(ip.parse().unwrap()),
+            )
+            .unwrap()
+        };
+        let has_ip = |address: &str| {
+            serde_json::from_str::<EndpointAddr>(address)
+                .unwrap()
+                .addrs
+                .iter()
+                .any(|addr| addr.is_ip())
+        };
+        let has_relay = |address: &str| {
+            serde_json::from_str::<EndpointAddr>(address)
+                .unwrap()
+                .addrs
+                .iter()
+                .any(|addr| addr.is_relay())
+        };
+        let now = now_secs();
+        let old = address("203.0.113.7:4433");
+        assert!(has_ip(&fresh_address(&old, Some(now - 3600), now)), "an hour old");
+        for at in [None, Some(now - DIRECT_ADDRESS_KEEP_SECS - 1)] {
+            let dialed = fresh_address(&old, at, now);
+            assert!(!has_ip(&dialed) && has_relay(&dialed), "{at:?}");
+        }
+        assert_eq!(fresh_address("not an address", None, now), "not an address");
+
+        let dir = temp_dir("direct-addresses");
+        let mut state = Store::load(&dir).unwrap();
+        let mut peer = test_peer(&key.peer_id(), DEFAULT_IDENTITY, "ana");
+        peer.endpoint_id = Some(endpoint.to_string());
+        peer.endpoint_addr = Some(old.clone());
+        state.peers.push(peer);
+        let dialed = |state: &Store| dialable(&state.peers[0]).dial_targets()[0].1.clone();
+        assert!(!has_ip(&dialed(&state)), "stored before addresses were dated");
+        assert!(
+            !has_ip(&peer_card(&state.peers[0]).unwrap().endpoint_addr),
+            "nor shared"
+        );
+        let fresh = address("198.51.100.9:4433");
+        assert!(learn_address(&mut state, &key.peer_id(), &endpoint.to_string(), &fresh));
+        assert_eq!(state.peers[0].endpoint_addr.as_deref(), Some(fresh.as_str()));
+        assert!(has_ip(&dialed(&state)));
+        assert!(
+            !learn_address(&mut state, &key.peer_id(), &endpoint.to_string(), &fresh),
+            "just learned"
+        );
+        let stranger = endpoint_of(&idfon_core::IdentityKey::generate()).to_string();
+        assert!(
+            !learn_address(&mut state, &key.peer_id(), &stranger, &fresh),
+            "names another endpoint"
+        );
+        let theirs = serde_json::to_string(&EndpointAddr::new(stranger.parse().unwrap())).unwrap();
+        assert!(
+            !learn_address(&mut state, &key.peer_id(), &stranger, &theirs),
+            "not a stored device"
+        );
+        assert_eq!(state.peers[0].endpoint_addr.as_deref(), Some(fresh.as_str()));
+        state.peers[0].endpoint_addr_at = Some(now - DIRECT_ADDRESS_KEEP_SECS - 1);
+        assert!(!has_ip(&dialed(&state)), "a week later");
         let _ = std::fs::remove_dir_all(dir);
     }
 
