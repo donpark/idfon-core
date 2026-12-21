@@ -2372,7 +2372,9 @@ approximation of that mode split (`Settings::fec` + `Settings::dred`,
 flipped together by the stereo step), then the same day as the full knob
 `media_audio_set_redundancy(mode)`. No app called that knob and it was removed
 2026-11-30: `media_audio_set_fec` is the one entry, the ladder's stereo step
-(`on` → `inband`, `off` → auto). The auto split gives the audio of
+(`on` → `inband`, `off` → auto). Since 2026-12-20 the mode lasts while a
+call is open: the last call's close sets it back to auto, so a shell that
+sets it only on a re-publish no longer builds the next call on it. The auto split gives the audio of
 any **video call** to DRED (user ruling 2026-10-30): video is the shed
 rung, its audio must survive it.
 

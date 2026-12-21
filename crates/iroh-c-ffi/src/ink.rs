@@ -139,7 +139,8 @@ pub(crate) struct Ink {
     mine: Mutex<(u64, Value)>,
     /// Each peer's marks, by endpoint id: from the moment its leg opens,
     /// so the app knows who is in the call before anyone draws.
-    // carried-state: scope=call, ends=drops with its MediaCall; no entry is removed, so a member who left stays listed
+    // carried-state: scope=call, ends=media_live_remove_member drops a member's entry (left);
+    // all drop with its MediaCall
     heard: Mutex<BTreeMap<String, Value>>,
     /// The endpoint id our broadcast goes out from (the apps pick each
     /// side's color by the two ids).
@@ -183,12 +184,23 @@ impl Ink {
         }
     }
 
-    /// `peer`'s marks as just read.
+    /// `peer`'s marks as just read. Only a listed peer's ([`Self::joined`]):
+    /// a reader that read once more as its member left must not list them
+    /// again.
     fn heard(&self, peer: &EndpointId, value: Value) {
         let mut heard = lock(&self.heard);
-        let key = peer.to_string();
-        if heard.get(&key) != Some(&value) {
-            heard.insert(key, value);
+        let Some(marks) = heard.get_mut(&peer.to_string()) else {
+            return;
+        };
+        if *marks != value {
+            *marks = value;
+            self.heard_version.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `peer` left the call: it and its marks are no longer listed.
+    pub(crate) fn left(&self, peer: &EndpointId) {
+        if lock(&self.heard).remove(&peer.to_string()).is_some() {
             self.heard_version.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -457,14 +469,55 @@ mod tests {
         );
         let peer = iroh::SecretKey::from_bytes(&[3; 32]).public();
         assert!(ink.peers_since(0).is_none(), "no peer drew");
+        ink.joined(&peer);
+        assert!(ink.peers_since(0).is_some(), "listed when its leg opens");
         ink.heard(&peer, serde_json::from_str(&text).expect("decodes"));
-        let peers = ink.peers_since(0).expect("a peer drew");
+        let peers = ink.peers_since(1).expect("a peer drew");
         let read: serde_json::Value = serde_json::from_str(&peers).expect("JSON");
-        assert_eq!(read["version"], 1);
+        assert_eq!(read["version"], 2);
         assert_eq!(read["peers"][peer.to_string()]["strokes"][0]["p"][3], 3);
-        assert!(ink.peers_since(1).is_none(), "nothing new");
+        assert!(ink.peers_since(2).is_none(), "nothing new");
         ink.heard(&peer, serde_json::from_str(&text).expect("decodes"));
-        assert!(ink.peers_since(1).is_none(), "the same marks again");
+        assert!(ink.peers_since(2).is_none(), "the same marks again");
+    }
+
+    /// A member who leaves is no longer listed, marks and all, and a read
+    /// that lands after it left lists no one again; one who comes back is
+    /// listed afresh.
+    #[test]
+    fn a_member_who_left_is_not_listed() {
+        let ink = Ink::default();
+        let (stays, leaves) = (
+            iroh::SecretKey::from_bytes(&[4; 32]).public(),
+            iroh::SecretKey::from_bytes(&[5; 32]).public(),
+        );
+        ink.joined(&stays);
+        ink.joined(&leaves);
+        ink.heard(
+            &leaves,
+            Value {
+                strokes: vec![stroke(1, "pen", 2)],
+                size: None,
+                screen: false,
+            },
+        );
+        let version = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("JSON")["version"].clone();
+        let before = ink.peers_since(0).expect("both listed");
+        ink.left(&leaves);
+        let after = ink.peers_since(0).expect("listed");
+        assert_ne!(version(&after), version(&before), "a change the app sees");
+        let read: serde_json::Value = serde_json::from_str(&after).expect("JSON");
+        let peers = read["peers"].as_object().expect("peers");
+        assert_eq!(peers.keys().collect::<Vec<_>>(), [&stays.to_string()]);
+        let since = read["version"].as_u64().expect("version");
+
+        ink.heard(&leaves, Value::default());
+        assert!(ink.peers_since(since).is_none(), "a late read lists no one again");
+        ink.left(&leaves);
+        assert!(ink.peers_since(since).is_none(), "leaving twice changes nothing");
+        ink.joined(&leaves);
+        let read: serde_json::Value = serde_json::from_str(&ink.peers_since(since).expect("back")).expect("JSON");
+        assert_eq!(read["peers"][leaves.to_string()]["strokes"], serde_json::json!([]));
     }
 
     #[test]
