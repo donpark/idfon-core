@@ -37,14 +37,6 @@ use idfon_adapt::LinkSample;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
-// carried-state: scope=process, ends=process exit, by design: health reads deltas from each call's start
-static VIDEO_FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
-/// The newest frame any call presented, and its rendition, for health.
-// carried-state: scope=call, ends=video::stop (media_video_stop,
-// media_call_close) and unwatch of the lead watch clear both
-static VIDEO_LAST_FRAME_AT: Mutex<Option<Instant>> = Mutex::new(None);
-static VIDEO_RENDITION: Mutex<Option<String>> = Mutex::new(None);
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -67,6 +59,9 @@ pub(crate) struct CallVideo {
     /// A group call's member watches, by member (`media_video_watch`).
     // carried-state: scope=call, ends=unwatch removes one; unwatch_all (drain_legs, media_call_close) takes all
     members: Mutex<BTreeMap<EndpointId, Arc<MemberWatch>>>,
+    /// Frames the call's watches presented since it opened: health reads
+    /// the change over a record or a check ([`frames_presented`]).
+    frames: AtomicU64,
 }
 
 /// Member watches a call runs at most: the tiles shown, and as many kept
@@ -153,6 +148,7 @@ impl CallVideo {
             settled_rung: Mutex::new(None),
             sent: Mutex::new(RateMemory::new()),
             members: Mutex::new(BTreeMap::new()),
+            frames: AtomicU64::new(0),
         }
     }
 
@@ -285,23 +281,33 @@ pub(crate) fn incoming_video(video: &CallVideo) -> Option<IncomingVideo> {
     })
 }
 
-pub(crate) fn frames_presented() -> u64 {
-    VIDEO_FRAMES_PRESENTED.load(Ordering::Relaxed)
+/// Frames `video`'s watches presented since its call opened.
+pub(crate) fn frames_presented(video: &CallVideo) -> u64 {
+    video.frames.load(Ordering::Relaxed)
 }
 
-pub(crate) fn current_rendition() -> Option<String> {
-    lock(&VIDEO_RENDITION).clone()
+/// What health reads of `video`'s incoming video: the rendition playing and
+/// how long since its last frame (ms), from the watch health follows (the
+/// call's 1:1 watch while it runs, else its lead member watch). Each call's
+/// own: the last frame any call presented once stood for every call.
+pub(crate) fn health_view(video: &CallVideo) -> (Option<String>, Option<u64>) {
+    let read = |info: &Mutex<VideoInfo>| {
+        let info = lock(info);
+        let age = info.last_frame_at.map(|at| at.elapsed().as_millis() as u64);
+        (info.rendition.clone(), age)
+    };
+    if lock(&video.watch).is_some() {
+        return read(&video.info);
+    }
+    lock(&video.members)
+        .values()
+        .find(|watch| watch.lead.load(Ordering::Relaxed))
+        .map_or((None, None), |watch| read(&watch.info))
 }
 
-pub(crate) fn last_frame_age_ms() -> Option<u64> {
-    lock(&VIDEO_LAST_FRAME_AT)
-        .as_ref()
-        .map(|last| last.elapsed().as_millis() as u64)
-}
-
-fn present(render: &CallbackRender, target: &Target<'_>, frame: &VideoFrame, turns: u32) {
+fn present(video: &CallVideo, render: &CallbackRender, target: &Target<'_>, frame: &VideoFrame, turns: u32) {
     render.present(frame, turns);
-    record_presented_frame(target, (frame.surface.width(), frame.surface.height()));
+    record_presented_frame(video, target, (frame.surface.width(), frame.surface.height()));
 }
 
 /// The clockwise quarter turns the publisher asks players to give its video
@@ -360,12 +366,9 @@ fn turn_rgba(pixels: &[u8], width: u32, height: u32, turns: u32) -> (Vec<u8>, u3
     (out.into_flattened(), width, height)
 }
 
-fn record_presented_frame(target: &Target<'_>, size: (u32, u32)) {
+fn record_presented_frame(video: &CallVideo, target: &Target<'_>, size: (u32, u32)) {
     lock(target.info()).frame(size);
-    VIDEO_FRAMES_PRESENTED.fetch_add(1, Ordering::Relaxed);
-    if target.health() {
-        *lock(&VIDEO_LAST_FRAME_AT) = Some(Instant::now());
-    }
+    video.frames.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Stored as `usize` so the function pointer survives a static `Mutex`.
@@ -528,9 +531,11 @@ pub fn media_video_stop(call: u64) {
 /// Stop `call`'s 1:1 video watch: its loop sees the flag within
 /// [`STOP_POLL`], clears the picture, and lets the plane go.
 pub(crate) fn stop(call: &MediaCall) {
-    *lock(&VIDEO_RENDITION) = None;
-    *lock(&VIDEO_LAST_FRAME_AT) = None;
-    lock(&call.video.info).last_frame_at = None;
+    {
+        let mut info = lock(&call.video.info);
+        info.last_frame_at = None;
+        info.rendition = None;
+    }
     if let Some(watch) = lock(&call.video.watch).take() {
         watch.store(true, Ordering::Relaxed);
     }
@@ -651,8 +656,6 @@ pub(crate) fn unwatch(call: &MediaCall, peer: &EndpointId) -> bool {
     };
     watch.stop.store(true, Ordering::Relaxed);
     if watch.lead.load(Ordering::Relaxed) {
-        *lock(&VIDEO_RENDITION) = None;
-        *lock(&VIDEO_LAST_FRAME_AT) = None;
         if let Some(next) = members.values().max_by_key(|watch| watch.since) {
             next.lead.store(true, Ordering::Relaxed);
         }
@@ -1327,7 +1330,7 @@ async fn play(
                 }
                 if let Some((frame, _)) = due {
                     let turns = quarter_turns(&catalog.borrow());
-                    present(render, target, &frame, turns);
+                    present(&call.video, render, target, &frame, turns);
                 }
                 continue;
             }
@@ -1343,9 +1346,6 @@ async fn play(
             let status = status.borrow();
             (status.rendition.clone(), status.decoder.clone())
         };
-        if target.health() {
-            *lock(&VIDEO_RENDITION) = rendition.clone();
-        }
         abr.set_playing(rendition.as_deref(), last_frame_at);
         {
             let mut info = lock(target.info());
@@ -1389,7 +1389,7 @@ async fn play(
                 // Anything still held is older than this frame.
                 early.clear();
                 let turns = quarter_turns(&catalog.borrow());
-                present(render, target, &frame, turns);
+                present(&call.video, render, target, &frame, turns);
             }
             crate::av::Decision::Wait(due) => {
                 early.push_back((frame, due));

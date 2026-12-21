@@ -36,7 +36,10 @@ On top of `4a6f52248` (`git log 4a6f52248..14598b93c` in `~/dev/idfon/moq-upstre
    `media-adaptation.md` §B2.4/§D7.
 4. **LiquidCodec** — `AudioCodec::Liquid` with an application-registered
    implementation (`moq_audio::external`), 80 ms packets, and voice encodes that
-   withhold silence. See `liquidcodec.md` in idfon-home.
+   withhold silence. See `liquidcodec.md` in idfon-home. The catalog entry says
+   only `liquid`; which model encoded it rides in our track name instead
+   (`{index}.liquid.{model}`, iroh-c-ffi `media_liquid_set_model`), and a
+   subscriber plays LiquidCodec only from the model it loaded.
 5. A log line saying whether the VideoToolbox encoder runs on hardware.
 
 Upstream `main` already gates VideoToolbox on `cfg(apple)` (macOS and iOS), so

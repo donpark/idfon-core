@@ -189,11 +189,9 @@ pub(crate) fn mic_counts() -> MicCounts {
     }
 }
 
-/// Whether any call sends video, for health-check tips.
-pub(crate) fn video_enabled() -> bool {
-    calls()
-        .values()
-        .any(|call| call.capture.video_enabled.load(Ordering::Relaxed))
+/// Whether call `call` sends video, for its health record and tips.
+pub(crate) fn sends_video(call: u64) -> bool {
+    lookup(call).is_some_and(|call| call.capture.video_enabled.load(Ordering::Relaxed))
 }
 /// The newest pushed camera frame: (width, height, RGBA pixels, pts in µs).
 type PushedFrame = (u32, u32, Vec<u8>, u64);
@@ -203,7 +201,11 @@ static PLAYBACK_CONTROL: Mutex<Option<moq_audio::playback::Control>> = Mutex::ne
 static PLAYBACK_ENGINE: Mutex<Option<moq_audio::playback::Engine>> = Mutex::new(None);
 // carried-state: scope=setting, ends=replaced by the next media_audio_set_volume; the next call plays at it
 static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
-// carried-state: scope=setting, ends=replaced by the next media_audio_set_bitrate;
+/// The Opus voice bitrate per channel a call's encoder opens at. A setting,
+/// not call state: the mac app's audio settings set it from what the user
+/// typed and applied, no call writes it, and audio ABR retunes each call's
+/// own encoder (crate::abr), never this.
+// carried-state: scope=setting, ends=replaced by the next media_audio_set_bitrate (a user's choice);
 // every later call's encoder starts from it
 static BITRATE: AtomicU64 = AtomicU64::new(36_000);
 
@@ -333,10 +335,18 @@ fn audio_renditions(catalog: &iroh_live::media::Catalog) -> Vec<crate::audio_ren
             .audio
             .renditions
             .iter()
-            .map(|(name, config)| crate::audio_rendition::Rendition {
-                name: name.clone(),
-                codec: config.codec.to_string(),
-                bitrate: config.bitrate,
+            .map(|(name, config)| {
+                let codec = config.codec.to_string();
+                let model = (codec == "liquid")
+                    .then(|| crate::audio_rendition::liquid_model(name))
+                    .flatten()
+                    .map(str::to_owned);
+                crate::audio_rendition::Rendition {
+                    name: name.clone(),
+                    codec,
+                    bitrate: config.bitrate,
+                    model,
+                }
             })
             .collect(),
     )
@@ -349,7 +359,9 @@ fn audio_renditions(catalog: &iroh_live::media::Catalog) -> Vec<crate::audio_ren
 /// `high 720p · HEVC · 30 fps · HW decode · 1.5 Mbps` / `LiquidCodec · direct · 10 ms · 0% loss · 4.8 Mbps avail`.
 ///
 /// The video line and the codecs are the call's own; the path and its
-/// signals are the process-wide health attachment's (the newest call's leg).
+/// signals are the health attachment's, shown only on the call health
+/// follows (the newest call whose leg attached), so no call shows another's
+/// path, or a dead call's.
 #[ffi_export]
 pub fn media_live_summary(call: u64) -> char_p::Box {
     let Some(call) = lookup(call) else {
@@ -402,7 +414,7 @@ pub fn media_live_summary(call: u64) -> char_p::Box {
         (None, Some(o)) => line.push(codec_name(&o)),
         (None, None) => {}
     }
-    if let Some(net) = crate::health::network_summary() {
+    if let Some(net) = crate::health::network_summary(call.id) {
         line.push(if net.relay { "relay".into() } else { "direct".into() });
         if let Some(rtt) = net.rtt_ms {
             line.push(format!("{rtt} ms"));
@@ -567,11 +579,17 @@ fn call_renditions(
     Ok(renditions)
 }
 
-/// The track name of the `index`th call rendition: `{index}.{codec}` (`0.opus`, `1.liquid`).
+/// The track name of the `index`th call rendition: `{index}.{codec}` (`0.opus`, `1.liquid`), and
+/// for LiquidCodec the model the shell loaded when it named one (`1.liquid.pack-3`,
+/// `crate::audio_rendition::liquid_model`), read now: the encoder opens with the implementation
+/// registered now.
 ///
 /// The catalog lists renditions in a map keyed by name, so the publisher's order (its chosen codec
 /// first) survives only in the names; a subscriber sorts by name to recover it.
 fn rendition_name(index: usize, options: &AudioOptions) -> String {
+    if options.codec == AudioCodec::Liquid {
+        return crate::audio_rendition::liquid_name(index, crate::liquid::model().as_deref());
+    }
     let codec = iroh_live::media::AudioRendition::from_encoding(options.clone()).name;
     format!("{index}.{codec}")
 }
@@ -706,6 +724,11 @@ pub(crate) struct MediaCall {
     /// with ([`opus_redundancy`]): [`REDUNDANCY_NONE`] for a track with no
     /// Opus rendition, [`REDUNDANCY_UNKNOWN`] before the first.
     audio_redundancy: AtomicU8,
+    /// Its live audio has a LiquidCodec rendition: set at the publish,
+    /// cleared at the stop. LiquidCodec encodes run in the publisher's own
+    /// tasks, which name no call, so one counts towards this call's record
+    /// only while no other call sends LiquidCodec (`sole_liquid_sender`).
+    sends_liquid: AtomicBool,
     state: Mutex<CallState>,
     capture: Arc<Capture>,
     /// The broadcast name, random per call so a path cannot be guessed;
@@ -753,6 +776,11 @@ pub(crate) struct MediaCall {
     /// would otherwise shut down as soon as the dial returned. Released when
     /// the call closes.
     warm_plane: Mutex<Option<Arc<MediaPlane>>>,
+    /// The peer that warm-up dials: while the call is open, its session with
+    /// that peer is in use ([`MediaCall::peers`]), so another call's end
+    /// leaves it open.
+    // carried-state: scope=call, ends=media_live_preconnect replaces it; dropped with the call
+    warm_peer: Mutex<Option<EndpointId>>,
     /// The identity the call runs as: the one the call's contact (or room)
     /// is bound to (`media_call_set_identity`; `default` until set). With
     /// the daemon in this process, its media rides that identity's endpoint.
@@ -964,6 +992,7 @@ impl MediaCall {
             closed: AtomicBool::new(false),
             record_folded: AtomicBool::new(false),
             audio_redundancy: AtomicU8::new(REDUNDANCY_UNKNOWN),
+            sends_liquid: AtomicBool::new(false),
             state: Mutex::new(CallState {
                 publication: None,
                 subscribers: HashMap::new(),
@@ -987,6 +1016,7 @@ impl MediaCall {
             ink: crate::ink::Ink::default(),
             video: crate::video::CallVideo::new(),
             warm_plane: Mutex::new(None),
+            warm_peer: Mutex::new(None),
             identity: Mutex::new((DEFAULT_IDENTITY.to_owned(), false)),
         }
     }
@@ -1003,6 +1033,28 @@ impl MediaCall {
 
     fn state(&self) -> MutexGuard<'_, CallState> {
         lock(&self.state)
+    }
+
+    /// The identity the call runs as, read without fixing it (for a close).
+    fn identity_name(&self) -> String {
+        lock(&self.identity).0.clone()
+    }
+
+    /// The peers whose media sessions the call uses on its plane: its legs,
+    /// its audience (the members admitted before a leg exists too), its group
+    /// members, the members it watches, and its warm-up dial's peer.
+    fn peers(&self) -> BTreeSet<EndpointId> {
+        let mut peers = {
+            let state = self.state();
+            let mut peers = state.audience.get();
+            peers.extend(state.subscribers.keys().copied());
+            peers.extend(state.admitted.iter().copied());
+            peers
+        };
+        peers.extend(lock(&self.group_peers).iter().copied());
+        peers.extend(self.video.member_watches().iter().map(|watch| watch.peer));
+        peers.extend(*lock(&self.warm_peer));
+        peers
     }
 
     pub(crate) fn closed(&self) -> bool {
@@ -1147,6 +1199,15 @@ fn every_call() -> Vec<Arc<MediaCall>> {
     calls().values().cloned().collect()
 }
 
+/// The one open call that sends LiquidCodec, if exactly one does
+/// ([`MediaCall::sends_liquid`]).
+pub(crate) fn sole_liquid_sender() -> Option<u64> {
+    let calls = calls();
+    let mut senders = calls.values().filter(|call| call.sends_liquid.load(Ordering::Relaxed));
+    let first = senders.next()?.id;
+    senders.next().is_none().then_some(first)
+}
+
 /// Open a call's media handle: an empty call (no network yet), focused.
 /// `call_id` (the app's call id) is for tracing only. Returns the handle every
 /// per-call entry takes; never 0. Close it with `media_call_close`.
@@ -1193,18 +1254,26 @@ pub fn media_call_set_identity(call: u64, identity: char_p::Ref<'_>) -> u8 {
 }
 
 /// Close a call: stop its publication, listen legs and incoming video, and
-/// drop the handle. The media plane shuts down once no call uses it.
-/// Idempotent; a stale handle is a no-op.
+/// drop the handle. The media plane shuts down once no call uses it; while
+/// another call keeps it up, each peer this call used gets its media session
+/// closed unless an open call still uses that peer
+/// ([`close_unused_sessions`]). Idempotent; a stale handle is a no-op.
 #[ffi_export]
 pub fn media_call_close(call: u64) {
     let Some(call) = forget_call(&mut calls(), call) else {
         return;
     };
     call.closed.store(true, Ordering::Relaxed);
+    // Read before the teardown below forgets the legs and members.
+    let peers = call.peers();
+    let identity = call.identity_name();
     crate::video::stop_all(&call);
     stop_live(&call);
     unsubscribe(&call);
     lock(&call.warm_plane).take();
+    if let Some(plane) = live_plane(&identity) {
+        close_unused_sessions(&plane, &identity, &peers, call.id, "its call ended");
+    }
     tracing::info!(target: "idfon.media", call = call.id, call_id = %call.call_id, "media call closed");
 }
 
@@ -1432,6 +1501,86 @@ fn plane_live() -> bool {
 
 fn live_plane(identity: &str) -> Option<Arc<MediaPlane>> {
     lock(&PLANES).get(identity).and_then(Weak::upgrade)
+}
+
+/// The peers the open calls of `identity` use on its plane
+/// ([`MediaCall::peers`]).
+fn peers_in_use(identity: &str) -> BTreeSet<EndpointId> {
+    every_call()
+        .iter()
+        .filter(|call| call.identity_name() == identity)
+        .flat_map(|call| call.peers())
+        .collect()
+}
+
+/// Close `plane`'s sessions with each of `peers` that no open call of
+/// `identity` uses. A plane outlives a call while another call holds it (a
+/// room open all day, a held call, a warm-up dial still out), and its node
+/// hands an existing session to the next dial as it is
+/// (`iroh_live::Node::connect`): without this, the next call with the same
+/// peer inherited the session an earlier call ended with, its path state and
+/// packet counts included, or a dead one it had to stall on twice to leave.
+/// Closing both ways is safe: a session is a peer's for all of this
+/// identity's calls, so one no open call uses carries nothing anyone hears.
+/// `call` and `why` are for the log.
+fn close_unused_sessions(plane: &MediaPlane, identity: &str, peers: &BTreeSet<EndpointId>, call: u64, why: &str) {
+    use iroh::Watcher;
+    if peers.is_empty() {
+        return;
+    }
+    let in_use = peers_in_use(identity);
+    let unused: Vec<iroh_live::Session> = plane
+        .node
+        .sessions()
+        .get()
+        .into_iter()
+        .filter(|session| peers.contains(&session.peer()) && !in_use.contains(&session.peer()))
+        .filter(|session| session.connection().close_reason().is_none())
+        .collect();
+    if unused.is_empty() {
+        return;
+    }
+    // Closing a connection may need a Tokio context; the shells call in from bare threads.
+    let _runtime = crate::util::TOKIO_EXECUTOR.enter();
+    for session in unused {
+        tracing::info!(
+            target: "idfon.media",
+            call,
+            peer = %session.peer().fmt_short(),
+            "closing the peer's media session: {why}, and no open call uses the peer"
+        );
+        session.close(moq_net::SessionError::Cancel.into());
+        session.connection().close(0u32.into(), b"no call uses this session");
+    }
+}
+
+/// Before a call dials `peer` on `plane`: close a session with it that has
+/// no open path left, so the dial makes a new one. `Node::connect` skips a
+/// closed or closing session but hands back one with no path as it is, and a
+/// leg's first attempt then waits out two stalls before it redials. Dead
+/// means what [`link_dead`] means (a closed connection, or no open path),
+/// never the path selection. Whoever else used it has no audio over it
+/// either. `call` is for the log.
+fn drop_dead_session(plane: &MediaPlane, peer: EndpointId, call: u64) {
+    use iroh::Watcher;
+    let dead: Vec<iroh_live::Session> = plane
+        .node
+        .sessions()
+        .get()
+        .into_iter()
+        .filter(|session| session.peer() == peer)
+        .filter(|session| session.connection().close_reason().is_none() && link_dead(session.connection()))
+        .collect();
+    for session in dead {
+        tracing::info!(
+            target: "idfon.media",
+            call,
+            peer = %peer.fmt_short(),
+            "a session to the peer has no open path; closing it so the dial makes a new one"
+        );
+        session.close(moq_net::SessionError::Cancel.into());
+        session.connection().close(0u32.into(), b"no open path");
+    }
 }
 
 /// `identity`'s media plane, building it if nothing holds one. Runs on the
@@ -2201,7 +2350,9 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             } else {
                 Box::new(DeviceAudioCapture::new(None))
             };
+            let liquid = renditions.iter().any(|options| options.codec == AudioCodec::Liquid);
             broadcast.set_audio_renditions(source.into_source(), audio_renditions_of(renditions))?;
+            call.sends_liquid.store(liquid, Ordering::Relaxed);
             call.set_applied_redundancy(opus_redundancy(redundancy, codec, channels, video));
             if let Some((rendition, total, channels)) = abr {
                 crate::abr::start(call.id, rendition, total, channels);
@@ -2548,6 +2699,7 @@ fn stop_live(call: &MediaCall) {
             "audio queue gaps"
         );
     }
+    call.sends_liquid.store(false, Ordering::Relaxed);
     let publication = call.state().publication.take();
     if let Some(publication) = publication {
         tracing::info!(target: "idfon.media", call = call.id, ticket = %publication.ticket, "live publication stopped");
@@ -2695,10 +2847,11 @@ fn codec_fault(error: &moq_audio::Error) -> bool {
 }
 
 impl LegRetry {
-    /// Whether this leg may choose `codec` now: decodable here, and not a
-    /// LiquidCodec this leg has given up on.
-    fn can_decode(&self, codec: &str) -> bool {
-        crate::audio_rendition::decodable(codec) && !(codec == "liquid" && self.liquid_gave_up())
+    /// Whether this leg may choose `rendition` now: decodable here (for
+    /// LiquidCodec, from the model this side loaded), and not a LiquidCodec
+    /// this leg has given up on.
+    fn can_decode(&self, rendition: &crate::audio_rendition::Rendition) -> bool {
+        crate::audio_rendition::decodable(rendition) && !(rendition.codec == "liquid" && self.liquid_gave_up())
     }
 
     fn liquid_gave_up(&self) -> bool {
@@ -2877,13 +3030,16 @@ pub fn media_live_preconnect(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::
             }
         };
         *lock(&call.warm_plane) = Some(plane.clone());
+        *lock(&call.warm_peer) = Some(addr.id);
         // Closed meanwhile: `media_call_close` may have released the plane
         // before this took it.
         if call.closed() {
             lock(&call.warm_plane).take();
             return;
         }
-        let peer = addr.id.fmt_short();
+        let peer_id = addr.id;
+        let peer = peer_id.fmt_short();
+        drop_dead_session(&plane, peer_id, call.id);
         match tokio::time::timeout(std::time::Duration::from_secs(8), plane.node.connect(addr)).await {
             Ok(Ok(_session)) => tracing::info!(
                 target: "idfon.media",
@@ -2894,6 +3050,17 @@ pub fn media_live_preconnect(call: u64, ticket: char_p::Ref<'_>, addrs: char_p::
             ),
             Ok(Err(err)) => tracing::info!(target: "idfon.media", call = call.id, %peer, "preconnect failed: {err:#}"),
             Err(_) => tracing::info!(target: "idfon.media", call = call.id, %peer, "preconnect timed out"),
+        }
+        // The call closed while the dial was out: its close found no session
+        // to end, so the one the dial made would outlive the call.
+        if call.closed() {
+            close_unused_sessions(
+                &plane,
+                &call.identity_name(),
+                &BTreeSet::from([peer_id]),
+                call.id,
+                "its warm-up outlived its call",
+            );
         }
     });
     0
@@ -3203,6 +3370,8 @@ async fn subscribe_decode_once(
     // Interleaved samples this attempt decoded (log context only).
     let mut media_samples = 0usize;
     let attempt_started = std::time::Instant::now();
+    // A session to the peer with no open path left would be handed back as it is.
+    drop_dead_session(&session, ticket.peer(), call.id);
     let res = async {
         // Dial the known address first: a bare-id dial waits on discovery,
         // which failed outright with the relay off (iroh-live upgrade, step 1).
@@ -3340,7 +3509,7 @@ async fn subscribe_decode_once(
         let mut incoming_loss = crate::audio_rendition::IncomingLoss::default();
         let renditions = audio_renditions(&catalog);
         let Some((chosen, reason)) = policy
-            .choose_with_reason(&renditions, preferred.as_deref(), |codec| leg.can_decode(codec))
+            .choose_with_reason(&renditions, preferred.as_deref(), |rendition| leg.can_decode(rendition))
             .map(|(chosen, reason)| (chosen.clone(), reason))
         else {
             anyhow::bail!("broadcast has no audio track this side can decode");
@@ -3349,6 +3518,7 @@ async fn subscribe_decode_once(
             target: "idfon.media",
             offered = ?renditions.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             preference = preferred.as_deref().unwrap_or("none"),
+            liquid_model = crate::liquid::model().as_deref().unwrap_or("none"),
             chosen = %chosen.name,
             %reason,
             attempt,
@@ -3615,7 +3785,7 @@ async fn subscribe_decode_once(
                 };
                 let renditions = audio_renditions(&catalog);
                 let want = policy
-                    .choose(&renditions, preferred.as_deref(), |codec| leg.can_decode(codec))
+                    .choose(&renditions, preferred.as_deref(), |rendition| leg.can_decode(rendition))
                     .filter(|want| want.name != current.name)
                     .cloned();
                 let want_config = want
@@ -3866,7 +4036,8 @@ async fn subscribe_decode_once(
             }
         }
     };
-    let result = res.await;
+    // Its LiquidCodec decodes run inline here: they belong to this call's record.
+    let result = crate::health::in_call(call.id, res).await;
     if result.is_err() && redial {
         if let Some(peer_session) = used_session.take() {
             tracing::info!(
@@ -4257,6 +4428,9 @@ pub fn media_audio_set_volume(percent: u8) -> u8 {
     }
     0
 }
+/// Set the Opus voice bitrate per channel calls open their encoders at
+/// (bits per second, 8,000 to 510,000): a user setting ([`BITRATE`]), for
+/// calls that publish from now on. Returns 0, or 1 out of range.
 #[ffi_export]
 pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
     if !(8_000..=510_000).contains(&bitrate) {
@@ -5783,21 +5957,57 @@ mod tests {
         assert_eq!(crate::health::sampling_call(), Some(a.handle));
         crate::health::note_frame(a.handle, 20_000, 20_000);
         assert_eq!(frames(), 1);
+        // A LiquidCodec decode is the record's only when the call's own leg
+        // ran it; an encode only while one call sends LiquidCodec.
+        let liquid_decodes = || -> u64 {
+            let json = crate::health::media_health_live_report().to_str().to_string();
+            let record: idfon_media::health::CallRecord = serde_json::from_str(&json).expect("live record");
+            record.liquid.map_or(0, |liquid| liquid.decode.frames)
+        };
+        let decode = |call: Option<u64>| {
+            let note =
+                || crate::health::note_liquid(crate::health::LiquidWay::Decode, std::time::Duration::from_millis(9));
+            match call {
+                Some(call) => super::tokio_executor(crate::health::in_call(call, async move { note() })),
+                None => note(),
+            }
+        };
+        decode(None);
+        let other = a.handle + 1_000;
+        decode(Some(other));
+        crate::health::note_liquid(crate::health::LiquidWay::Encode, std::time::Duration::from_millis(9));
+        assert_eq!(
+            liquid_decodes(),
+            0,
+            "another call's, or nobody's, Liquid frames stay out"
+        );
+        decode(Some(a.handle));
+        assert_eq!(liquid_decodes(), 1);
 
         // A newer call takes over: the older call's record folds, cut short,
-        // and the newer one starts its own.
+        // and the newer one starts its own. The older record is the older
+        // call's: no other call's read takes it.
         let b = TestCall::open();
         assert!(attach(&b), "a newer call attaches");
         assert_eq!(crate::health::sampling_call(), Some(b.handle));
-        let folded = crate::health::media_health_last_report().to_str().to_string();
-        let folded: idfon_media::health::CallRecord = serde_json::from_str(&folded).expect("the older record");
-        assert_eq!(folded.audio.frames, 1, "the older call's record kept its own frames");
         assert_eq!(frames(), 0, "the newer call's record starts empty");
         crate::health::note_frame(a.handle, 40_000, 20_000);
         assert_eq!(frames(), 0, "the older call's frames stay out of it");
         crate::health::note_frame(b.handle, 20_000, 20_000);
         assert_eq!(frames(), 1);
         assert!(!attach(&a), "an older call never takes health back");
+        assert!(
+            crate::health::network_summary(a.handle).is_none(),
+            "the older call's status line shows no path of another call's"
+        );
+        // A call that ends with no record of its own ships nothing, not the
+        // older call's unread one.
+        let d = TestCall::open();
+        super::media_call_close(d.handle);
+        assert!(
+            crate::health::media_health_last_report().to_str().is_empty(),
+            "a hang-up never ships another call's record"
+        );
 
         // The stop folds the record; a leg that attaches between it and the
         // close starts no second record.
@@ -5812,6 +6022,18 @@ mod tests {
         assert!(crate::health::media_health_last_report().to_str().is_empty());
         assert!(!crate::health::attached(), "nothing attached outlives the call");
         assert!(!attach(&b), "a closed call never attaches");
+
+        // The older call's own hang-up ships its record, cut short where the
+        // newer call took over.
+        super::media_live_stop(a.handle);
+        let folded = crate::health::media_health_last_report().to_str().to_string();
+        let folded: idfon_media::health::CallRecord = serde_json::from_str(&folded).expect("the older record");
+        assert_eq!(folded.audio.frames, 1, "the older call's record kept its own frames");
+        assert_eq!(folded.liquid.map(|liquid| liquid.decode.frames), Some(1));
+        assert!(
+            crate::health::media_health_call_report(a.handle).to_str().is_empty(),
+            "shipped once"
+        );
 
         // A closed call never attaches: its orphan record would be the next
         // call's.
@@ -6359,6 +6581,135 @@ mod tests {
         );
     }
 
+    /// A LiquidCodec rendition names the model its publisher loaded, and a subscriber on another
+    /// model plays the call's Opus rendition instead of decoding with the wrong model; on the same
+    /// model it plays LiquidCodec.
+    #[test]
+    fn a_liquid_rendition_from_another_model_plays_opus() {
+        use std::ffi::c_void;
+
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        unsafe extern "C" fn new(_: *const c_void) -> *const c_void {
+            Box::into_raw(Box::new(0f32)) as *const c_void
+        }
+        unsafe extern "C" fn free(h: *const c_void) {
+            drop(unsafe { Box::from_raw(h as *mut f32) });
+        }
+        unsafe extern "C" fn encode(_: *const c_void, _: *const f32, _: usize, out: *mut u8, _: usize) -> i32 {
+            unsafe { std::ptr::copy_nonoverlapping(0f32.to_le_bytes().as_ptr(), out, 4) };
+            4
+        }
+        unsafe extern "C" fn decode(_: *const c_void, _: *const u8, _: usize, out: *mut f32, cap: usize) -> i32 {
+            let out = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+            out[..1920].fill(0.0);
+            1920
+        }
+        unsafe extern "C" fn recover(
+            _: *const c_void,
+            _: *const u8,
+            _: usize,
+            _: u32,
+            out: *mut f32,
+            cap: usize,
+        ) -> i32 {
+            let out = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+            out[..1920].fill(0.0);
+            1920
+        }
+        unsafe extern "C" fn discard(_: *const c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(
+            crate::liquid::media_liquid_set_model(c"pack-1".into()),
+            1,
+            "no codec registered yet"
+        );
+        crate::liquid::media_liquid_register(std::ptr::null(), new, encode, free, new, decode, recover, free, 400);
+        assert_eq!(
+            crate::liquid::media_liquid_set_model(c"pack 1".into()),
+            1,
+            "not a model id"
+        );
+        assert_eq!(crate::liquid::media_liquid_set_model(c"pack-1".into()), 0);
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        super::media_live_set_audio_preference(call.handle, c"liquid".into());
+
+        let ticket: super::BroadcastTicket = call.publish(AudioCodec::Liquid, 24_000, 1).parse().expect("ticket");
+        let addr = publisher_addr(call.handle);
+        let listener = remote_listener(&call);
+        let status = call.call.state().publication.as_ref().unwrap().broadcast().status();
+        let published: Vec<String> = status.borrow().renditions.keys().cloned().collect();
+        assert_eq!(
+            published,
+            ["0.liquid.pack-1", "1.opus"],
+            "the LiquidCodec track names its model"
+        );
+
+        // The rendition this side's leg chooses, read as soon as it chose.
+        let chosen = |listener: &Arc<super::MediaPlane>| {
+            *call.call.incoming_codec.lock().unwrap() = None;
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (mut decoded_total, mut channels, mut leg) = (0, 0u32, super::LegRetry::default());
+            super::tokio_executor(async {
+                let decode = super::subscribe_decode_once(
+                    &call.call,
+                    listener.clone(),
+                    ticket.clone(),
+                    Some(addr.clone()),
+                    &stop,
+                    None,
+                    None,
+                    &mut decoded_total,
+                    std::time::Instant::now(),
+                    1,
+                    &mut channels,
+                    &mut leg,
+                );
+                tokio::pin!(decode);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut codec = None;
+                loop {
+                    tokio::select! {
+                        _ = &mut decode => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                            codec = codec.or_else(|| call.call.incoming_codec.lock().unwrap().clone());
+                            if codec.is_some() || tokio::time::Instant::now() >= deadline {
+                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                codec
+            })
+        };
+        // This side now runs another pack: the publisher's LiquidCodec is not for it.
+        assert_eq!(crate::liquid::media_liquid_set_model(c"pack-2".into()), 0);
+        assert_eq!(chosen(&listener).as_deref(), Some("opus"), "another model plays Opus");
+        // No model named here while the publisher names one: Opus too.
+        assert_eq!(crate::liquid::media_liquid_set_model(c"".into()), 0);
+        assert_eq!(
+            chosen(&listener).as_deref(),
+            Some("opus"),
+            "one side unnamed plays Opus"
+        );
+        assert_eq!(crate::liquid::media_liquid_set_model(c"pack-1".into()), 0);
+        assert_eq!(
+            chosen(&listener).as_deref(),
+            Some("liquid"),
+            "the same model plays LiquidCodec"
+        );
+
+        super::media_live_stop(call.handle);
+        clear_playback_cb();
+        moq_audio::external::register_liquid(None);
+        assert_eq!(crate::liquid::media_liquid_set_model(c"".into()), 0);
+        super::tokio_executor(async move {
+            listener.node.shutdown().await;
+            listener.endpoint.close().await;
+        });
+    }
+
     /// Two audio renditions through the real MoQ path: the publisher offers LiquidCodec (a stand-in that
     /// carries each frame's RMS) and Opus; the subscriber prefers LiquidCodec, then — when the codec goes
     /// away mid-call — switches to Opus on its own, without a gap the listener would hear.
@@ -6787,8 +7138,14 @@ mod tests {
         leg.liquid_decoded(start + super::LIQUID_PROVEN * 4);
         leg.liquid_decoded(start + super::LIQUID_PROVEN * 6);
         assert!(leg.liquid_gave_up(), "a leg that gave up stays off LiquidCodec");
-        assert!(!leg.can_decode("liquid"));
-        assert!(leg.can_decode("opus"));
+        let rendition = |name: &str, codec: &str| crate::audio_rendition::Rendition {
+            name: name.into(),
+            codec: codec.into(),
+            bitrate: None,
+            model: None,
+        };
+        assert!(!leg.can_decode(&rendition("0.liquid", "liquid")));
+        assert!(leg.can_decode(&rendition("1.opus", "opus")));
     }
 
     /// The two-iPhone test of 2026-11-18 played LiquidCodec on a call whose publisher offered
@@ -7163,6 +7520,94 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), session.closed()).await
         });
         assert!(closed.is_ok(), "closing the call releases the warm-up's session");
+        super::tokio_executor(async move {
+            caller.router.shutdown().await.ok();
+            caller.node.shutdown().await;
+        });
+    }
+
+    /// The session `publisher` accepted from the plane, once the plane's dial reaches it.
+    fn accepted_session(publisher: &TonePublisher) -> iroh_live::Session {
+        use iroh::Watcher;
+        let mut sessions = publisher.node.sessions();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let accepted = sessions
+                .get()
+                .into_iter()
+                .find(|session| session.direction() == iroh_live::node::Direction::Accepted);
+            if let Some(session) = accepted {
+                return session;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the plane's dial reached the publisher"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Whether `session` closes within `secs` seconds.
+    fn closes_within(session: &iroh_live::Session, secs: u64) -> bool {
+        let session = session.clone();
+        super::tokio_executor(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(secs), session.closed())
+                .await
+                .is_ok()
+        })
+    }
+
+    /// A call's end closes the media session to each peer it used once no
+    /// open call uses that peer, even while another call keeps the plane up
+    /// (a room open all day): the next call with the peer dials a new one
+    /// instead of inheriting it. A peer another open call uses (a held call,
+    /// a warm-up) keeps its session.
+    #[test]
+    fn a_call_end_closes_the_peer_session_no_open_call_uses() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let caller = tone_publisher(440.0);
+        let ticket = std::ffi::CString::new(caller.ticket.clone()).expect("ticket");
+        let addr = std::ffi::CString::new(caller.addr.clone()).expect("addr");
+        // Holds the plane for the whole test, as a room would.
+        let room = TestCall::open();
+        let _room_ticket = room.publish(AudioCodec::Opus, 48_000, 1);
+        let ended = TestCall::open();
+        assert_eq!(
+            super::media_live_preconnect(ended.handle, ticket.as_c_str().into(), addr.as_c_str().into()),
+            0
+        );
+        let session = accepted_session(&caller);
+        drop(ended);
+        assert!(super::plane_live(), "the room keeps the plane up");
+        assert!(
+            closes_within(&session, 10),
+            "no open call uses the peer: its session closes"
+        );
+
+        let held = TestCall::open();
+        let current = TestCall::open();
+        for call in [&held, &current] {
+            assert_eq!(
+                super::media_live_preconnect(call.handle, ticket.as_c_str().into(), addr.as_c_str().into()),
+                0
+            );
+        }
+        // Both warm-ups ride one new session.
+        let session = loop {
+            let session = accepted_session(&caller);
+            if session.connection().close_reason().is_none() {
+                break session;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(current);
+        assert!(!closes_within(&session, 2), "the held call still uses the peer");
+        drop(held);
+        assert!(closes_within(&session, 10), "the last call with the peer ended");
+        drop(room);
         super::tokio_executor(async move {
             caller.router.shutdown().await.ok();
             caller.node.shutdown().await;

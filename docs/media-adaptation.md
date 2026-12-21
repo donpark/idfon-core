@@ -723,8 +723,10 @@ Measure first — everything below needs the same instrumentation to prove out.
    (frames, startup, arrival jitter, max gap, stalls > 100 ms, missing
    frames, capture underruns) plus a video-seen flag. It accumulates across
    re-subscribes, folds at `media_live_stop(call)` (for the call health
-   follows: the newest one; per-call health is a follow-up), is read-and-clear as JSON via
-   `media_health_last_report`, and both shells ship it to `Diag` ("call"
+   follows: the newest one; per-call health is a follow-up), is kept by
+   call handle and read-and-clear as JSON via `media_health_call_report(call)`
+   (or `media_health_last_report`, the call that stopped or closed last, never
+   an earlier call's unread record), and both shells ship it to `Diag` ("call"
    event) at hangup. Since 2026-12-04 it also carries `tags`: `PQC` when
    the connection's key exchange was post-quantum, the received video codec
    (`HEVC`/`H.264`) on a video call, the received audio codec

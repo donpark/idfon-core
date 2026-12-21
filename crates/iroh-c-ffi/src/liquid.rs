@@ -14,7 +14,7 @@
 //!   call at a time per stream.
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::health::LiquidWay;
@@ -192,9 +192,67 @@ impl ExternalCodec for Codec {
     }
 }
 
+/// The model the registered implementation loaded, as the shell named it
+/// ([`media_liquid_set_model`]): a call's LiquidCodec rendition carries it,
+/// and a subscriber plays LiquidCodec only from a publisher that names the
+/// same model ([`model`]).
+// carried-state: scope=launch, ends=media_liquid_register clears it (a new
+// registration's model is unknown until named); media_liquid_set_model replaces it
+static MODEL: Mutex<Option<String>> = Mutex::new(None);
+
+/// The longest model id a rendition's track name carries.
+const MODEL_MAX: usize = 64;
+
+/// The model of the registered LiquidCodec implementation; `None` without an
+/// implementation, or when the shell has not named its model.
+pub(crate) fn model() -> Option<String> {
+    if !external::liquid_available() {
+        return None;
+    }
+    MODEL.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+}
+
+/// Whether `model` can name a model in a track name: 1 to [`MODEL_MAX`]
+/// ASCII letters, digits, `.`, `-` or `_`.
+fn valid_model(model: &str) -> bool {
+    (1..=MODEL_MAX).contains(&model.len())
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+/// Name the model the registered LiquidCodec implementation loaded: its pack
+/// version or hash, the pack actually loaded (a pack a background refresh
+/// installed after it loads only at the next launch, so it is not this one).
+/// Call it right after [`media_liquid_register`], which forgets the name.
+/// Calls advertise it on their LiquidCodec rendition, and a subscriber plays
+/// LiquidCodec only from a publisher that names the same model: on another
+/// model, or when only one side names one, it plays the Opus rendition. An
+/// empty `model` forgets the name. Returns 0, or 1 when no implementation is
+/// registered or `model` is not 1 to 64 ASCII letters, digits, `.`, `-` or
+/// `_` (the name is forgotten then too).
+#[ffi_export]
+pub fn media_liquid_set_model(model: char_p::Ref<'_>) -> u8 {
+    let model = model.to_str().trim();
+    let mut slot = MODEL.lock().unwrap_or_else(|poison| poison.into_inner());
+    if model.is_empty() {
+        *slot = None;
+        return 0;
+    }
+    if !external::liquid_available() || !valid_model(model) {
+        *slot = None;
+        tracing::warn!(target: "idfon.media", model, "liquid model refused: no codec registered, or not a model id");
+        return 1;
+    }
+    tracing::info!(target: "idfon.media", model, "liquid model named");
+    *slot = Some(model.to_owned());
+    0
+}
+
 /// Register the shell's LiquidCodec implementation (see the module docs for the
 /// callback contract). `bitrate` is what the catalog advertises, in bits per
-/// second. Replaces any earlier registration; returns 0.
+/// second. Replaces any earlier registration, and forgets the model the last
+/// one named: name this one's with [`media_liquid_set_model`]. Returns 0.
 #[ffi_export]
 pub fn media_liquid_register(
     ctx: *const c_void,
@@ -207,6 +265,7 @@ pub fn media_liquid_register(
     dec_free: unsafe extern "C" fn(*const c_void),
     bitrate: u32,
 ) -> u8 {
+    *MODEL.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
     external::register_liquid(Some(Arc::new(Codec(Callbacks {
         ctx: ctx as usize,
         enc_new,
@@ -229,6 +288,16 @@ pub fn media_liquid_available() -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_model_id_fits_a_track_name() {
+        assert!(super::valid_model("pack-2026.12.01_a"));
+        assert!(super::valid_model(&"f".repeat(64)));
+        assert!(!super::valid_model(""));
+        assert!(!super::valid_model(&"f".repeat(65)));
+        assert!(!super::valid_model("pack 2"));
+        assert!(!super::valid_model("pack/2"));
+    }
+
     /// A codec call runs on every kind of caller: a worker of the shared
     /// multi-thread runtime hands its tasks off first, while a
     /// current-thread runtime and a plain thread just run it (handing off

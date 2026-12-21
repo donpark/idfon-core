@@ -17,7 +17,9 @@
 //!
 //! "Can decode" is the caller's answer: a leg whose LiquidCodec has failed a few times stops counting
 //! it (`LegRetry::can_decode` in `media.rs`), so the leg plays Opus instead of retrying a decoder
-//! that does not work.
+//! that does not work. A LiquidCodec rendition decodes here only when it names the model this side
+//! loaded ([`decodable`]): the catalog's codec says only `liquid`, and two phones on different model
+//! packs would otherwise decode each other's packets with the wrong model.
 //!
 //! Pure policy, no I/O: the decode loop feeds it the catalog and network samples and acts on the answer.
 
@@ -31,6 +33,36 @@ pub(crate) struct Rendition {
     pub codec: String,
     /// Bits per second, when the catalog says.
     pub bitrate: Option<u64>,
+    /// The LiquidCodec model the publisher encodes with ([`liquid_model`]); `None` for another
+    /// codec, or a publisher that names none (a build before models were named, or a shell that
+    /// did not name its model).
+    pub model: Option<String>,
+}
+
+/// The LiquidCodec model a call rendition's track name carries: `{index}.liquid.{model}`
+/// (`1.liquid.pack-3`). The catalog entry's own fields are moq-audio's encoder's to fill, so the
+/// model rides in the name, which subscribers before it read only for the index; they still
+/// subscribe and decode as before. `None` for `{index}.liquid`, a publisher that names no model.
+pub(crate) fn liquid_model(name: &str) -> Option<&str> {
+    let (_, codec_and_model) = name.split_once('.')?;
+    codec_and_model
+        .strip_prefix("liquid.")
+        .filter(|model| !model.is_empty())
+}
+
+/// The track name of a call's LiquidCodec rendition at `index`, naming `model` when the shell named one.
+pub(crate) fn liquid_name(index: usize, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!("{index}.liquid.{model}"),
+        None => format!("{index}.liquid"),
+    }
+}
+
+/// Whether a LiquidCodec rendition encoded with `theirs` decodes with `ours`: the same model, or
+/// neither side naming one (two builds before models were named, which can't tell). One side naming
+/// a model and the other none is a mismatch: the side that names none may run any pack.
+pub(crate) fn same_model(theirs: Option<&str>, ours: Option<&str>) -> bool {
+    theirs == ours
 }
 
 /// Sorts catalog renditions back into the publisher's order.
@@ -70,10 +102,14 @@ impl std::fmt::Display for Reason {
     }
 }
 
-/// Whether this side can decode `codec` right now.
-pub(crate) fn decodable(codec: &str) -> bool {
-    match codec {
-        "liquid" => moq_audio::external::liquid_available(),
+/// Whether this side can decode `rendition` right now: LiquidCodec only with an implementation
+/// registered and the publisher's model the one it loaded ([`same_model`]).
+pub(crate) fn decodable(rendition: &Rendition) -> bool {
+    match rendition.codec.as_str() {
+        "liquid" => {
+            moq_audio::external::liquid_available()
+                && same_model(rendition.model.as_deref(), crate::liquid::model().as_deref())
+        }
         "opus" | "pcm" => true,
         _ => false,
     }
@@ -190,7 +226,7 @@ impl Policy {
         &self,
         renditions: &'a [Rendition],
         preferred: Option<&str>,
-        can_decode: impl Fn(&str) -> bool,
+        can_decode: impl Fn(&Rendition) -> bool,
     ) -> Option<&'a Rendition> {
         self.choose_with_reason(renditions, preferred, can_decode)
             .map(|(rendition, _)| rendition)
@@ -202,9 +238,9 @@ impl Policy {
         &self,
         renditions: &'a [Rendition],
         preferred: Option<&str>,
-        can_decode: impl Fn(&str) -> bool,
+        can_decode: impl Fn(&Rendition) -> bool,
     ) -> Option<(&'a Rendition, Reason)> {
-        let usable: Vec<&Rendition> = renditions.iter().filter(|r| can_decode(&r.codec)).collect();
+        let usable: Vec<&Rendition> = renditions.iter().filter(|r| can_decode(r)).collect();
         if self.constrained() {
             return usable
                 .iter()
@@ -228,6 +264,7 @@ mod tests {
             name: name.into(),
             codec: codec.into(),
             bitrate: Some(bitrate),
+            model: liquid_model(name).map(str::to_owned),
         }
     }
 
@@ -245,7 +282,7 @@ mod tests {
     #[test]
     fn falls_back_until_the_preferred_codec_can_decode() {
         let p = Policy::new();
-        let no_liquid = |c: &str| c != "liquid";
+        let no_liquid = |r: &Rendition| r.codec != "liquid";
         assert_eq!(p.choose(&ladder(), Some("liquid"), no_liquid).unwrap().codec, "opus");
         assert!(p
             .choose(&[r("0.liquid", "liquid", 6_800)], Some("liquid"), no_liquid)
@@ -345,6 +382,48 @@ mod tests {
         assert_eq!((chosen.codec.as_str(), reason), ("opus", Reason::First));
         let (chosen, reason) = p.choose_with_reason(&ordered, Some("liquid"), |_| true).unwrap();
         assert_eq!((chosen.codec.as_str(), reason), ("liquid", Reason::Preferred));
+    }
+
+    #[test]
+    fn a_liquid_track_name_carries_the_model() {
+        assert_eq!(liquid_name(1, Some("pack-3")), "1.liquid.pack-3");
+        assert_eq!(liquid_name(0, None), "0.liquid");
+        assert_eq!(liquid_model("1.liquid.pack-3"), Some("pack-3"));
+        assert_eq!(liquid_model("1.liquid.2026.12.01"), Some("2026.12.01"));
+        assert_eq!(liquid_model("1.liquid"), None);
+        assert_eq!(liquid_model("1.liquid."), None);
+        assert_eq!(liquid_model("0.opus"), None);
+        assert_eq!(liquid_model("liquid"), None);
+        // A subscriber before models were named reads only the index.
+        let ordered = in_publisher_order(vec![r("1.liquid.pack-3", "liquid", 6_800), r("0.opus", "opus", 32_000)]);
+        assert_eq!(ordered[1].name, "1.liquid.pack-3");
+    }
+
+    /// LiquidCodec plays only between the same model: on another, or when one side names none, the
+    /// subscriber takes Opus; two sides that name none (builds before models were named) keep
+    /// LiquidCodec, as they did.
+    #[test]
+    fn liquid_plays_only_from_the_same_model() {
+        assert!(same_model(Some("pack-3"), Some("pack-3")));
+        assert!(same_model(None, None));
+        assert!(!same_model(Some("pack-3"), Some("pack-4")));
+        assert!(!same_model(None, Some("pack-3")));
+        assert!(!same_model(Some("pack-3"), None));
+        let p = Policy::new();
+        let ladder = vec![r("0.liquid.pack-3", "liquid", 6_800), r("1.opus", "opus", 32_000)];
+        let ours = |model: Option<&'static str>| {
+            move |r: &Rendition| r.codec != "liquid" || same_model(r.model.as_deref(), model)
+        };
+        let chosen = |model| p.choose(&ladder, Some("liquid"), ours(model)).unwrap().codec.clone();
+        assert_eq!(chosen(Some("pack-3")), "liquid");
+        assert_eq!(chosen(Some("pack-4")), "opus");
+        assert_eq!(chosen(None), "opus");
+        let unnamed = vec![r("0.liquid", "liquid", 6_800), r("1.opus", "opus", 32_000)];
+        assert_eq!(
+            p.choose(&unnamed, Some("liquid"), ours(Some("pack-3"))).unwrap().codec,
+            "opus"
+        );
+        assert_eq!(p.choose(&unnamed, Some("liquid"), ours(None)).unwrap().codec, "liquid");
     }
 
     #[test]
