@@ -1060,6 +1060,11 @@ impl Store {
     ///    before they had their own `op_in_` ids, and a send of ours can
     ///    hold the same id: rename them (lookups still prefer the send,
     ///    `operation_index`).
+    /// 4. (2026-12-21) Direct addresses are dated (`endpoint_addr_at`) and
+    ///    not dialed past [`DIRECT_ADDRESS_KEEP_SECS`]; one stored before
+    ///    that has no date, which reads as stale. Date them now, so a
+    ///    contact stored earlier keeps dialing direct for that window (not
+    ///    through the relay until its next direct message).
     fn migrate(&mut self, data_dir: &Path) {
         let from = self.schema_version;
         if from >= SCHEMA_VERSION {
@@ -1101,8 +1106,24 @@ impl Store {
                 }
             }
         }
+        let mut dated = 0;
+        if from < 4 {
+            let now = now_secs();
+            for peer in &mut self.peers {
+                if peer.endpoint_addr.is_some() && peer.endpoint_addr_at.is_none() {
+                    peer.endpoint_addr_at = Some(now);
+                    dated += 1;
+                }
+                for device in &mut peer.devices {
+                    if device.endpoint_addr.is_some() && device.endpoint_addr_at.is_none() {
+                        device.endpoint_addr_at = Some(now);
+                        dated += 1;
+                    }
+                }
+            }
+        }
         self.schema_version = SCHEMA_VERSION;
-        tracing::info!(target: "idfon.daemon", from, to = SCHEMA_VERSION, renamed, "store migrated");
+        tracing::info!(target: "idfon.daemon", from, to = SCHEMA_VERSION, renamed, dated, "store migrated");
         let _ = self.save_loaded(data_dir, false);
     }
 
@@ -3828,7 +3849,7 @@ fn card_address(endpoint_addr: String, direct: bool) -> String {
 }
 
 /// The store's newest migration ([`Store::migrate`]).
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
 /// How long a contact's direct (IP) addresses are dialed, and shared on
 /// their card, after we learned them. Phones change networks, and a stored
@@ -18915,6 +18936,44 @@ mod tests {
         assert!(ids.contains(&("op_msg_1".into(), true)), "{ids:?}");
         let json = serde_json::to_value(&state).unwrap();
         assert!(json.get("ring_score_v1").is_none() && json.get("presets_v1").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Addresses stored before they were dated get the migration's time,
+    /// so a contact stored earlier keeps dialing direct for a week.
+    #[test]
+    fn addresses_stored_before_dates_keep_a_week_from_the_migration() {
+        let dir = temp_dir("migrate-addr");
+        let key = idfon_core::IdentityKey::generate();
+        let endpoint = endpoint_of(&key);
+        let has_ip = |addr: &str| {
+            serde_json::from_str::<EndpointAddr>(addr)
+                .unwrap()
+                .addrs
+                .iter()
+                .any(|a| a.is_ip())
+        };
+        let old = serde_json::to_string(
+            &EndpointAddr::new(endpoint)
+                .with_relay_url("https://relay.example.test/".parse().unwrap())
+                .with_ip_addr("198.51.100.7:4433".parse().unwrap()),
+        )
+        .unwrap();
+        let mut state = Store::load(&dir).unwrap();
+        let mut peer = test_peer(&key.peer_id(), DEFAULT_IDENTITY, "ana");
+        peer.endpoint_id = Some(endpoint.to_string());
+        peer.endpoint_addr = Some(old);
+        state.peers.push(peer);
+        state.schema_version = 3;
+        state.save(&dir).unwrap();
+        drop(state);
+        let state = Store::load(&dir).unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
+        assert!(state.peers[0].endpoint_addr_at.is_some(), "dated by the migration");
+        assert!(
+            has_ip(&dialable(&state.peers[0]).dial_targets()[0].1),
+            "still dialed direct"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
