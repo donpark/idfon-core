@@ -2356,7 +2356,9 @@ async fn handle_request(
         loop {
             let response = dispatch_with_transport(request.clone(), store, transport);
             let found = matches!(&response.body, ResponseBody::Success { result, .. } if result.get("events").and_then(serde_json::Value::as_array).is_some_and(|events| !events.is_empty()));
-            if found || tokio::time::Instant::now() >= deadline {
+            // A refusal (a cursor from another store) is the answer now: it
+            // waited out the timeout first, and the reader's reset with it.
+            if found || !response.ok || tokio::time::Instant::now() >= deadline {
                 return encode_json(&response).map_err(io::Error::other);
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -15158,6 +15160,30 @@ mod tests {
         drop(store);
         let store = Store::load(&dir).unwrap();
         assert!(store.sessions.is_empty(), "rows of an earlier process are dropped");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `event.wait` answers a refused cursor at once: it waited out its
+    /// whole timeout first, and the app's reset waited with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_wait_answers_a_refused_cursor_at_once() {
+        let dir = temp_dir("events-wait-refused");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: "wait".into(),
+            method: "event.wait".into(),
+            params: serde_json::json!({"after": "cur_00000000000000099999", "timeout_ms": 20_000}),
+        };
+        let started = std::time::Instant::now();
+        let frame = handle_request(request, &store, None).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        let response: Response = serde_json::from_slice(&frame).unwrap();
+        assert!(!response.ok, "{response:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
