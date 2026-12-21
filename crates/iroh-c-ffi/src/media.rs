@@ -4122,20 +4122,44 @@ pub fn media_audio_set_bitrate(bitrate: u32) -> u8 {
 /// mode (FEC off, the LBRR copy would couple the channels), auto stereo-off
 /// is resilience mode (FEC on, the measured recovery win is mono speech).
 /// `fec` on selects the `inband` redundancy mode; off returns to the
-/// automatic split ([`redundancy_for`]). Returns 0 on success, 1 when no call
-/// has a live audio track.
+/// automatic split ([`redundancy_for`]). Only a call whose Opus encoding
+/// the change moves is rebuilt: a rebuild restarts the encoder, and the app
+/// sets the mode on every call start, which used to rebuild every call's
+/// track (the new call's just after its publish) for nothing. Returns 0 on
+/// success, 1 when no call has a live audio track (or a rebuild failed).
 #[ffi_export]
 pub fn media_audio_set_fec(fec: u8) -> u8 {
-    REDUNDANCY.store(
-        if fec != 0 { redundancy::INBAND } else { redundancy::AUTO },
-        Ordering::Relaxed,
-    );
-    let mut rebuilt = false;
+    let mode = if fec != 0 { redundancy::INBAND } else { redundancy::AUTO };
+    let previous = REDUNDANCY.swap(mode, Ordering::Relaxed);
+    let mut ok = false;
     for call in every_call() {
-        rebuilt |= rebuild_audio_track(&call);
+        let Some(config) = lock(&call.live_config).clone().filter(|config| config.audio) else {
+            continue;
+        };
+        let (was, now) = (opus_redundancy(previous, &config), opus_redundancy(mode, &config));
+        if was == now {
+            ok = true;
+            continue;
+        }
+        tracing::info!(target: "idfon.media", call = call.id, ?was, ?now, "audio redundancy changes: rebuilding the track");
+        ok |= rebuild_audio_track(&call);
     }
-    u8::from(!rebuilt)
+    u8::from(!ok)
 }
+
+/// The redundancy mode `mode` gives `config`'s Opus rendition, if the call
+/// has one: the only encoding the mode changes (LiquidCodec carries its own
+/// redundancy, PCM none). Follows [`call_renditions`]: an Opus call's first
+/// rendition, a LiquidCodec call's Opus alternate.
+fn opus_redundancy(mode: u8, config: &LiveConfig) -> Option<u8> {
+    matches!(config.codec, AudioCodec::Opus | AudioCodec::Liquid)
+        .then(|| redundancy_for(mode, AudioCodec::Opus, config.channels, config.video))
+}
+
+/// The calls whose audio track was rebuilt, in order, for the test that
+/// checks only changed ones are.
+#[cfg(test)]
+static AUDIO_REBUILT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Replace the call's live audio track with one built from the current
 /// [`call_options`]. Replacing restarts the encoder, which the ladder's
@@ -4192,6 +4216,8 @@ fn rebuild_audio_track(call: &MediaCall) -> bool {
             return false;
         }
         drop(state);
+        #[cfg(test)]
+        lock(&AUDIO_REBUILT).push(call.id);
         // The replaced encoders start at their configured rates: restart ABR from there.
         match abr {
             Some((rendition, total, channels)) => {
@@ -5163,14 +5189,58 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
-        let ticket = super::media_live_start_with_profile(call.handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 1);
+        // Stereo: its redundancy moves (DRED to in-band), so the track rebuilds.
+        let ticket = super::media_live_start_with_profile(call.handle, 1, 0, c"push".into(), c"opus".into(), 48_000, 2);
         assert!(!ticket.to_str().is_empty(), "publish");
         // This test thread has no tokio runtime, exactly like the call site.
         assert_eq!(super::media_audio_set_fec(0), 0);
         assert_eq!(super::media_audio_set_fec(1), 0);
         // Leaves the mode on auto for the other tests.
         assert_eq!(super::media_audio_set_fec(0), 0);
+        let rebuilt = super::lock(&super::AUDIO_REBUILT)
+            .iter()
+            .filter(|id| **id == call.handle)
+            .count();
+        assert_eq!(rebuilt, 2, "rebuilt on the bare thread");
         super::media_live_stop(call.handle);
+    }
+
+    /// A mode change rebuilds only the calls whose Opus encoding it moves:
+    /// mono voice is in-band FEC either way, stereo goes DRED → in-band.
+    #[test]
+    fn set_fec_rebuilds_only_the_calls_it_changes() {
+        no_relay();
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let rebuilds = |call: &TestCall| {
+            super::lock(&super::AUDIO_REBUILT)
+                .iter()
+                .filter(|id| **id == call.handle)
+                .count()
+        };
+        // Start from auto, as every test leaves it.
+        super::media_audio_set_fec(0);
+        let mono = TestCall::open();
+        let _mono = mono.publish(AudioCodec::Opus, 48_000, 1);
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&mono), 0, "mono voice was in-band FEC already");
+        assert_eq!(super::media_audio_set_fec(0), 0);
+        assert_eq!(rebuilds(&mono), 0, "and stays so on auto");
+        let stereo = TestCall::open();
+        let _stereo = stereo.publish(AudioCodec::Opus, 48_000, 2);
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 1, "the stereo call moved (DRED to in-band)");
+        assert_eq!(rebuilds(&mono), 0, "the mono call did not");
+        assert_eq!(super::media_audio_set_fec(1), 0);
+        assert_eq!(rebuilds(&stereo), 1, "the same mode again changes nothing");
+        assert_eq!(super::media_audio_set_fec(0), 0);
+        assert_eq!(rebuilds(&stereo), 2, "back to auto: the stereo call returns to DRED");
+        assert_eq!(rebuilds(&mono), 0);
+        super::media_live_stop(mono.handle);
+        super::media_live_stop(stereo.handle);
+        super::media_call_close(mono.handle);
+        super::media_call_close(stereo.handle);
     }
 
     /// The §D7.1 automatic split: DRED for stereo and for the audio of any
