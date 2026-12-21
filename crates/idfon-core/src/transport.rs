@@ -226,6 +226,7 @@ where
 /// [`IrohTransport::add_side_channel`]).
 pub struct SideChannelGuard {
     alpn: Vec<u8>,
+    // carried-state: scope=launch, ends=SideChannelGuard::drop removes this guard's ALPN from the transport's map
     channels: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<Connection>>>>,
 }
 
@@ -278,12 +279,16 @@ pub enum FakeMode {
 /// (unless [`FakeTransport::set_mode`] says otherwise).
 #[derive(Clone, Default)]
 pub struct FakeTransport {
+    // carried-state: scope=test, ends=never cleared;
+    // dropped with the FakeTransport (tests and the daemon's "fake" transport)
     sent: Arc<Mutex<Vec<MessageEnvelope>>>,
     /// Every send with its target endpoint id, for tests that route between stores.
+    // carried-state: scope=test, ends=take_sent_to drains sent_to; both drop with the FakeTransport
     sent_to: Arc<Mutex<Vec<(String, MessageEnvelope)>>>,
     endpoint_tickets: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     mode: Arc<Mutex<FakeMode>>,
     /// Modes for single endpoints, over `mode`.
+    // carried-state: scope=test, ends=set_mode_for replaces an entry; dropped with the FakeTransport
     modes: Arc<Mutex<std::collections::HashMap<String, FakeMode>>>,
     attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -379,10 +384,14 @@ pub struct IrohTransport {
     /// Side-channel ALPN forwarders: inbound connections whose ALPN matches
     /// a registered entry are handed to the sender instead of the message
     /// path (e.g. MoQ sessions for 1:1 live calls).
+    // carried-state: scope=launch, ends=SideChannelGuard::drop removes an entry;
+    // the map drops with this transport (rebind, shutdown)
     side_channels: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<Connection>>>>,
     gossip: Arc<Mutex<Option<Arc<GossipService>>>>,
     /// Message connections kept for the next send to the same remote, each
     /// closed once idle ([`MESSAGE_IDLE`], [`ROOM_CALL_IDLE`]).
+    // carried-state: scope=connection, ends=keep()'s idle task removes it when idle or closed;
+    // kept() and drop_kept() drop dead ones
     kept: Arc<Mutex<HashMap<EndpointId, Kept>>>,
     /// [`MESSAGE_IDLE`], shorter in tests.
     idle: Duration,
@@ -927,12 +936,16 @@ impl Drop for Node {
 pub struct TransportManager {
     /// A std lock, never held across an await: every access is a map read
     /// or a swap after the replacement is bound.
+    // carried-state: scope=launch, ends=install() replaces an identity's endpoint on rebind; no removal,
+    // drops with the manager
     current: RwLock<HashMap<String, Arc<IrohTransport>>>,
     /// Each identity's direct-path gate, kept across rebinds; `None` when the
     /// manager binds ungated endpoints.
     #[cfg(feature = "relay-gate")]
     gates: Option<RwLock<HashMap<String, Arc<crate::direct_gate::DirectGate>>>>,
     /// Each identity's known remotes, kept across rebinds.
+    // carried-state: scope=launch+contact, ends=each daemon save resets each list (refresh_known_remotes);
+    // no identity's entry is removed
     known: RwLock<HashMap<String, Arc<KnownRemotes>>>,
 }
 

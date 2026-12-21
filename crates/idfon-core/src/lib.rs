@@ -107,6 +107,7 @@ impl std::fmt::Debug for IdentityKey {
 /// processes via time + pid + a process-local counter, spread by blake3.
 pub fn new_traceparent() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
+    // carried-state: scope=process, ends=process exit; a uniqueness counter mixed into ids, steers nothing
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

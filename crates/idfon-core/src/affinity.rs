@@ -92,6 +92,7 @@ pub const IDFON_RELAYS: &[&str] = &[
 /// ([`IDFON_RELAYS`]) and n0's public ones (production and staging; idfon
 /// never uses them, but a peer's stale address may still name one).
 pub fn shared_relays() -> Arc<[RelayUrl]> {
+    // carried-state: scope=build, ends=never needed: built once from compiled-in relay lists, nothing to go stale
     static SHARED: OnceLock<Arc<[RelayUrl]>> = OnceLock::new();
     SHARED
         .get_or_init(|| {
