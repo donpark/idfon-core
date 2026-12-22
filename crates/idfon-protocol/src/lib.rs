@@ -949,6 +949,11 @@ pub struct CapabilityGrant {
     pub expires_at: Option<String>,
     pub revision: u64,
     pub revoked_at: Option<String>,
+    /// The capability ticket this grant came from, when presenting one made
+    /// it: the grant ends with that ticket (its expiry, or
+    /// `access.ticket.revoke`). `None` for a grant made here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
 }
 
 /// A local room: a `conversation` topic plus the peers this identity delivers

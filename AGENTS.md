@@ -263,6 +263,17 @@ reach, design the authorization first and add a negative test.
   `a_moved_device_is_announced_and_taken_in_silently` (the move's
   `IDFON-DEVICES/1` is consumed by the daemon, never shown or held as a
   contact request).
+- **What a ticket grants ends with the ticket.** Presenting a capability
+  ticket in a message makes grants (`grant_from_ticket`), and the holder
+  chooses when to present it, so a grant never gives more than the ticket: it
+  carries the ticket's expiry and `ticket_id`, `access.ticket.revoke` drops
+  it, and a `resource.read` limited to a path makes none (a grant has no
+  path, and would let its holder sign tickets for any). Never make a grant
+  from a ticket without its end. Tests:
+  `a_grant_from_a_ticket_ends_with_the_ticket`,
+  `a_ticket_extends_only_the_grant_a_ticket_made`,
+  `revoking_a_ticket_takes_back_what_it_granted`,
+  `a_ticket_for_one_path_makes_no_resource_grant`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

@@ -6637,6 +6637,7 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         grant_added = true;
     }
@@ -7353,35 +7354,26 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
     }
     // The sender presented this identity's verified ticket: materialize its
     // capabilities as grants (message.receive, live.audio.subscribe, …) so
     // replies and live sessions work across daemons, where pairing creates
-    // no grants (no shared store). Same dedup rule as above.
+    // no grants (no shared store).
+    let mut grants_changed = state.grants.len() != grants_before;
     if let Some(ticket) = envelope
         .capability_ticket
         .as_deref()
         .and_then(|token| idfon_core::CapabilityTicket::decode(token).ok())
     {
-        for capability in ticket.capabilities() {
-            if !state.grants.iter().any(|grant| {
-                grant.identity == receiving_identity
-                    && grant.subject == envelope.sender.peer_id
-                    && grant.capability == *capability
-            }) {
-                state.grants.push(idfon_protocol::CapabilityGrant {
-                    capability: capability.clone(),
-                    identity: receiving_identity.clone(),
-                    subject: envelope.sender.peer_id.clone(),
-                    conversation: envelope.conversation.clone(),
-                    active_at: "0".into(),
-                    expires_at: None,
-                    revision: 1,
-                    revoked_at: None,
-                });
-            }
-        }
+        grants_changed |= grant_from_ticket(
+            &mut state,
+            &receiving_identity,
+            &envelope.sender.peer_id,
+            envelope.conversation.as_deref(),
+            &ticket,
+        );
     }
     // A group-call control is time-bound (`is_time_bound`): only the room's
     // call sees it, and it is saved only for a grant it brought.
@@ -7394,7 +7386,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             envelope.conversation.as_deref(),
             text,
         );
-        if state.grants.len() != grants_before {
+        if grants_changed {
             state.save_or_warn();
         }
         drop(state);
@@ -7511,6 +7503,80 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             "status": "delivered",
         }),
     )
+}
+
+/// Turns a ticket `subject` presented into grants that last as long as the
+/// ticket does. The caller has verified it (issuer, subject, conversation,
+/// expiry, revocation). Returns whether any grant changed.
+///
+/// The holder decides when to present a ticket, so a grant must never give
+/// more than the ticket did: it ends when the ticket expires or is revoked
+/// (`access.ticket.revoke` drops it by `ticket_id`), and a `resource.read`
+/// limited to a path makes no grant, because a grant has no path and would
+/// let its holder sign tickets for any (`ticket_authorizes`). That ticket
+/// still works where it is presented, on `/fs`.
+///
+/// A longer-lasting ticket extends the grant an earlier one made, and takes
+/// its place once it has expired. A grant made here, or one `access.revoke`
+/// ended, is left as it is.
+fn grant_from_ticket(
+    state: &mut Store,
+    identity: &str,
+    subject: &str,
+    conversation: Option<&str>,
+    ticket: &idfon_core::CapabilityTicket,
+) -> bool {
+    let expires_at = ticket.expires_at().map(|seconds| seconds.to_string());
+    let mut changed = false;
+    for capability in ticket.capabilities() {
+        if ticket.path_scope().is_some() && capability.as_str() == CAPABILITY_RESOURCE_READ {
+            continue;
+        }
+        let concerns = |grant: &idfon_protocol::CapabilityGrant| {
+            grant.identity == identity && grant.subject == subject && grant.capability == *capability
+        };
+        if state
+            .grants
+            .iter()
+            .any(|grant| concerns(grant) && (grant.ticket_id.is_none() || grant.revoked_at.is_some()))
+        {
+            continue;
+        }
+        let Some(mut held) = state.grants.iter_mut().find(|grant| concerns(grant)) else {
+            state.grants.push(idfon_protocol::CapabilityGrant {
+                capability: capability.clone(),
+                identity: identity.into(),
+                subject: subject.into(),
+                conversation: conversation.map(str::to_owned),
+                active_at: "0".into(),
+                expires_at: expires_at.clone(),
+                revision: 1,
+                revoked_at: None,
+                ticket_id: Some(ticket.ticket_id().to_owned()),
+            });
+            changed = true;
+            continue;
+        };
+        let held_until = held
+            .expires_at
+            .as_deref()
+            .map(|value| idfon_core::expiry_epoch(value).unwrap_or(0));
+        let lasts_longer = match (ticket.expires_at(), held_until) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(new), Some(old)) => new > old,
+        };
+        // One grant per capability, whatever conversations a holder names:
+        // while it counts, only a ticket for the same one extends it.
+        if !in_force(&held) || (lasts_longer && held.conversation.as_deref() == conversation) {
+            held.conversation = conversation.map(str::to_owned);
+            held.expires_at = expires_at.clone();
+            held.ticket_id = Some(ticket.ticket_id().to_owned());
+            held.revision += 1;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Bytes allowed in each of a received message's ids: `message_id`,
@@ -8116,6 +8182,7 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
             expires_at: None,
             revision,
             revoked_at: None,
+            ticket_id: None,
         };
         state.grants.push(grant.clone());
         record_state_event(state, identity, "grant.created", serde_json::json!({"grant": grant}));
@@ -8528,6 +8595,11 @@ fn capability_ticket_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Res
     if !state.revoked_tickets.contains(&ticket_id) {
         state.revoked_tickets.push(ticket_id.clone());
     }
+    // What presenting it granted goes too (`grant_from_ticket`). Dropped, not
+    // marked revoked: that would also refuse a ticket issued to them later.
+    state
+        .grants
+        .retain(|grant| grant.identity != identity || grant.ticket_id.as_deref() != Some(ticket_id.as_str()));
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
         return error_response(
@@ -8607,6 +8679,7 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         expires_at,
         revision,
         revoked_at: None,
+        ticket_id: None,
     };
     state.grants.push(grant.clone());
     record_state_event(
@@ -9974,6 +10047,7 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
                         expires_at: None,
                         revision: 1,
                         revoked_at: None,
+                        ticket_id: None,
                     });
                 }
             }
@@ -12124,6 +12198,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         // Quotes double when written as JSON: the size on the wire counts.
@@ -12407,6 +12482,7 @@ mod tests {
             expires_at: None,
             revision: 0,
             revoked_at: None,
+            ticket_id: None,
         });
         store.save(&dir).unwrap();
 
@@ -12754,6 +12830,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         assert!(ticket_authorizes(&state, &delegated_raw, "/fs/x"));
         for mut grant in state.store.lock().unwrap().grants.iter_mut() {
@@ -12856,6 +12933,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let send = |key: &str, to: &str, context: Option<&str>| {
@@ -13120,6 +13198,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
 
@@ -13255,6 +13334,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
 
@@ -13490,6 +13570,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         drop(state);
         let request = Request {
@@ -13614,6 +13695,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
     }
 
@@ -13763,6 +13845,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         store.lock().unwrap().save_or_warn();
@@ -13941,6 +14024,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         let mine = rpc_call(
             &ben_store,
@@ -14067,6 +14151,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         let fake = FakeTransport::default();
         fake.set_mode(idfon_core::transport::FakeMode::Fail);
@@ -14132,6 +14217,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         let fake = FakeTransport::default();
         fake.set_mode_for(&mac, idfon_core::transport::FakeMode::Stall);
@@ -14195,6 +14281,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         let fake = FakeTransport::default();
         let transport = Arc::new(TransportMode::Fake(fake.clone()));
@@ -14693,6 +14780,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let stranger = idfon_core::IdentityKey::generate();
@@ -15042,6 +15130,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         drop(state);
         let rejected = |ticket: idfon_core::CapabilityTicket, message_id: &str| {
@@ -15115,6 +15204,237 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A contact who holds tickets this daemon issued: the key it signs with
+    /// and the issuing identity's.
+    struct TicketHolder {
+        dir: PathBuf,
+        store: Arc<Mutex<Store>>,
+        issuer: idfon_core::IdentityKey,
+        key: idfon_core::IdentityKey,
+        id: String,
+    }
+
+    impl TicketHolder {
+        fn new(name: &str) -> Self {
+            let dir = temp_dir(name);
+            let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+            let issuer = store.lock().unwrap().identity_key("default").unwrap();
+            let key = idfon_core::IdentityKey::generate();
+            let id = key.peer_id();
+            store.lock().unwrap().peers.push(test_peer(&id, "default", "Alice"));
+            Self {
+                dir,
+                store,
+                issuer,
+                key,
+                id,
+            }
+        }
+
+        /// A ticket for the holder that ends `seconds` from now (or never).
+        fn ticket(&self, ticket_id: &str, capabilities: &[&str], seconds: Option<i64>) -> idfon_core::TicketSpec {
+            idfon_core::TicketSpec {
+                subject: Some(self.id.clone()),
+                capabilities: capabilities
+                    .iter()
+                    .map(|name| idfon_protocol::Capability::new(*name))
+                    .collect(),
+                expires_at: seconds.map(|seconds| now_secs().checked_add_signed(seconds).unwrap().to_string()),
+                ticket_id: ticket_id.into(),
+                ..Default::default()
+            }
+        }
+
+        /// A message from the holder, carrying `ticket` if any.
+        fn sends(&self, message_id: &str, conversation: Option<&str>, ticket: Option<idfon_core::TicketSpec>) -> bool {
+            let message = idfon_core::sign_message_with_ticket(
+                &self.key,
+                self.id.as_str(),
+                message_id,
+                idfon_protocol::MessageContent::Text { text: "hello".into() },
+                message_id,
+                conversation.map(str::to_owned),
+                ticket.map(|ticket| ticket.issue(&self.issuer).unwrap()),
+            )
+            .unwrap();
+            let params = serde_json::to_value(message).unwrap();
+            rpc_call(&self.store, "message.receive", params).ok
+        }
+
+        /// The holder's grants of `capability`.
+        fn grants(&self, capability: &str) -> Vec<idfon_protocol::CapabilityGrant> {
+            let state = self.store.lock().unwrap();
+            state
+                .grants
+                .iter()
+                .filter(|grant| grant.subject == self.id && grant.capability.as_str() == capability)
+                .cloned()
+                .collect()
+        }
+
+        fn allowed(&self, capability: &str) -> bool {
+            let state = self.store.lock().unwrap();
+            has_grant(
+                &state,
+                "default",
+                &self.id,
+                &idfon_protocol::Capability::new(capability.to_owned()),
+            )
+        }
+
+        /// Moves the end of the grants tickets made into the past.
+        fn let_tickets_expire(&self) {
+            for mut grant in self.store.lock().unwrap().grants.iter_mut() {
+                if grant.ticket_id.is_some() {
+                    grant.expires_at = Some((now_secs() - 1).to_string());
+                }
+            }
+        }
+    }
+
+    /// Security review 2026-11-26 H4: presenting an expiring ticket once
+    /// made permanent grants, so its holder kept the access by leaving the
+    /// ticket out of later messages.
+    #[test]
+    fn a_grant_from_a_ticket_ends_with_the_ticket() {
+        let alice = TicketHolder::new("ticket-ends");
+        let both = ["message.receive", "live.audio.subscribe"];
+        let ticket = alice.ticket("tk-hour", &both, Some(3600));
+        let expiry = ticket.expires_at.clone();
+        assert!(alice.sends("m1", None, Some(ticket)));
+        for capability in both {
+            let grants = alice.grants(capability);
+            assert_eq!(grants.len(), 1, "{capability}");
+            assert_eq!(grants[0].expires_at, expiry, "{capability} ends with the ticket");
+            assert_eq!(grants[0].ticket_id.as_deref(), Some("tk-hour"));
+        }
+        assert!(
+            alice.sends("m2", None, None),
+            "while it lasts, the grant stands in for the ticket"
+        );
+
+        // It survives a restart as it is, end included.
+        let reloaded = Store::load(&alice.dir).unwrap();
+        let kept = reloaded.grants.iter().filter(|grant| grant.ticket_id.is_some());
+        assert_eq!(kept.filter(|grant| grant.expires_at == expiry).count(), 2);
+
+        alice.let_tickets_expire();
+        assert!(!alice.sends("m3", None, None), "no ticket, and its grant has ended");
+        assert!(!alice.allowed("live.audio.subscribe"));
+
+        // A new ticket lets them back in, for as long as it lasts.
+        let renewed = alice.ticket("tk-next", &both, Some(7200));
+        let expiry = renewed.expires_at.clone();
+        assert!(alice.sends("m4", None, Some(renewed)));
+        let grants = alice.grants("live.audio.subscribe");
+        assert_eq!(grants.len(), 1, "renewed in place");
+        assert_eq!(grants[0].expires_at, expiry);
+        assert_eq!(grants[0].ticket_id.as_deref(), Some("tk-next"));
+        std::fs::remove_dir_all(&alice.dir).unwrap();
+    }
+
+    /// Which ticket a grant follows: the longest-lasting one for its
+    /// conversation. Never a wider conversation, never past a grant made or
+    /// revoked here, and one grant however many conversations are named.
+    #[test]
+    fn a_ticket_extends_only_the_grant_a_ticket_made() {
+        let alice = TicketHolder::new("ticket-extends");
+        let live = "live.audio.subscribe";
+        let ticket = |id: &str, seconds| Some(alice.ticket(id, &["message.receive", live], seconds));
+        let from = || {
+            let grants = alice.grants(live);
+            assert_eq!(grants.len(), 1);
+            (grants[0].ticket_id.clone(), grants[0].conversation.clone())
+        };
+        assert!(alice.sends("m1", Some("room-1"), ticket("tk-1", Some(3600))));
+        assert!(alice.sends("m2", Some("room-1"), ticket("tk-2", Some(60))));
+        assert_eq!(from().0.as_deref(), Some("tk-1"), "a shorter ticket doesn't cut it");
+        assert!(alice.sends("m3", Some("room-2"), ticket("tk-3", Some(7200))));
+        assert!(alice.sends("m4", None, ticket("tk-4", Some(7200))));
+        assert_eq!(from(), (Some("tk-1".into()), Some("room-1".into())));
+        assert!(alice.sends("m5", Some("room-1"), ticket("tk-5", None)));
+        assert_eq!(from(), (Some("tk-5".into()), Some("room-1".into())));
+        assert_eq!(
+            alice.grants(live)[0].expires_at,
+            None,
+            "a ticket with no end grants with no end"
+        );
+
+        // `access.revoke` ends it for good: a ticket doesn't bring it back.
+        let who = serde_json::json!({"identity": "default", "subject": alice.id, "capability": live});
+        assert!(rpc_call(&alice.store, "access.revoke", who.clone()).ok);
+        assert!(alice.sends("m6", Some("room-1"), ticket("tk-6", Some(7200))));
+        assert!(!alice.allowed(live));
+
+        // A grant made here is not a ticket's to change.
+        assert!(rpc_call(&alice.store, "access.grant", who).ok);
+        assert!(alice.sends("m7", None, ticket("tk-7", Some(60))));
+        let here: Vec<_> = alice.grants(live).into_iter().filter(in_force).collect();
+        assert_eq!(here.len(), 1);
+        assert_eq!((&here[0].ticket_id, &here[0].expires_at), (&None, &None));
+        std::fs::remove_dir_all(&alice.dir).unwrap();
+    }
+
+    /// Security review 2026-11-26 H4: revoking a ticket refused the ticket
+    /// but left what it had granted.
+    #[test]
+    fn revoking_a_ticket_takes_back_what_it_granted() {
+        let alice = TicketHolder::new("ticket-revoke");
+        let both = ["message.receive", "live.audio.subscribe"];
+        assert!(alice.sends("m1", None, Some(alice.ticket("tk-open", &both, None))));
+        assert!(alice.allowed("live.audio.subscribe"));
+
+        let revoke = |ticket_id: &str| {
+            let params = serde_json::json!({"identity": "default", "ticket_id": ticket_id});
+            assert!(rpc_call(&alice.store, "access.ticket.revoke", params).ok);
+        };
+        revoke("tk-other");
+        assert!(alice.allowed("live.audio.subscribe"), "another ticket's");
+        revoke("tk-open");
+        assert!(!alice.allowed("live.audio.subscribe"));
+        assert!(!alice.sends("m2", None, None), "its message.receive went too");
+        assert!(!alice.sends("m3", None, Some(alice.ticket("tk-open", &both, None))));
+        let reloaded = Store::load(&alice.dir).unwrap();
+        assert!(reloaded.grants.iter().all(|grant| grant.ticket_id.is_none()));
+
+        // Only that ticket: one issued to them later works.
+        assert!(alice.sends("m4", None, Some(alice.ticket("tk-new", &both, Some(3600)))));
+        assert!(alice.allowed("live.audio.subscribe"));
+        std::fs::remove_dir_all(&alice.dir).unwrap();
+    }
+
+    /// Security review 2026-11-26 H4: a ticket to read one folder became a
+    /// grant with no path, and a `resource.read` grant lets its holder sign
+    /// tickets for any (`ticket_authorizes`).
+    #[test]
+    fn a_ticket_for_one_path_makes_no_resource_grant() {
+        let alice = TicketHolder::new("ticket-path");
+        let mut scoped = alice.ticket("tk-path", &["message.receive", CAPABILITY_RESOURCE_READ], Some(3600));
+        scoped.path_scope = Some("/fs/public".into());
+        let raw = scoped.clone().issue(&alice.issuer).unwrap().token();
+        assert!(alice.sends("m1", None, Some(scoped)));
+        assert!(alice.allowed("message.receive"));
+        assert!(alice.grants(CAPABILITY_RESOURCE_READ).is_empty());
+
+        let provider = ProviderState {
+            store: Arc::clone(&alice.store),
+            identity: "default".into(),
+            peer_id: Some(alice.issuer.peer_id()),
+            root: alice.dir.clone(),
+        };
+        let minted = idfon_core::TicketSpec::new("tk-minted")
+            .grant(idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ))
+            .issue(&alice.key)
+            .unwrap();
+        assert!(!ticket_authorizes(&provider, &minted.token(), "/fs/private/x"));
+        assert!(
+            ticket_authorizes(&provider, &raw, "/fs/public/x"),
+            "the ticket itself still reads its folder"
+        );
+        assert!(!ticket_authorizes(&provider, &raw, "/fs/private/x"));
+        std::fs::remove_dir_all(&alice.dir).unwrap();
+    }
+
     #[test]
     fn duplicate_message_is_idempotent_and_conflicting_retry_is_rejected() {
         let dir = temp_dir("idempotency");
@@ -15152,6 +15472,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         drop(state);
         let signed = |text: &str, conversation: Option<&str>| {
@@ -15275,6 +15596,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         };
         let mut state = store;
         state.grants.push(grant);
@@ -15954,6 +16276,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let denied = start(&store, "denied");
@@ -15977,6 +16300,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         assert!(start(&store, "allowed").ok);
         std::fs::remove_dir_all(dir).unwrap();
@@ -16209,6 +16533,7 @@ mod tests {
                 expires_at: Some(expires_at.into()),
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
             assert!(!allowed(subject), "{subject} has passed");
         }
@@ -16224,6 +16549,7 @@ mod tests {
             expires_at: Some("soon".into()),
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         state.save(&dir).unwrap();
         drop(state);
@@ -16269,6 +16595,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
         let mut ids = std::collections::HashSet::new();
         for _ in 0..MAX_SESSIONS + 8 {
@@ -17284,6 +17611,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         }
     }
 
@@ -17838,6 +18166,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let create = dispatch(
@@ -17943,6 +18272,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let rpc = |method: &str, params: serde_json::Value| -> serde_json::Value {
@@ -18085,6 +18415,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let rpc = |method: &str, params: serde_json::Value| -> serde_json::Value {
@@ -18247,6 +18578,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let send = dispatch_with_transport(
@@ -18346,6 +18678,7 @@ mod tests {
                     expires_at: None,
                     revision: 1,
                     revoked_at: None,
+                    ticket_id: None,
                 });
             }
         }
@@ -18496,6 +18829,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         (dir, store, fake, transport, bob)
@@ -19247,6 +19581,7 @@ mod tests {
                 expires_at: None,
                 revision: 1,
                 revoked_at: None,
+                ticket_id: None,
             });
         }
         let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
@@ -19413,6 +19748,7 @@ mod tests {
                         expires_at: None,
                         revision: 1,
                         revoked_at: None,
+                        ticket_id: None,
                     });
                 }
             }
@@ -20772,6 +21108,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             revoked_at: None,
+            ticket_id: None,
         });
 
         // No `identity`: the contact's decides.
@@ -21128,6 +21465,7 @@ mod tests {
                     expires_at: None,
                     revision: 1,
                     revoked_at: None,
+                    ticket_id: None,
                 });
             }
         }
