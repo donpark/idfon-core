@@ -83,15 +83,17 @@ char *media_ink_peers(uint64_t call, uint64_t since);
 ```
 
 A peer is listed, with no strokes, as soon as its leg opens, and `me` is
-set once the call publishes: the apps pick each side's color from the two
-ids before anyone draws.
+set once the call publishes: the apps assign a color from the two ids to
+whoever hasn't picked one, before anyone draws.
 
 ## How the apps use it
 
 - `pen` marks fade: a drawer's burst fades together 3 s after its last
   stroke lifts, however long the writing took (`CallInk.fadeAfter`).
-- Each side draws in one color: the lower endpoint id takes a light one,
-  the other a dark one (`CallInk.color`), so the two always differ in
-  lightness.
+- Each person picks the color they draw in, from the palette. Until they
+  do, the call assigns one: the lower endpoint id takes a light one, the
+  other a dark one (`CallInk.color`). Two people may pick the same color.
+  A viewer draws each stroke in the `color` it carries and works nothing
+  out from the ids.
 - No one draws while the other side's video is its screen: the sharer is
   in another app, and iOS lets no app draw over another.
