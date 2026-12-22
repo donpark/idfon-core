@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use iroh::EndpointId;
 use safer_ffi::prelude::*;
@@ -137,6 +137,9 @@ pub(crate) fn clean(mut value: Value) -> Value {
 pub(crate) struct Ink {
     /// Our marks and how many times the app set them.
     mine: Mutex<(u64, Value)>,
+    /// Told when `mine` changes, for the publisher: nobody draws in most
+    /// calls, and it sleeps through them.
+    drawn: tokio::sync::watch::Sender<()>,
     /// Each peer's marks, by endpoint id: from the moment its leg opens,
     /// so the app knows who is in the call before anyone draws.
     // carried-state: scope=call, ends=media_live_remove_member drops a member's entry (left);
@@ -157,6 +160,7 @@ impl Ink {
         if mine.1 != value {
             mine.0 += 1;
             mine.1 = value;
+            self.drawn.send_replace(());
         }
     }
 
@@ -237,28 +241,25 @@ fn pause_after(bytes: usize) -> Duration {
 /// per [`pause_after`], until the call or the writer goes.
 pub(crate) fn spawn_publisher(call: u64, writer: iroh_live::ValueWriter<Value>) -> tokio::task::JoinHandle<()> {
     crate::util::TOKIO_EXECUTOR.spawn(async move {
-        let mut interval = tokio::time::interval(PERIOD);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let Some(mut drawn) = crate::media::lookup(call).map(|call| call.ink.drawn.subscribe()) else {
+            return;
+        };
+        // What was drawn before this publish goes out too.
+        drawn.mark_changed();
         let mut published = None;
-        let mut next = Instant::now();
-        loop {
-            interval.tick().await;
-            let Some(call) = crate::media::lookup(call) else {
-                return;
-            };
-            if Instant::now() < next {
-                continue;
-            }
-            let Some((version, value)) = call.ink.changed_since(published) else {
+        // Ends with the call: its marks go, and `drawn` with them.
+        while drawn.changed().await.is_ok() {
+            let Some((version, value)) = crate::media::lookup(call).and_then(|call| call.ink.changed_since(published))
+            else {
                 continue;
             };
             let bytes = serde_json::to_vec(&value).map_or(0, |text| text.len());
             if let Err(error) = writer.update(&value) {
-                tracing::info!(target: "quality", call = call.id, %error, "marks: not published, stopping");
+                tracing::info!(target: "quality", call, %error, "marks: not published, stopping");
                 return;
             }
             published = Some(version);
-            next = Instant::now() + pause_after(bytes);
+            tokio::time::sleep(pause_after(bytes)).await;
         }
     })
 }
