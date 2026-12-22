@@ -214,9 +214,11 @@ and shows the phone's own name for that contact.
 - A sender rings a contact's doorbell at most once every ten minutes while
   messages wait, and not at all without their key. The edge route and its rate
   limits are in idfon-edge (`/_push/doorbell`).
-- The woken phone tells the sender it is here (`IDFON-PRESENCE/1`). The
-  sender's outbox then delivers, and the real message's notification replaces
-  the doorbell's.
+- The woken phone tells the sender it is here (`IDFON-PRESENCE/1`):
+  `state=online` only to a sender in its presence audience, `state=offline` to
+  anyone else. Any message from the phone makes the sender's outbox due, so
+  either one works, and `offline` shows nothing. The sender's outbox then
+  delivers, and the real message's notification replaces the doorbell's.
 
 ### Knock — `IDFON-KNOCK/1`
 
