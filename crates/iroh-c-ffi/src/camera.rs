@@ -35,6 +35,9 @@ const REPEAT: Duration = Duration::from_secs(2);
 /// with each failure in a row, up to [`REOPEN_MAX`].
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
 const REOPEN_MAX: Duration = Duration::from_secs(8);
+/// How long the last word holds while a new read of the track waits for its
+/// first one: the publisher repeats it every [`REPEAT`].
+const FIRST_WORD: Duration = Duration::from_secs(4);
 
 /// What an end says of its camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +100,7 @@ impl Heard {
         *lock(&self.0) = camera;
     }
 
-    /// Forget the last word: a new read of the track starts.
+    /// Forget the last word: the track went.
     fn clear(&self) {
         *lock(&self.0) = None;
     }
@@ -151,6 +154,13 @@ pub(crate) fn spawn_publisher(call: u64, writer: iroh_live::ValueWriter<Value>) 
 /// `subscription`, into `link`, until the subscription ends; the reader stops
 /// when the returned guard drops. A failed read or an ended track opens the
 /// track again, less and less often (as `crate::forward::spawn_reader`).
+///
+/// WARNING: Regression Zone. A new read never starts by forgetting the last
+/// word. A leg subscribes again every 30 s that its talker is silent (the
+/// pause backstop, crate::media), and forgetting it there read a quiet member
+/// as `off` until the new track spoke, which took their picture off the
+/// screen (2026-12-21). It goes when the track fails, or when a new one says
+/// nothing for [`FIRST_WORD`]. Check: `a_silent_member_keeps_their_picture`.
 pub(crate) fn spawn_reader(
     call: u64,
     link: std::sync::Arc<crate::media::LegLink>,
@@ -160,18 +170,34 @@ pub(crate) fn spawn_reader(
     Reader(crate::util::TOKIO_EXECUTOR.spawn(async move {
         let mut failures = 0u32;
         loop {
-            link.camera.clear();
             let error = match open(&subscription) {
-                Ok(mut reader) => loop {
-                    match reader.latest().await {
-                        Ok(Some(value)) => {
-                            failures = 0;
-                            link.camera.set(clean(&value.value));
+                Ok(mut reader) => {
+                    let mut said = false;
+                    loop {
+                        let latest = reader.latest();
+                        tokio::pin!(latest);
+                        let value = if said {
+                            latest.await
+                        } else {
+                            tokio::select! {
+                                value = &mut latest => value,
+                                () = tokio::time::sleep(FIRST_WORD) => {
+                                    link.camera.clear();
+                                    latest.await
+                                }
+                            }
+                        };
+                        said = true;
+                        match value {
+                            Ok(Some(value)) => {
+                                failures = 0;
+                                link.camera.set(clean(&value.value));
+                            }
+                            Ok(None) => break "the track ended".to_string(),
+                            Err(error) => break error.to_string(),
                         }
-                        Ok(None) => break "the track ended".to_string(),
-                        Err(error) => break error.to_string(),
                     }
-                },
+                }
                 Err(error) => error.to_string(),
             };
             // A member who vanished, or whose track broke, says nothing now.

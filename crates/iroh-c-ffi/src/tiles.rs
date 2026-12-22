@@ -7,17 +7,20 @@
 //! the legs and the member watches and moves the budget
 //! ([`idfon_adapt::tile_budget::TileBudget`]):
 //!
+//! - silence is never trouble: a member who stops talking stops sending, and
+//!   a dry spell with their pause right behind it ([`PAUSE_SAID`]) is that
+//!   silence. Nobody's picture goes because they said nothing;
 //! - the audio of every member whose audio flows running dry within
-//!   [`DRY_TOGETHER`] is this viewer's downlink, and drops a tile at once.
-//!   It takes two such members, or a call of one: a lone talker's dry
-//!   spell could be either end's;
+//!   [`DRY_TOGETHER`], again and again ([`DrySpells`]), is this viewer's
+//!   downlink, and drops a tile. It takes two such members, or a call of
+//!   one: a lone talker's dry spell could be either end's;
 //! - every tile shown running late, skipping or stalling (no frame for
 //!   [`STALL`] while its camera is on) is too, after a while; a lone tile's
 //!   stall counts only in a call of one;
-//! - one member's audio running dry, or one tile in trouble while another
-//!   plays well, is that member's uplink: that member reads `paused` for
-//!   [`PAUSED_FOR`] (the app shows "Video paused" in place), the budget
-//!   does not drop, and no tile is added meanwhile.
+//! - one member's audio running dry again and again, or one tile in trouble
+//!   while another plays well, is that member's uplink: that member reads
+//!   `paused` for [`PAUSED_FOR`] (the app shows "Video paused" in place), the
+//!   budget does not drop, and no tile is added meanwhile.
 //!
 //! A member's video reads, in this order: what its publisher says of its
 //! camera (`off` when it says nothing: an old build, or no track yet;
@@ -30,7 +33,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use idfon_adapt::tile_budget::{TileBudget, MAX_TILES};
+use idfon_adapt::tile_budget::{DrySpells, TileBudget, MAX_TILES};
 use iroh::EndpointId;
 use safer_ffi::prelude::*;
 
@@ -40,8 +43,14 @@ use crate::media::{lookup, MediaCall};
 /// Every member's audio running dry within this window is this viewer's
 /// downlink.
 const DRY_TOGETHER: Duration = Duration::from_secs(1);
+/// How long a dry spell waits for the pause that explains it: the marker
+/// comes as the next packet would, up to the decoder's longest wait for a
+/// missing one (250 ms, `media::DECODE_WAIT_MAX`) and the network's jitter.
+const PAUSE_SAID: Duration = Duration::from_millis(500);
 /// One member's trouble reads `paused` this long after its last sign.
-const PAUSED_FOR: Duration = Duration::from_secs(5);
+/// Shorter than the 3 s the app keeps a paused tile up
+/// (`SpeakerStage.pausedGrace`), so a short stall doesn't take it away.
+const PAUSED_FOR: Duration = Duration::from_secs(2);
 /// A leg whose audio played within this flows.
 const FLOWING: Duration = Duration::from_millis(1_500);
 /// No frame this long on a tile whose camera is on is a stall.
@@ -55,10 +64,54 @@ pub(crate) struct Tiles(Mutex<Inner>);
 
 struct Inner {
     budget: Option<TileBudget>,
-    /// Each leg's dry count as last read, and when it last moved.
-    dry: BTreeMap<EndpointId, (u64, Option<Instant>)>,
+    /// Each leg's audio running dry.
+    dry: BTreeMap<EndpointId, LegDry>,
     /// When each member last showed trouble of its own.
     troubled_at: BTreeMap<EndpointId, Instant>,
+}
+
+/// One leg's dry spells, told apart from its member's silence.
+#[derive(Debug, Default)]
+struct LegDry {
+    /// The leg's dry and pause counts as last read.
+    count: u64,
+    pauses: u64,
+    /// Ran dry then, and no pause has explained it yet.
+    pending: Option<Instant>,
+    /// When it was last found to have run dry for real.
+    dry_at: Option<Instant>,
+    spells: DrySpells,
+}
+
+impl LegDry {
+    /// A leg first seen: what it counted before says nothing about now.
+    fn new(count: u64, pauses: u64) -> Self {
+        Self {
+            count,
+            pauses,
+            ..Self::default()
+        }
+    }
+
+    /// One look at the leg's counts. True when its audio ran dry
+    /// [`PAUSE_SAID`] ago and its member is not simply silent.
+    fn ran_dry(&mut self, count: u64, pauses: u64, silent: bool, now: Instant) -> bool {
+        if std::mem::replace(&mut self.count, count) != count {
+            self.pending.get_or_insert(now);
+        }
+        if std::mem::replace(&mut self.pauses, pauses) != pauses || silent {
+            self.pending = None;
+        }
+        if self
+            .pending
+            .is_none_or(|at| now.saturating_duration_since(at) < PAUSE_SAID)
+        {
+            return false;
+        }
+        self.pending = None;
+        self.dry_at = Some(now);
+        true
+    }
 }
 
 impl Tiles {
@@ -113,14 +166,16 @@ pub(crate) fn poll(call: &MediaCall, now: Instant) -> (usize, Vec<(String, Membe
     let budget = inner.budget.get_or_insert_with(|| TileBudget::new(MAX_TILES, now));
     let mut changes = Vec::new();
 
-    // Audio: one member's dry spell is theirs; everyone's is ours.
+    // Audio: one member's dry spell is theirs; everyone's is ours; a silent
+    // member's is no one's.
     inner.dry.retain(|peer, _| legs.iter().any(|(id, _)| id == peer));
     let mut moved = Vec::new();
     for (peer, leg) in &legs {
         let count = leg.audio_dry.load(Ordering::Relaxed);
-        let entry = inner.dry.entry(*peer).or_insert((count, None));
-        if entry.0 != count {
-            *entry = (count, Some(now));
+        let pauses = leg.pauses.load(Ordering::Relaxed);
+        let silent = leg.silent.load(Ordering::Relaxed);
+        let dry = inner.dry.entry(*peer).or_insert_with(|| LegDry::new(count, pauses));
+        if dry.ran_dry(count, pauses, silent, now) {
             moved.push(*peer);
         }
     }
@@ -128,7 +183,7 @@ pub(crate) fn poll(call: &MediaCall, now: Instant) -> (usize, Vec<(String, Membe
         inner
             .dry
             .get(peer)
-            .and_then(|(_, at)| *at)
+            .and_then(|dry| dry.dry_at)
             .is_some_and(|at| now.saturating_duration_since(at) <= DRY_TOGETHER)
     };
     // A member whose audio flows, or just stopped flowing by running dry; a
@@ -147,7 +202,9 @@ pub(crate) fn poll(call: &MediaCall, now: Instant) -> (usize, Vec<(String, Membe
         changes.extend(budget.audio_dry_everywhere(now));
     } else {
         for peer in &moved {
-            inner.troubled_at.insert(*peer, now);
+            if inner.dry.get_mut(peer).is_some_and(|dry| dry.spells.add(now)) {
+                inner.troubled_at.insert(*peer, now);
+            }
         }
     }
 
@@ -250,9 +307,10 @@ pub fn media_live_member_video(call: u64) -> char_p::Box {
 
 /// How many remote video tiles this viewer may show now: 0 or 1
 /// (`MAX_TILES`). It drops a tile
-/// at a time when this viewer's downlink is in trouble (audio running dry
-/// from every member, late video on every tile, or a link estimate short of
-/// the tiles), and adds one back after 10 s clean. Audio is never touched.
+/// at a time when this viewer's downlink is in trouble (audio that keeps
+/// running dry from every member, or late video on every tile), and adds one
+/// back after 10 s clean. A silent member is not trouble. Audio is never
+/// touched.
 /// 0 for an unknown call. Cheap; poll it with the levels.
 #[ffi_export]
 pub fn media_live_tile_budget(call: u64) -> u8 {
@@ -271,6 +329,39 @@ mod tests {
         assert_eq!(member_video(Some(Camera::On), true, true), MemberVideo::Relayed);
         assert_eq!(member_video(Some(Camera::On), false, true), MemberVideo::Paused);
         assert_eq!(member_video(Some(Camera::On), false, false), MemberVideo::On);
+    }
+
+    #[test]
+    fn a_member_who_stops_talking_did_not_run_dry() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut leg = LegDry::new(7, 3);
+        assert!(!leg.ran_dry(7, 3, false, at(0)), "what came before says nothing");
+        // Playout runs out, and the pause is read 100 ms later.
+        assert!(!leg.ran_dry(8, 3, false, at(250)));
+        assert!(!leg.ran_dry(8, 4, true, at(500)));
+        for ms in (750..40_000).step_by(250) {
+            assert!(!leg.ran_dry(8, 4, true, at(ms)), "silent at {ms} ms");
+        }
+        // They speak a word and stop between two looks.
+        assert!(!leg.ran_dry(9, 5, false, at(40_000)));
+        assert!(!leg.ran_dry(9, 5, false, at(41_000)));
+    }
+
+    #[test]
+    fn a_gap_with_no_pause_behind_it_ran_dry_once() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut leg = LegDry::new(0, 0);
+        assert!(!leg.ran_dry(1, 0, false, at(0)), "a pause may still explain it");
+        assert!(!leg.ran_dry(1, 0, false, at(250)));
+        assert!(leg.ran_dry(1, 0, false, at(500)));
+        assert!(!leg.ran_dry(1, 0, false, at(750)), "told once");
+        // Dry again while the first waits: one spell.
+        assert!(!leg.ran_dry(2, 0, false, at(1_000)));
+        assert!(!leg.ran_dry(3, 0, false, at(1_250)));
+        assert!(leg.ran_dry(3, 0, false, at(1_500)));
+        assert!(!leg.ran_dry(3, 0, false, at(2_000)));
     }
 
     #[test]

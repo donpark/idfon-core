@@ -14,10 +14,11 @@
 //! pauses ([`WatchTrouble`], read by the caller), and the budget does not
 //! move.
 //!
-//! - **Down, one tile at a time:** at once when audio runs dry on every leg
-//!   (voice first); after [`TROUBLE_FOR`] of video trouble on every tile.
-//!   After a drop it waits [`SETTLE`] before the next, so the freed
-//!   bandwidth can show.
+//! - **Down, one tile at a time:** when audio keeps running dry on every leg
+//!   ([`DrySpells`]: voice first, but one short gap takes nobody's picture
+//!   away); after [`TROUBLE_FOR`] of video trouble on every tile. After a
+//!   drop it waits [`SETTLE`] before the next, so the freed bandwidth can
+//!   show.
 //! - **Up, one tile at a time:** after [`CLEAN_FOR`] clean: no tile in
 //!   trouble, stalled or paused for its own member's sake either. An add
 //!   followed by a drop within [`FAILED_WITHIN`] failed: the next add waits
@@ -40,6 +41,15 @@ use std::time::{Duration, Instant};
 pub const MAX_TILES: usize = 1;
 /// Video trouble on every tile this long drops one.
 pub const TROUBLE_FOR: Duration = Duration::from_secs(2);
+/// This many dry spells within [`DRY_WINDOW`] mean the link can't carry the
+/// voices with the video on top (as `slide_down` counts them). One does not:
+/// a 110 ms gap in a two-person room took the other's picture away for 10 s
+/// (2026-12-19).
+pub const DRY_SPELLS: usize = 3;
+pub const DRY_WINDOW: Duration = Duration::from_secs(10);
+/// Audio running dry again this soon is still the same spell: members run
+/// dry a poll apart.
+pub const DRY_APART: Duration = Duration::from_secs(1);
 /// The wait after a drop before the next one.
 pub const SETTLE: Duration = Duration::from_millis(2_500);
 /// Clean this long adds one.
@@ -53,7 +63,7 @@ pub const MAX_HOLD: Duration = Duration::from_secs(300);
 /// Why the budget moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// Audio ran dry from every member at once.
+    /// Audio kept running dry from every member at once.
     AudioDry,
     /// Every tile's video ran late or skipped.
     Video,
@@ -79,6 +89,33 @@ pub struct Change {
     pub reason: Reason,
 }
 
+/// Dry spells lately, of one member's audio or of everyone's at once. The
+/// caller leaves silence out: a talker who stops talking also stops sending.
+#[derive(Debug, Default)]
+pub struct DrySpells(VecDeque<Instant>);
+
+impl DrySpells {
+    /// Audio ran dry at `now`. True when it keeps doing so: [`DRY_SPELLS`]
+    /// within [`DRY_WINDOW`].
+    pub fn add(&mut self, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) > DRY_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        if self
+            .0
+            .back()
+            .is_none_or(|at| now.saturating_duration_since(*at) >= DRY_APART)
+        {
+            self.0.push_back(now);
+        }
+        self.0.len() >= DRY_SPELLS
+    }
+}
+
 /// One viewer's tile budget in one group call.
 #[derive(Debug)]
 pub struct TileBudget {
@@ -92,6 +129,8 @@ pub struct TileBudget {
     hold: Option<Duration>,
     /// Since when every tile shown has been in trouble.
     trouble_since: Option<Instant>,
+    /// Everyone's audio running dry at once.
+    dry: DrySpells,
 }
 
 impl TileBudget {
@@ -106,6 +145,7 @@ impl TileBudget {
             added_at: None,
             hold: None,
             trouble_since: None,
+            dry: DrySpells::default(),
         }
     }
 
@@ -115,10 +155,13 @@ impl TileBudget {
     }
 
     /// Audio ran dry from every member at once at `now`: this viewer's
-    /// downlink. Voice first: a tile goes at once (after [`SETTLE`] from the
-    /// last drop).
+    /// downlink. Voice first: once it keeps doing so ([`DrySpells`]) a tile
+    /// goes at once (after [`SETTLE`] from the last drop).
     pub fn audio_dry_everywhere(&mut self, now: Instant) -> Option<Change> {
         self.unclean_at = now;
+        if !self.dry.add(now) {
+            return None;
+        }
         self.drop(now, Reason::AudioDry)
     }
 
@@ -305,12 +348,41 @@ mod tests {
         Duration::from_secs_f64(s)
     }
 
+    /// Audio keeps running dry everywhere, the last spell (the one that
+    /// drops a tile) at `at`.
+    fn breaks_up(budget: &mut TileBudget, at: Instant) -> Change {
+        assert_eq!(budget.audio_dry_everywhere(at - secs(2.0)), None);
+        assert_eq!(budget.audio_dry_everywhere(at - secs(1.0)), None);
+        budget.audio_dry_everywhere(at).expect("a drop")
+    }
+
     #[test]
-    fn the_default_is_one_tile_down_to_none_and_back() {
+    fn one_short_gap_keeps_the_picture() {
         let t0 = Instant::now();
         let mut budget = TileBudget::new(MAX_TILES, t0);
+        // The log of 2026-12-19: one 110 ms gap. Then one every 6 s.
+        for n in 0..20 {
+            assert_eq!(budget.audio_dry_everywhere(t0 + secs(5.0 + 6.0 * n as f64)), None);
+        }
         assert_eq!(budget.budget(), 1);
-        let change = budget.audio_dry_everywhere(t0).expect("a drop");
+        // Two members a poll apart run dry once, not twice.
+        let mut budget = TileBudget::new(MAX_TILES, t0);
+        for at in [1.0, 1.25, 1.5, 3.0, 3.25] {
+            assert_eq!(budget.audio_dry_everywhere(t0 + secs(at)), None, "{at}");
+        }
+        assert_eq!(
+            budget.audio_dry_everywhere(t0 + secs(5.0)).map(|c| c.to),
+            Some(0),
+            "a third"
+        );
+    }
+
+    #[test]
+    fn the_default_is_one_tile_down_to_none_and_back() {
+        let t0 = Instant::now() + secs(2.0);
+        let mut budget = TileBudget::new(MAX_TILES, t0 - secs(2.0));
+        assert_eq!(budget.budget(), 1);
+        let change = breaks_up(&mut budget, t0);
         assert_eq!((change.from, change.to), (1, 0));
         let change = budget.tick(t0 + secs(10.0), 0, false, false).expect("an add");
         assert_eq!((change.from, change.to), (0, 1));
@@ -331,10 +403,10 @@ mod tests {
     }
 
     #[test]
-    fn audio_dry_everywhere_drops_one_tile_at_once_then_waits() {
-        let t0 = Instant::now();
-        let mut budget = TileBudget::new(2, t0);
-        let change = budget.audio_dry_everywhere(t0 + secs(1.0)).expect("a drop");
+    fn audio_that_keeps_running_dry_drops_one_tile_then_waits() {
+        let t0 = Instant::now() + secs(2.0);
+        let mut budget = TileBudget::new(2, t0 - secs(2.0));
+        let change = breaks_up(&mut budget, t0 + secs(1.0));
         assert_eq!((change.from, change.to, change.reason), (2, 1, Reason::AudioDry));
         assert_eq!(budget.audio_dry_everywhere(t0 + secs(2.0)), None, "settling");
         let change = budget.audio_dry_everywhere(t0 + secs(3.6)).expect("the next drop");
@@ -373,9 +445,9 @@ mod tests {
 
     #[test]
     fn a_tile_comes_back_after_ten_clean_seconds() {
-        let t0 = Instant::now();
-        let mut budget = TileBudget::new(2, t0);
-        budget.audio_dry_everywhere(t0).expect("a drop");
+        let t0 = Instant::now() + secs(2.0);
+        let mut budget = TileBudget::new(2, t0 - secs(2.0));
+        breaks_up(&mut budget, t0);
         assert_eq!(budget.tick(t0 + secs(9.9), 1, false, false), None);
         let change = budget.tick(t0 + secs(10.0), 1, false, false).expect("an add");
         assert_eq!((change.from, change.to, change.reason), (1, 2, Reason::Clean));
@@ -383,9 +455,9 @@ mod tests {
 
     #[test]
     fn trouble_of_one_members_own_delays_an_add() {
-        let t0 = Instant::now();
-        let mut budget = TileBudget::new(2, t0);
-        budget.audio_dry_everywhere(t0).expect("a drop");
+        let t0 = Instant::now() + secs(2.0);
+        let mut budget = TileBudget::new(2, t0 - secs(2.0));
+        breaks_up(&mut budget, t0);
         assert_eq!(budget.tick(t0 + secs(9.0), 1, false, true), None, "a tile stalled");
         assert_eq!(
             budget.tick(t0 + secs(18.9), 1, false, false),
@@ -397,19 +469,19 @@ mod tests {
 
     #[test]
     fn a_failed_add_holds_thirty_seconds_and_doubles() {
-        let t0 = Instant::now();
-        let mut budget = TileBudget::new(2, t0);
-        budget.audio_dry_everywhere(t0).expect("a drop");
+        let t0 = Instant::now() + secs(2.0);
+        let mut budget = TileBudget::new(2, t0 - secs(2.0));
+        breaks_up(&mut budget, t0);
         let added = t0 + secs(10.0);
         budget.tick(added, 1, false, false).expect("an add");
         // The add fails within 12 s.
         let failed = added + secs(5.0);
-        budget.audio_dry_everywhere(failed).expect("a drop");
+        breaks_up(&mut budget, failed);
         assert_eq!(budget.tick(failed + secs(29.0), 1, false, false), None, "held");
         let added = failed + secs(30.0);
         assert_eq!(budget.tick(added, 1, false, false).map(|c| c.to), Some(2));
-        let failed = added + secs(1.0);
-        budget.audio_dry_everywhere(failed).expect("a drop");
+        let failed = added + secs(3.0);
+        breaks_up(&mut budget, failed);
         assert_eq!(budget.tick(failed + secs(59.0), 1, false, false), None, "doubled");
         assert!(budget.tick(failed + secs(60.0), 1, false, false).is_some());
     }
@@ -424,7 +496,7 @@ mod tests {
             None,
             "never past the most"
         );
-        assert_eq!(budget.audio_dry_everywhere(t0 + secs(31.0)).map(|c| c.to), Some(0));
+        assert_eq!(breaks_up(&mut budget, t0 + secs(33.0)).to, 0);
     }
 
     fn frames(trouble: &mut WatchTrouble, t0: Instant, from: f64, to: f64, late: impl Fn(f64) -> f64) {
