@@ -980,9 +980,25 @@ mod tests {
         });
     }
 
+    /// `PolicedBlobs`, counting the connections it is given.
+    #[derive(Debug)]
+    struct CountedBlobs {
+        blobs: PolicedBlobs,
+        connections: Arc<AtomicU64>,
+    }
+
+    impl iroh::protocol::ProtocolHandler for CountedBlobs {
+        async fn accept(&self, conn: iroh::endpoint::Connection) -> Result<(), iroh::protocol::AcceptError> {
+            self.connections.fetch_add(1, Ordering::Relaxed);
+            self.blobs.accept(conn).await
+        }
+    }
+
     /// A blob bigger than the caller allowed stops the transfer with
-    /// `BlobTooLarge`, at once and without the retry loop: an automatic
-    /// download whose envelope understated the size pulls no more than that.
+    /// `BlobTooLarge` and without the retry loop: an automatic download whose
+    /// envelope understated the size pulls no more than that. The provider
+    /// counts the connections it gets, one per attempt. No clock bound: a
+    /// stalled machine once took 12 s over a single attempt (issue #120).
     #[test]
     fn fetch_stops_past_max_bytes() {
         runtime().block_on(async {
@@ -991,7 +1007,11 @@ mod tests {
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
+            let connections = Arc::new(AtomicU64::new(0));
+            let protocol = CountedBlobs {
+                blobs: PolicedBlobs::new(provider_store.as_ref(), provider.id()),
+                connections: connections.clone(),
+            };
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();
@@ -1010,17 +1030,11 @@ mod tests {
             let ticket = BlobTicket::new(provider.addr(), content.hash, content.format);
             let fetch_root = base.join("fetched");
 
-            let started = std::time::Instant::now();
             let error = fetch(ticket.to_string(), fetch_root.clone(), None, Some(256 * 1024))
                 .await
                 .unwrap_err();
             assert!(error.is::<BlobTooLarge>(), "{error}");
-            // No retries: each would have slept a second first.
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "{:?}",
-                started.elapsed()
-            );
+            assert_eq!(connections.load(Ordering::Relaxed), 1, "retried");
             assert!(!fetch_root.join(format!("{}.blob", ticket.hash())).exists());
 
             // Allowed in full, the same blob comes through.

@@ -470,24 +470,33 @@ fn identity_key_in(data_dir: &Path, identity_id: &str) -> io::Result<idfon_core:
 /// Writes a new key file whole or not at all: a temporary file (owner-only
 /// from its first byte), synced, then renamed over `path`. A crash part-way
 /// through a plain write left an empty or cut-off key file, which the next
-/// launch refused as invalid, for good.
+/// launch refused as invalid, for good. An error names the file and the step
+/// that failed, and keeps its kind.
 fn write_key_file(path: &Path, value: &str) -> io::Result<()> {
     use std::io::Write as _;
     let temporary = path.with_extension("key.tmp");
+    let failed = |step: &'static str| {
+        move |error: io::Error| io::Error::new(error.kind(), format!("{step} for {}: {error}", path.display()))
+    };
     // Left by a crash before the rename: never a key anyone used.
     match std::fs::remove_file(&temporary) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(failed("removing the old temporary key file")(error))
+        }
         _ => {}
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temporary)?;
-    file.write_all(value.as_bytes())?;
-    file.sync_all()?;
+    let mut file = options
+        .open(&temporary)
+        .map_err(failed("creating the temporary key file"))?;
+    file.write_all(value.as_bytes())
+        .map_err(failed("writing the temporary key file"))?;
+    file.sync_all().map_err(failed("syncing the temporary key file"))?;
     drop(file);
-    std::fs::rename(&temporary, path)?;
+    std::fs::rename(&temporary, path).map_err(failed("renaming the temporary key file"))?;
     // The rename itself, where the directory can be synced.
     if let Some(directory) = path.parent().and_then(|parent| std::fs::File::open(parent).ok()) {
         let _ = directory.sync_all();
@@ -11713,7 +11722,6 @@ mod tests {
         assert!(idfon_core::path_in_scope("/fs/anything", "/"));
     }
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Local reads run with no transport at all: display data (contacts,
     /// identities, rooms) is available the moment the store opens, never
@@ -12882,11 +12890,20 @@ mod tests {
         idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
     }
 
+    /// A folder no other test, and no other run of the suite at the same time,
+    /// uses: two stores loading in one folder fail with `NotFound` (issue
+    /// #120). An earlier process with the same id may have left one behind, so
+    /// it is cleared. Kept short: some tests bind a socket in it, and macOS
+    /// allows a socket path 103 bytes, about half of them its temp folder.
     fn temp_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "idfond-{name}-{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ))
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "idfond-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     /// `message.send` stamps the caller-pushed `context` onto the outbound
