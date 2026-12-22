@@ -1103,6 +1103,8 @@ impl Store {
     ///    that has no date, which reads as stale. Date them now, so a
     ///    contact stored earlier keeps dialing direct for that window (not
     ///    through the relay until its next direct message).
+    /// 5. (2026-12-22) `peer.remove` left the contact's grants behind: drop
+    ///    them ([`Self::drop_grants_of_removed_contacts`]).
     fn migrate(&mut self, data_dir: &Path) {
         let from = self.schema_version;
         if from >= SCHEMA_VERSION {
@@ -1160,9 +1162,35 @@ impl Store {
                 }
             }
         }
+        let grants = self.grants.len();
+        if from < 5 {
+            self.drop_grants_of_removed_contacts();
+        }
+        let ended = grants - self.grants.len();
         self.schema_version = SCHEMA_VERSION;
-        tracing::info!(target: "idfon.daemon", from, to = SCHEMA_VERSION, renamed, dated, "store migrated");
+        tracing::info!(target: "idfon.daemon", from, to = SCHEMA_VERSION, renamed, dated, ended, "store migrated");
         let _ = self.save_loaded(data_dir, false);
+    }
+
+    /// Migration 5. Who was removed is read from the retained events. A key
+    /// may be granted before it is added (`access.grant`), so one that isn't
+    /// a contact keeps its grants unless it was removed and not granted
+    /// anything since; a contact added again keeps its own.
+    fn drop_grants_of_removed_contacts(&mut self) {
+        let mut removed: HashSet<(&str, &str)> = HashSet::new();
+        for event in &self.events {
+            if let ("peer.removed", Some(id)) = (event.r#type.as_str(), event.data["peer"]["id"].as_str()) {
+                removed.insert((&event.identity, id));
+            } else if let ("grant.created", Some(id)) = (event.r#type.as_str(), event.data["grant"]["subject"].as_str())
+            {
+                removed.remove(&(event.identity.as_str(), id));
+            }
+        }
+        for peer in &self.peers {
+            removed.remove(&(peer.identity.as_str(), peer.id.as_str()));
+        }
+        self.grants
+            .retain(|grant| !removed.contains(&(grant.identity.as_str(), grant.subject.as_str())));
     }
 
     /// A save while loading. Unless loading made something that exists
@@ -3928,7 +3956,7 @@ fn card_address(endpoint_addr: String, direct: bool) -> String {
 }
 
 /// The store's newest migration ([`Store::migrate`]).
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 
 /// How long a contact's direct (IP) addresses are dialed, and shared on
 /// their card, after we learned them. Phones change networks, and a stored
@@ -4877,7 +4905,7 @@ struct ProviderState {
 }
 
 /// Authorizes the caller. A caller-presented `x-idfon-ticket` is a resource
-/// ticket issued by this peer (bearer) or by a peer this peer granted
+/// ticket issued by this peer (bearer) or by a contact this peer granted
 /// `resource.read` (a delegate, e.g. the edge) (P3); otherwise fall back to the
 /// QUIC peer + `resource.read` grant (P0/P1).
 #[allow(
@@ -4917,23 +4945,31 @@ fn authorize_resource_read(
 }
 
 /// True when `raw` is a valid, unexpired `resource.read` ticket whose path
-/// prefix covers `path`, issued either by this peer (bearer) or by a peer this
-/// peer granted `resource.read` (a delegate, e.g. the edge).
+/// prefix covers `path`, issued either by this peer (bearer) or by a contact
+/// this peer granted `resource.read` (a delegate, e.g. the edge).
 fn ticket_authorizes(state: &ProviderState, raw: &str, path: &str) -> bool {
     // Decoding verifies the issuer's signature.
     let Ok(ticket) = idfon_core::CapabilityTicket::decode(raw.trim()) else {
         return false;
     };
-    if Some(ticket.issuer().as_str()) != state.peer_id.as_deref() {
-        // Not a self-issued bearer ticket: the issuer must hold the matching
-        // grant. The peer, not the forwarding transport, stays the authority.
+    let issuer = ticket.issuer();
+    if Some(issuer.as_str()) != state.peer_id.as_deref() {
+        // Not a self-issued bearer ticket: the issuer must be a contact and
+        // hold the matching grant. The peer, not the forwarding transport,
+        // stays the authority.
         let store = state.store.lock().expect("store mutex poisoned");
-        if !has_grant(
-            &store,
-            &state.identity,
-            &ticket.issuer(),
-            &idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ),
-        ) {
+        let is_contact = store
+            .peers
+            .iter()
+            .any(|peer| peer.identity == state.identity && (peer.id == issuer || peer.knows_endpoint(&issuer)));
+        if !is_contact
+            || !has_grant(
+                &store,
+                &state.identity,
+                &issuer,
+                &idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ),
+            )
+        {
             return false;
         }
     }
@@ -10773,6 +10809,15 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     success(request, serde_json::json!({"peer": updated}))
 }
 
+/// Ends everything `identity` granted `subject`, a contact it removed.
+/// Dropped, not marked revoked: that would also refuse a ticket they
+/// present after being added again (`grant_from_ticket`).
+fn drop_grants(state: &mut Store, identity: &str, subject: &str) {
+    state
+        .grants
+        .retain(|grant| grant.identity != identity || grant.subject != subject);
+}
+
 fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let Some(reference) = request.params.get("ref").and_then(serde_json::Value::as_str) else {
         return error_response(
@@ -10785,22 +10830,12 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
-    let before = state.peers.len();
-    let removed = state
-        .peers
-        .iter()
-        .find(|peer| {
-            peer.identity == identity
-                && (peer.id == reference
-                    || peer.name == reference
-                    || peer.aliases.iter().any(|alias| alias == reference))
-        })
-        .cloned();
-    state.peers.retain(|peer| {
-        !(peer.identity == identity
-            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference)))
+    let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.peers).into_iter().partition(|peer| {
+        peer.identity == identity
+            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference))
     });
-    if state.peers.len() == before {
+    state.peers = kept;
+    if removed.is_empty() {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -10809,9 +10844,10 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             false,
         );
     }
-    if let Some(peer) = removed {
-        // A removed contact's introduction or swap token is not attached to
-        // a later re-add.
+    for peer in removed {
+        // A removed contact's grants, introduction or swap token are not
+        // attached to a later re-add.
+        drop_grants(&mut state, &identity, &peer.id);
         introductions::clear_pending(&mut state, &identity, &peer.id);
         swaps::clear_pending(&mut state, &identity, &peer.id);
         record_state_event(&mut state, &identity, "peer.removed", serde_json::json!({"peer": peer}));
@@ -11305,6 +11341,7 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
             state
                 .peers
                 .retain(|item| !(item.identity == peer.identity && item.id == peer.id));
+            drop_grants(state, &peer.identity, &peer.id);
         }
         "grant.created" => {
             let grant: idfon_protocol::CapabilityGrant =
@@ -12892,9 +12929,9 @@ mod tests {
         let delegated_raw = delegated.token();
         assert!(!ticket_authorizes(&state, &delegated_raw, "/fs/x"));
 
-        // ...but granting the issuer `resource.read` authorizes it, and revoking
-        // the grant removes that (the peer, not the forwarding transport, is the
-        // authority).
+        // ...but granting the issuer, a contact, `resource.read` authorizes it,
+        // and revoking the grant removes that (the peer, not the forwarding
+        // transport, is the authority).
         state
             .store
             .lock()
@@ -12911,6 +12948,16 @@ mod tests {
                 revoked_at: None,
                 ticket_id: None,
             });
+        assert!(
+            !ticket_authorizes(&state, &delegated_raw, "/fs/x"),
+            "granted, but not a contact"
+        );
+        state
+            .store
+            .lock()
+            .unwrap()
+            .peers
+            .push(test_peer(&delegate_id, "default", "edge"));
         assert!(ticket_authorizes(&state, &delegated_raw, "/fs/x"));
         for mut grant in state.store.lock().unwrap().grants.iter_mut() {
             if grant.subject == delegate_id {
@@ -14517,6 +14564,21 @@ mod tests {
         }
     }
 
+    /// A standing grant to `subject` under the default identity.
+    fn test_grant(subject: &str, capability: &str) -> idfon_protocol::CapabilityGrant {
+        idfon_protocol::CapabilityGrant {
+            capability: idfon_protocol::Capability::new(capability),
+            identity: DEFAULT_IDENTITY.into(),
+            subject: subject.into(),
+            conversation: None,
+            active_at: "0".into(),
+            expires_at: None,
+            revision: 1,
+            revoked_at: None,
+            ticket_id: None,
+        }
+    }
+
     fn events_of(store: &Arc<Mutex<Store>>, event_type: &str) -> Vec<serde_json::Value> {
         store
             .lock()
@@ -15814,6 +15876,174 @@ mod tests {
             panic!("{show:?}")
         };
         assert!(result.get("path").is_none(), "{result}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What `subject` holds under the default identity, by capability.
+    fn grants_of(store: &Arc<Mutex<Store>>, subject: &str) -> Vec<String> {
+        store
+            .lock()
+            .unwrap()
+            .grants
+            .iter()
+            .filter(|grant| grant.identity == DEFAULT_IDENTITY && grant.subject == subject)
+            .map(|grant| grant.capability.as_str().to_owned())
+            .collect()
+    }
+
+    /// Deleting a contact ends what it was granted, and only that. Adding it
+    /// again starts from nothing.
+    #[test]
+    fn removing_a_contact_ends_its_grants() {
+        let dir = temp_dir("peer-remove-grants");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let alice_key = idfon_core::IdentityKey::generate();
+        let alice = alice_key.peer_id();
+        let bob = idfon_core::IdentityKey::generate().peer_id();
+        for (id, name) in [(&alice, "Alice"), (&bob, "Bob")] {
+            result_of(&rpc_call(
+                &store,
+                "peer.add",
+                serde_json::json!({"id": id, "name": name}),
+            ));
+            for capability in ["message.receive", CAPABILITY_RESOURCE_READ] {
+                result_of(&rpc_call(
+                    &store,
+                    "access.grant",
+                    serde_json::json!({"subject": id, "capability": capability}),
+                ));
+            }
+        }
+        let provider = ProviderState {
+            store: store.clone(),
+            identity: DEFAULT_IDENTITY.into(),
+            peer_id: Some(idfon_core::IdentityKey::generate().peer_id()),
+            root: dir.clone(),
+        };
+        let ticket = idfon_core::TicketSpec {
+            subject: None,
+            capabilities: vec![idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ)],
+            expires_at: Some((now_secs() + 3600).to_string()),
+            ticket_id: "t-alice".into(),
+            ..Default::default()
+        }
+        .issue(&alice_key)
+        .unwrap()
+        .token();
+        assert!(ticket_authorizes(&provider, &ticket, "/fs/x"));
+
+        result_of(&rpc_call(&store, "peer.remove", serde_json::json!({"ref": "Alice"})));
+        assert!(grants_of(&store, &alice).is_empty(), "{:?}", grants_of(&store, &alice));
+        assert_eq!(grants_of(&store, &bob).len(), 2, "another contact keeps its own");
+        assert!(!ticket_authorizes(&provider, &ticket, "/fs/x"));
+
+        result_of(&rpc_call(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": alice, "name": "Alice"}),
+        ));
+        assert!(!ticket_authorizes(&provider, &ticket, "/fs/x"), "added again");
+        drop(provider);
+        drop(store);
+        let saved = Store::load(&dir).unwrap();
+        assert!(!saved.grants.iter().any(|grant| grant.subject == alice), "saved");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// One `ref` can name several contacts (a shared alias): each one
+    /// removed loses its grants and is announced.
+    #[test]
+    fn removing_several_contacts_ends_the_grants_of_each() {
+        let dir = temp_dir("peer-remove-alias");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            for id in ["ann", "ben"] {
+                let mut peer = test_peer(id, DEFAULT_IDENTITY, id);
+                peer.aliases = vec!["work".into()];
+                state.peers.push(peer);
+            }
+        }
+        for id in ["ann", "ben"] {
+            result_of(&rpc_call(
+                &store,
+                "access.grant",
+                serde_json::json!({"subject": id, "capability": "message.send"}),
+            ));
+        }
+        result_of(&rpc_call(&store, "peer.remove", serde_json::json!({"ref": "work"})));
+        assert!(store.lock().unwrap().peers.is_empty());
+        assert!(grants_of(&store, "ann").is_empty());
+        assert!(grants_of(&store, "ben").is_empty());
+        assert_eq!(events_of(&store, "peer.removed").len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A contact deleted on one device loses its grants on the others too.
+    #[test]
+    fn a_synced_removal_ends_the_contacts_grants() {
+        let dir = temp_dir("peer-remove-sync");
+        let mut state = Store::load(&dir).unwrap();
+        let alice = test_peer("alice", DEFAULT_IDENTITY, "Alice");
+        state.peers.push(alice.clone());
+        state.peers.push(test_peer("bob", DEFAULT_IDENTITY, "Bob"));
+        for subject in ["alice", "bob"] {
+            state.grants.push(test_grant(subject, CAPABILITY_RESOURCE_READ));
+        }
+        let event = idfon_protocol::Event {
+            event_id: "other-device-1".into(),
+            cursor: "cur_1".into(),
+            r#type: "peer.removed".into(),
+            timestamp: now(),
+            identity: DEFAULT_IDENTITY.into(),
+            data: serde_json::json!({"peer": alice}),
+        };
+        assert_eq!(merge_synced_events(&mut state, DEFAULT_IDENTITY, &[event]).unwrap(), 1);
+        let left: Vec<&str> = state.grants.iter().map(|grant| grant.subject.as_str()).collect();
+        assert_eq!(left, ["bob"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Contacts deleted by a build from before `drop_grants` left grants
+    /// behind: migration 5 drops them. A key granted ahead of being added
+    /// (never a contact, or granted again since) and a contact added again
+    /// keep theirs.
+    #[test]
+    fn grants_left_by_deleted_contacts_go_with_the_migration() {
+        let dir = temp_dir("migrate-grants");
+        let mut state = Store::load(&dir).unwrap();
+        let removed = |state: &mut Store, id: &str| {
+            let peer = test_peer(id, DEFAULT_IDENTITY, id);
+            record_state_event(
+                state,
+                DEFAULT_IDENTITY,
+                "peer.removed",
+                serde_json::json!({"peer": peer}),
+            );
+        };
+        for subject in ["deleted", "ahead", "granted-since", "added-again"] {
+            state.grants.push(test_grant(subject, CAPABILITY_RESOURCE_READ));
+        }
+        for id in ["deleted", "granted-since", "added-again"] {
+            removed(&mut state, id);
+        }
+        state
+            .peers
+            .push(test_peer("added-again", DEFAULT_IDENTITY, "added-again"));
+        let again = test_grant("granted-since", "message.send");
+        record_state_event(
+            &mut state,
+            DEFAULT_IDENTITY,
+            "grant.created",
+            serde_json::json!({"grant": again}),
+        );
+        state.schema_version = 4;
+        state.save(&dir).unwrap();
+        drop(state);
+        let state = Store::load(&dir).unwrap();
+        assert_eq!(state.schema_version, SCHEMA_VERSION);
+        let left: Vec<&str> = state.grants.iter().map(|grant| grant.subject.as_str()).collect();
+        assert_eq!(left, ["ahead", "granted-since", "added-again"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

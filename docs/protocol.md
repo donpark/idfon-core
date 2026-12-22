@@ -188,7 +188,7 @@ See "Introductions".
 `id`/`endpoint_id`/`endpoint_addr`/`name` and caches the ticket's
 `server/discover` result. See the MCP transport section.
 | `peer.update` | same as add, plus `share?` (`"ask"` \| `"ok"`) | `{ peer }` |
-| `peer.remove` | `{ ref }` | `{}` |
+| `peer.remove` | `{ ref }` | `{}` — also ends everything the contact was granted (`access.grant`, or a ticket it presented); adding it again starts with no grants |
 | `peer.resolve` | `{ ref }` | live channel info |
 | `peer.show` / `peer.status` | `{ ref }` | `{ peer }`; `peer.status` adds `path`: `"direct"` (an open IP path to any of the peer's endpoints), `"relay"` (open only through a relay) or `"unknown"` (no recent connection, or no transport yet). A snapshot of iroh's `remote_info` on the requesting identity's endpoint, not a watcher; automatic downloads use it to weigh relay cost |
 | `peer.doorbell` | `{ peer, url? }` | `{ rung }` (devices the edge pushed to) or `{ rung: 0, skipped: "recent" }` — rings the contact's message doorbell (docs/chat-envelopes.md `IDFON-DOORBELL/2`): seals our name and account id to their `doorbell_key` and posts it to `<edge>/<peer>/_push/doorbell` with our own `push.doorbell` statement (good for doorbells only). At most once per contact every ten minutes (reset when a message to them is delivered). Fails without their key or an edge (`IDFON_EDGE_URL`, or `url`). The doorbell is signed with our account key; the statement expires in ten minutes |
