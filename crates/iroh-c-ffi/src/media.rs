@@ -1687,6 +1687,13 @@ pub(crate) struct LegLink {
     /// member running dry at once is this viewer's downlink (crate::tiles).
     /// A 1:1 leg counts into the call's `audio_dry`.
     pub(crate) audio_dry: Arc<AtomicU64>,
+    /// The member is in a declared pause: they stopped talking (or muted),
+    /// and send no audio until they speak.
+    pub(crate) silent: AtomicBool,
+    /// Pauses the member declared. Playout often runs dry a moment before
+    /// the pause is read, so crate::tiles takes a dry spell with a pause
+    /// right after it for silence, not trouble.
+    pub(crate) pauses: AtomicU64,
     /// The connection the leg's last subscription rode: whether its selected
     /// path is our free relay decides whether a watch of this member's video
     /// may run (crate::video, decision 1 of idfon-home docs/group-video-tiles.md).
@@ -1712,6 +1719,8 @@ impl LegLink {
             reported: AtomicBool::new(false),
             clock: Arc::new(crate::av::Clock::new()),
             audio_dry: Arc::new(AtomicU64::new(0)),
+            silent: AtomicBool::new(false),
+            pauses: AtomicU64::new(0),
             conn: Mutex::new(None),
             camera: crate::camera::Heard::default(),
         }
@@ -3877,6 +3886,10 @@ async fn subscribe_decode_once(
                             tracing::debug!(target: "idfon.media", attempt, "publisher paused (silent talker)");
                             playback.set_paused(true);
                             crate::health::note_pause(call.id);
+                            if let Some(link) = leg.link.as_ref() {
+                                link.silent.store(true, Ordering::Relaxed);
+                                link.pauses.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         paused = true;
                         // A declared pause: the link delivers, and a silent
@@ -3890,6 +3903,9 @@ async fn subscribe_decode_once(
                     Ok(Ok(Some(Next::Frame(frame)))) => {
                         if paused {
                             playback.set_paused(false);
+                            if let Some(link) = leg.link.as_ref() {
+                                link.silent.store(false, Ordering::Relaxed);
+                            }
                         }
                         paused = false;
                         leg.paused = false;
@@ -5794,6 +5810,71 @@ mod tests {
         let read: serde_json::Value = serde_json::from_str(&video()).expect("json");
         assert_eq!(read[&ticket_text], "on", "a direct path: {read}");
         assert_eq!(crate::tiles::media_live_tile_budget(call.handle), 1);
+    }
+
+    /// Silence never takes a member's picture away (idfon-home
+    /// docs/group-video-tiles.md §5.8): a member with the camera on who stops
+    /// talking keeps reading `on`, and the budget keeps its tile, through the
+    /// end of each remark and through the pause backstop's refresh of their
+    /// subscription. The refresh opens the camera track again, and the word
+    /// was forgotten until the new track said it: the member read `off`, and
+    /// their tile left, every 30 s they said nothing.
+    #[test]
+    fn a_silent_member_keeps_their_picture() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        let backstop = std::time::Duration::from_secs(4);
+        let _backstop = ShortBackstop::set(backstop);
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        let ticket_text = call.publish(AudioCodec::Opus, 48_000, 1);
+        let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
+        assert_eq!(super::media_call_set_room(call.handle, 1), 0);
+        assert_eq!(super::media_live_set_video_enabled(call.handle, 1), 0);
+        assert_eq!(
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&call),
+                ticket,
+                Some(publisher_addr(call.handle))
+            ),
+            0,
+            "subscribe"
+        );
+        let video = || {
+            let read: serde_json::Value =
+                serde_json::from_str(crate::tiles::media_live_member_video(call.handle).to_str()).expect("json");
+            read[&ticket_text].as_str().unwrap_or("none").to_owned()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        while video() != "on" && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let keeps = |what: &str, span: std::time::Duration| {
+            let until = std::time::Instant::now() + span;
+            while std::time::Instant::now() < until {
+                assert_eq!(video(), "on", "{what}");
+                assert_eq!(crate::tiles::media_live_tile_budget(call.handle), 1, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        for _ in 0..4 {
+            let talker = Talker::start();
+            keeps("talking", std::time::Duration::from_millis(1_200));
+            drop(talker);
+            keeps("a remark ended", std::time::Duration::from_millis(1_500));
+        }
+        let refreshes = super::PAUSE_REFRESHES.load(std::sync::atomic::Ordering::Relaxed);
+        keeps("a long silence", 2 * backstop + std::time::Duration::from_secs(2));
+        assert!(
+            super::PAUSE_REFRESHES.load(std::sync::atomic::Ordering::Relaxed) > refreshes,
+            "the pause backstop refreshed the subscription"
+        );
+        super::media_live_stop(call.handle);
+        super::media_live_unsubscribe(call.handle);
+        clear_playback_cb();
     }
 
     /// The health card's source of truth (docs/media-adaptation.md §C1): two
