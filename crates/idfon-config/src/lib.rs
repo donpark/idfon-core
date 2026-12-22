@@ -58,6 +58,7 @@ pub const SETTINGS: &[Setting] = &[
     secret("IDFON_FILES_TOKEN", "files.token", "upload token for `idfon publish` (default: edge.token)"),
     secret("IDFON_FILES_OPS_TOKEN", "files.ops_token", "operations token for `publish --permanent`"),
     setting("IDFON_MCP_COMMAND", "mcp.command", "local MCP server inbound idfon/mcp/1 streams splice to"),
+    setting("IDFON_MCP_FILES_DIR", "mcp.files_dir", "the one folder `idfon mcp server` tools share from and save to without asking (default: ~/idfon-files)"),
     setting("IDFON_IDLE_EXIT_SECS", "daemon.idle_exit_secs", "auto-started daemon idle shutdown, seconds (0 = never)"),
     setting("IDFON_ENDPOINT_PORT", "endpoint.port", "UDP port to pin the endpoint to, so its address survives restarts"),
     setting("IDFON_DIRECT_PATHS", "endpoint.direct_paths", "who may reach this device directly: contacts (default) or everyone; others use the relay (`relay-gate` builds)"),
