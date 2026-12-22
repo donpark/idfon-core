@@ -2892,9 +2892,10 @@ fn announce_devices(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
 /// doubling up to five minutes. A message from the peer, a new send to them
 /// or a resume aimed at them makes their queue due at once.
 const OUTBOX_FIRST_RETRY_SECS: u64 = 5;
-/// The longest wait is how late a message can be once the peer is back: a
-/// Mac that wakes says nothing to contacts who may not see its presence (no
-/// one, until its user turns that on), so only our own next try finds it.
+/// The longest wait is about how late a message can be once the peer is
+/// back: a Mac that wakes, or an iPhone opened by hand, says nothing to
+/// contacts who can't see its presence (everyone, until its user turns that
+/// on), so only our own next try finds it.
 const OUTBOX_MAX_RETRY_SECS: u64 = 5 * 60;
 /// How long a durable send may wait undelivered before it ends `failed`
 /// (`failure: too_old`). There is no mailbox: delivery is best effort, and

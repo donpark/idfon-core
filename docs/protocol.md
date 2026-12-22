@@ -450,19 +450,19 @@ message or control never lands before an earlier one. A round of a queue
 stops at the first send that does not get through; that send is put off
 5 s, doubling with each failed round up to five minutes (`attempts`,
 `next_attempt_at` in Unix seconds, on the operation), and the sends
-behind it wait. Five minutes is also how late a message can be once a
-peer is back without saying so: a Mac that wakes messages only the
-contacts who may see its presence. A queue goes again when its head is
-due (the daemon looks every 5 s while it runs), at daemon start, and at
-once, whatever the put-off, when the peer's own message arrives (proof
-it is reachable), when a new send to that peer is queued, or on
-`operation.resume` aimed at the peer or their room. `operation.resume`
-without a target (the apps call it on foreground and network change)
-takes only the queues whose head is due, and also drops the daemon's
-kept connections and has iroh re-check its paths. A round claims each
-send before it goes, so overlapping triggers never send one message
-twice. Cancelling a queued send (`operation.cancel`) withdraws it;
-nothing left the device.
+behind it wait. That is also about how late a message can be once a peer
+is back without saying so: a Mac that wakes, or an iPhone opened by
+hand, tells only the contacts who may see its presence. A queue goes
+again when its head is due (the daemon looks every 5 s while it runs),
+at daemon start, and at once, whatever the put-off, when the peer's own
+message arrives (proof it is reachable), when a new send to that peer is
+queued, or on `operation.resume` aimed at the peer or their room.
+`operation.resume` without a target (the apps call it on foreground and
+network change) takes only the queues whose head is due, and also drops
+the daemon's kept connections and has iroh re-check its paths. A round
+claims each send before it goes, so overlapping triggers never send one
+message twice. Cancelling a queued send (`operation.cancel`) withdraws
+it; nothing left the device.
 
 There is no mailbox, so delivery is best effort: a durable send still
 undelivered 14 days after it was queued ends `failed` (`too_old`). A send
