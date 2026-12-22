@@ -603,7 +603,7 @@ struct Store {
     #[serde(default)]
     tag_rules: Vec<idfon_protocol::TagRule>,
     /// What contacts see of you unless a tag or their own override says
-    /// otherwise (`None` = shown).
+    /// otherwise (`None` = never chosen: `Visibility::shown_by_default`).
     #[serde(default)]
     visibility: idfon_protocol::Visibility,
     /// Legacy one-shot marker of migration 1 (`schema_version`): a store
@@ -5491,8 +5491,8 @@ fn add_tag(tags: &mut Vec<String>, tag: &str) {
 }
 
 /// Whether `peer` may see `aspect` ("presence" | "photo") of you: their own
-/// override, else hidden when any of their tags hides it, else the default
-/// (shown unless turned off). docs/identity.md.
+/// override, else hidden when any of their tags hides it, else your default
+/// (`Visibility::shows`). docs/identity.md.
 fn peer_sees(state: &Store, peer: &idfon_protocol::Peer, aspect: &str) -> bool {
     // Linkability: a contact of the anonymous identity sees no photo and no
     // presence, whatever the settings. The named identity's photo, or online
@@ -5513,7 +5513,7 @@ fn peer_sees(state: &Store, peer: &idfon_protocol::Peer, aspect: &str) -> bool {
             .iter()
             .any(|rule| rule.name.eq_ignore_ascii_case(tag) && rule.hides(aspect))
     });
-    !hidden && state.visibility.choice(aspect).unwrap_or(true)
+    !hidden && state.visibility.shows(aspect)
 }
 
 fn identity_id_of(state: &Store, identity_ref: &str) -> String {
@@ -10247,17 +10247,17 @@ fn tag_delete(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     save_or_error(request, &mut state, serde_json::json!({"deleted": true}))
 }
 
-/// The defaults as the apps read them: every aspect resolved (shown unless
-/// turned off).
+/// The defaults as the apps read them: every aspect resolved
+/// (`Visibility::shows`).
 fn visibility_view(visibility: &idfon_protocol::Visibility) -> serde_json::Value {
     serde_json::json!({
-        "presence": visibility.presence.unwrap_or(true),
-        "photo": visibility.photo.unwrap_or(true),
+        "presence": visibility.shows("presence"),
+        "photo": visibility.shows("photo"),
     })
 }
 
 /// `visibility.set { presence?, photo? }` — what contacts see of you unless
-/// a tag or their own override says otherwise (D-4: "a toggle hides it").
+/// a tag or their own override says otherwise (D-4: "Online" has a toggle).
 fn visibility_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let mut state = store.lock().expect("store mutex poisoned");
     if let Some(value) = request.params.get("presence").and_then(serde_json::Value::as_bool) {
@@ -12582,6 +12582,8 @@ mod tests {
             )
             .ok
         );
+        // "Online" is off until you turn it on.
+        assert!(call("visibility.set", serde_json::json!({"presence": true})).ok);
         // Work hides presence: Ann and Ben (any tag hiding it) can't see it.
         assert!(call("tag.set", serde_json::json!({"name": "Work", "hide_presence": true})).ok);
         assert_eq!(audience("presence"), vec!["c"]);
@@ -12595,7 +12597,7 @@ mod tests {
             .ok
         );
         assert_eq!(audience("presence"), vec!["b", "c"]);
-        // The default (D-4 "a toggle hides it") hides from everyone else.
+        // Your default, turned off, hides from everyone else.
         assert!(call("visibility.set", serde_json::json!({"presence": false})).ok);
         assert_eq!(audience("presence"), vec!["b"]);
         let tags = result(call("tag.list", serde_json::json!({})));
@@ -12637,6 +12639,59 @@ mod tests {
         let ben = state.peers.iter().find(|peer| peer.id == "b").unwrap();
         assert!(ben.tags.is_empty() && ben.visibility.is_none());
         drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Nobody sees "Online" until you turn it on; your photo is shown until
+    /// you turn it off. A choice already in a store, either way, stays.
+    #[test]
+    fn online_is_hidden_until_you_turn_it_on() {
+        let dir = temp_dir("online-default");
+        let open = || {
+            let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+            let mut state = store.lock().unwrap();
+            if state.peers.is_empty() {
+                state.peers.push(test_peer("a", "default", "Ann"));
+                state.peers.push(test_peer("b", "default", "Ben"));
+            }
+            drop(state);
+            store
+        };
+        let sees = |store: &Arc<Mutex<Store>>, aspect: &str| {
+            result_of(&dispatch(
+                rpc("visibility.audience", serde_json::json!({"aspect": aspect})),
+                store,
+            ))["peers"]
+                .clone()
+        };
+        let defaults = |store: &Arc<Mutex<Store>>| {
+            result_of(&dispatch(rpc("visibility.get", serde_json::json!({})), store))["visibility"].clone()
+        };
+        let set = |store: &Arc<Mutex<Store>>, method: &str, params: serde_json::Value| {
+            assert!(dispatch(rpc(method, params), store).ok);
+        };
+
+        let store = open();
+        assert_eq!(defaults(&store), serde_json::json!({"presence": false, "photo": true}));
+        assert_eq!(sees(&store, "presence"), serde_json::json!([]));
+        assert_eq!(sees(&store, "photo"), serde_json::json!(["a", "b"]));
+        // One contact can still be let in.
+        set(
+            &store,
+            "peer.update",
+            serde_json::json!({"ref": "b", "visibility": {"presence": true}}),
+        );
+        assert_eq!(sees(&store, "presence"), serde_json::json!(["b"]));
+        // Changing the photo doesn't choose "Online" too.
+        set(&store, "visibility.set", serde_json::json!({"photo": false}));
+        assert_eq!(store.lock().unwrap().visibility.presence, None);
+
+        // An explicit choice survives a restart, on or off.
+        for choice in [true, false] {
+            set(&store, "visibility.set", serde_json::json!({"presence": choice}));
+            let reopened = open();
+            assert_eq!(defaults(&reopened)["presence"], choice);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

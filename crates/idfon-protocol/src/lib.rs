@@ -641,7 +641,7 @@ pub struct HeldMessage {
 
 /// What a contact can see of you (docs/identity.md). `None` = no choice
 /// here: the next level decides (contact override → tag rules → defaults
-/// → shown).
+/// → [`Visibility::shown_by_default`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visibility {
     /// "Online" (presence, D-4). Never "last seen".
@@ -660,6 +660,19 @@ impl Visibility {
             "photo" => self.photo,
             _ => None,
         }
+    }
+
+    /// What contacts see of an aspect nobody chose: your photo, but not
+    /// "Online". Whether you're there stays ambiguous until you turn it on
+    /// (Don, 2026-12-22; it was shown before).
+    pub fn shown_by_default(aspect: &str) -> bool {
+        aspect == "photo"
+    }
+
+    /// Your default for one aspect: your choice, else
+    /// [`Self::shown_by_default`].
+    pub fn shows(&self, aspect: &str) -> bool {
+        self.choice(aspect).unwrap_or_else(|| Self::shown_by_default(aspect))
     }
 }
 

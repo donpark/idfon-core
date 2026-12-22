@@ -99,7 +99,8 @@ state=online
 "Online" (never "last seen"). An app sends `online` when it comes to the
 front and every couple of minutes while it stays there, and `offline` when it
 leaves. It sends only to the contacts allowed to see it
-(`visibility.audience { aspect: "presence" }`, see `identity.md`), with one
+(`visibility.audience { aspect: "presence" }`, see `identity.md`; no one until
+the person turns "Online" on), with one
 attempt and never queued. The receiver shows someone as online for a few
 minutes after their last `online`, or after any message from them. A
 contact who just came online may get an `online` back, so both see each other.
@@ -213,9 +214,11 @@ and shows the phone's own name for that contact.
 - A sender rings a contact's doorbell at most once every ten minutes while
   messages wait, and not at all without their key. The edge route and its rate
   limits are in idfon-edge (`/_push/doorbell`).
-- The woken phone tells the sender it is here (`IDFON-PRESENCE/1`). The
-  sender's outbox then delivers, and the real message's notification replaces
-  the doorbell's.
+- The woken phone tells the sender it is here (`IDFON-PRESENCE/1`):
+  `state=online` only to a sender in its presence audience, `state=offline` to
+  anyone else. Any message from the phone makes the sender's outbox due, so
+  either one works, and `offline` shows nothing. The sender's outbox then
+  delivers, and the real message's notification replaces the doorbell's.
 
 ### Knock — `IDFON-KNOCK/1`
 
