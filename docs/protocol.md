@@ -500,8 +500,8 @@ id given as `subject` is taken as its account id.
 | `access.check` | `{ subject, capability }` | `{ allowed, identity, subject, capability }` |
 | `access.grant` | `{ subject, capability, conversation?, expires_at? }` | `{ grant }`. `expires_at` is epoch seconds (a string or a number) or an RFC 3339 time, stored as epoch seconds; anything else is refused. A stored expiry that doesn't read as a time counts as passed (as does one in `policy.set`). |
 | `access.revoke` | `{ subject, capability }` | `{}` |
-| `access.ticket` | `{ subject, capabilities: [..], expires_at?, path_scope?, conversation? }` | `{ ticket }` — an `rcan` delegation token (base32), subject-bound; a signature-valid ticket satisfies the receive gate |
-| `access.ticket.revoke` | `{ ticket_id }` | `{ ticket_id, issuer, revoked }` |
+| `access.ticket` | `{ subject, capabilities: [..], expires_at?, path_scope?, conversation? }` | `{ ticket }` — an `rcan` delegation token (base32), subject-bound; a signature-valid ticket satisfies the receive gate. Presented in a message, it also grants its capabilities to the sender until it expires (the grant names it in `ticket_id`; a later ticket that lasts longer extends it); a `resource.read` with a `path_scope` grants nothing and only works where the ticket itself is presented |
+| `access.ticket.revoke` | `{ ticket_id }` | `{ ticket_id, issuer, revoked }` — refuses the ticket from now on and drops the grants it made |
 
 Capabilities are **open namespaced strings**, not a closed enum: the built-ins
 are `message.send`, `message.receive`, `voice.message.send`,
