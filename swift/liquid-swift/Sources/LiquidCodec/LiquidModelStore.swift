@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// Where the models live, whether they are complete, and how they get there: the content-addressed pack on the
 /// idfon edge (`<base>/pack.json` plus `<base>/sha256/<hash>`, the PhononPack format). One place for the file list, so install and load agree.
@@ -23,10 +24,14 @@ public enum LiquidModelStore {
     /// docs/liquidcodec.md, 2026-12-19), so this is enforced here, not only by their path check before they start.
     public static let session: URLSession = {
         let configuration = URLSessionConfiguration.default
-        configuration.allowsExpensiveNetworkAccess = false
-        configuration.allowsConstrainedNetworkAccess = false
+        keepOffExpensiveNetworks(configuration)
         return URLSession(configuration: configuration)
     }()
+
+    static func keepOffExpensiveNetworks(_ configuration: URLSessionConfiguration) {
+        configuration.allowsExpensiveNetworkAccess = false
+        configuration.allowsConstrainedNetworkAccess = false
+    }
 
     /// What must stay free after a download, in bytes: the pack is never worth filling a device, so an install
     /// without room for the pack plus this much fails, and the app tries again later. 2 GB, the level below which
@@ -59,12 +64,16 @@ public enum LiquidModelStore {
     /// is not an error. `progress` gets the fraction of bytes in hand (0...1). Cancelling the calling task stops it
     /// between files or mid-fetch; what it fetched stays staged for the next attempt, or for `remove`.
     ///
+    /// With `files`, the pack's files (not the manifest) are fetched through it instead of `session`, which keeps
+    /// going while the app is suspended.
+    ///
     /// Fetches go through `session` (never cellular or Low Data Mode). A pack that would leave less than
     /// `minimumFree` bytes free on the volume is not fetched (`Failure`). The staged tree, and so the installed
     /// one, is excluded from backups: the pack downloads again on any device.
     public static func install(
         from base: URL = defaultPackURL, to directory: URL = defaultDirectory,
-        session: URLSession = LiquidModelStore.session, minimumFree: Int64 = minimumFreeAfter,
+        session: URLSession = LiquidModelStore.session, files fetch: LiquidPackFetch? = nil,
+        minimumFree: Int64 = minimumFreeAfter,
         progress: @Sendable (Double) -> Void = { _ in }
     ) async throws {
         let fm = FileManager.default
@@ -83,16 +92,39 @@ public enum LiquidModelStore {
         }
 
         let needed = Int64(want.totalBytes)
-        guard hasRoom(available: availableCapacity(near: directory), needed: needed, keeping: minimumFree) else {
-            throw Failure(message: "not enough free space for the \(needed / 1_000_000) MB pack")
+        let available = availableCapacity(near: directory)
+        guard hasRoom(available: available, needed: needed, keeping: minimumFree) else {
+            throw Failure(
+                message: "not enough free space for the \(needed / 1_000_000) MB pack: "
+                    + "\((available ?? 0) / 1_000_000) MB free, \(minimumFree / 1_000_000) MB must stay free")
         }
 
         let staging = directory.deletingLastPathComponent()
             .appendingPathComponent("\(directory.lastPathComponent).partial-\(want.built)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         excludeFromBackup(staging)
+        if let fetch {
+            // A staged file from an interrupted attempt, or one that landed while nobody waited, counts when it
+            // verifies.
+            let missing = try want.files.filter { !(try matches(staging.appendingPathComponent($0.path), $0)) }
+            let byPath = Dictionary(uniqueKeysWithValues: missing.map { ("\(staging.lastPathComponent)/\($0.path)", $0) })
+            let sizes = OSAllocatedUnfairLock(initialState: want.totalBytes - missing.reduce(0) { $0 + $1.size })
+            try await fetch.fetch(missing.map {
+                .init(
+                    url: base.appendingPathComponent("sha256/\($0.sha256)"),
+                    path: "\(staging.lastPathComponent)/\($0.path)")
+            }) { landed in
+                guard let file = byPath[landed.path] else { return }
+                try verify(staging.appendingPathComponent(file.path), file)
+                let done = sizes.withLock { done in
+                    done += file.size
+                    return done
+                }
+                progress(Double(done) / Double(max(want.totalBytes, 1)))
+            }
+        }
         var done = 0
-        for file in want.files {
+        for file in want.files where fetch == nil {
             try Task.checkCancellation()
             let dest = staging.appendingPathComponent(file.path)
             // A staged file from an interrupted attempt counts when it verifies.
@@ -103,10 +135,7 @@ public enum LiquidModelStore {
                 try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? fm.removeItem(at: dest)
                 try fm.moveItem(at: tmp, to: dest)
-                guard try matches(dest, file) else {
-                    try? fm.removeItem(at: dest)
-                    throw Failure(message: "\(file.path): size or SHA-256 mismatch")
-                }
+                try verify(dest, file)
             }
             done += file.size
             progress(Double(done) / Double(max(want.totalBytes, 1)))
@@ -129,8 +158,10 @@ public enum LiquidModelStore {
         return available - needed >= reserve
     }
 
-    /// Free space for data that is not essential (`volumeAvailableCapacityForOpportunisticUsage`) on the volume
-    /// that holds `url`, asked of its nearest existing ancestor (Application Support may not exist yet).
+    /// Free space on the volume that holds `url`, asked of its nearest existing ancestor (Application Support may
+    /// not exist yet): what iOS makes available for something the person needs, its caches cleared. The figure for
+    /// data that is not essential (`…ForOpportunisticUsage`) kept every download from starting on a phone with
+    /// 11 GB free by this one, and calls stayed on Opus (2026-12-22).
     static func availableCapacity(near url: URL) -> Int64? {
         var probe = url
         while !FileManager.default.fileExists(atPath: probe.path) {
@@ -138,8 +169,11 @@ public enum LiquidModelStore {
             if parent.path == probe.path { return nil }
             probe = parent
         }
-        return (try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForOpportunisticUsageKey]))?
-            .volumeAvailableCapacityForOpportunisticUsage
+        let values = try? probe.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        // Some volumes answer 0 for it: then what is free as it stands.
+        if let available = values?.volumeAvailableCapacityForImportantUsage, available > 0 { return available }
+        return values?.volumeAvailableCapacity.map(Int64.init)
     }
 
     /// Out of iCloud and computer backups (iOS) and Time Machine (mac). The flag moves with the directory, so the
@@ -202,7 +236,15 @@ public enum LiquidModelStore {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined() == file.sha256
     }
 
-    private static func check(_ response: URLResponse, _ what: String) throws {
+    /// Refuse, and delete, a fetched file that is not `file`.
+    private static func verify(_ url: URL, _ file: Manifest.File) throws {
+        guard try matches(url, file) else {
+            try? FileManager.default.removeItem(at: url)
+            throw Failure(message: "\(file.path): size or SHA-256 mismatch")
+        }
+    }
+
+    static func check(_ response: URLResponse?, _ what: String) throws {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw Failure(message: "\(what): HTTP \(code)")

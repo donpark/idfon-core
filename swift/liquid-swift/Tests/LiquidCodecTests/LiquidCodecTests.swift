@@ -292,6 +292,117 @@ final class LiquidDownloadGuardTests: XCTestCase {
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
     }
+
+    /// Room is judged by what iOS frees for something needed. The figure for data that is not essential kept a
+    /// phone with 11 GB free from ever starting the download (2026-12-22).
+    func testRoomIsWhatIOSMakesAvailable() throws {
+        let here = FileManager.default.temporaryDirectory
+        let important = try XCTUnwrap(
+            here.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                .volumeAvailableCapacityForImportantUsage)
+        try XCTSkipIf(important == 0, "this volume does not say")
+        let available = try XCTUnwrap(LiquidModelStore.availableCapacity(near: here.appendingPathComponent("not/there")))
+        XCTAssertEqual(Double(available), Double(important), accuracy: 1e9)
+    }
+
+    // MARK: - Downloads that go on while the app is suspended
+
+    /// `LiquidPackFetch` on the stub's session: a background session takes no stub, but its delegate is the same.
+    private func stubFetch(root: URL) -> LiquidPackFetch {
+        LiquidPackFetch(root: root, configuration: stubSession().configuration)
+    }
+
+    func testTheBackgroundSessionKeepsTheRules() {
+        let configuration = LiquidPackFetch.background(identifier: "liquid.test")
+        XCTAssertFalse(configuration.allowsExpensiveNetworkAccess)
+        XCTAssertFalse(configuration.allowsConstrainedNetworkAccess)
+        XCTAssertFalse(configuration.isDiscretionary)
+        XCTAssertTrue(configuration.sessionSendsLaunchEvents)
+    }
+
+    func testAPackInstallsThroughTheBackgroundFetch() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let progress = ProgressLog()
+        try await LiquidModelStore.install(
+            from: PackStub.base, to: dir, session: stubSession(), files: stubFetch(root: root), minimumFree: 0
+        ) { progress.append($0) }
+        XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+        XCTAssertNotNil(LiquidModelStore.installedManifest(at: dir))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["LiquidCodec"], "nothing left beside")
+        XCTAssertEqual(progress.all.count, LiquidModelStore.files.count)
+        XCTAssertEqual(try XCTUnwrap(progress.all.last), 1, accuracy: 1e-9)
+    }
+
+    /// A file the edge refuses fails the install and says why; what landed stays for the next attempt, which
+    /// fetches only the rest, through the same session.
+    func testAFailedFileSaysWhyAndTheNextAttemptGoesOn() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        defer { PackStub.refuse(nil) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let fetch = stubFetch(root: root)
+        let install = { [self] in
+            try await LiquidModelStore.install(
+                from: PackStub.base, to: dir, session: stubSession(), files: fetch, minimumFree: 0)
+        }
+        // The last one asked for, so the others have landed.
+        let last = LiquidModelStore.files.sorted().last!
+        PackStub.refuse(last)
+        do {
+            try await install()
+            XCTFail("an install missing a file must fail")
+        } catch {
+            XCTAssertTrue(LiquidCodecService.describe(error).contains("HTTP 404"), "\(error)")
+        }
+        XCTAssertFalse(LiquidModelStore.isInstalled(at: dir))
+
+        PackStub.refuse(nil)
+        PackStub.forgetRequests()
+        try await install()
+        XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+        XCTAssertEqual(PackStub.requests, 2, "the manifest and the one file missing")
+    }
+
+    /// Turning the switch off mid-download stops it.
+    func testACancelledBackgroundFetchStops() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let fetch = stubFetch(root: root)
+        let session = stubSession()
+        PackStub.stall(true)
+        defer { PackStub.stall(false) }
+        let task = Task {
+            try await LiquidModelStore.install(from: PackStub.base, to: dir, session: session, files: fetch, minimumFree: 0)
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("a cancelled install must not finish")
+        } catch {}
+        XCTAssertFalse(LiquidModelStore.isInstalled(at: dir))
+    }
+
+    /// Soon at first, then hourly for as long as it takes: nobody has to notice and tap anything.
+    func testAFailedDownloadIsTriedAgainLessAndLessOften() {
+        let delays = (1...6).map(LiquidCodecService.retryDelay(afterFailures:))
+        XCTAssertEqual(delays, [60, 300, 900, 3_600, 3_600, 3_600].map { .seconds($0) })
+    }
+
+    func testTheReasonCarriesTheSystemsCode() {
+        XCTAssertTrue(LiquidCodecService.describe(URLError(.notConnectedToInternet)).contains("NSURLErrorDomain -1009"))
+        XCTAssertEqual(LiquidCodecService.describe(LiquidModelStore.Failure(message: "no room")), "no room")
+    }
+}
+
+final class ProgressLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Double] = []
+    func append(_ value: Double) { lock.withLock { values.append(value) } }
+    var all: [Double] { lock.withLock { values } }
 }
 
 /// Serves a tiny pack: `pack.json` and each file by its SHA-256.
@@ -309,16 +420,32 @@ final class PackStub: URLProtocol {
         return try! JSONEncoder().encode(LiquidModelStore.Manifest(built: 1, files: files))
     }
 
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var refused: String?
+    nonisolated(unsafe) private static var stalled = false
+    nonisolated(unsafe) private static var asked = 0
+    /// Answer 404 for `name` (nil: for none).
+    static func refuse(_ name: String?) { lock.withLock { refused = name } }
+    /// Never answer for a file.
+    static func stall(_ on: Bool) { lock.withLock { stalled = on } }
+    static func forgetRequests() { lock.withLock { asked = 0 } }
+    static var requests: Int { lock.withLock { asked } }
+
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == base.host }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         let url = request.url!
+        let (refused, stalled) = Self.lock.withLock {
+            Self.asked += 1
+            return (Self.refused, Self.stalled)
+        }
         let body: Data?
         if url.lastPathComponent == "pack.json" {
             body = Self.manifest
         } else {
-            body = Self.blobs.values.first { Self.sha($0) == url.lastPathComponent }
+            if stalled { return }
+            body = Self.blobs.first { $0.key != refused && Self.sha($0.value) == url.lastPathComponent }?.value
         }
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

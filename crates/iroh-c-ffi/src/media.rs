@@ -834,6 +834,8 @@ struct Capture {
     audio_queue: Mutex<Option<Arc<Mutex<VecDeque<f32>>>>>,
     /// The newest pushed camera frame, waiting for the encoder.
     video_queue: Mutex<Option<PushedFrame>>,
+    /// Told when a frame is parked in `video_queue`.
+    video_parked: tokio::sync::watch::Sender<()>,
     /// Shared monotonic origin for the call's audio and video track timestamps.
     epoch: Mutex<Option<std::time::Instant>>,
     video_pts: Mutex<VideoPtsClock>,
@@ -871,6 +873,7 @@ impl Capture {
             max_burst: AtomicUsize::new(0),
             audio_queue: Mutex::new(None),
             video_queue: Mutex::new(None),
+            video_parked: tokio::sync::watch::Sender::new(()),
             epoch: Mutex::new(None),
             video_pts: Mutex::new(VideoPtsClock::default()),
             underruns: AtomicU64::new(0),
@@ -981,6 +984,7 @@ impl Capture {
             |epoch| lock(&self.video_pts).map(source, pts_ms, epoch, now),
         );
         *lock(&self.video_queue) = Some((width, height, pixels, pts_us));
+        self.video_parked.send_replace(());
     }
 }
 
@@ -1996,11 +2000,16 @@ fn audio_stream(
 
 /// The call's camera pump: the newest parked frame, while the call sends video
 /// and someone watches it. A frame parked while nobody watches is dropped
-/// unconverted: the encoders idle then, and so does this.
+/// unconverted: the encoders idle then, and so does this. It waits for a
+/// frame to be parked: every call publishes a video track, and polling for
+/// one woke the phone 100 times a second with the camera off.
 fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
-    Box::pin(unfold(capture, |capture| async move {
+    let mut parked = capture.video_parked.subscribe();
+    // A frame parked before this stream opened is its first.
+    parked.mark_changed();
+    Box::pin(unfold((capture, parked), |(capture, mut parked)| async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            parked.changed().await.ok()?;
             if !capture.sending_video() {
                 continue;
             }
@@ -2014,7 +2023,7 @@ fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
             let size = Size { width, height };
             let surface = Surface::rgba(&pixels, size).ok()?;
             let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
-            return Some((VideoFrame::new(timestamp, surface), capture));
+            return Some((VideoFrame::new(timestamp, surface), (capture, parked)));
         }
     }))
 }
@@ -4755,7 +4764,24 @@ mod tests {
         assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
         let ticket: super::BroadcastTicket = call.publish(AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
         // Nothing pushed: the send pump sends silence, which the encode
-        // withholds. Subscribe past its first packets, as a late joiner.
+        // withholds after its first packets. It encodes only while someone
+        // listens, so one far side does already; subscribe past those
+        // packets, as a late joiner.
+        let first = TestCall::open();
+        assert_eq!(
+            super::start_listen_leg(
+                &first.call,
+                remote_listener(&call),
+                ticket.clone(),
+                Some(publisher_addr(call.handle))
+            ),
+            0,
+            "subscribe"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::media_live_state(first.handle) != super::SUB_PLAYING && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         std::thread::sleep(std::time::Duration::from_secs(1));
         assert_eq!(
             super::start_listen_leg(
@@ -4790,8 +4816,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(
-            super::PAUSE_REFRESHES.load(std::sync::atomic::Ordering::Relaxed) > refreshes,
-            "the pause backstop refreshed the subscription"
+            super::PAUSE_REFRESHES.load(std::sync::atomic::Ordering::Relaxed) >= refreshes + 2,
+            "the pause backstop refreshed both subscriptions"
         );
         assert_eq!(decoded(), before, "nothing was heard: the talker is silent");
         // And the talker is heard once they speak.
@@ -4804,6 +4830,7 @@ mod tests {
         assert_eq!(super::media_live_state(call.handle), super::SUB_PLAYING);
         super::media_live_stop(call.handle);
         super::media_live_unsubscribe(call.handle);
+        super::media_live_unsubscribe(first.handle);
         clear_playback_cb();
     }
 

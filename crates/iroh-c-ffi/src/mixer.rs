@@ -9,7 +9,9 @@
 //! With one member there is nothing to mix: its audio passes straight to the
 //! shell on the leg's own pacing thread, so a 1:1 call pays none of the mix's
 //! prebuffer (two 20 ms chunks plus up to a 10 ms tick). The mix takes over
-//! when a second member joins, and hands back when one is left.
+//! when a second member joins, and hands back when one is left. Until then
+//! the mixer's thread sleeps: it used to tick through every 1:1 call, 100
+//! wakeups a second for nothing.
 //!
 //! The device fallback needs none of this: moq's playback `Engine` already
 //! mixes every sink opened on it, so legs share one engine instead.
@@ -21,7 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Output rate. Every leg decodes to 48 kHz f32.
@@ -58,11 +60,17 @@ struct Member {
 struct Inner {
     // carried-state: scope=leg, ends=MemberInput::drop removes the member when its leg ends
     members: Mutex<HashMap<u64, Member>>,
+    /// Signaled, under `members`, when there may be something to mix, and at
+    /// the stop.
+    wake: Condvar,
     /// Output channels, fixed by the first member (1 or 2).
     channels: Mutex<Option<u32>>,
     stop: AtomicBool,
     next_id: AtomicU64,
     sink: Sink,
+    /// Ticks the thread ran.
+    #[cfg(test)]
+    ticks: AtomicU64,
 }
 
 /// The running mixer. Dropping it stops the thread.
@@ -81,10 +89,13 @@ impl Mixer {
     pub(crate) fn start(sink: Sink) -> Self {
         let inner = Arc::new(Inner {
             members: Mutex::new(HashMap::new()),
+            wake: Condvar::new(),
             channels: Mutex::new(None),
             stop: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             sink,
+            #[cfg(test)]
+            ticks: AtomicU64::new(0),
         });
         let thread_inner = inner.clone();
         let thread = std::thread::Builder::new()
@@ -157,7 +168,12 @@ impl Mixer {
 
 impl Drop for Mixer {
     fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::Relaxed);
+        {
+            // Under the lock, so the thread is either waiting or yet to look.
+            let _members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
+            self.inner.stop.store(true, Ordering::Relaxed);
+        }
+        self.inner.wake.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -241,6 +257,10 @@ impl MemberInput {
             let excess = member.queue.len() - max;
             member.queue.drain(..excess);
         }
+        // Two or more are heard: only here does the mix have work, whether a
+        // member joined or a held one came back.
+        drop(members);
+        self.inner.wake.notify_one();
     }
 }
 
@@ -266,7 +286,25 @@ fn run(inner: Arc<Inner>) {
     // Limiter gain: drops at once when several loud members would clip, and
     // recovers slowly, so the mix stays clean instead of distorting.
     let mut gain = 1.0f32;
-    while !inner.stop.load(Ordering::Relaxed) {
+    loop {
+        {
+            let mut members = inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut waited = false;
+            // One audible member passes through on its own thread (see `push`).
+            while !inner.stop.load(Ordering::Relaxed) && members.values().filter(|member| member.audible()).count() < 2
+            {
+                members = inner.wake.wait(members).unwrap_or_else(|poison| poison.into_inner());
+                waited = true;
+            }
+            if waited {
+                next = Instant::now() + TICK;
+            }
+        }
+        if inner.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(test)]
+        inner.ticks.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);
@@ -285,7 +323,7 @@ fn run(inner: Arc<Inner>) {
         let mut any = false;
         {
             let mut members = inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
-            // One audible member passes through on its own thread (see `push`).
+            // One left since the tick began: it passes through now.
             if members.values().filter(|member| member.audible()).count() < 2 {
                 continue;
             }
@@ -397,6 +435,38 @@ mod tests {
         // Delivered at once, on the pushing thread: no prebuffer, no tick.
         assert_eq!(out.lock().unwrap().len(), 960);
         assert!(mixer.inner.members.lock().unwrap()[&a.id].queue.is_empty());
+    }
+
+    /// Nothing to mix, nothing to wake for: a 1:1 call, or a second member on
+    /// hold. The mix starts again as soon as two are heard.
+    #[test]
+    fn the_mixer_sleeps_until_two_members_are_heard() {
+        let (sink, out) = collect();
+        let mixer = Mixer::start(sink);
+        let ticks = || mixer.inner.ticks.load(Ordering::Relaxed);
+        let a = add(&mixer, "a", 1);
+        let heard = Arc::new(AtomicBool::new(false));
+        let b = mixer.add(2, "b", 1, heard.clone());
+        for _ in 0..3 {
+            a.push(&[0.25; 960], 1);
+            b.push(&[0.25; 960], 1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ticks(), 0, "one member is heard");
+        heard.store(true, Ordering::Relaxed);
+        out.lock().unwrap().clear();
+        for _ in 0..5 {
+            a.push(&[0.25; 960], 1);
+            b.push(&[0.25; 960], 1);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let peak = out.lock().unwrap().iter().cloned().fold(0.0f32, f32::max);
+        assert!((peak - 0.5).abs() < 1e-3, "both are heard: {peak}");
+        drop(b);
+        std::thread::sleep(TICK * 3);
+        let settled = ticks();
+        std::thread::sleep(TICK * 5);
+        assert_eq!(ticks(), settled, "one member again");
     }
 
     #[test]

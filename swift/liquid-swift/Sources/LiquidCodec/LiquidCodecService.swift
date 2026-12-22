@@ -4,7 +4,8 @@ import Foundation
 ///
 /// Policy: the codec is made ready as soon as the app wants it (the user turned it on, or an incoming call carries
 /// it), not when a call starts; a call that finds it still on the way waits for it (`ready()`, no timeout). Only a
-/// failure (download, verification, Core ML load) falls back. Once loaded, `onReady` hands the codec to the app,
+/// failure (download, verification, Core ML load) falls back. A download that failed is tried again by itself, less
+/// and less often (`retryDelay`), until the pack is in. Once loaded, `onReady` hands the codec to the app,
 /// which registers its callbacks with the media stack. `remove()` deletes the pack when the user turns it off.
 public actor LiquidCodecService {
     public enum State: Sendable, Equatable {
@@ -22,21 +23,29 @@ public actor LiquidCodecService {
     private var refresh: Task<Void, Never>?
     /// A `remove` in flight; `prepare` and `ready` start only after it.
     private var removal: Task<Void, Error>?
+    /// The next attempt at a download that failed, waiting its turn.
+    private var retry: Task<Void, Never>?
+    /// Downloads that failed in a row.
+    private var failures = 0
     private let base: URL
     private let directory: URL
+    private let fetch: LiquidPackFetch?
     private let onReady: @Sendable (LiquidCallCodec) async -> Void
     private let onState: @Sendable (State) -> Void
 
     /// - Parameters:
+    ///   - fetch: how the pack's files download, for one that goes on while the app is suspended (iOS).
     ///   - onReady: called once per successful load (register the callbacks here; keep `codec` alive).
     ///   - onState: every state change, for UI; may be called from any task.
     public init(
         base: URL = LiquidModelStore.defaultPackURL, directory: URL = LiquidModelStore.defaultDirectory,
+        fetch: LiquidPackFetch? = nil,
         onReady: @escaping @Sendable (LiquidCallCodec) async -> Void,
         onState: @escaping @Sendable (State) -> Void = { _ in }
     ) {
         self.base = base
         self.directory = directory
+        self.fetch = fetch
         self.onReady = onReady
         self.onState = onState
         self.state = .absent
@@ -63,14 +72,17 @@ public actor LiquidCodecService {
 
     private func start() -> Task<LiquidCallCodec, Error> {
         if let task { return task }
-        let base = base, directory = directory
+        retry?.cancel()
+        retry = nil
+        let base = base, directory = directory, fetch = fetch
         let task = Task<LiquidCallCodec, Error> {
             do {
                 if !LiquidModelStore.isInstalled(at: directory) {
                     set(.downloading(0))
-                    try await LiquidModelStore.install(from: base, to: directory) { fraction in
+                    try await LiquidModelStore.install(from: base, to: directory, files: fetch) { fraction in
                         Task { await self.set(.downloading(fraction)) }
                     }
+                    failures = 0
                 } else {
                     // Installed: load first (calls must not wait on the network), then refresh in the background.
                     startRefresh()
@@ -86,13 +98,44 @@ public actor LiquidCodecService {
                 return loaded
             } catch {
                 // A cancel comes only from `remove`, which reports `.absent` itself.
-                if !Task.isCancelled { set(.failed(error.localizedDescription)) }
+                if !Task.isCancelled {
+                    set(.failed(Self.describe(error)))
+                    if !LiquidModelStore.isInstalled(at: directory) { scheduleRetry() }
+                }
                 self.task = nil  // let the next prepare/ready retry
                 throw error
             }
         }
         self.task = task
         return task
+    }
+
+    /// How long after `failures` failed downloads in a row the next one starts: soon at first (a network that was
+    /// just joined), then once an hour (no room, the edge down). Each costs one small request.
+    public static func retryDelay(afterFailures failures: Int) -> Duration {
+        switch failures {
+        case ...1: return .seconds(60)
+        case 2: return .seconds(5 * 60)
+        case 3: return .seconds(15 * 60)
+        default: return .seconds(60 * 60)
+        }
+    }
+
+    private func scheduleRetry() {
+        failures += 1
+        let delay = Self.retryDelay(afterFailures: failures)
+        retry = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self.prepare()
+        }
+    }
+
+    /// Why it failed, for the log: what the system says, and its code, which survives translation.
+    static func describe(_ error: Error) -> String {
+        if let failure = error as? LiquidModelStore.Failure { return failure.message }
+        let ns = error as NSError
+        return "\(error.localizedDescription) (\(ns.domain) \(ns.code))"
     }
 
     private func startRefresh() {
@@ -108,6 +151,9 @@ public actor LiquidCodecService {
         let task = task, refresh = refresh, directory = directory
         task?.cancel()
         refresh?.cancel()
+        retry?.cancel()
+        retry = nil
+        failures = 0
         self.task = nil
         self.refresh = nil
         codec = nil
