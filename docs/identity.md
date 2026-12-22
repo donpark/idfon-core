@@ -125,7 +125,9 @@ wins:
    them all.
 2. Any of the contact's tags hides it (`hide_presence` / `hide_photo`).
 3. Your default: `visibility.set { presence?, photo? }`. `visibility.get` reads
-   it. Both aspects are shown unless turned off.
+   it. Until you choose, your photo is shown and "Online" is not (Don,
+   2026-12-22: whether you're there stays ambiguous). A choice made before
+   that change stays; a store that never chose now reads as hidden.
 
 `visibility.audience { aspect }` → `{ peers: [id] }` lists who may see an
 aspect. The apps send presence and the photo only to that list, leaving out

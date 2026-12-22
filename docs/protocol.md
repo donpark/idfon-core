@@ -116,7 +116,7 @@ See `docs/identity.md`.
 | `tag.set` | `{ name, hide_presence?, hide_photo? }` | `{ tag }` |
 | `tag.rename` | `{ name, to }` | `{ renamed: true }` |
 | `tag.delete` | `{ name }` | `{ deleted: true }` |
-| `visibility.get` | — | `{ visibility: {presence, photo} }` (your defaults) |
+| `visibility.get` | — | `{ visibility: {presence, photo} }` (your defaults; never chosen: `presence` false, `photo` true) |
 | `visibility.set` | `{ presence?, photo? }` | `{ visibility }` |
 | `visibility.audience` | `{ aspect: "presence" \| "photo" }` | `{ aspect, peers: [id] }` — who may see it |
 

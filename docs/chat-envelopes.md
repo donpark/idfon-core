@@ -99,7 +99,8 @@ state=online
 "Online" (never "last seen"). An app sends `online` when it comes to the
 front and every couple of minutes while it stays there, and `offline` when it
 leaves. It sends only to the contacts allowed to see it
-(`visibility.audience { aspect: "presence" }`, see `identity.md`), with one
+(`visibility.audience { aspect: "presence" }`, see `identity.md`; no one until
+the person turns "Online" on), with one
 attempt and never queued. The receiver shows someone as online for a few
 minutes after their last `online`, or after any message from them. A
 contact who just came online may get an `online` back, so both see each other.
