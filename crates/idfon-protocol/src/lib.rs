@@ -303,8 +303,9 @@ pub struct Operation {
     pub durable: bool,
     /// Outbox rounds a durable send has failed so far (reset when it is
     /// delivered), and when the next may start (Unix seconds): 5 s after
-    /// the first failure, doubling up to an hour. A message from the peer,
-    /// a new send to them or a resume aimed at them makes it due at once.
+    /// the first failure, doubling up to five minutes. A message from the
+    /// peer, a new send to them or a resume aimed at them makes it due at
+    /// once.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
