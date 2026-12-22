@@ -375,6 +375,20 @@ fn block_on_runtime<F: std::future::Future>(future: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
 }
 
+/// Runs a sync request handler that may block for as long as its caller asked
+/// (`live.answer` waits for a call, `blob.get` for a file). On a worker of a
+/// multi-thread runtime, that worker first hands its other tasks off: blocked
+/// as it was, it could take the runtime's I/O with it, and then nothing on the
+/// endpoint moved until the request was done. Anywhere else the call just runs.
+fn blocking<T>(call: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(call)
+        }
+        _ => call(),
+    }
+}
+
 /// How `identity`'s endpoint reaches a peer at `endpoints` right now
 /// (`peer_path`): `Unknown` without a bound iroh transport (the fake one, or
 /// still starting), never a guess.
@@ -2640,7 +2654,12 @@ async fn handle_request(
         let identity = request_identity(&request);
         return encode_json(&provider_stop(&request, store, &identity)).map_err(io::Error::other);
     }
-    let response = dispatch_with_transport(request, store, transport);
+    // WARNING: Regression Zone. `idfon recv --stream` waiting for a call froze
+    // its daemon until the wait was over, so the call it waited for could not
+    // connect (2026-12-22). Check:
+    // `a_request_that_waits_leaves_the_daemon_running`, and the 1:1 halves of
+    // idfon-sdk `scripts/stream-e2e.sh` and `video-e2e.sh`.
+    let response = blocking(|| dispatch_with_transport(request, store, transport));
     encode_json(&response).map_err(io::Error::other)
 }
 
@@ -16983,6 +17002,57 @@ mod tests {
         drop(store);
         let store = Store::load(&dir).unwrap();
         assert!(store.sessions.is_empty(), "rows of an earlier process are dropped");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A request may wait a long time (`live.answer` for a call): everything
+    /// else on the daemon goes on meanwhile. One worker, so a request that
+    /// holds it holds everything.
+    #[test]
+    fn a_request_that_waits_leaves_the_daemon_running() {
+        no_relay();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = temp_dir("waiting-request");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (response, ticks) = runtime.block_on(async {
+            let manager = idfon_core::transport::TransportManager::bind(None, None).await.unwrap();
+            let caller = manager.current("default").unwrap().endpoint().id().to_string();
+            let transport = Arc::new(TransportMode::Iroh(Arc::new(manager)));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let counting = Arc::clone(&ticks);
+            let ticker = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    counting.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: "answer".into(),
+                method: "live.answer".into(),
+                params: serde_json::json!({"from": caller, "wait": 1}),
+            };
+            // As the socket serves it: on a worker of the daemon's runtime.
+            let frame = tokio::spawn(async move { handle_request(request, &store, Some(&transport)).await })
+                .await
+                .unwrap()
+                .unwrap();
+            ticker.abort();
+            let response: Response = serde_json::from_slice(&frame).unwrap();
+            (response, ticks.load(Ordering::Relaxed))
+        });
+        assert!(
+            matches!(&response.body, ResponseBody::Failure { error, .. } if error.message.contains("no incoming call")),
+            "it waited for a call: {response:?}"
+        );
+        assert!(
+            ticks > 20,
+            "the daemon stood still while the request waited: {ticks} ticks in 1 s"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
