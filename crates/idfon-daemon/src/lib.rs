@@ -5628,13 +5628,25 @@ fn room_matches(room: &idfon_protocol::Room, room_ref: &str) -> bool {
 /// Join a room's gossip topic and feed received signed envelopes through the
 /// ordinary message receiver. A missing/unjoined topic is intentionally not an
 /// error: room.send falls back to direct fan-out.
-/// A room message as `message.receive` takes it, for `identity`. The
-/// content is whatever a room member published, so what only the transport
-/// may say goes: `remote_endpoint_addr` and `remote_endpoint_id` claim the
-/// sender's own connection (contact requests, swap tokens, device checks).
-fn gossip_receive_request(content: &[u8], identity: &str) -> Option<Request> {
+/// A message from `room_id`'s topic as `message.receive` takes it, for
+/// `identity`. The content is whatever a room member published, so what only
+/// the transport may say goes: `remote_endpoint_addr` and
+/// `remote_endpoint_id` claim the sender's own connection (contact requests,
+/// swap tokens, device checks).
+///
+/// `None` unless the message was signed for this room. A signature names its
+/// sender but not its recipient, and gossip has no sender's connection to
+/// check (`devices::vouches`), so anyone in the room could otherwise pass on
+/// a message a contact sent them 1:1, a call invite included, and it would
+/// arrive as that contact's. `conversation` is signed, so a relayer can't
+/// change it.
+fn gossip_receive_request(content: &[u8], identity: &str, room_id: &str) -> Option<Request> {
     let mut params = serde_json::from_slice::<serde_json::Value>(content).ok()?;
     let object = params.as_object_mut()?;
+    if object.get("conversation").and_then(serde_json::Value::as_str) != Some(room_id) {
+        tracing::warn!(target: "idfon.daemon", room = %room_id, "room gossip dropped: a message not signed for this room");
+        return None;
+    }
     for param in [REMOTE_ADDR_PARAM, REMOTE_ID_PARAM] {
         object.remove(param);
         object.remove(&format!("{param}_bytes"));
@@ -5749,7 +5761,7 @@ fn install_gossip_topic<E: Send + 'static>(
                 let GossipEvent::Received(message) = event else {
                     continue;
                 };
-                let Some(request) = gossip_receive_request(&message.content, &identity) else {
+                let Some(request) = gossip_receive_request(&message.content, &identity, &room_id) else {
                     continue;
                 };
                 let _ = receive_message(&request, &store);
@@ -15435,6 +15447,55 @@ mod tests {
         std::fs::remove_dir_all(&alice.dir).unwrap();
     }
 
+    /// Security review 2026-11-26 H2: a signature names its sender, not its
+    /// recipient, and room gossip has no sender's connection to check. A
+    /// member could pass on what a contact sent them 1:1 (or in another
+    /// room), and it arrived as that contact's message or call.
+    #[test]
+    fn room_gossip_takes_only_messages_signed_for_the_room() {
+        let alice = TicketHolder::new("gossip-room");
+        chat_grant(&alice.store, &alice.id);
+        let gossip = |text: &str, id: &str, conversation: Option<&str>, claim: Option<&str>| {
+            let message = idfon_core::sign_message(
+                &alice.key,
+                alice.id.as_str(),
+                id,
+                idfon_protocol::MessageContent::Text { text: text.into() },
+                id,
+                conversation.map(str::to_owned),
+            )
+            .unwrap();
+            let mut published = serde_json::to_value(message).unwrap();
+            if let Some(claim) = claim {
+                published["conversation"] = claim.into();
+            }
+            let content = serde_json::to_vec(&published).unwrap();
+            gossip_receive_request(&content, "default", "room-1")
+                .map(|request| receive_message(&request, &alice.store).ok)
+        };
+        assert_eq!(gossip("to the room", "g1", Some("room-1"), None), Some(true));
+        assert_eq!(gossip("just to Mallory", "g2", None, None), None);
+        assert_eq!(gossip("IDFON-LIVE/1\naction=start", "g3", None, None), None);
+        assert_eq!(gossip("to another room", "g4", Some("room-2"), None), None);
+        // Relabelled by whoever published it: the signature covers it.
+        assert_eq!(gossip("just to Mallory", "g5", None, Some("room-1")), Some(false));
+        assert_eq!(
+            gossip("to another room", "g6", Some("room-2"), Some("room-1")),
+            Some(false)
+        );
+
+        let state = alice.store.lock().unwrap();
+        let received: Vec<_> = state
+            .events
+            .iter()
+            .filter(|event| event.r#type == "message.received")
+            .map(|event| event.data["message_id"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(received, ["g1"]);
+        drop(state);
+        std::fs::remove_dir_all(&alice.dir).unwrap();
+    }
+
     #[test]
     fn duplicate_message_is_idempotent_and_conflicting_retry_is_rejected() {
         let dir = temp_dir("idempotency");
@@ -20769,12 +20830,13 @@ mod tests {
             }
             panic!("nothing sent");
         };
-        let send = |text: &str, key: &str| {
+        let send_in = |conversation: Option<&str>, text: &str, key: &str| {
             jane.rpc(
                 "message.send",
-                serde_json::json!({"to": don.peer_id, "text": text, "idempotency_key": key, "retries": 0}),
+                serde_json::json!({"to": don.peer_id, "text": text, "idempotency_key": key, "retries": 0, "conversation": conversation}),
             );
         };
+        let send = |text: &str, key: &str| send_in(None, text, key);
         let tokens = || don.store.lock().unwrap().swap_tokens.len();
 
         // Jane had Don's plain card and wrote first: held.
@@ -20830,9 +20892,9 @@ mod tests {
         assert_eq!(tokens(), 1);
 
         // Room gossip with the param added by whoever published it: dropped.
-        send(&greeting("Jane"), "j2");
+        send_in(Some("room-1"), &greeting("Jane"), "j2");
         let (_, params) = next_from_jane(Some(address_of(&jane)));
-        let request = gossip_receive_request(&serde_json::to_vec(&params).unwrap(), "default").unwrap();
+        let request = gossip_receive_request(&serde_json::to_vec(&params).unwrap(), "default", "room-1").unwrap();
         assert!(request.params.get(REMOTE_ADDR_PARAM).is_none());
         assert!(receive_message(&request, &don.store).ok);
         assert!(don
@@ -20845,7 +20907,7 @@ mod tests {
         assert_eq!(tokens(), 1);
 
         // Or as the `_bytes` form other params may take: not the transport's.
-        send(&greeting("Jane"), "j2b");
+        send_in(Some("room-1"), &greeting("Jane"), "j2b");
         let (_, mut params) = next_from_jane(None);
         let spelled: Vec<u32> = address_of(&jane).chars().map(u32::from).collect();
         params[format!("{REMOTE_ADDR_PARAM}_bytes")] = serde_json::json!(spelled);
@@ -20858,7 +20920,7 @@ mod tests {
             .iter()
             .all(|peer| peer.id != jane.peer_id));
         assert_eq!(tokens(), 1);
-        let request = gossip_receive_request(&serde_json::to_vec(&params).unwrap(), "default").unwrap();
+        let request = gossip_receive_request(&serde_json::to_vec(&params).unwrap(), "default", "room-1").unwrap();
         assert!(request.params.get(format!("{REMOTE_ADDR_PARAM}_bytes")).is_none());
 
         // Over her own connection: added, and what waited is in her chat.

@@ -78,8 +78,9 @@ The transport is invisible to the UI and history layer.
   per-recipient operations, acknowledgments, retries, and partial-failure
   visibility.
 - **Gossip path:** one signed envelope is broadcast on the room's stable gossip
-  topic. Receivers pass it through the ordinary `message.receive` validation,
-  authorization, persistence, and idempotency path.
+  topic. Receivers drop a message not signed for that room (its signed
+  `conversation`), then pass it through the ordinary `message.receive`
+  validation, authorization, persistence, and idempotency path.
 - **Fallback:** missing subscriptions and gossip broadcast failures fall back
   to direct delivery using the same signed envelope.
 - **Deduplication:** `message_id`, `idempotency_key`, and `conversation` stay

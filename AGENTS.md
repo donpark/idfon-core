@@ -274,6 +274,14 @@ reach, design the authorization first and add a negative test.
   `a_ticket_extends_only_the_grant_a_ticket_made`,
   `revoking_a_ticket_takes_back_what_it_granted`,
   `a_ticket_for_one_path_makes_no_resource_grant`.
+- **Room gossip carries only messages signed for that room.** A message's
+  signature names its sender but not its recipient. Over a direct connection
+  the sender's endpoint is checked (`devices::vouches`); gossip has no such
+  connection, so `gossip_receive_request` drops a message whose signed
+  `conversation` isn't the topic's room. Without this a member passes on what
+  a contact sent them 1:1, a call invite included, as if that contact had
+  sent it to everyone. Test:
+  `room_gossip_takes_only_messages_signed_for_the_room`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that
