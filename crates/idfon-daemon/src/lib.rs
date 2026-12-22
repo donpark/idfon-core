@@ -2889,10 +2889,14 @@ fn announce_devices(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
 
 /// The outbox's pace (docs/protocol.md "Outbox"). A round of a peer's
 /// queue that fails puts its head off: 5 s after the first failure,
-/// doubling up to an hour. A message from the peer, a new send to them or a
-/// resume aimed at them makes their queue due at once.
+/// doubling up to five minutes. A message from the peer, a new send to them
+/// or a resume aimed at them makes their queue due at once.
 const OUTBOX_FIRST_RETRY_SECS: u64 = 5;
-const OUTBOX_MAX_RETRY_SECS: u64 = 60 * 60;
+/// The longest wait is about how late a message can be once the peer is
+/// back: a Mac that wakes, or an iPhone opened by hand, says nothing to
+/// contacts who can't see its presence (everyone, until its user turns that
+/// on), so only our own next try finds it.
+const OUTBOX_MAX_RETRY_SECS: u64 = 5 * 60;
 /// How long a durable send may wait undelivered before it ends `failed`
 /// (`failure: too_old`). There is no mailbox: delivery is best effort, and
 /// a message to someone gone for two weeks is news no longer.
@@ -19175,8 +19179,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The waits double from 5 s and stay at five minutes, however long the
+    /// peer is away: someone back online without a word (a Mac that woke,
+    /// presence off) gets what waited within that.
+    #[test]
+    fn an_outbox_item_is_tried_at_least_every_five_minutes() {
+        let waits: Vec<u64> = (1..=9).map(outbox_retry_after).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(outbox_retry_after(u32::MAX), 300);
+    }
+
     /// A next try further ahead than the longest backoff came from a clock
-    /// since set back: it is due now, not after the jump.
+    /// since set back (or a build that waited up to an hour): it is due now,
+    /// not after the jump.
     #[test]
     fn a_next_try_past_the_longest_backoff_is_due() {
         let now = now_secs();
@@ -19536,7 +19551,7 @@ mod tests {
             let mut state = store.lock().unwrap();
             let mut waiting = stored_send("waiting", "k-waiting", &bob, idfon_protocol::OperationStatus::Queued);
             waiting.attempts = 9;
-            waiting.next_attempt_at = Some(now_secs() + 3600);
+            waiting.next_attempt_at = Some(now_secs() + OUTBOX_MAX_RETRY_SECS);
             state.operations.push(waiting);
         }
         assert_eq!(resume_queued(&store, &transport, None, None, false, 1), 0, "put off");
