@@ -57,22 +57,7 @@ fn main() {
         .unwrap_or_else(|| paths::socket(profile.as_deref()).display().to_string());
     let data_dir = match args.data_dir {
         Some(dir) => dir,
-        None => {
-            let data = paths::data_dir(profile.as_deref());
-            // One-time move of a pre-move profile out of /tmp, which macOS
-            // clears: the identity keys must survive a reboot.
-            let legacy = paths::legacy_data_dir(profile.as_deref());
-            match paths::migrate_legacy_data(&legacy, &data) {
-                Ok(0) => {}
-                Ok(copied) => eprintln!(
-                    "idfond: migrated {copied} items from {} to {}",
-                    legacy.display(),
-                    data.display()
-                ),
-                Err(error) => eprintln!("idfond: migration from {} failed: {error}", legacy.display()),
-            }
-            data.display().to_string()
-        }
+        None => paths::data_dir(profile.as_deref()).display().to_string(),
     };
     let socket_z = cstring(&socket, "--socket");
     let data_z = cstring(&data_dir, "--data-dir");

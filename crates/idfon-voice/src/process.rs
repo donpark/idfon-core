@@ -30,9 +30,38 @@ use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsS
 // carried-state: scope=process, ends=process exit; only makes temp names unique, steers nothing
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn temp_path(tag: &str, extension: &str) -> std::path::PathBuf {
-    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("idfon-voice-{}-{tag}-{id}.{extension}", std::process::id()))
+/// A directory for one command's files, gone when it is dropped. What was
+/// said and what will be said go through it, and the temp directory may be
+/// shared: it is made new, for this user only, so nobody can read them, put
+/// a transcript of their own in place, or have us write through a link.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        loop {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("idfon-voice-{}-{id}", std::process::id()));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                // A leftover of an earlier process, or somebody else's.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && id < 10_000 => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn shell_quote(path: &std::path::Path) -> String {
@@ -40,17 +69,15 @@ fn shell_quote(path: &std::path::Path) -> String {
 }
 
 fn run_transcribe(cmd: &str, format: AudioFormat, pcm: &[i16]) -> Result<String> {
-    let input = temp_path("stt-in", "wav");
-    let output = temp_path("stt-out", "txt");
+    let scratch = Scratch::new().context("make a directory for the STT command")?;
+    let (input, output) = (scratch.file("in.wav"), scratch.file("out.txt"));
     std::fs::write(&input, pcm_wav_bytes(format, pcm)).context("write STT input")?;
     let expanded = cmd
         .replace("{input}", &shell_quote(&input))
         .replace("{output}", &shell_quote(&output));
     let result = Command::new("/bin/sh").arg("-c").arg(&expanded).output();
-    let _ = std::fs::remove_file(&input);
     let result = result.context("run STT command")?;
     if !result.status.success() {
-        let _ = std::fs::remove_file(&output);
         return Err(anyhow!(
             "STT command failed: {}",
             String::from_utf8_lossy(&result.stderr).trim()
@@ -61,29 +88,25 @@ fn run_transcribe(cmd: &str, format: AudioFormat, pcm: &[i16]) -> Result<String>
         .ok()
         .filter(|text| !text.trim().is_empty())
         .unwrap_or_else(|| String::from_utf8_lossy(&result.stdout).to_string());
-    let _ = std::fs::remove_file(&output);
     Ok(text.trim().to_string())
 }
 
 fn run_synthesize(cmd: &str, format: AudioFormat, text: &str) -> Result<PcmChunk> {
-    let text_path = temp_path("tts-in", "txt");
-    let output = temp_path("tts-out", "wav");
+    let scratch = Scratch::new().context("make a directory for the TTS command")?;
+    let (text_path, output) = (scratch.file("in.txt"), scratch.file("out.wav"));
     std::fs::write(&text_path, text).context("write TTS input")?;
     let expanded = cmd
         .replace("{text}", &shell_quote(&text_path))
         .replace("{output}", &shell_quote(&output));
     let result = Command::new("/bin/sh").arg("-c").arg(&expanded).output();
-    let _ = std::fs::remove_file(&text_path);
     let result = result.context("run TTS command")?;
     if !result.status.success() {
-        let _ = std::fs::remove_file(&output);
         return Err(anyhow!(
             "TTS command failed: {}",
             String::from_utf8_lossy(&result.stderr).trim()
         ));
     }
     let bytes = std::fs::read(&output).context("read TTS output")?;
-    let _ = std::fs::remove_file(&output);
     Ok(PcmChunk {
         format,
         samples: pcm_samples(&bytes),
@@ -224,6 +247,20 @@ impl TtsSession for ProcessTts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commands_files_are_private_and_go_away() {
+        let scratch = Scratch::new().unwrap();
+        let dir = scratch.0.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        std::fs::write(scratch.file("in.wav"), "x").unwrap();
+        drop(scratch);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn pcm_samples_reads_data_chunk() {

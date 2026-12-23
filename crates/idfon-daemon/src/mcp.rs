@@ -25,6 +25,56 @@ use crate::{error_response, has_grant, request_text, resolved_identity_id, succe
 
 pub const MCP_ALPN: &[u8] = idfon_core::alpn::MCP;
 
+/// Sessions served at once to one endpoint, and to all of an identity's
+/// peers. Each is a process on this machine.
+const SESSIONS_PER_PEER: usize = 4;
+const SESSIONS: usize = 16;
+
+/// How soon a session ends once its permission is gone.
+const GRANT_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long an admitted peer has to open its stream; it holds a session.
+const STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The endpoints with a session open, one entry per session.
+type Sessions = Arc<Mutex<Vec<String>>>;
+
+/// One session's place in [`Sessions`]; dropping it frees the place.
+struct Place(Sessions, String);
+
+impl Place {
+    fn take(sessions: &Sessions, remote: &str) -> Option<Self> {
+        let mut open = sessions.lock().expect("mcp sessions poisoned");
+        if open.len() >= SESSIONS || open.iter().filter(|held| *held == remote).count() >= SESSIONS_PER_PEER {
+            return None;
+        }
+        open.push(remote.to_owned());
+        Some(Self(Arc::clone(sessions), remote.to_owned()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.0.lock().expect("mcp sessions poisoned");
+        if let Some(at) = open.iter().position(|held| *held == self.1) {
+            open.swap_remove(at);
+        }
+    }
+}
+
+/// Runs the configured MCP command for a peer, without the daemon's own
+/// credentials: its environment can hold API keys and the edge's tokens, and
+/// the peer drives what runs (security review M7).
+fn served_command(command: &str) -> Command {
+    let mut served = Command::new("sh");
+    served
+        .arg("-c")
+        .arg(command)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(idfon_config::passes_to_commands)));
+    served
+}
+
 /// Registers the inbound relay on one identity's transport. Called once per
 /// identity at daemon startup; the served command is resolved per connection
 /// so `mcp.configure` takes effect without re-registering the ALPN.
@@ -34,14 +84,16 @@ pub async fn spawn_inbound(manager: Arc<TransportManager>, store: Arc<Mutex<Stor
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let side = transport.add_side_channel(MCP_ALPN, tx);
+    let sessions = Sessions::default();
     tokio::spawn(async move {
         // Held for the task's lifetime: dropping it unregisters the ALPN.
         let _side = side;
         while let Some(connection) = rx.recv().await {
             let store = Arc::clone(&store);
             let identity = identity.clone();
+            let sessions = Arc::clone(&sessions);
             tokio::spawn(async move {
-                if let Err(error) = inbound(connection, &store, &identity).await {
+                if let Err(error) = inbound(connection, &store, &identity, &sessions).await {
                     tracing::warn!(target: "idfon.daemon", error = %error, "mcp inbound ended");
                 }
             });
@@ -49,7 +101,12 @@ pub async fn spawn_inbound(manager: Arc<TransportManager>, store: Arc<Mutex<Stor
     });
 }
 
-async fn inbound(connection: iroh::endpoint::Connection, store: &Arc<Mutex<Store>>, identity: &str) -> Result<()> {
+async fn inbound(
+    connection: iroh::endpoint::Connection,
+    store: &Arc<Mutex<Store>>,
+    identity: &str,
+    sessions: &Sessions,
+) -> Result<()> {
     let remote = connection.remote_id().to_string();
     if !inbound_allowed(store, identity, &remote) {
         connection.close(1u32.into(), b"mcp.transport not granted");
@@ -60,10 +117,16 @@ async fn inbound(connection: iroh::endpoint::Connection, store: &Arc<Mutex<Store
         connection.close(2u32.into(), b"mcp server not configured");
         return Ok(());
     };
-    let (send, recv) = connection.accept_bi().await.context("accept bi-stream")?;
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(&command)
+    let Some(_place) = Place::take(sessions, &remote) else {
+        tracing::warn!(target: "idfon.daemon", peer = %remote, "mcp session refused: too many open");
+        connection.close(3u32.into(), b"too many mcp sessions");
+        return Ok(());
+    };
+    let (send, recv) = tokio::time::timeout(STREAM_WAIT, connection.accept_bi())
+        .await
+        .context("no bi-stream in time")?
+        .context("accept bi-stream")?;
+    let mut child = served_command(&command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -73,12 +136,26 @@ async fn inbound(connection: iroh::endpoint::Connection, store: &Arc<Mutex<Store
     let child_stdout = child.stdout.take().expect("piped stdout");
     let mut up = tokio::spawn(pump(recv, child_stdin));
     let mut down = tokio::spawn(pump(child_stdout, send));
+    // Who ran it and when, for the owner's log.
+    tracing::info!(target: "idfon.daemon", peer = %remote, identity, "mcp session opened");
+    let revoked = async {
+        while inbound_allowed(store, identity, &remote) {
+            tokio::time::sleep(GRANT_CHECK).await;
+        }
+    };
+    let mut ended = "closed";
     tokio::select! {
         _ = &mut up => down.abort(),
         _ = &mut down => up.abort(),
+        () = revoked => {
+            ended = "revoked";
+            up.abort();
+            down.abort();
+        }
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
+    tracing::info!(target: "idfon.daemon", peer = %remote, identity, ended, "mcp session ended");
     connection.close(0u32.into(), b"mcp session closed");
     Ok(())
 }
@@ -226,4 +303,53 @@ async fn outbound(
     let _ = tokio::join!(pump(recv, uds_write), pump(uds_read, send));
     connection.close(0u32.into(), b"mcp session closed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Security review 2026-11-26 M7: one peer could start any number of
+    /// processes.
+    #[test]
+    fn a_peer_holds_only_so_many_sessions() {
+        let sessions = Sessions::default();
+        let mut held: Vec<_> = (0..SESSIONS_PER_PEER)
+            .map(|_| Place::take(&sessions, "alice").expect("room"))
+            .collect();
+        assert!(Place::take(&sessions, "alice").is_none());
+        let bob = Place::take(&sessions, "bob").expect("another peer's own share");
+        held.pop();
+        held.push(Place::take(&sessions, "alice").expect("a place came free"));
+        drop(bob);
+        let others: Vec<_> = (0..SESSIONS)
+            .filter_map(|n| Place::take(&sessions, &format!("p{n}")))
+            .collect();
+        assert_eq!(others.len(), SESSIONS - SESSIONS_PER_PEER);
+        assert!(Place::take(&sessions, "carol").is_none(), "all peers together");
+        drop((held, others));
+        assert!(sessions.lock().unwrap().is_empty());
+    }
+
+    /// Security review 2026-11-26 M7: the command a peer drives inherited
+    /// the daemon's tokens and API keys.
+    #[tokio::test]
+    async fn a_served_command_sees_no_credentials() {
+        // Set by cargo for every test: something the daemon has and a
+        // command has no need of.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let out = served_command("env").output().await.unwrap();
+        let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect();
+        assert!(names.iter().any(|name| name == "PATH"));
+        // The shell adds PWD, SHLVL, _ and OLDPWD itself.
+        let extra: Vec<_> = names
+            .iter()
+            .filter(|name| !idfon_config::passes_to_commands(name))
+            .filter(|name| !["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"].contains(&name.as_str()))
+            .collect();
+        assert!(extra.is_empty(), "{extra:?}");
+    }
 }

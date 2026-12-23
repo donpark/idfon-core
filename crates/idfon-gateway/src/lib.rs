@@ -1202,19 +1202,29 @@ impl IrohBackend {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        // Stream with a running cap: a peer must not make the edge buffer an
-        // unbounded body before the size check.
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk = chunk.map_err(|error| GatewayError::Backend(error.to_string()))?;
-            if body.len() + chunk.len() > MAX_RESOURCE_BYTES {
-                return Err(GatewayError::Backend("resource too large".to_owned()));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = capped_body(response.bytes_stream()).await?;
         Ok(Resource { content_type, body })
     }
+}
+
+/// Reads a body with a running cap: whoever answers must not make us buffer
+/// an unbounded body before its size is checked.
+async fn capped_body<B, E>(stream: impl futures_util::Stream<Item = Result<B, E>>) -> Result<Vec<u8>, GatewayError>
+where
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut stream = std::pin::pin!(stream);
+    let mut body = Vec::new();
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|error| GatewayError::Backend(error.to_string()))?;
+        let chunk = chunk.as_ref();
+        if body.len() + chunk.len() > MAX_RESOURCE_BYTES {
+            return Err(GatewayError::Backend("resource too large".to_owned()));
+        }
+        body.extend_from_slice(chunk);
+    }
+    Ok(body)
 }
 
 /// Caches a resolver's `EndpointAddr` answers for a short TTL so the peer store
@@ -1289,7 +1299,11 @@ pub struct EdgeBackend {
 
 impl EdgeBackend {
     pub fn new(base: impl Into<String>, headers: Vec<(String, String)>) -> Result<Self, GatewayError> {
+        // A read timeout, not one for the whole answer: a slow link may take
+        // its time, an edge that went silent may not hold the page.
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|error| GatewayError::Backend(error.to_string()))?;
         Ok(Self::with_client(base, headers, client))
@@ -1333,17 +1347,8 @@ impl Backend for EdgeBackend {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| GatewayError::Backend(error.to_string()))?;
-        if body.len() > MAX_RESOURCE_BYTES {
-            return Err(GatewayError::Backend("resource too large".to_owned()));
-        }
-        Ok(Resource {
-            content_type,
-            body: body.to_vec(),
-        })
+        let body = capped_body(response.bytes_stream()).await?;
+        Ok(Resource { content_type, body })
     }
 }
 

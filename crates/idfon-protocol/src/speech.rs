@@ -175,15 +175,15 @@ fn json_text_prefix(body: &str) -> Option<String> {
                     out.push('\r');
                     i += 2;
                 }
-                b'u' if i + 6 <= bytes.len() => {
-                    if let Some(c) = u32::from_str_radix(&rest[i + 2..i + 6], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        out.push(c);
+                // Four hex digits, or it is not an escape: the text is a
+                // model's, and four bytes on may be inside a character.
+                b'u' if i + 6 <= bytes.len() => match rest.get(i + 2..i + 6) {
+                    Some(digits) if digits.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                        out.extend(u32::from_str_radix(digits, 16).ok().and_then(char::from_u32));
+                        i += 6;
                     }
-                    i += 6;
-                }
+                    _ => i += 2,
+                },
                 _ => {
                     i += 1;
                 }
@@ -222,6 +222,17 @@ mod tests {
         let reply = "One sec.\nIDFON-SPEAK/1\n{\"text\":\"All set.\"}";
         assert_eq!(speak_text_partial(reply), speak_text(reply));
         assert_eq!(speak_text_partial("IDFON-SPEAK/1\n{\"text\": \"Let me ch"), "Let me ch");
+    }
+
+    /// Security review 2026-11-26 L1: four bytes past `\\u` could end inside
+    /// a character, and slicing there ended the voice turn.
+    #[test]
+    fn a_broken_unicode_escape_does_not_panic() {
+        let said = |text: &str| speak_text_partial(&format!("IDFON-SPEAK/1\n{{\"text\":\"{text}"));
+        assert_eq!(said(r"caf\u00e9 ok"), "café ok");
+        for broken in [r"a\u12é4 b", r"a\u€uro b", r"a\uzzzz b", r"a\u+123 b", r"a\u12"] {
+            assert!(said(broken).starts_with('a'), "{broken}");
+        }
     }
 
     #[test]

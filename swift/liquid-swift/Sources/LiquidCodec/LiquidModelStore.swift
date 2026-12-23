@@ -51,6 +51,38 @@ public enum LiquidModelStore {
         public let built: Int64
         public let files: [File]
         public var totalBytes: Int { files.reduce(0) { $0 + $1.size } }
+
+        /// Most files and bytes a pack may list: several times what one holds.
+        static let maximumFiles = 1000
+        static let maximumBytes = 4_000_000_000
+
+        /// Refuse a manifest that could write outside the pack's own directory, or trap here. `pack.json` comes over
+        /// the network unsigned, and each `path` names a file to write: on the mac app, which has no sandbox,
+        /// `../../LaunchAgents/x.plist` would be a program that starts at login (security review 2026-11-26, M10).
+        func check() throws {
+            var seen = Set<String>()
+            var total = 0
+            guard files.count <= Self.maximumFiles else { throw Failure(message: "pack.json lists too many files") }
+            for file in files {
+                // One path, spelled one way: the volume may not tell upper from lower case.
+                guard Self.isPlain(file.path), seen.insert(file.path.lowercased()).inserted else {
+                    throw Failure(message: "pack.json has a bad file name")
+                }
+                guard file.sha256.utf8.count == 64, file.sha256.allSatisfy(\.isHexDigit),
+                      file.size >= 0, file.size <= Self.maximumBytes - total
+                else { throw Failure(message: "pack.json has a bad size or hash") }
+                total += file.size
+            }
+        }
+
+        /// A relative path of ordinary names, and not the manifest's own.
+        static func isPlain(_ path: String) -> Bool {
+            guard path.utf8.count <= 512, path.lowercased() != "pack.json" else { return false }
+            return path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { name in
+                !name.isEmpty && name != "." && name != ".."
+                    && name.unicodeScalars.allSatisfy { $0.isASCII && $0.value > 0x20 && $0 != "\\" && $0 != ":" }
+            }
+        }
     }
 
     public struct Failure: LocalizedError {
@@ -82,6 +114,7 @@ public enum LiquidModelStore {
             let (data, response) = try await session.data(from: base.appendingPathComponent("pack.json"))
             try check(response, "pack.json")
             want = try JSONDecoder().decode(Manifest.self, from: data)
+            try want.check()
         } catch {
             if isInstalled(at: directory) { return }
             throw error

@@ -63,6 +63,12 @@ impl ClientResponse {
     }
 }
 
+/// Connects to a daemon's socket, never to one another user put there.
+fn open(path: &str) -> std::io::Result<UnixStream> {
+    idfon_config::paths::check_socket_owner(std::path::Path::new(path))?;
+    UnixStream::connect(path)
+}
+
 pub struct Client {
     stream: UnixStream,
 }
@@ -70,9 +76,7 @@ pub struct Client {
 impl Client {
     /// Single connect attempt.
     pub fn connect(path: &str) -> Result<Client, ClientError> {
-        UnixStream::connect(path)
-            .map(|stream| Client { stream })
-            .map_err(ClientError::Connect)
+        open(path).map(|stream| Client { stream }).map_err(ClientError::Connect)
     }
 
     /// Connects, polling every 100ms until `timeout` elapses. A zero timeout
@@ -81,7 +85,7 @@ impl Client {
     pub fn connect_with_retry(path: &str, timeout: Duration) -> Result<Client, ClientError> {
         let deadline = Instant::now() + timeout;
         loop {
-            match UnixStream::connect(path) {
+            match open(path) {
                 Ok(stream) => return Ok(Client { stream }),
                 Err(error) if Instant::now() >= deadline => return Err(ClientError::Connect(error)),
                 Err(_) => {}

@@ -8,3 +8,6 @@ description = "Where idfon keeps things (home, data, socket, config file) and it
 [dependencies]
 toml = "1"
 toml_edit = "0.25"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
