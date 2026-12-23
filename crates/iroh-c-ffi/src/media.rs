@@ -548,7 +548,8 @@ impl DecodeWait {
 /// The call's audio renditions: the chosen codec first, plus an alternate so
 /// each subscriber can pick (and switch mid-call) by what it can decode and
 /// what its network affords.
-/// Voice-agent PCM stays single. Each rendition is a track named by its
+/// Voice-agent PCM stays single, and so does a call that asked for one codec
+/// (`alternate` off: music, or one voice quality throughout). Each rendition is a track named by its
 /// position and codec (`rendition_name`); one source feeds every encoder,
 /// resampled per rendition by moq-audio.
 fn call_renditions(
@@ -557,8 +558,12 @@ fn call_renditions(
     sample_rate: u32,
     channels: u32,
     video: bool,
+    alternate: bool,
 ) -> anyhow::Result<Vec<AudioOptions>> {
     let mut renditions = vec![call_options(redundancy, codec, sample_rate, channels, video)?];
+    if !alternate {
+        return Ok(renditions);
+    }
     match codec {
         AudioCodec::Liquid => renditions.push(call_options(
             redundancy,
@@ -729,6 +734,11 @@ pub(crate) struct MediaCall {
     /// tasks, which name no call, so one counts towards this call's record
     /// only while no other call sends LiquidCodec (`sole_liquid_sender`).
     sends_liquid: AtomicBool,
+    /// Offer a second codec beside the chosen one ([`call_renditions`]), so
+    /// each listener can move to the one its network and models allow. Off,
+    /// the call sends the chosen codec only (`media_live_set_audio_alternate`).
+    // carried-state: scope=call, ends=the call's own field: a new call starts with it on
+    audio_alternate: AtomicBool,
     state: Mutex<CallState>,
     capture: Arc<Capture>,
     /// The broadcast name, random per call so a path cannot be guessed;
@@ -936,6 +946,14 @@ impl Capture {
             .clone()
     }
 
+    /// The mic pushes `channels` at `sample_rate` from now on, into an empty queue.
+    fn set_push_layout(&self, sample_rate: u32, channels: u32) {
+        self.push_channels.store(channels, Ordering::Relaxed);
+        self.queue_rate.store(sample_rate as usize, Ordering::Relaxed);
+        self.max_burst.store(0, Ordering::Relaxed);
+        *lock(&self.audio_queue) = None;
+    }
+
     fn epoch(&self) -> Option<std::time::Instant> {
         *lock(&self.epoch)
     }
@@ -997,6 +1015,7 @@ impl MediaCall {
             record_folded: AtomicBool::new(false),
             audio_redundancy: AtomicU8::new(REDUNDANCY_UNKNOWN),
             sends_liquid: AtomicBool::new(false),
+            audio_alternate: AtomicBool::new(true),
             state: Mutex::new(CallState {
                 publication: None,
                 subscribers: HashMap::new(),
@@ -2350,7 +2369,8 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
         tracing::info!(target: "idfon.media", "live broadcast created");
         if audio {
             let redundancy = REDUNDANCY.load(Ordering::Relaxed);
-            let renditions = call_renditions(redundancy, codec, sample_rate, channels, video)?;
+            let alternate = call.audio_alternate.load(Ordering::Relaxed);
+            let renditions = call_renditions(redundancy, codec, sample_rate, channels, video, alternate)?;
             // Audio ABR (docs/media-adaptation.md §C5): the Opus rendition follows the
             // sessions' send estimates (crate::abr). Started after the audio is set.
             let abr = opus_abr_target(&renditions);
@@ -2445,6 +2465,99 @@ fn supported_audio_profile(codec: AudioCodec, sample_rate: u32) -> bool {
     )
 }
 
+/// The codec `name` means, if a call can send it at this rate and channel
+/// count now; else why not.
+fn checked_audio_profile(name: &str, sample_rate: u32, channels: u32) -> Result<AudioCodec, String> {
+    let codec = match name {
+        "opus" => AudioCodec::Opus,
+        "pcm" => AudioCodec::Pcm,
+        "liquid" => AudioCodec::Liquid,
+        other => return Err(format!("unknown live audio codec: {other}")),
+    };
+    if !supported_audio_profile(codec, sample_rate) {
+        return Err(format!("unsupported live audio profile: {codec} at {sample_rate} Hz"));
+    }
+    if channels != 1 && channels != 2 {
+        return Err(format!("unsupported live audio channel count: {channels}"));
+    }
+    if codec == AudioCodec::Pcm && channels != 1 {
+        return Err("pcm24k voice-agent calls are mono".into());
+    }
+    if codec == AudioCodec::Liquid && channels != 1 {
+        return Err("liquid calls are mono".into());
+    }
+    if codec == AudioCodec::Liquid && !moq_audio::external::liquid_available() {
+        return Err("liquid codec unavailable: no implementation registered (media_liquid_register)".into());
+    }
+    Ok(codec)
+}
+
+/// Whether the call offers a second codec beside the chosen one (on for a new
+/// call). Off for music and for one voice quality throughout: a listener
+/// can't be moved to another codec. Set before publishing, or before
+/// `media_live_switch_audio`. Returns 0, or 1 for an unknown call.
+#[ffi_export]
+pub fn media_live_set_audio_alternate(call: u64, on: u8) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    call.audio_alternate.store(on != 0, Ordering::Relaxed);
+    0
+}
+
+/// Change what a live call's mic sends (codec, sample rate, channels) in
+/// place: the picture, the ticket, the audience and the mute stay as they
+/// are, and nobody is invited again. Listeners see the offer change and
+/// subscribe to the new audio on the connection they have
+/// ([`offer_replaced`]), a short gap for them.
+///
+/// `fec` is `media_audio_set_fec`'s, applied with the change: set on its own
+/// it would replace the track, and cost listeners a gap, a second time.
+///
+/// The shell must push at the new rate and channel count from here on, and
+/// push nothing while this runs. Returns 0; 1 when the call has no live audio,
+/// or can't send this now (`media_live_last_error` says why): the old audio
+/// then goes on.
+#[ffi_export]
+pub fn media_live_switch_audio(call: u64, codec: char_p::Ref<'_>, sample_rate: u32, channels: u32, fec: u8) -> u8 {
+    let Some(call) = lookup(call) else {
+        return 1;
+    };
+    let codec = match checked_audio_profile(codec.to_str(), sample_rate, channels) {
+        Ok(codec) => codec,
+        Err(message) => {
+            call.set_error(Some(message));
+            return 1;
+        }
+    };
+    let Some(before) = lock(&call.live_config).clone().filter(|config| config.audio) else {
+        call.set_error(Some("no live audio to switch".into()));
+        return 1;
+    };
+    let config = LiveConfig {
+        codec,
+        sample_rate,
+        channels,
+        ..before.clone()
+    };
+    // What the mic pushes next is in the new layout: a queue of its own, so
+    // the old encoder's last reads and the new samples never mix.
+    call.capture.set_push_layout(sample_rate, channels);
+    let mode = if fec != 0 { redundancy::INBAND } else { redundancy::AUTO };
+    let mode_before = REDUNDANCY.swap(mode, Ordering::Relaxed);
+    if !replace_audio(&call, &config, mode) {
+        REDUNDANCY.store(mode_before, Ordering::Relaxed);
+        call.capture.set_push_layout(before.sample_rate, before.channels);
+        call.set_error(Some(format!("switching the call's audio to {codec} failed")));
+        return 1;
+    }
+    *lock(&call.live_config) = Some(config);
+    call.set_error(None);
+    tracing::info!(target: "idfon.media", call = call.id, from = %before.codec, to = %codec, sample_rate, channels,
+        alternate = call.audio_alternate.load(Ordering::Relaxed), "live audio switched");
+    0
+}
+
 /// Publish the call's media and return its ticket (empty on failure;
 /// `media_live_last_error(call)` says why). `source` is `push` (the shell's
 /// PCM, `media_audio_push_frames`), `mic` (the default input device) or
@@ -2467,27 +2580,10 @@ pub fn media_live_start_with_profile(
         call.set_error(Some(message));
         refused()
     };
-    let codec = match codec.to_str() {
-        "opus" => AudioCodec::Opus,
-        "pcm" => AudioCodec::Pcm,
-        "liquid" => AudioCodec::Liquid,
-        other => return fail(format!("unknown live audio codec: {other}")),
+    let codec = match checked_audio_profile(codec.to_str(), sample_rate, channels) {
+        Ok(codec) => codec,
+        Err(message) => return fail(message),
     };
-    if !supported_audio_profile(codec, sample_rate) {
-        return fail(format!("unsupported live audio profile: {codec} at {sample_rate} Hz"));
-    }
-    if channels != 1 && channels != 2 {
-        return fail(format!("unsupported live audio channel count: {channels}"));
-    }
-    if codec == AudioCodec::Pcm && channels != 1 {
-        return fail("pcm24k voice-agent calls are mono".into());
-    }
-    if codec == AudioCodec::Liquid && channels != 1 {
-        return fail("liquid calls are mono".into());
-    }
-    if codec == AudioCodec::Liquid && !moq_audio::external::liquid_available() {
-        return fail("liquid codec unavailable: no implementation registered (media_liquid_register)".into());
-    }
     let source = source.to_str();
     let file = source
         .strip_prefix("file:")
@@ -2835,6 +2931,10 @@ pub(crate) struct LegRetry {
     /// show. The next attempt keeps reading as playing; only a failure of its
     /// own says reconnecting.
     pub(crate) refresh: bool,
+    /// The publisher replaced its audio during this leg ([`offer_replaced`]):
+    /// the codec the call's invite named is out of date, and the publisher's
+    /// own order (its chosen codec first) says what to play.
+    pub(crate) offer_replaced: bool,
     /// The leg's link state, marked up when a subscription answers.
     pub(crate) link: Option<Arc<LegLink>>,
     /// LiquidCodec faults on this leg (its decoder would not open, or a
@@ -2844,6 +2944,57 @@ pub(crate) struct LegRetry {
     pub(crate) liquid_faults: u32,
     /// Since when LiquidCodec frames have decoded without a fault.
     pub(crate) liquid_ok_since: Option<std::time::Instant>,
+}
+
+/// Whether the publisher put other audio in the place of what this leg plays
+/// (`media_live_switch_audio`: music mode, or the codec loaded mid-call),
+/// rather than ending it: `current`'s track is gone or has another layout, and
+/// the catalog now offers something the leg was not offered before. A track
+/// that only went away (its encoder failed) is no replacement: the leg moves
+/// to another it already knows.
+fn offer_replaced(
+    offered: &iroh_live::media::Catalog,
+    now: &iroh_live::media::Catalog,
+    current: &crate::audio_rendition::Rendition,
+) -> bool {
+    let same = |name: &String| {
+        let (Some(was), Some(is)) = (offered.audio.renditions.get(name), now.audio.renditions.get(name)) else {
+            return false;
+        };
+        // Not the bitrate: that follows the sender's uplink all call long.
+        was.channel_count == is.channel_count && was.sample_rate == is.sample_rate
+    };
+    !same(&current.name) && now.audio.renditions.keys().any(|name| !same(name))
+}
+
+/// How long a leg whose track ended waits to see what the publisher offers
+/// now, before it reads the end as an outage.
+const REPLACED_OFFER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether the publisher replaces what this leg plays within
+/// [`REPLACED_OFFER_WAIT`]: the old track's end can arrive before the catalog
+/// that names the new one.
+async fn replaced_soon(
+    catalog: &mut tokio::sync::watch::Receiver<Option<Arc<iroh_live::media::Catalog>>>,
+    offered: &iroh_live::media::Catalog,
+    current: &crate::audio_rendition::Rendition,
+    stop: &AtomicBool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + REPLACED_OFFER_WAIT;
+    while !stop.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
+        if catalog
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|now| offer_replaced(offered, now, current))
+        {
+            return true;
+        }
+        // The broadcast is gone: nothing replaces it.
+        if let Ok(Err(_)) = tokio::time::timeout(std::time::Duration::from_millis(50), catalog.changed()).await {
+            return false;
+        }
+    }
+    false
 }
 
 /// LiquidCodec faults before a leg plays another rendition for the rest of
@@ -2916,6 +3067,16 @@ impl LegRetry {
         }
         self.failures_in_row += 1;
         std::time::Duration::from_millis((100u64 << self.failures_in_row.min(4)).min(1_000))
+    }
+
+    /// The publisher replaced its audio: the attempt ends, and the next one
+    /// subscribes to the new audio at once. No outage, so the call UI shows
+    /// none ([`Self::refresh`]).
+    fn replaced(&mut self, was: &crate::audio_rendition::Rendition, attempt: u32) -> anyhow::Error {
+        tracing::info!(target: "idfon.media", attempt, was = %was.name, "publisher replaced its audio; subscribing to the new one");
+        self.offer_replaced = true;
+        self.refresh = true;
+        anyhow::anyhow!(SubscribeEndError::Transient)
     }
 
     /// The attempt delivered audio or a declared pause: the link works.
@@ -3521,7 +3682,7 @@ async fn subscribe_decode_once(
         };
         // A publisher may offer the same audio in several codecs (LiquidCodec + Opus); the subscriber
         // picks, and can switch mid-call (crate::audio_rendition).
-        let preferred = lock(&call.audio_preference).clone();
+        let preferred = lock(&call.audio_preference).clone().filter(|_| !leg.offer_replaced);
         let mut policy = crate::audio_rendition::Policy::new();
         // The policy's loss: what the playing consumer's decoder made up, not the connection's.
         let mut incoming_loss = crate::audio_rendition::IncomingLoss::default();
@@ -3549,6 +3710,7 @@ async fn subscribe_decode_once(
             .ok_or_else(|| anyhow::anyhow!("audio catalog missing"))?
             .clone();
         let name = chosen.name.clone();
+        let offered = catalog.clone();
         let mut current = chosen;
         let liquid_track = current.codec == "liquid";
         *lock(&call.incoming_codec) = Some(current.codec.clone());
@@ -3801,6 +3963,11 @@ async fn subscribe_decode_once(
                 let Some(catalog) = remote.catalog().borrow().clone() else {
                     continue;
                 };
+                // Other audio in the place of ours, perhaps in another layout:
+                // playback opens again for it, not a switch alongside.
+                if offer_replaced(&offered, &catalog, &current) {
+                    return Err(leg.replaced(&current, attempt));
+                }
                 let renditions = audio_renditions(&catalog);
                 let want = policy
                     .choose(&renditions, preferred.as_deref(), |rendition| leg.can_decode(rendition))
@@ -3922,6 +4089,9 @@ async fn subscribe_decode_once(
                     }
                     Ok(Ok(None)) => None,
                     Ok(Err(err)) => {
+                        if !codec_fault(&err) && replaced_soon(&mut catalog_watch, &offered, &current, stop).await {
+                            return Err(leg.replaced(&current, attempt));
+                        }
                         // The retry chooses again: without LiquidCodec once it
                         // has failed enough on this leg.
                         if current.codec == "liquid" && codec_fault(&err) {
@@ -3933,7 +4103,12 @@ async fn subscribe_decode_once(
                 },
             };
             let Some(frame) = frame else {
-                // Track ended. Normal only if the caller stopped it; otherwise
+                // Track ended. The publisher may have put other audio in its
+                // place (music mode), which is no outage.
+                if replaced_soon(&mut catalog_watch, &offered, &current, stop).await {
+                    return Err(leg.replaced(&current, attempt));
+                }
+                // Normal only if the caller stopped it; otherwise
                 // the holder is still publishing and this is a transient break.
                 let media_secs = media_samples as f64 / (48_000.0 * input.channels as f64);
                 tracing::warn!(
@@ -4530,23 +4705,30 @@ static AUDIO_REBUILT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// timers panic with "there is no reactor running" — `into_source` builds a
 /// time-based stream. Returns whether the call had a live audio track.
 fn rebuild_audio_track(call: &MediaCall, redundancy: u8) -> bool {
+    let Some(config) = lock(&call.live_config).clone().filter(|config| config.audio) else {
+        return false;
+    };
+    replace_audio(call, &config, redundancy)
+}
+
+/// Replace the call's live audio with `config`'s ([`rebuild_audio_track`],
+/// `media_live_switch_audio`); false leaves what was there.
+fn replace_audio(call: &MediaCall, config: &LiveConfig, redundancy: u8) -> bool {
+    let LiveConfig {
+        video,
+        push_audio,
+        file_audio,
+        codec,
+        sample_rate,
+        channels,
+        ..
+    } = config.clone();
     tokio_executor(async move {
-        let setup = lock(&call.live_config).clone();
-        let Some(LiveConfig {
-            audio: true,
-            video,
-            push_audio,
-            file_audio,
-            codec,
-            sample_rate,
-            channels,
-        }) = setup
-        else {
+        let alternate = call.audio_alternate.load(Ordering::Relaxed);
+        let Ok(renditions) = call_renditions(redundancy, codec, sample_rate, channels, video, alternate) else {
             return false;
         };
-        let Ok(renditions) = call_renditions(redundancy, codec, sample_rate, channels, video) else {
-            return false;
-        };
+        let liquid = renditions.iter().any(|options| options.codec == AudioCodec::Liquid);
         // The shell queue is shared across replaces, so a push source keeps
         // whatever it holds; a device source re-opens.
         let capture: Box<dyn AudioCapture> = if push_audio {
@@ -4578,6 +4760,7 @@ fn rebuild_audio_track(call: &MediaCall, redundancy: u8) -> bool {
             return false;
         }
         drop(state);
+        call.sends_liquid.store(liquid, Ordering::Relaxed);
         call.set_applied_redundancy(opus_redundancy(redundancy, codec, channels, video));
         #[cfg(test)]
         lock(&AUDIO_REBUILT).push(call.id);
@@ -4744,6 +4927,229 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// One paced chunk the far side played: when, how many channels, and each side's level.
+    struct Heard {
+        at: std::time::Instant,
+        channels: u32,
+        left: f32,
+        right: f32,
+    }
+    // carried-state: scope=test, ends=each test that reads it clears it first, under MEDIA_TEST_GUARD
+    static HEARD: std::sync::Mutex<Vec<Heard>> = std::sync::Mutex::new(Vec::new());
+
+    /// Music mode and back in a live call (`media_live_switch_audio`), heard by a real leg: LiquidCodec with Opus
+    /// beside it, then stereo Opus alone, then LiquidCodec again, then two Opus layouts under one track name. The
+    /// far side follows each time, in the new layout, on the subscription's own connection; the ticket never
+    /// changes, and its call never reads as reconnecting.
+    #[test]
+    fn a_live_call_switches_its_audio_in_place() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unsafe extern "C" fn hear(_: *const std::ffi::c_void, p: *const u8, n: usize, _: u32, channels: u32, _: u64) {
+            let pcm = unsafe { std::slice::from_raw_parts(p, n) };
+            let pcm: Vec<f32> = pcm.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let level = |side: usize| {
+                let side: Vec<f32> = pcm.iter().skip(side).step_by(channels as usize).copied().collect();
+                (side.iter().map(|s| s * s).sum::<f32>() / side.len().max(1) as f32).sqrt()
+            };
+            super::lock(&HEARD).push(Heard {
+                at: Instant::now(),
+                channels,
+                left: level(0),
+                right: level(channels as usize - 1),
+            });
+        }
+        super::lock(&HEARD).clear();
+        register_stand_in_liquid();
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), hear), 0);
+
+        // The near side's mic: a tone at the rate and layout the call sends, louder on the right.
+        static RATE: AtomicU32 = AtomicU32::new(24_000);
+        static CHANNELS: AtomicU32 = AtomicU32::new(1);
+        static HOLD: AtomicBool = AtomicBool::new(false);
+        RATE.store(24_000, Ordering::Relaxed);
+        CHANNELS.store(1, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mic = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let (mut n, mut due) = (0u64, Instant::now());
+                while !stop.load(Ordering::Relaxed) {
+                    let (rate, channels) = (RATE.load(Ordering::Relaxed), CHANNELS.load(Ordering::Relaxed));
+                    let frames = rate as usize / 100;
+                    let pcm: Vec<f32> = (0..frames)
+                        .flat_map(|_| {
+                            n += 1;
+                            let s = (2.0 * std::f64::consts::PI * 440.0 * n as f64 / f64::from(rate)).sin() as f32;
+                            (0..channels).map(move |side| s * if side == 0 { 0.25 } else { 0.5 })
+                        })
+                        .collect();
+                    if !HOLD.load(Ordering::Relaxed) {
+                        unsafe { super::media_audio_push_frames(pcm.as_ptr(), frames, channels) };
+                    }
+                    due += Duration::from_millis(10);
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                }
+            })
+        };
+
+        let near = TestCall::open();
+        let far = TestCall::open();
+        let ticket_text = near.publish(AudioCodec::Liquid, 24_000, 1);
+        let ticket: super::BroadcastTicket = ticket_text.parse().expect("ticket");
+        super::media_live_set_audio_preference(far.handle, c"liquid".into());
+        let leg = super::start_listen_leg(
+            &far.call,
+            remote_listener(&near),
+            ticket,
+            Some(publisher_addr(near.handle)),
+        );
+        assert_eq!(leg, 0, "subscribe");
+        let codec = || super::lock(&far.call.incoming_codec).clone().unwrap_or_default();
+        let last = || {
+            super::lock(&HEARD)
+                .last()
+                .map(|h| (h.channels, h.left, h.right))
+                .unwrap_or_default()
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> bool, playing: bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "{what}: {} {:?}",
+                    codec(),
+                    last()
+                );
+                if playing {
+                    assert_eq!(super::media_live_state(far.handle), super::SUB_PLAYING, "{what}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            started.elapsed()
+        };
+        wait_for("first audio", &|| codec() == "liquid" && last().1 > 0.02, false);
+        std::thread::sleep(Duration::from_secs(1));
+
+        let switch = |to: &str, rate: u32, channels: u32, alternate: u8| {
+            HOLD.store(true, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(15));
+            super::media_live_set_audio_alternate(near.handle, alternate);
+            let name = std::ffi::CString::new(to).unwrap();
+            assert_eq!(
+                super::media_live_switch_audio(
+                    near.handle,
+                    name.as_c_str().into(),
+                    rate,
+                    channels,
+                    u8::from(channels == 1)
+                ),
+                0
+            );
+            RATE.store(rate, Ordering::Relaxed);
+            CHANNELS.store(channels, Ordering::Relaxed);
+            HOLD.store(false, Ordering::Relaxed);
+            Instant::now()
+        };
+        let offered = || -> Vec<String> {
+            let state = near.call.state();
+            let status = state.publication.as_ref().unwrap().broadcast().status();
+            let names = status.borrow().renditions.keys().cloned().collect();
+            names
+        };
+        // The longest the far side heard nothing from `since` until now.
+        let hole = |since: Instant| {
+            let heard = super::lock(&HEARD);
+            let (mut worst, mut loud_at) = (Duration::ZERO, since);
+            for h in heard.iter().filter(|h| h.at >= since && h.left.max(h.right) > 0.02) {
+                worst = worst.max(h.at - loud_at);
+                loud_at = h.at;
+            }
+            worst.max(loud_at.elapsed())
+        };
+        for (to, rate, channels, alternate, want) in [
+            ("opus", 48_000, 2, 0, "music"),
+            ("liquid", 24_000, 1, 1, "back to LiquidCodec"),
+            ("opus", 48_000, 1, 0, "one voice quality"),
+            ("opus", 48_000, 2, 0, "music under the same track name"),
+        ] {
+            let since = switch(to, rate, channels, alternate);
+            wait_for(want, &|| codec() == to && last().0 == channels && last().1 > 0.02, true);
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(1_500) {
+                assert_eq!(
+                    super::media_live_state(far.handle),
+                    super::SUB_PLAYING,
+                    "{want}: settled"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (_, left, right) = last();
+            let hole = hole(since);
+            eprintln!(
+                "DIAG {want}: offers {:?}, longest silence {} ms, left {left:.3} right {right:.3}",
+                offered(),
+                hole.as_millis()
+            );
+            assert_eq!(
+                offered().len(),
+                if alternate == 1 { 2 } else { 1 },
+                "{want}: {:?}",
+                offered()
+            );
+            assert!(
+                channels == 1 || right > left * 1.5,
+                "{want}: stereo, not a copy: {left} {right}"
+            );
+            assert!(hole < Duration::from_millis(900), "{want}: silent for {hole:?}");
+        }
+        assert_eq!(
+            near.call.state().publication.as_ref().unwrap().ticket,
+            ticket_text,
+            "the same ticket"
+        );
+
+        // The loss protection came with the switch: setting it now replaces nothing.
+        let rebuilt = || {
+            super::lock(&super::AUDIO_REBUILT)
+                .iter()
+                .filter(|id| **id == near.handle)
+                .count()
+        };
+        let before = rebuilt();
+        assert_eq!(super::media_audio_set_fec(0), 0);
+        assert_eq!(rebuilt(), before, "one replacement per switch");
+
+        // What a call can't send leaves the audio it has.
+        let refused = |codec: &std::ffi::CStr, rate, channels| {
+            super::media_live_switch_audio(near.handle, codec.into(), rate, channels, 0)
+        };
+        assert_eq!(refused(c"liquid", 24_000, 2), 1, "LiquidCodec is mono");
+        assert_eq!(refused(c"opus", 44_100, 1), 1, "no such profile");
+        assert_eq!(
+            near.call.capture.push_channels.load(Ordering::Relaxed),
+            2,
+            "still stereo"
+        );
+        let bare = TestCall::open();
+        assert_eq!(
+            super::media_live_switch_audio(bare.handle, c"opus".into(), 48_000, 1, 0),
+            1,
+            "nothing live"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        mic.join().unwrap();
+        super::media_live_unsubscribe(far.handle);
+        super::media_live_stop(near.handle);
+        moq_audio::external::register_liquid(None);
+        clear_playback_cb();
     }
 
     /// A far side that answers and stays silent sends no audio, only its
@@ -7549,7 +7955,7 @@ mod tests {
             let node = super::Node::new(endpoint.clone(), layout.config());
             let router = node.mount(iroh::protocol::Router::builder(endpoint.clone())).spawn();
             let broadcast: super::LocalBroadcast = layout.publish(&node, "tone").expect("publish");
-            let renditions = super::call_renditions(super::redundancy::AUTO, AudioCodec::Opus, 48_000, 1, false)
+            let renditions = super::call_renditions(super::redundancy::AUTO, AudioCodec::Opus, 48_000, 1, false, true)
                 .expect("renditions");
             broadcast
                 .set_audio_renditions(

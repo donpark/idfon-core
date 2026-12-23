@@ -64,6 +64,15 @@ uint8_t media_live_set_audio_enabled(uint64_t call, uint8_t enabled);
 uint8_t media_live_set_video_enabled(uint64_t call, uint8_t enabled);
 char *  media_live_summary(uint64_t call);
 uint8_t media_live_set_audio_preference(uint64_t call, char const *codec);
+// Offer a second codec beside the chosen one, which a listener can move to
+// (on for a new call; 0: the chosen codec only, for music and one voice
+// quality throughout). Before the start, or before media_live_switch_audio.
+uint8_t media_live_set_audio_alternate(uint64_t call, uint8_t on);
+// Change what a live call's mic sends in place: the picture, ticket, audience
+// and mute stay, nobody is invited again. fec as media_audio_set_fec. Push
+// nothing while it runs, then push the new rate and channels. 0, or 1 (the old
+// audio goes on; media_live_last_error says why).
+uint8_t media_live_switch_audio(uint64_t call, char const *codec, uint32_t sample_rate, uint32_t channels, uint8_t fec);
 char *  media_video_start(uint64_t call, char const *ticket);
 void    media_video_stop(uint64_t call);
 char *  media_video_last_error(uint64_t call);
