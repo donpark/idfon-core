@@ -548,7 +548,8 @@ pointer may open by itself during a call with them. The apps check that one.
 
 ### Contact requests
 
-A verified message from a sender who isn't a peer of the receiving identity is
+A verified message from a sender who isn't a peer of the receiving identity, or
+is one from groups only (below), is
 **held as a contact request** instead of refused, the way "unknown senders"
 work in phone messaging. This makes one-way adds work: someone who scanned your
 code or got your card adds you and writes; you see a request. It is also how a
@@ -558,6 +559,14 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
   `message.receive` result), so their outbox marks the message delivered.
 - A group's message (its `conversation` is a group id) is never held: it is
   refused for now ("A group's message before the group").
+- **Someone known from groups only** is a stranger outside them: every
+  `message.receive` grant this identity gave them names a conversation, and none
+  was revoked. Their message with no `conversation` is held like a stranger's,
+  or adds them when it brings a swap token back. Accepted, they are named
+  `name` (a `peer.created` event says so) and get the ordinary grants beside
+  their groups'; declined or blocked, they stay in their groups. After an
+  `access.revoke` of `message.receive` their messages are refused
+  (`capability_denied`), as from a contact turned away.
 - Only **plain text** is held. A message with an `IDFON-*/N` envelope in it (a
   file, call, receipt, card, typing…) is refused as before (`unauthorized`,
   "sender is not a persisted peer"), on whichever line the header ends: the
@@ -598,7 +607,7 @@ peer_id, endpoint_id, conversation, text, idempotency_key, introduction? }`
 | method | params | result |
 |---|---|---|
 | `request.list` | — | `{ requests: [ContactRequest] }`, newest first. ContactRequest = `{ request_id, identity, peer_id, endpoint_id, endpoint_addr, received_at, messages: [{ message_id, text, conversation, idempotency_key, received_at }], introduction? }`; `endpoint_addr` is the sender's dial address (JSON text) as seen on the connection, or `null` |
-| `request.accept` | `{ request_id, name?, conversation? }` | `{ peer }` — adds the sender as a peer (named `name`, else a short prefix of their id; dialed at `endpoint_addr`, else by id through discovery), grants `message.send` and `message.receive` for them (scoped to `conversation` when given, like a group member's grants), then emits each held message the grant covers as an ordinary `message.received` event and removes the request. With `conversation`, held messages outside it are dropped |
+| `request.accept` | `{ request_id, name?, conversation? }` | `{ peer }` — adds the sender as a peer (named `name`, else a short prefix of their id; dialed at `endpoint_addr`, else by id through discovery), grants `message.send` and `message.receive` for them (scoped to `conversation` when given, like a group member's grants), then emits each held message the grant covers as an ordinary `message.received` event and removes the request. Someone who is a peer already keeps their record (`name` is ignored), unless they were known from groups only and `conversation` is not given. With `conversation`, held messages outside it are dropped |
 | `request.decline` | `{ request_id, block? }` | `{ request_id, peer_id, blocked }` — drops the request; `block: true` also refuses the sender's future messages |
 | `request.unblock` | `{ peer_id }` | `{ peer_id, unblocked }` |
 

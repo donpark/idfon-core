@@ -7718,6 +7718,11 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             &idfon_protocol::Capability::MessageReceive,
             envelope.conversation.as_deref(),
         );
+    // Known from groups only and writing outside them: a stranger there.
+    let known_peer = known_peer
+        && (allowed
+            || envelope.conversation.is_some()
+            || !known_from_groups_only(&state, &receiving_identity, &envelope.sender.peer_id));
     // Turned away on purpose, here or everywhere: not a matter of waiting.
     let revoked = state.grants.iter().any(|grant| {
         grant.identity == receiving_identity
@@ -7765,7 +7770,8 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             return refuse_until_in_group(request, &receiving_identity, &envelope, ErrorCode::Unauthorized);
         }
         // Not a contact: hold plain text as a contact request instead of
-        // refusing it (docs/protocol.md "Contact requests").
+        // refusing it (docs/protocol.md "Contact requests"). Refused for
+        // good, the first message of someone met in a group was lost.
         return hold_contact_request(request, store, &receiving_identity, &envelope);
     }
     if !allowed {
@@ -8260,7 +8266,8 @@ fn admit_by_swap(
         identity,
         envelope,
         transport_remote_id(&request.params).as_deref(),
-    ) {
+    ) && !known_from_groups_only(&state, identity, sender)
+    {
         return true;
     }
     // Set by the transport only when the QUIC remote is the claimed
@@ -8370,7 +8377,26 @@ fn is_known_sender(
     })
 }
 
-/// A verified message from a sender who isn't a peer: hold plain text as a
+/// Whether `identity` knows `sender` from groups only: a member the apps
+/// added for a group (`peer.add`, then grants scoped to it), never a contact.
+/// Every `message.receive` grant they were given is for one conversation, and
+/// none was revoked: `access.revoke` names no conversation, so it turned them
+/// away everywhere.
+fn known_from_groups_only(state: &Store, identity: &str, sender: &str) -> bool {
+    let mut theirs = state
+        .grants
+        .iter()
+        .filter(|grant| {
+            grant.identity == identity
+                && grant.subject == sender
+                && grant.capability == idfon_protocol::Capability::MessageReceive
+        })
+        .peekable();
+    theirs.peek().is_some() && theirs.all(|grant| grant.conversation.is_some() && grant.revoked_at.is_none())
+}
+
+/// A verified message from a sender who isn't a peer, or is one from groups
+/// only (`known_from_groups_only`): hold plain text as a
 /// contact request and acknowledge it, so the sender's outbox marks it
 /// delivered. Envelopes (files and the like), blocked senders and messages
 /// past the bounds are refused.
@@ -8803,24 +8829,48 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .peers
         .iter()
         .any(|peer| peer.identity == identity && peer.id == held.peer_id);
-    // Added some other way since: that record stays as it is.
-    let name = if existing {
-        String::new()
-    } else {
-        match name {
-            Some(name) => {
-                if state
-                    .peers
-                    .iter()
-                    .any(|peer| peer.identity == identity && peer.name == name)
-                {
-                    return invalid("peer name already exists");
-                }
-                name
+    // Known from groups only and accepted outright: a contact now, by the
+    // name given here.
+    let met_in_group = existing && conversation.is_none() && known_from_groups_only(&state, &identity, &held.peer_id);
+    let name = match name {
+        // Added some other way since: that record stays as it is.
+        _ if existing && !met_in_group => String::new(),
+        Some(name) => {
+            if state
+                .peers
+                .iter()
+                .any(|peer| peer.identity == identity && peer.name == name && peer.id != held.peer_id)
+            {
+                return invalid("peer name already exists");
             }
-            None => short_peer_name(&state, &identity, &held.peer_id),
+            name
         }
+        None if existing => String::new(),
+        None => short_peer_name(&state, &identity, &held.peer_id),
     };
+    if met_in_group {
+        let mut updated = None;
+        if let Some(peer) = state
+            .peers
+            .iter_mut()
+            .find(|peer| peer.identity == identity && peer.id == held.peer_id)
+        {
+            if !name.is_empty() {
+                peer.name = name.clone();
+            }
+            if peer.introduced_by.is_none() {
+                peer.introduced_by = held.introduction.as_ref().map(idfon_protocol::IntroducedBy::from);
+            }
+            updated = Some(peer.clone());
+        }
+        // As when they are added by their card (`peer.add`).
+        record_state_event(
+            &mut state,
+            &identity,
+            "peer.created",
+            serde_json::json!({"peer": updated}),
+        );
+    }
     let peer = admit_contact(
         &mut state,
         &identity,
@@ -16170,17 +16220,223 @@ mod tests {
             )
             .ok
         );
+        // Outside it they are a stranger still: held (the next test).
         let outside = dispatch(signed_text(&joiner, "msg-4", "elsewhere", "k4", None), &store);
-        assert!(matches!(
-            outside.body,
-            ResponseBody::Failure {
-                error: ApiError {
-                    code: ErrorCode::CapabilityDenied,
-                    ..
-                },
-                ..
+        assert_eq!(result_of(&outside)["status"], "held");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A group's member who isn't a contact (`peer.add`, then grants for that
+    /// group), as the apps add one from its invite.
+    fn met_in_a_group(store: &Arc<Mutex<Store>>, who: &idfon_core::IdentityKey, name: &str, room: &str) {
+        rpc_ok(
+            store,
+            "peer.add",
+            serde_json::json!({"id": who.peer_id(), "name": name, "endpoint_id": endpoint_of(who).to_string()}),
+        );
+        for capability in ["message.send", "message.receive"] {
+            rpc_ok(
+                store,
+                "access.grant",
+                serde_json::json!({"subject": who.peer_id(), "capability": capability, "conversation": room}),
+            );
+        }
+    }
+
+    fn rpc_ok(store: &Arc<Mutex<Store>>, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let response = rpc_call(store, method, params);
+        assert!(response.ok, "{method}: {response:?}");
+        result_of(&response).clone()
+    }
+
+    fn refused_with(response: &Response, code: ErrorCode) -> bool {
+        matches!(&response.body, ResponseBody::Failure { error, .. }
+            if error.code == code && !error.retryable)
+    }
+
+    /// Bob is known from a group only. His first 1:1 message is held as a
+    /// stranger's, not refused for good, and accepting it makes him a contact
+    /// under the name given, still in his group.
+    #[test]
+    fn someone_known_from_a_group_who_writes_one_to_one_is_a_contact_request() {
+        let dir = temp_dir("group-only-request");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let bob = idfon_core::IdentityKey::generate();
+        let room = random_room_id();
+        met_in_a_group(&store, &bob, "Bob (3f9a2c)", &room);
+
+        let first = dispatch(signed_text(&bob, "msg-1", "hi, it's Bob", "k1", None), &store);
+        assert_eq!(result_of(&first)["status"], "held");
+        assert!(events_of(&store, "message.received").is_empty());
+        let request = rpc_ok(&store, "request.list", serde_json::json!({}))["requests"][0].clone();
+        assert_eq!(request["peer_id"], bob.peer_id());
+        // With a stranger's limits: no files, and nothing over the size.
+        let file = dispatch(signed_text(&bob, "msg-f", "IDFON-FILE/1\nticket=x", "kf", None), &store);
+        assert!(refused_with(&file, ErrorCode::Unauthorized));
+        let long = "a".repeat(MAX_REQUEST_TEXT_BYTES + 1);
+        assert!(!dispatch(signed_text(&bob, "msg-l", &long, "kl", None), &store).ok);
+        // The group goes on meanwhile.
+        let in_group = dispatch(signed_text(&bob, "msg-2", "in the group", "k2", Some(&room)), &store);
+        assert_eq!(result_of(&in_group)["status"], "delivered");
+
+        rpc_ok(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": idfon_core::IdentityKey::generate().peer_id(), "name": "Ann"}),
+        );
+        let accept = |name: &str| {
+            rpc_call(
+                &store,
+                "request.accept",
+                serde_json::json!({"request_id": request["request_id"], "name": name}),
+            )
+        };
+        assert!(!accept("Ann").ok, "another contact's name");
+        let peer = result_of(&accept("Bob"))["peer"].clone();
+        assert_eq!(peer["name"], "Bob");
+        assert_eq!(peer["endpoint_id"], endpoint_of(&bob).to_string(), "the record he had");
+        assert_eq!(events_of(&store, "peer.created").last().unwrap()["peer"]["name"], "Bob");
+        assert_eq!(
+            events_of(&store, "message.received").last().unwrap()["text"],
+            "hi, it's Bob"
+        );
+        {
+            let state = store.lock().unwrap();
+            assert_eq!(state.peers.iter().filter(|peer| peer.id == bob.peer_id()).count(), 1);
+            for capability in [
+                idfon_protocol::Capability::MessageSend,
+                idfon_protocol::Capability::MessageReceive,
+            ] {
+                assert!(has_grant(&state, "default", &bob.peer_id(), &capability));
+                assert!(state.grants.iter().any(|grant| grant.subject == bob.peer_id()
+                    && grant.capability == capability
+                    && grant.conversation.as_deref() == Some(room.as_str())
+                    && grant.revoked_at.is_none()));
             }
-        ));
+        }
+        for (key, conversation) in [("k3", None), ("k4", Some(room.as_str()))] {
+            let later = dispatch(signed_text(&bob, key, "later", key, conversation), &store);
+            assert_eq!(result_of(&later)["status"], "delivered");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Ignored, he may ask again; blocked, his 1:1 messages are refused as a
+    /// stranger's. Neither touches his grants: he is still in the group, as a
+    /// contact blocked in the app is.
+    #[test]
+    fn ignoring_or_blocking_someone_known_from_a_group_leaves_the_group() {
+        let dir = temp_dir("group-only-block");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let bob = idfon_core::IdentityKey::generate();
+        let room = random_room_id();
+        met_in_a_group(&store, &bob, "Bob", &room);
+        for (key, block) in [("k1", false), ("k2", true)] {
+            let held = dispatch(signed_text(&bob, key, "hello", key, None), &store);
+            let request_id = result_of(&held)["request_id"].clone();
+            rpc_ok(
+                &store,
+                "request.decline",
+                serde_json::json!({"request_id": request_id, "block": block}),
+            );
+        }
+        let blocked = dispatch(signed_text(&bob, "k3", "hello?", "k3", None), &store);
+        assert!(refused_with(&blocked, ErrorCode::Unauthorized));
+        assert!(store.lock().unwrap().contact_requests.is_empty());
+        let in_group = dispatch(signed_text(&bob, "k4", "in the group", "k4", Some(&room)), &store);
+        assert_eq!(result_of(&in_group)["status"], "delivered");
+        rpc_ok(&store, "request.unblock", serde_json::json!({"peer_id": bob.peer_id()}));
+        let again = dispatch(signed_text(&bob, "k5", "sorry", "k5", None), &store);
+        assert_eq!(result_of(&again)["status"], "held");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `access.revoke` turned them away: no request, whether they were a
+    /// contact or only a group's, and a group they are let into later doesn't
+    /// undo it. Someone never granted anything is refused as before.
+    #[test]
+    fn someone_revoked_on_purpose_makes_no_contact_request() {
+        let dir = temp_dir("group-only-revoked");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let revoke = |who: &idfon_core::IdentityKey| {
+            rpc_ok(
+                &store,
+                "access.revoke",
+                serde_json::json!({"subject": who.peer_id(), "capability": "message.receive"}),
+            )
+        };
+        let let_into_a_group = |who: &idfon_core::IdentityKey| {
+            rpc_ok(
+                &store,
+                "access.grant",
+                serde_json::json!({"subject": who.peer_id(), "capability": "message.receive",
+                    "conversation": random_room_id()}),
+            )
+        };
+        let contact = idfon_core::IdentityKey::generate();
+        rpc_ok(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": contact.peer_id(), "name": "Cy"}),
+        );
+        rpc_ok(
+            &store,
+            "access.grant",
+            serde_json::json!({"subject": contact.peer_id(), "capability": "message.receive"}),
+        );
+        let bob = idfon_core::IdentityKey::generate();
+        met_in_a_group(&store, &bob, "Bob", &random_room_id());
+        let nobody = idfon_core::IdentityKey::generate();
+        rpc_ok(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": nobody.peer_id(), "name": "Dee"}),
+        );
+        revoke(&contact);
+        revoke(&bob);
+        for (key, who) in [("k1", &contact), ("k2", &bob), ("k3", &nobody)] {
+            let refused = dispatch(signed_text(who, key, "hello", key, None), &store);
+            assert!(
+                refused_with(&refused, ErrorCode::CapabilityDenied),
+                "{key}: {refused:?}"
+            );
+        }
+        for (key, who) in [("k4", &contact), ("k5", &bob)] {
+            let_into_a_group(who);
+            let refused = dispatch(signed_text(who, key, "hello", key, None), &store);
+            assert!(
+                refused_with(&refused, ErrorCode::CapabilityDenied),
+                "{key}: {refused:?}"
+            );
+        }
+        assert!(store.lock().unwrap().contact_requests.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Bob, known from one group, opens a link to another: his join (plain
+    /// text, 1:1) is held, and accepting it for that group adds only that.
+    #[test]
+    fn someone_known_from_a_group_joins_another_by_its_link() {
+        let dir = temp_dir("group-only-join");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let bob = idfon_core::IdentityKey::generate();
+        let (first, second) = (random_room_id(), random_room_id());
+        met_in_a_group(&store, &bob, "Bob", &first);
+        let join = format!("Bobby would like to join “Weekend”.\nidfon-join: {second} 0123abcd Bobby");
+        let held = dispatch(signed_text(&bob, "msg-1", &join, "k1", None), &store);
+        assert_eq!(result_of(&held)["status"], "held");
+        let accepted = rpc_ok(
+            &store,
+            "request.accept",
+            serde_json::json!({"request_id": result_of(&held)["request_id"], "name": "Bobby", "conversation": second}),
+        );
+        assert_eq!(accepted["peer"]["name"], "Bob", "the name he has here stays");
+        for (key, room) in [("k2", &first), ("k3", &second)] {
+            let sent = dispatch(signed_text(&bob, key, "hello", key, Some(room)), &store);
+            assert_eq!(result_of(&sent)["status"], "delivered");
+        }
+        let outside = dispatch(signed_text(&bob, "k4", "hello", "k4", None), &store);
+        assert_eq!(result_of(&outside)["status"], "held", "still known from groups only");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -16337,7 +16593,7 @@ mod tests {
             refusal(from_cy("and here", Some(&random_room_id()))),
             (ErrorCode::CapabilityDenied, true)
         );
-        assert_eq!(refusal(from_cy("just you", None)), (ErrorCode::CapabilityDenied, false));
+        assert_eq!(result_of(&from_cy("just you", None))["status"], "held");
         // Turned away on purpose is not waiting.
         assert!(
             rpc_call(
@@ -23608,6 +23864,37 @@ mod tests {
         assert!(don.call("message.receive", params).ok);
         assert_eq!(tokens(), 0, "spent");
         assert_eq!(don.store.lock().unwrap().peers.len(), peers);
+
+        // Someone Don knows from a group only is no contact yet: his code
+        // makes them one, as it does a stranger.
+        for mut grant in don.store.lock().unwrap().grants.iter_mut() {
+            if grant.subject == jane.peer_id {
+                grant.conversation = Some("room-1".into());
+            }
+        }
+        let code = don.rpc("contact.export", serde_json::json!({"swap": true}))["link"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let code = idfon_protocol::vcf::add_link_from_str(&code).unwrap().swap.unwrap();
+        swaps::set_pending(
+            &mut jane.store.lock().unwrap(),
+            "default",
+            &don.peer_id,
+            &code,
+            introductions::epoch_now(),
+        );
+        send("from your code", "j6");
+        let (_, params) = next_from_jane(Some(address_of(&jane)));
+        assert_eq!(don.rpc("message.receive", params)["status"], "delivered");
+        assert_eq!(tokens(), 0);
+        assert_eq!(don.store.lock().unwrap().peers.len(), peers);
+        assert!(has_grant(
+            &don.store.lock().unwrap(),
+            "default",
+            &jane.peer_id,
+            &idfon_protocol::Capability::MessageReceive
+        ));
     }
 
     fn rpc(method: &str, params: serde_json::Value) -> Request {
