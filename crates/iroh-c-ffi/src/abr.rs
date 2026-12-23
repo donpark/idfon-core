@@ -31,7 +31,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use iroh::EndpointId;
 use iroh::Watcher as _;
 use moq_mux::rate::{Control, Policy, Target};
 use moq_net::bandwidth::Rate;
@@ -141,12 +140,73 @@ impl Drop for Following {
     }
 }
 
+/// The rates a driver's sessions ask for, and the lowest, which the one
+/// encoding all of them hear runs at.
+///
+/// WARNING: Regression Zone. A target belongs to its session, not to the
+/// peer, and leaves with it: the encoder then goes back to what the rest
+/// allow, the configured rate if nobody asks for less. A `Control` says
+/// nothing while its estimate is at or over the configured rate, so nothing
+/// else ever raises it. Until 2026-12-23 the end of a session only forgot its
+/// target, by peer: after a reconnect on a better path (or once a group's
+/// weakest member left) the voice stayed at 8 kbps for the rest of the call,
+/// and an old session closing late took the new one's target with it. Check:
+/// `a_session_that_ends_takes_its_target_along`.
+struct Targets {
+    configured: u64,
+    /// By the driver's own number for the session.
+    // carried-state: scope=session, ends=its follower removes it when the session closes; the driver ends with all of them
+    asked: HashMap<u64, u64>,
+    applied: u64,
+}
+
+impl Targets {
+    fn new(configured: u64) -> Self {
+        Self {
+            configured,
+            asked: HashMap::new(),
+            applied: configured,
+        }
+    }
+
+    fn lowest(&self) -> u64 {
+        self.asked.values().copied().min().unwrap_or(self.configured)
+    }
+
+    /// Hands `apply` the lowest rate unless it runs already. A refused one
+    /// (`false`) stays due: the driver asks again at its next poll.
+    fn settle(&mut self, apply: impl FnOnce(u64) -> bool) {
+        let lowest = self.lowest();
+        if lowest != self.applied && apply(lowest) {
+            self.applied = lowest;
+        }
+    }
+}
+
+/// Runs call `call`'s encoder for `rendition` at `bps`. Returns whether it
+/// took the rate.
+fn retune(call: u64, rendition: &str, bps: u64) -> bool {
+    let Some((_, broadcast, _)) = crate::media::call_publication(call) else {
+        return false;
+    };
+    match broadcast.set_audio_bitrate(rendition, Rate::from_bps(bps)) {
+        Ok(()) => {
+            tracing::debug!(target: "idfon.media", bps, "audio ABR retune");
+            true
+        }
+        Err(err) => {
+            tracing::debug!(target: "idfon.media", error = %err, "audio ABR retune refused");
+            false
+        }
+    }
+}
+
 /// Call `call`'s driver: follows each of the call's sessions with a rate
 /// control of its own, and applies the lowest target. The followers live in
 /// a `JoinSet`, so they end with the driver.
 async fn drive(call: u64, rendition: String, configured_bps: u64, policy: Policy, count: Arc<AtomicUsize>) {
-    let targets: Arc<Mutex<HashMap<EndpointId, u64>>> = Default::default();
-    let applied = Arc::new(Mutex::new(configured_bps));
+    let targets = Arc::new(Mutex::new(Targets::new(configured_bps)));
+    let mut session_key = 0u64;
     let mut followed: Vec<iroh_live::Session> = Vec::new();
     let mut followers = tokio::task::JoinSet::new();
     loop {
@@ -172,39 +232,18 @@ async fn drive(call: u64, rendition: String, configured_bps: u64, policy: Policy
             let Some(mut send) = session.moq().send_bandwidth() else {
                 continue;
             };
-            let (policy, targets, applied, rendition) =
-                (policy.clone(), targets.clone(), applied.clone(), rendition.clone());
+            session_key += 1;
+            let key = session_key;
+            let (policy, targets, rendition) = (policy.clone(), targets.clone(), rendition.clone());
             let following = Following::new(count.clone());
             followers.spawn(async move {
                 let _following = following;
-                let peer = session.peer();
                 let mut rate = Control::new(policy);
                 let apply = |target: Option<Target>| {
-                    let Some(target) = target else { return };
-                    let bps = match target {
-                        Target::Enabled(rate) => rate.as_bps(),
-                        Target::Disabled => return,
-                    };
+                    let Some(Target::Enabled(rate)) = target else { return };
                     let mut targets = targets.lock().unwrap_or_else(|p| p.into_inner());
-                    targets.insert(peer, bps);
-                    let lowest = targets.values().copied().min().unwrap_or(bps);
-                    drop(targets);
-                    let mut applied = applied.lock().unwrap_or_else(|p| p.into_inner());
-                    if *applied == lowest {
-                        return;
-                    }
-                    let Some((_, broadcast, _)) = crate::media::call_publication(call) else {
-                        return;
-                    };
-                    match broadcast.set_audio_bitrate(&rendition, Rate::from_bps(lowest)) {
-                        Ok(()) => {
-                            tracing::debug!(target: "idfon.media", bps = lowest, "audio ABR retune");
-                            *applied = lowest;
-                        }
-                        Err(err) => {
-                            tracing::debug!(target: "idfon.media", error = %err, "audio ABR retune refused");
-                        }
-                    }
+                    targets.asked.insert(key, rate.as_bps());
+                    targets.settle(|bps| retune(call, &rendition, bps));
                 };
                 apply(rate.update(send.peek(), Instant::now()));
                 loop {
@@ -216,9 +255,15 @@ async fn drive(call: u64, rendition: String, configured_bps: u64, policy: Policy
                         }
                     }
                 }
-                targets.lock().unwrap_or_else(|p| p.into_inner()).remove(&peer);
+                let mut targets = targets.lock().unwrap_or_else(|p| p.into_inner());
+                targets.asked.remove(&key);
+                targets.settle(|bps| retune(call, &rendition, bps));
             });
         }
+        targets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .settle(|bps| retune(call, &rendition, bps));
         tokio::time::sleep(SESSION_POLL).await;
     }
 }
@@ -265,6 +310,47 @@ mod tests {
             voice_policy(4_000, 1).is_none(),
             "below the band, keep the configured rate"
         );
+    }
+
+    #[test]
+    fn a_session_that_ends_takes_its_target_along() {
+        let mut targets = Targets::new(36_000);
+        let applied = std::cell::Cell::new(36_000);
+        let run = |targets: &mut Targets| {
+            targets.settle(|bps| {
+                applied.set(bps);
+                true
+            });
+            applied.get()
+        };
+        targets.asked.insert(1, 8_000);
+        assert_eq!(run(&mut targets), 8_000, "the weak link");
+        // The peer reconnects on a good path: the new session asks for
+        // nothing (its control says `None` at or over the configured rate).
+        targets.asked.remove(&1);
+        assert_eq!(run(&mut targets), 36_000, "nobody asks for less any more");
+
+        // Two sessions at once, the second to the same peer: the first one
+        // closing late takes only its own target.
+        targets.asked.insert(2, 8_000);
+        targets.asked.insert(3, 20_000);
+        assert_eq!(run(&mut targets), 8_000);
+        targets.asked.remove(&2);
+        assert_eq!(run(&mut targets), 20_000, "the other session's target stands");
+    }
+
+    #[test]
+    fn a_refused_rate_stays_due() {
+        let mut targets = Targets::new(36_000);
+        targets.asked.insert(1, 8_000);
+        targets.settle(|_| false);
+        let mut asked = None;
+        targets.settle(|bps| {
+            asked = Some(bps);
+            true
+        });
+        assert_eq!(asked, Some(8_000));
+        targets.settle(|bps| panic!("{bps} runs already"));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
@@ -26,6 +26,7 @@ macro_rules! info_unless {
 mod blob;
 pub mod blob_serve;
 mod build_info;
+mod contacts;
 mod devices;
 mod diag_views;
 mod doorbell;
@@ -148,6 +149,9 @@ struct RunScoped {
     outbox_rounds: HashSet<OutboxQueue>,
     /// The outbox clock (`OUTBOX_TICK`), dropped (aborted) with the run.
     outbox_ticker: Option<AbortOnDrop>,
+    /// Starts the identities whose endpoints failed to at launch
+    /// (`start_identities`); ends once all run.
+    identity_retries: Option<AbortOnDrop>,
 }
 
 impl std::fmt::Debug for RunScoped {
@@ -162,6 +166,7 @@ impl std::fmt::Debug for RunScoped {
             .field("live", &self.live.len())
             .field("outbox_rounds", &self.outbox_rounds.len())
             .field("outbox_ticker", &self.outbox_ticker.is_some())
+            .field("identity_retries", &self.identity_retries.is_some())
             .finish()
     }
 }
@@ -226,16 +231,6 @@ impl TransportMode {
             Self::Iroh(manager) => manager.current(identity),
             Self::Fake(_) => None,
         }
-    }
-
-    async fn add_identity(&self, identity: &str, key: [u8; 32]) -> io::Result<String> {
-        let Self::Iroh(manager) = self else {
-            // The fake transport binds no endpoints (tests, `--transport
-            // fake`); every identity being live at startup (D20) is a no-op
-            // for it, not an error.
-            return Ok(String::new());
-        };
-        manager.add_identity(identity, key).await.map_err(io::Error::other)
     }
 
     fn ensure_identity(&self, identity: &str, key: [u8; 32]) -> io::Result<Option<String>> {
@@ -648,6 +643,11 @@ struct Store {
     /// What the last save (or the load) left in the database.
     #[serde(skip)]
     persisted: Mutex<Option<Persisted>>,
+    /// The last save failed: memory is ahead of the database, and a crash now
+    /// loses the difference. See [`Store::save_unsaved`].
+    // carried-state: scope=launch, ends=the next save that works clears it
+    #[serde(skip)]
+    unsaved: AtomicBool,
     /// What this store's run started (`RunScoped`).
     #[serde(skip)]
     run: RunScoped,
@@ -1083,6 +1083,7 @@ impl Store {
                     direct_gates: None,
                     known_remotes: None,
                     persisted: Mutex::new(None),
+                    unsaved: AtomicBool::new(false),
                     run: RunScoped::default(),
                 };
                 let mut store = store;
@@ -1432,6 +1433,8 @@ impl Store {
         for peer in &mut self.peers {
             ensure_account_alias(peer);
         }
+        // And take out what a contact's set claimed before this was checked.
+        self.leave_out_identity_keys();
         // Media sessions belong to the process that started them (their
         // handles live in its media service): rows from an earlier one,
         // `active` or not, describe nothing that runs.
@@ -1498,6 +1501,14 @@ impl Store {
         }
     }
 
+    /// [`devices::leave_out_identity_keys`], after contacts or the endpoints
+    /// they name changed.
+    fn leave_out_identity_keys(&mut self) {
+        if devices::leave_out_identity_keys(&mut self.peers, &self.identities) {
+            tracing::warn!(target: "idfon.daemon", "a contact's device set names another identity's key as a device; not used");
+        }
+    }
+
     /// This device's endpoint (transport) key for an identity: its own
     /// `endpoint-<id>.key`, never copied and never the identity key, which
     /// only signs (docs/multi-device.md §5). The identity's device set
@@ -1522,6 +1533,30 @@ impl Store {
     }
 
     fn save(&self, data_dir: &Path) -> io::Result<()> {
+        let result = self.write(data_dir);
+        if self.unsaved.swap(result.is_err(), Ordering::Relaxed) && result.is_ok() {
+            tracing::info!(target: "idfon.daemon", "state saved again after saves had failed");
+        }
+        result
+    }
+
+    /// Saves what an earlier failed save left only in memory, if any did.
+    ///
+    /// A failed save is answered with an error, but the change stays in
+    /// memory, so the retry finds nothing left to do: a message's was
+    /// answered "duplicate" and the sender dropped it, a revocation's "grant
+    /// not found", and a restart then brought back the old state. So an
+    /// answer that says a change is in place already, or that there is
+    /// nothing to change, calls this first and passes its error on.
+    fn save_unsaved(&self) -> io::Result<()> {
+        if self.unsaved.load(Ordering::Relaxed) {
+            self.save(&self.data_dir)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write(&self, data_dir: &Path) -> io::Result<()> {
         // Every peer change is saved, whether made here, synced from our
         // other devices, or carried by a remote's accept.
         #[cfg(feature = "relay-gate")]
@@ -1623,15 +1658,21 @@ impl Store {
     }
 
     /// The same peers' messages take the known lane: a stranger's streams
-    /// can't hold them up.
+    /// can't hold them up. The relay must let the same endpoints in, so a
+    /// change here also wakes the enrollment, however it came: an RPC, a
+    /// synced event, a swap, or a contact's new device in their message.
     fn refresh_known_remotes(&self) {
         let Some(KnownRemoteLists(manager)) = &self.known_remotes else {
             return;
         };
+        let mut changed = false;
         for identity in &self.identities {
-            manager
+            changed |= manager
                 .known_remotes(&identity.id)
                 .set(self.peer_endpoints(&identity.id));
+        }
+        if changed {
+            relay_auth::poke();
         }
     }
 
@@ -1913,7 +1954,7 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // The endpoint key is separate from the identity (account) signing key for
     // identities created since the split; older ones fall back to the identity
     // key so their endpoint id — and peers' records — do not change.
-    let bound_keys: Vec<(String, [u8; 32])> = {
+    let in_use: Vec<String> = {
         let state = store.lock().expect("store mutex poisoned");
         // The named identity always binds; the anonymous one only once
         // someone can reach it (`Store::identity_in_use`), so a phone that
@@ -1922,12 +1963,7 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             .identities
             .iter()
             .filter(|identity| state.identity_in_use(&identity.id))
-            .filter_map(|identity| {
-                state
-                    .endpoint_key(&identity.id)
-                    .ok()
-                    .map(|key| (identity.id.clone(), key.secret_bytes()))
-            })
+            .map(|identity| identity.id.clone())
             .collect()
     };
     // On iroh, the other identities start below through
@@ -1950,10 +1986,8 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         };
         store.lock().expect("store mutex poisoned").run.ticker = Some(AbortOnDrop::new(ticker));
     }
-    let (wired_here, started_live): (Vec<_>, Vec<_>) = bound_keys.iter().partition(|(id, _)| !iroh || id == "default");
-    for (identity, key) in wired_here.iter().filter(|(id, _)| id != "default") {
-        transport.add_identity(identity, *key).await?;
-    }
+    let (wired_here, started_live): (Vec<_>, Vec<_>) =
+        in_use.into_iter().partition(|id| !iroh || id == DEFAULT_IDENTITY);
     if let TransportMode::Iroh(manager) = transport.as_ref() {
         let mut state = store.lock().expect("store mutex poisoned");
         for identity in &mut state.identities {
@@ -1977,25 +2011,18 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // `mcp.configure` value), so runtime configuration needs no
     // re-registration. The env var keeps the C ABI unchanged (same precedent
     // as IDFON_IDLE_EXIT_SECS).
-    for (identity, _) in &wired_here {
+    for identity in &wired_here {
         wire_identity(Arc::clone(&transport), Arc::clone(&store), identity.clone());
         wire_sync_identity(Arc::clone(&transport), Arc::clone(&store), identity.clone()).await;
     }
     // Blobs from an earlier run stay fetchable: serve the store on every
     // identity endpoint now, not only after this run's first `put`.
     if let TransportMode::Iroh(manager) = transport.as_ref() {
-        for (identity, _) in &wired_here {
+        for identity in &wired_here {
             serve_stored_blobs(&data_dir, manager, identity);
         }
     }
-    for (identity, _) in started_live {
-        let (store, transport, identity) = (Arc::clone(&store), Arc::clone(&transport), identity.clone());
-        // On a runtime worker: it blocks in place.
-        let started = tokio::spawn(async move { ensure_identity_live(&store, &transport, &identity) }).await;
-        if let Ok(Err(error)) | Err(error) = started.map_err(io::Error::other) {
-            tracing::warn!(target: "idfon.daemon", "an identity endpoint did not start: {error}");
-        }
-    }
+    start_identities(&store, &transport, started_live, IDENTITY_RETRY_FIRST).await;
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
     if iroh {
         // The outbox clock: a queue whose head's put-off ran out goes again.
@@ -2007,9 +2034,14 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
                 loop {
                     interval.tick().await;
                     let (store, transport) = (Arc::clone(&store), Arc::clone(&transport));
-                    let _ =
-                        tokio::task::spawn_blocking(move || resume_queued(&store, &transport, None, None, false, 1))
-                            .await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        // What a full disk refused, once there is room.
+                        if let Err(error) = store.lock().expect("store mutex poisoned").save_unsaved() {
+                            tracing::debug!(target: "idfon.daemon", error = %error, "saving state still fails");
+                        }
+                        resume_queued(&store, &transport, None, None, false, 1);
+                    })
+                    .await;
                 }
             })
         };
@@ -2049,14 +2081,21 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     let serving = async {
         match listener {
             Some(listener) => {
-                accept_loop(
+                let ended = accept_loop(
                     listener,
                     store,
                     transport,
                     Arc::clone(&shutdown),
                     Arc::clone(&connections),
                 )
-                .await
+                .await;
+                match ended {
+                    Err(error) if !SOCKET_REQUIRED => {
+                        tracing::warn!(target: "idfon.daemon", error = %error, "the RPC socket ended; serving in-process callers only");
+                        std::future::pending().await
+                    }
+                    ended => ended,
+                }
             }
             // No socket (`listen`): in-process callers are all there is.
             None => std::future::pending().await,
@@ -2102,6 +2141,39 @@ fn listen(socket: &Path, required: bool) -> io::Result<Option<UnixListener>> {
     }
 }
 
+/// How long accepting pauses when the system is out of what it needs: the
+/// client stays in the listener's queue meanwhile, so an error returns at
+/// once, over and over.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(200);
+
+/// The next client. Running out of descriptors or memory for a moment is
+/// waited out: returned, it ended the daemon, its calls and transfers with
+/// it. Any other error means the listener itself is gone.
+async fn next_client<T, F>(mut accept: impl FnMut() -> F) -> io::Result<T>
+where
+    F: std::future::Future<Output = io::Result<T>>,
+{
+    let mut failing = false;
+    loop {
+        match accept().await {
+            Ok(client) => return Ok(client),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED | libc::EINTR)
+                ) =>
+            {
+                // Once, not five times a second.
+                if !std::mem::replace(&mut failing, true) {
+                    tracing::warn!(target: "idfon.daemon", error = %error, "accepting a client failed; trying again");
+                }
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn accept_loop(
     listener: UnixListener,
     store: Arc<Mutex<Store>>,
@@ -2110,7 +2182,7 @@ async fn accept_loop(
     connections: Arc<AtomicUsize>,
 ) -> io::Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = next_client(|| listener.accept()).await?;
         let store = Arc::clone(&store);
         let transport = Arc::clone(&transport);
         let shutdown = Arc::clone(&shutdown);
@@ -2172,22 +2244,20 @@ async fn serve(
             let mut follow_request = request;
             loop {
                 let response = dispatch_with_transport(follow_request.clone(), &store, Some(&transport));
-                if let ResponseBody::Success { result, .. } = &response.body {
-                    if let Some(last) = result
-                        .get("events")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|events| events.last())
-                        .and_then(|event| event.get("cursor"))
-                        .cloned()
-                    {
-                        if let Some(params) = follow_request.params.as_object_mut() {
-                            params.insert("after".into(), last);
-                        }
-                    }
-                }
                 write_frame(&mut stream, &encode_json(&response).map_err(io::Error::other)?).await?;
+                let ResponseBody::Success { result, .. } = &response.body else {
+                    // The same request gets the same refusal (a cursor too
+                    // old): the reader is told once, not four times a second.
+                    break;
+                };
+                // Past the events that did not match too: a follower of a
+                // rare type fell behind the retained history without them.
+                if let (Some(cursor), Some(params)) = (result.get("cursor"), follow_request.params.as_object_mut()) {
+                    params.insert("after".into(), cursor.clone());
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
+            continue;
         }
         if request.method == "daemon.shutdown" {
             let response = success(&request, serde_json::json!({"shutdown": true}));
@@ -2215,7 +2285,8 @@ fn prepare_request(request: &mut Request, store: &Arc<Mutex<Store>>) -> Result<(
 /// grants, tickets and sessions are keyed on accounts, and a device's
 /// endpoint changes with the device (docs/multi-device.md §5). Replaces a
 /// contact param that names no contact by id, name or alias but is one
-/// contact's endpoint, among the request's identity's contacts.
+/// contact's endpoint, among the request's identity's contacts
+/// ([`contacts::matching`]).
 fn endpoint_refs_to_accounts(request: &mut Request, state: &Store) {
     // `web.url` names a device: the edge dials its host as an endpoint.
     if request.method == "web.url" {
@@ -2223,20 +2294,9 @@ fn endpoint_refs_to_accounts(request: &mut Request, state: &Store) {
     }
     let identity = request_text(&request.params, "identity");
     let account_of = |reference: &str| -> Option<String> {
-        let candidates = || {
-            state
-                .peers
-                .iter()
-                .filter(|peer| identity.as_deref().is_none_or(|identity| peer.identity == identity))
-        };
-        if candidates().any(|peer| {
-            peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference)
-        }) {
-            return None;
-        }
-        let mut owners = candidates()
-            .filter(|peer| peer.knows_endpoint(reference))
-            .map(|peer| &peer.id);
+        let mut owners = contacts::matching(&state.peers, identity.as_deref(), reference)
+            .filter(|(_, how, _)| *how == contacts::Named::Endpoint)
+            .map(|(_, _, peer)| &peer.id);
         let owner = owners.next()?;
         owners.all(|other| other == owner).then(|| owner.clone())
     };
@@ -2312,7 +2372,7 @@ fn qualified_refs(request: &mut Request, state: &Store) -> Result<(), Refused> {
         let (reference, identity) = text.rsplit_once('@')?;
         let qualified = !reference.is_empty()
             && state.identities.iter().any(|item| item.id == identity)
-            && !state.peers.iter().any(|peer| peer_matches(peer, text));
+            && contacts::find(&state.peers, None, text).is_none();
         qualified.then(|| (reference.to_owned(), identity.to_owned()))
     };
     // Every (param, member index, plain ref, card) to rewrite.
@@ -2425,13 +2485,7 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> R
     };
     let peer = |key: &str| {
         let reference = text(key)?;
-        route_of(
-            state
-                .peers
-                .iter()
-                .filter(|peer| peer_matches(peer, &reference))
-                .map(|peer| &peer.identity),
-        )
+        route_of(contacts::matching(&state.peers, None, &reference).map(|(_, _, peer)| &peer.identity))
     };
     match method {
         // Lists and lookups answer for every identity; `peer.add` binds to
@@ -2458,11 +2512,8 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> R
                 .flatten()
                 .filter_map(serde_json::Value::as_str)
             {
-                let known: Vec<&String> = state
-                    .peers
-                    .iter()
-                    .filter(|peer| peer_matches(peer, member))
-                    .map(|peer| &peer.identity)
+                let known: Vec<&String> = contacts::matching(&state.peers, None, member)
+                    .map(|(_, _, peer)| &peer.identity)
                     .collect();
                 if known.is_empty() {
                     continue;
@@ -2547,15 +2598,6 @@ fn one_identity<'a>(identities: impl Iterator<Item = &'a String>) -> Option<Stri
         }
     }
     found.cloned()
-}
-
-/// Whether `reference` names `peer`: its id, name, an alias, or one of its
-/// endpoint ids.
-fn peer_matches(peer: &idfon_protocol::Peer, reference: &str) -> bool {
-    peer.id == reference
-        || peer.name == reference
-        || peer.aliases.iter().any(|alias| alias == reference)
-        || peer.knows_endpoint(reference)
 }
 
 /// One request through the feature pipeline — identity defaulting, the
@@ -2737,7 +2779,10 @@ async fn serve_sync(
         }
         let added = merge_state_events(store, identity, &envelope)?;
         let response = serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
-        send.write_all(&response).await.map_err(io::Error::other)?;
+        tokio::time::timeout(read_timeout, send.write_all(&response))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the sync answer was not taken in time"))?
+            .map_err(io::Error::other)?;
         send.finish().map_err(io::Error::other)?;
         Ok::<(), io::Error>(())
     }
@@ -2800,12 +2845,52 @@ fn merge_synced_events(state: &mut Store, identity: &str, events: &[idfon_protoc
     Ok(added)
 }
 
-/// Whether a synced event is about `identity` alone, the identity whose
+/// The events that sync between a person's own devices: the ones
+/// `apply_state_event` can apply. All others stay on their device; one of
+/// them (any received message) used to stop the batch at it, half applied.
+const SYNCED_EVENTS: &[&str] = &[
+    "peer.created",
+    "peer.updated",
+    "peer.device_added",
+    "peer.device_updated",
+    "peer.device_removed",
+    "peer.removed",
+    "grant.created",
+    "room.created",
+];
+
+/// What `event.sync` sends: `identity`'s events of those types, less the
+/// grants since revoked. No event says a grant was revoked, so the other
+/// device would allow what this one no longer does.
+fn events_to_sync(state: &Store, identity: &str) -> Vec<idfon_protocol::Event> {
+    let revoked = |event: &idfon_protocol::Event| {
+        event.r#type == "grant.created"
+            && serde_json::from_value::<idfon_protocol::CapabilityGrant>(event.data["grant"].clone()).is_ok_and(
+                |grant| {
+                    !state.grants.iter().any(|held| {
+                        held.identity == grant.identity
+                            && held.subject == grant.subject
+                            && held.capability == grant.capability
+                            && held.conversation == grant.conversation
+                            && held.revoked_at.is_none()
+                    })
+                },
+            )
+    };
+    state
+        .events
+        .iter()
+        .filter(|event| synced_for(event, identity) && !revoked(event))
+        .cloned()
+        .collect()
+}
+
+/// Whether an event syncs and is about `identity` alone, the identity whose
 /// devices sync it: each device has its own anonymous identity, so another
 /// identity's events (or a new identity) never come across.
 fn synced_for(event: &idfon_protocol::Event, identity: &str) -> bool {
     event.identity == identity
-        && event.r#type != "identity.created"
+        && SYNCED_EVENTS.contains(&event.r#type.as_str())
         && event.data.as_object().is_none_or(|data| {
             data.values().all(|value| {
                 value
@@ -2826,11 +2911,6 @@ fn merge_state_events(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state event"))?;
     let data_dir = state.data_dir.clone();
     state.save(&data_dir)?;
-    if added > 0 {
-        // Synced peer/identity changes can add or drop endpoints to admit
-        // (idfon-edge/docs/relay-auth.md §6).
-        relay_auth::poke();
-    }
     Ok(added)
 }
 
@@ -3571,7 +3651,7 @@ fn operation_resume(request: &Request, store: &Arc<Mutex<Store>>, transport: Opt
     // its members (a durable `room.send` queues one send per member).
     let targets: Option<Vec<String>> = request_text(&request.params, "target").map(|target| {
         let state = store.lock().expect("store mutex poisoned");
-        if let Some(peer) = state.peers.iter().find(|peer| peer_matches(peer, &target)) {
+        if let Some(peer) = contacts::find(&state.peers, None, &target) {
             return vec![peer.id.clone()];
         }
         match state.rooms.iter().find(|room| room_matches(room, &target)) {
@@ -3779,6 +3859,60 @@ fn ensure_identity_live(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode
     Ok(())
 }
 
+/// The first wait before an identity whose endpoint did not start is tried
+/// again; each further one doubles it, up to [`IDENTITY_RETRY_MAX`].
+const IDENTITY_RETRY_FIRST: Duration = Duration::from_secs(5);
+const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Starts `identities`' endpoints at launch. One that fails (no socket to be
+/// had, a key that cannot be read yet) is tried again until it runs: nothing
+/// else starts it before the owner uses that identity, and until then
+/// everyone who holds its card cannot reach them.
+async fn start_identities(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    identities: Vec<String>,
+    first_retry: Duration,
+) {
+    let mut waiting = start_each_identity(store, transport, identities).await;
+    if waiting.is_empty() {
+        return;
+    }
+    let retries = {
+        let (store, transport) = (Arc::clone(store), Arc::clone(transport));
+        tokio::spawn(async move {
+            let mut pause = first_retry;
+            while !waiting.is_empty() {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(IDENTITY_RETRY_MAX);
+                waiting = start_each_identity(&store, &transport, waiting).await;
+            }
+        })
+    };
+    store.lock().expect("store mutex poisoned").run.identity_retries = Some(AbortOnDrop::new(retries));
+}
+
+/// Starts each of `identities`' endpoints; the ones that did not start.
+async fn start_each_identity(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    identities: Vec<String>,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    for identity in identities {
+        let started = tokio::spawn({
+            let (store, transport, identity) = (Arc::clone(store), Arc::clone(transport), identity.clone());
+            // On a runtime worker: it blocks in place.
+            async move { ensure_identity_live(&store, &transport, &identity) }
+        });
+        if let Err(error) = started.await.map_err(io::Error::other).flatten() {
+            tracing::warn!(target: "idfon.daemon", %identity, "an identity endpoint did not start; will retry: {error}");
+            failed.push(identity);
+        }
+    }
+    failed
+}
+
 /// Before an identity's own card leaves the device (`contact.export`,
 /// `contact.ticket`, `contact.link`): its endpoint runs, and the anonymous
 /// identity records that its card is out, so its endpoint starts with the
@@ -3810,7 +3944,7 @@ fn hand_out_card(
             item.handed_out = true;
             state.save(&data_dir)
         }
-        None => Ok(()),
+        None => state.save_unsaved(),
     }
 }
 
@@ -3886,13 +4020,7 @@ fn live_dial_dispatch(
     let state = store.lock().expect("store mutex poisoned");
     // The contact's identity (`route_identity`) or an explicit one.
     let identity_id = identity_id_of(&state, &request_identity(request));
-    let Some(peer) = state.peers.iter().find(|peer| {
-        peer.identity == identity_id
-            && (peer.id == to
-                || peer.name == to
-                || peer.aliases.iter().any(|alias| alias == &to)
-                || peer.knows_endpoint(&to))
-    }) else {
+    let Some(peer) = contacts::find(&state.peers, Some(&identity_id), &to) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -4015,16 +4143,21 @@ fn fresh_address(endpoint_addr: &str, learned_at: Option<u64>, now: u64) -> Stri
     serde_json::to_string(&addr).expect("endpoint address serializes")
 }
 
-/// `peer` as it is dialed: each device's address [`fresh_address`].
+/// `peer` as it is dialed: each device's address [`fresh_address`], and only
+/// ever an address of that device ([`devices::address_for`]).
 fn dialable(peer: &idfon_protocol::Peer) -> idfon_protocol::Peer {
     let now = now_secs();
     let mut peer = peer.clone();
     if let Some(address) = peer.endpoint_addr.as_mut() {
         *address = fresh_address(address, peer.endpoint_addr_at, now);
+        if let Some(endpoint) = peer.endpoint_id.as_deref() {
+            *address = devices::address_for(endpoint, std::mem::take(address));
+        }
     }
     for device in &mut peer.devices {
         if let Some(address) = device.endpoint_addr.as_mut() {
             *address = fresh_address(address, device.endpoint_addr_at, now);
+            *address = devices::address_for(&device.endpoint_id, std::mem::take(address));
         }
     }
     peer
@@ -4105,15 +4238,13 @@ fn contact_ticket_value(
 /// `relay-gate`, the address keeps the relay URL only: their IPs are theirs
 /// to share.
 fn peer_card(peer: &idfon_protocol::Peer) -> Option<idfon_protocol::ContactTicket> {
+    let peer = dialable(peer);
     Some(idfon_protocol::ContactTicket {
         device_set: peer.device_set.clone(),
         version: 1,
         account_id: peer.id.clone(),
         endpoint_id: peer.endpoint_id.clone()?,
-        endpoint_addr: card_address(
-            fresh_address(peer.endpoint_addr.as_deref()?, peer.endpoint_addr_at, now_secs()),
-            false,
-        ),
+        endpoint_addr: card_address(peer.endpoint_addr.clone()?, false),
         label: Some(peer.name.clone()),
         device_class: None,
         capabilities: vec![],
@@ -4174,12 +4305,7 @@ fn contact_export(request: &Request, store: &Arc<Mutex<Store>>, transport: Optio
             }
         }
         Some(reference) => {
-            let peer = state.peers.iter().find(|peer| {
-                peer.id == reference
-                    || peer.name == reference
-                    || peer.aliases.contains(&reference)
-                    || peer.knows_endpoint(&reference)
-            });
+            let peer = contacts::find(&state.peers, None, &reference);
             let Some(card) = peer.and_then(peer_card) else {
                 return error_response(
                     request.id.clone(),
@@ -4427,14 +4553,7 @@ fn device_ref(state: &Store, identity: Option<&str>, reference: &str) -> String 
             .is_some_and(|key| key.eq_ignore_ascii_case(reference) || idfon_core::account_alias(key) == reference)
     });
     own.and_then(|own| own.endpoint_id.clone())
-        .or_else(|| {
-            state
-                .peers
-                .iter()
-                .filter(|peer| identity.is_none_or(|identity| peer.identity == identity))
-                .find(|peer| peer_matches(peer, reference))
-                .and_then(|peer| peer.endpoint_id.clone())
-        })
+        .or_else(|| contacts::find(&state.peers, identity, reference).and_then(|peer| peer.endpoint_id.clone()))
         .unwrap_or_else(|| reference.to_owned())
 }
 
@@ -4478,13 +4597,7 @@ struct PeerStoreResolver {
 impl AccountResolver for PeerStoreResolver {
     fn resolve(&self, account: &str) -> Option<EndpointAddr> {
         let state = self.store.lock().expect("store mutex poisoned");
-        let peer = state.peers.iter().find(|peer| {
-            peer.identity == self.identity
-                && (peer.id == account
-                    || peer.name == account
-                    || peer.aliases.iter().any(|alias| alias == account)
-                    || peer.knows_endpoint(account))
-        })?;
+        let peer = contacts::find(&state.peers, Some(&self.identity), account)?;
         let (_, address) = dialable(peer).dial_targets().into_iter().next()?;
         serde_json::from_str(&address).ok()
     }
@@ -4987,22 +5100,20 @@ fn authorize_resource_read(
         };
     }
     let store = state.store.lock().expect("store mutex poisoned");
-    let Some(peer) = store
+    let resource_read = idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ);
+    if endpoint_holds_grant(&store, &state.identity, remote, &resource_read) {
+        return Ok(None);
+    }
+    let known = store
         .peers
         .iter()
-        .find(|peer| peer.identity == state.identity && peer.knows_endpoint(remote))
-    else {
-        return Err((StatusCode::FORBIDDEN, "unknown caller").into_response());
+        .any(|peer| peer.identity == state.identity && peer.knows_endpoint(remote));
+    let refusal = if known {
+        "resource.read not granted"
+    } else {
+        "unknown caller"
     };
-    if !has_grant(
-        &store,
-        &state.identity,
-        &peer.id,
-        &idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ),
-    ) {
-        return Err((StatusCode::FORBIDDEN, "resource.read not granted").into_response());
-    }
-    Ok(None)
+    Err((StatusCode::FORBIDDEN, refusal).into_response())
 }
 
 /// The ticket in `raw`, when it is a valid, unexpired and unrevoked
@@ -5218,21 +5329,25 @@ async fn provider_start(
             .find_identity(identity)
             .and_then(|candidate| candidate.public_key.clone())
     };
-    let h3 = serve_router(
-        &iroh,
-        provider_router(ProviderState {
-            store: Arc::clone(store),
-            identity: identity.to_owned(),
-            peer_id,
-            root,
-        }),
-    );
-    store
-        .lock()
-        .expect("store mutex poisoned")
-        .run
-        .providers
-        .insert(identity.to_owned(), ProviderInstance { _h3: h3 });
+    let router = provider_router(ProviderState {
+        store: Arc::clone(store),
+        identity: identity.to_owned(),
+        peer_id,
+        root,
+    });
+    // Looked up and started under one lock: two starts at once each took the
+    // endpoint's ALPN, and the one replaced here gave it up for both.
+    {
+        let mut state = store.lock().expect("store mutex poisoned");
+        if state.run.providers.contains_key(identity) {
+            return success(request, serde_json::json!({"identity": identity, "serving": true}));
+        }
+        let h3 = serve_router(&iroh, router);
+        state
+            .run
+            .providers
+            .insert(identity.to_owned(), ProviderInstance { _h3: h3 });
+    }
     success(
         request,
         serde_json::json!({"identity": identity, "serving": true, "root": served}),
@@ -5250,18 +5365,28 @@ fn provider_stop(request: &Request, store: &Arc<Mutex<Store>>, identity: &str) -
     success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
 }
 
-/// Mutations that change which endpoints the relay should admit
-/// (`relay_auth`, idfon-edge/docs/relay-auth.md §6); they poke the enrollment loop.
-const RELAY_ENROLL_MUTATIONS: &[&str] = &[
-    "peer.add",
-    "request.accept",
-    "peer.update",
-    "peer.device.add",
-    "peer.device.update",
-    "peer.device.remove",
+/// Methods that answer by what is there without saving when it already is as
+/// asked, or already gone ([`Store::save_unsaved`]).
+const ANSWERED_WITHOUT_SAVING: &[&str] = &[
+    "access.revoke",
     "peer.remove",
-    "event.merge",
+    "peer.device.add",
+    "peer.device.remove",
+    "request.accept",
+    "request.decline",
+    "tag.rename",
 ];
+
+/// An answer to try again: the state could not be saved.
+fn not_saved(request: &Request, error: &io::Error) -> Response {
+    error_response(
+        request.id.clone(),
+        &request.method,
+        ErrorCode::Internal,
+        error.to_string(),
+        true,
+    )
+}
 
 fn dispatch(request: Request, store: &Arc<Mutex<Store>>) -> Response {
     let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
@@ -5319,8 +5444,13 @@ fn dispatch_with_transport(
         };
         return error_response(request.id, &request.method, code, message, false);
     }
+    if ANSWERED_WITHOUT_SAVING.contains(&request.method.as_str()) {
+        if let Err(error) = store.lock().expect("store mutex poisoned").save_unsaved() {
+            return not_saved(&request, &error);
+        }
+    }
 
-    let response = match request.method.as_str() {
+    match request.method.as_str() {
         "message.receive" => receive_message(&request, store),
         "message.send" => send_message(&request, store, transport),
         "room.create" => room_create(&request, store, transport),
@@ -5426,14 +5556,7 @@ fn dispatch_with_transport(
         "peer.show" | "peer.status" => {
             let reference = request.params.get("ref").and_then(serde_json::Value::as_str);
             let state = store.lock().expect("store mutex poisoned");
-            let peer = state.peers.iter().find(|peer| {
-                reference.is_some_and(|reference| {
-                    peer.id == reference
-                        || peer.name == reference
-                        || peer.aliases.iter().any(|alias| alias == reference)
-                        || peer.knows_endpoint(reference)
-                })
-            });
+            let peer = reference.and_then(|reference| contacts::find(&state.peers, None, reference));
             match peer {
                 Some(peer) => {
                     // `peer.status` also says how we reach them now (direct,
@@ -5560,15 +5683,7 @@ fn dispatch_with_transport(
             format!("unknown method '{}'", request.method),
             false,
         ),
-    };
-    // Relay auto-enrollment: re-sync admission after mutations. Wakes coalesce
-    // in the maintenance task, so this stays cheap on hot paths.
-    if matches!(&response.body, ResponseBody::Success { .. })
-        && RELAY_ENROLL_MUTATIONS.contains(&request.method.as_str())
-    {
-        relay_auth::poke();
     }
-    response
 }
 
 /// The request's `identity` param, `default` when absent.
@@ -5681,8 +5796,8 @@ enum PeerLookup {
     Ambiguous,
 }
 
-/// The one stored peer `reference` names: its id, name, an alias, or one of
-/// its endpoint ids (primary or device). `identity` (an id) narrows the search
+/// The one stored peer `reference` names ([`contacts::matching`]: by id, else
+/// by name or alias, else by endpoint). `identity` (an id) narrows the search
 /// to that identity's contacts. Two or more matches are an error, never a
 /// guess: callers that act on the peer (grants, answering) must not pick one.
 fn find_peer<'a>(
@@ -5690,15 +5805,9 @@ fn find_peer<'a>(
     identity: Option<&str>,
     reference: &str,
 ) -> Result<&'a idfon_protocol::Peer, PeerLookup> {
-    let mut matches = state.peers.iter().filter(|peer| {
-        identity.is_none_or(|identity| peer.identity == identity)
-            && (peer.id == reference
-                || peer.name == reference
-                || peer.aliases.iter().any(|alias| alias == reference)
-                || peer.knows_endpoint(reference))
-    });
+    let mut matches = contacts::matching(&state.peers, identity, reference);
     match (matches.next(), matches.next()) {
-        (Some(peer), None) => Ok(peer),
+        (Some((_, _, peer)), None) => Ok(peer),
         (None, _) => Err(PeerLookup::NotFound),
         (Some(_), Some(_)) => Err(PeerLookup::Ambiguous),
     }
@@ -5708,10 +5817,7 @@ fn find_peer<'a>(
 /// peer id. Unknown refs are kept verbatim so a peer id that is not yet in
 /// the peer list still works.
 fn resolve_peer_id(state: &Store, identity_id: &str, peer_ref: &str) -> String {
-    state
-        .peers
-        .iter()
-        .find(|peer| peer.identity == identity_id && peer_matches(peer, peer_ref))
+    contacts::find(&state.peers, Some(identity_id), peer_ref)
         .map(|peer| peer.id.clone())
         .unwrap_or_else(|| peer_ref.to_owned())
 }
@@ -5726,7 +5832,7 @@ fn members_knowing_another_you(state: &Store, identity_id: &str, member_refs: &[
         .iter()
         .filter_map(|member_ref| {
             let mut other = None;
-            for peer in state.peers.iter().filter(|peer| peer_matches(peer, member_ref)) {
+            for (_, _, peer) in contacts::matching(&state.peers, None, member_ref) {
                 if peer.identity == identity_id {
                     return None;
                 }
@@ -6742,11 +6848,7 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             false,
         );
     }
-    let peer = match state
-        .peers
-        .iter()
-        .find(|peer| peer.identity == identity.id && peer_matches(peer, &to))
-    {
+    let peer = match contacts::find(&state.peers, Some(&identity.id), &to) {
         Some(peer) => peer.clone(),
         None => {
             tracing::warn!(target: "idfon.daemon", identity = %identity.id, target_peer = %to, "message send peer lookup failed");
@@ -6937,7 +7039,15 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     let result = if !time_bound {
         state.operations.push(operation.clone());
         state.trim_history();
-        state.save(&state.data_dir)
+        let saved = state.save(&state.data_dir);
+        if saved.is_err() {
+            // Not sent, and answered so: left here, the retry found this and
+            // was answered "queued" for a send nothing would ever start.
+            state
+                .operations
+                .retain(|kept| kept.identity != operation.identity || kept.operation_id != operation.operation_id);
+        }
+        saved
     } else if grant_added {
         state.save(&state.data_dir)
     } else {
@@ -7003,8 +7113,10 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
                 }
             })
             .await;
-            if transition.is_err() || transition.ok().and_then(Result::err).is_some() {
-                return;
+            // Sent all the same: the caller was told it is on its way, and a
+            // send given up here stayed "transmitting" until a restart.
+            if let Err(error) = transition.map_err(io::Error::other).flatten() {
+                tracing::warn!(target: "idfon.daemon", operation_id = %operation_id, error = %error, "saving a send's status failed; sending");
             }
         }
         let mut delivery = Err(io::Error::other("no transport attempt"));
@@ -7384,6 +7496,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             set,
             remote.as_deref().map(|remote| (remote, address.as_deref())),
         ) {
+            state.leave_out_identity_keys();
             tracing::info!(target: "idfon.daemon", sender = %envelope.sender.peer_id, version = set.version(), "contact's devices updated from their signed set");
             state.save_or_warn();
         }
@@ -7620,6 +7733,10 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             trace = ?envelope.trace,
             "message receive duplicate"
         );
+        // The sender forgets the message on this answer.
+        if let Err(error) = state.save_unsaved() {
+            return not_saved(request, &error);
+        }
         return success(
             request,
             serde_json::json!({
@@ -7847,12 +7964,27 @@ const MAX_REQUEST_ENVELOPE_BYTES: usize = 16 * 1024;
 /// The dial address kept with a request (JSON text); a longer one is not kept.
 const MAX_REQUEST_ADDR_BYTES: usize = 4 * 1024;
 
-/// An `IDFON-*/N` envelope (a file, call, receipt, card…): the first line
-/// names it. Never held as a contact request.
-fn is_envelope(text: &str) -> bool {
-    let first = text.lines().next().unwrap_or_default().trim_end();
-    first
-        .strip_prefix("IDFON-")
+/// What the apps and the CLI write after the text of a first message: the
+/// sender's name, who it mentions, its link's preview. They only describe the
+/// text (docs/chat-envelopes.md), so it is held with them.
+const REQUEST_TRAILERS: [&str; 3] = ["IDFON-FROM/1", "IDFON-MENTION/1", "IDFON-LINK/1"];
+
+/// Text with an `IDFON-*/N` envelope (a file, call, receipt, card…) in it.
+/// The apps start one wherever a line ends in a header, so a check of the
+/// first line alone let "hi", then a card, wait as a request and open as the
+/// card later. Never held as a contact request. [`REQUEST_TRAILERS`] below the
+/// first line are not counted, but don't excuse what follows them.
+fn has_envelope(text: &str) -> bool {
+    text.lines().enumerate().any(|(index, line)| {
+        let trailer = index > 0 && REQUEST_TRAILERS.contains(&line.trim_end());
+        !trailer && ends_in_envelope_header(line)
+    })
+}
+
+fn ends_in_envelope_header(line: &str) -> bool {
+    let line = line.trim_end();
+    line.rfind("IDFON-")
+        .and_then(|start| line[start..].strip_prefix("IDFON-"))
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(name, version)| {
             !name.is_empty()
@@ -8062,7 +8194,7 @@ fn hold_contact_request(
     {
         return refuse_unknown_sender(request, identity, envelope, "blocked");
     }
-    if is_envelope(text) {
+    if has_envelope(text) {
         return refuse_unknown_sender(request, identity, envelope, "not text");
     }
     let refuse = |message: &str| {
@@ -8104,6 +8236,9 @@ fn hold_contact_request(
                     "idempotency key was reused with different content".into(),
                     false,
                 );
+            }
+            if let Err(error) = state.save_unsaved() {
+                return not_saved(request, &error);
             }
             return success(
                 request,
@@ -8344,7 +8479,9 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
                 None => {}
             }
             ensure_account_alias(&mut peer);
-            state.peers.push(peer.clone());
+            state.peers.push(peer);
+            state.leave_out_identity_keys();
+            let peer = state.peers.last().expect("just added").clone();
             record_state_event(state, identity, "peer.created", serde_json::json!({"peer": peer}));
             peer
         }
@@ -8507,17 +8644,13 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     );
     deliver_held(&mut state, &held, conversation.as_deref());
     state.contact_requests.remove(index);
-    tracing::info!(target: "idfon.daemon", identity = %identity, request_id = %request_id, peer = %peer.id, conversation = ?conversation, "contact request accepted");
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
+        // Still there to accept again, which repeats nothing done so far.
+        state.contact_requests.insert(index, held);
+        return not_saved(request, &error);
     }
+    tracing::info!(target: "idfon.daemon", identity = %identity, request_id = %request_id, peer = %peer.id, conversation = ?conversation, "contact request accepted");
     success(request, serde_json::json!({"peer": peer}))
 }
 
@@ -8565,17 +8698,13 @@ fn request_decline(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             blocked_at: now(),
         });
     }
-    tracing::info!(target: "idfon.daemon", identity = %held.identity, request_id = %request_id, block, "contact request declined");
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
+        // Still there to decline again.
+        state.contact_requests.insert(index, held);
+        return not_saved(request, &error);
     }
+    tracing::info!(target: "idfon.daemon", identity = %held.identity, request_id = %request_id, block, "contact request declined");
     success(
         request,
         serde_json::json!({"request_id": request_id, "peer_id": held.peer_id, "blocked": block}),
@@ -8687,6 +8816,20 @@ fn mcp_configure(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// unexpired, unrevoked grant of `capability` from `identity` to `subject`.
 fn has_grant(state: &Store, identity: &str, subject: &str, capability: &idfon_protocol::Capability) -> bool {
     has_grant_for_conversation(state, identity, subject, capability, None)
+}
+
+/// Whether any contact of `identity` that `endpoint` belongs to holds
+/// `capability`. More than one may name an endpoint (each contact's signed set
+/// says which are its), and only one of them may hold the grant.
+fn endpoint_holds_grant(
+    state: &Store,
+    identity: &str,
+    endpoint: &str,
+    capability: &idfon_protocol::Capability,
+) -> bool {
+    state.peers.iter().any(|peer| {
+        peer.identity == identity && peer.knows_endpoint(endpoint) && has_grant(state, identity, &peer.id, capability)
+    })
 }
 
 /// Whether `access.revoke` took `capability` from `subject` and nothing gave
@@ -8950,15 +9093,20 @@ fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let mut state = store.lock().expect("store mutex poisoned");
     let mut changed = false;
+    let mut revoked_before = false;
     for mut grant in state.grants.iter_mut() {
-        if grant.identity == identity
-            && grant.subject == subject
-            && grant.capability == value
-            && grant.revoked_at.is_none()
-        {
-            grant.revoked_at = Some(now());
-            changed = true;
+        if grant.identity == identity && grant.subject == subject && grant.capability == value {
+            if grant.revoked_at.is_none() {
+                grant.revoked_at = Some(now());
+                changed = true;
+            } else {
+                revoked_before = true;
+            }
         }
+    }
+    // Asked again: done, not an error.
+    if !changed && revoked_before {
+        return success(request, serde_json::json!({"revoked": true}));
     }
     if !changed {
         return error_response(
@@ -9945,6 +10093,50 @@ fn parse_contact_ticket(value: &serde_json::Value) -> Result<idfon_protocol::Mcp
     }
 }
 
+/// Refuses a card that mixes up its owner and you. Someone else's card naming
+/// this device: paired as one of your identities it replaced the record of your
+/// own linked devices. And a card with your account id on a device your account
+/// didn't sign for, which would become one of yours.
+fn refuse_a_card_that_borrows_yours(
+    state: &Store,
+    peer: &idfon_protocol::Peer,
+    offered: Option<&str>,
+) -> Result<(), String> {
+    let mut endpoints = peer
+        .endpoint_id
+        .iter()
+        .chain(peer.devices.iter().map(|device| &device.endpoint_id));
+    let this_device = |endpoint: &String| {
+        state.identities.iter().any(|identity| {
+            identity.endpoint_id.as_ref() == Some(endpoint)
+                || devices::own_endpoint_signed(
+                    identity.public_key.as_deref().unwrap_or_default(),
+                    identity.device_set.as_deref(),
+                    None,
+                    endpoint,
+                )
+        })
+    };
+    let Some(own) = state
+        .identities
+        .iter()
+        .find(|identity| identity.public_key.as_deref() == Some(peer.id.as_str()))
+    else {
+        return if endpoints.any(this_device) {
+            Err("this card points at your own device, not at its owner's; ask them for a new one".into())
+        } else {
+            Ok(())
+        };
+    };
+    if endpoints.all(|endpoint| {
+        this_device(endpoint) || devices::own_endpoint_signed(&peer.id, own.device_set.as_deref(), offered, endpoint)
+    }) {
+        Ok(())
+    } else {
+        Err("this card says it is yours, but your account never signed for its device".into())
+    }
+}
+
 fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     // An M3 contact ticket carries the dial address, endpoint id, and an
     // optional cached `server/discover`; it fills any omitted fields.
@@ -10168,7 +10360,9 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
     let offered = request_text(&request.params, "device_set")
         .or_else(|| device_ticket.as_ref().and_then(|ticket| ticket.device_set.clone()));
     let own_account = is_own_account(&state, &peer.id);
-    if let Err(message) = devices::settle_local(&state.peers, &mut peer, offered.as_deref(), own_account) {
+    let settled = devices::settle_local(&state.peers, &mut peer, offered.as_deref(), own_account)
+        .and_then(|()| refuse_a_card_that_borrows_yours(&state, &peer, offered.as_deref()));
+    if let Err(message) = settled {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -10195,6 +10389,21 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             );
         }
     }
+    // Your own card added on the device it is from links nothing new: the
+    // devices linked before stay.
+    if own_account && peer.devices.is_empty() {
+        let this_device = own.is_some_and(|own| own.endpoint_id == peer.endpoint_id);
+        let held = state
+            .peers
+            .iter()
+            .find(|candidate| candidate.identity == peer.identity && candidate.id == peer.id);
+        if let Some(held) = held.filter(|_| this_device) {
+            peer.endpoint_id = held.endpoint_id.clone();
+            peer.endpoint_addr = held.endpoint_addr.clone();
+            peer.endpoint_addr_at = held.endpoint_addr_at;
+            peer.devices = held.devices.clone();
+        }
+    }
     // Adding someone deliberately overrides an earlier block of their requests.
     state
         .blocked_senders
@@ -10202,7 +10411,9 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
     state
         .peers
         .retain(|candidate| !(candidate.identity == peer.identity && candidate.id == peer.id));
-    state.peers.push(peer.clone());
+    state.peers.push(peer);
+    state.leave_out_identity_keys();
+    let peer = state.peers.last().expect("just added").clone();
     if own_account {
         state.refresh_own_sets();
     }
@@ -10233,7 +10444,7 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         if let Some(source) = state
             .identities
             .iter()
-            .find(|candidate| candidate.id == peer.identity)
+            .find(|candidate| candidate.id == peer.identity && candidate.id != remote.id)
             .cloned()
         {
             let reciprocal = idfon_protocol::Peer {
@@ -10558,11 +10769,7 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
     // Edited on a copy: a refused edit leaves the record as it was.
-    let Some(index) = state
-        .peers
-        .iter()
-        .position(|peer| peer.identity == identity && peer_matches(peer, reference))
-    else {
+    let Some(index) = contacts::position(&state.peers, Some(&identity), reference) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -10681,6 +10888,12 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .any(|param| request.params.get(*param).is_some_and(|value| !value.is_null()));
     let settled = if names_endpoints {
         devices::settle_local(&state.peers, peer, offered.as_deref(), own_account)
+    } else if request
+        .params
+        .get("endpoint_addr")
+        .is_some_and(|value| !value.is_null())
+    {
+        devices::check_addresses(peer)
     } else {
         Ok(())
     };
@@ -10694,8 +10907,9 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         );
     }
     ensure_account_alias(peer);
-    let updated = peer.clone();
     state.peers[index] = edited;
+    state.leave_out_identity_keys();
+    let updated = state.peers[index].clone();
     if own_account {
         state.refresh_own_sets();
     }
@@ -10734,6 +10948,9 @@ fn peer_device_from_params(request: &Request) -> Result<idfon_protocol::PeerDevi
     if let Some(address) = endpoint_addr.as_deref() {
         serde_json::from_str::<serde_json::Value>(address)
             .map_err(|_| "endpoint_addr must be valid JSON".to_string())?;
+        if !devices::address_is_for(&endpoint_id, address) {
+            return Err("endpoint_addr is another endpoint's address".into());
+        }
     }
     let label = request
         .params
@@ -10792,11 +11009,7 @@ fn peer_device_add(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         }
     };
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(index) = state
-        .peers
-        .iter()
-        .position(|peer| peer.identity == identity && peer_matches(peer, &reference))
-    else {
+    let Some(index) = contacts::position(&state.peers, Some(&identity), &reference) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -10883,11 +11096,7 @@ fn peer_device_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         }
     };
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(index) = state
-        .peers
-        .iter()
-        .position(|peer| peer.identity == identity && peer_matches(peer, &reference))
-    else {
+    let Some(index) = contacts::position(&state.peers, Some(&identity), &reference) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -10962,11 +11171,7 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     };
     let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
-    let Some(peer) = state
-        .peers
-        .iter_mut()
-        .find(|peer| peer.identity == identity && peer_matches(peer, &reference))
-    else {
+    let Some(index) = contacts::position(&state.peers, Some(&identity), &reference) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -10975,6 +11180,7 @@ fn peer_device_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
             false,
         );
     };
+    let peer = &mut state.peers[index];
     let before = peer.devices.len();
     peer.devices.retain(|device| device.endpoint_id != endpoint_id);
     if peer.devices.len() == before {
@@ -11024,11 +11230,18 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let identity = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
-    let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.peers).into_iter().partition(|peer| {
-        peer.identity == identity
-            && (peer.id == reference || peer.name == reference || peer.aliases.iter().any(|alias| alias == reference))
-    });
-    state.peers = kept;
+    // By id or name only: an endpoint more than one contact claims would
+    // remove them all.
+    let named: HashSet<usize> = contacts::matching(&state.peers, Some(&identity), reference)
+        .filter(|(_, how, _)| *how != contacts::Named::Endpoint)
+        .map(|(index, _, _)| index)
+        .collect();
+    let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.peers)
+        .into_iter()
+        .enumerate()
+        .partition(|(index, _)| named.contains(index));
+    let removed: Vec<_> = removed.into_iter().map(|(_, peer)| peer).collect();
+    state.peers = kept.into_iter().map(|(_, peer)| peer).collect();
     if removed.is_empty() {
         return error_response(
             request.id.clone(),
@@ -11107,12 +11320,8 @@ fn operation_find(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .map(str::to_owned);
     let state = store.lock().expect("store mutex poisoned");
     let to = request_text(&request.params, "to").map(|to| {
-        let mut targets: Vec<String> = state
-            .peers
-            .iter()
-            .filter(|peer| identity.as_deref().is_none_or(|identity| peer.identity == identity))
-            .filter(|peer| peer_matches(peer, &to))
-            .map(|peer| peer.id.clone())
+        let mut targets: Vec<String> = contacts::matching(&state.peers, identity.as_deref(), &to)
+            .map(|(_, _, peer)| peer.id.clone())
             .collect();
         targets.push(to);
         targets
@@ -11253,14 +11462,7 @@ fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
                 false,
             );
         };
-        let Some(peer) = state
-            .peers
-            .iter()
-            .find(|peer| {
-                peer.identity == identity && (peer.id == target || peer.name == target || peer.knows_endpoint(&target))
-            })
-            .cloned()
-        else {
+        let Some(peer) = contacts::find(&state.peers, Some(&identity), &target).cloned() else {
             return error_response(
                 request.id.clone(),
                 &request.method,
@@ -11300,12 +11502,7 @@ fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
                 )
             }
         };
-        let events: Vec<idfon_protocol::Event> = state
-            .events
-            .iter()
-            .filter(|event| synced_for(event, &identity))
-            .cloned()
-            .collect();
+        let events = events_to_sync(&state, &identity);
         let batch_id = format!("{}-{}", identity, events.len());
         (
             identity,
@@ -11508,7 +11705,7 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
             }
         }
         "peer.created" | "peer.updated" | "peer.device_added" | "peer.device_updated" | "peer.device_removed" => {
-            let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
+            let mut peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
                 error_response(
                     "merge".into(),
                     "events.merge",
@@ -11517,10 +11714,18 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
                     false,
                 )
             })?;
+            let held = state
+                .peers
+                .iter()
+                .find(|item| item.identity == peer.identity && item.id == peer.id);
+            if let Some(held) = held {
+                devices::keep_newer_set(&mut peer, held);
+            }
             state
                 .peers
                 .retain(|item| !(item.identity == peer.identity && item.id == peer.id));
             state.peers.push(peer);
+            state.leave_out_identity_keys();
         }
         "peer.removed" => {
             let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
@@ -11616,7 +11821,8 @@ fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// cursor; without, the newest ones (a caller with no cursor wants where
 /// things stand: the latest cursor, recent history). `more: true` says
 /// matching events were left out: read on with `after` = the last cursor
-/// (`after: ""` reads from the oldest retained).
+/// (`after: ""` reads from the oldest retained). `cursor` is how far the
+/// page read, events that did not match included: `after` for the next one.
 fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize>) -> Response {
     let after = request.params.get("after").and_then(serde_json::Value::as_str);
     let kind = request.params.get("type").and_then(serde_json::Value::as_str);
@@ -11683,7 +11889,15 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
     if !forward {
         events.reverse();
     }
+    let read_to = if more {
+        events.last().map(|event| event.cursor.clone())
+    } else {
+        state.events.last().map(|event| event.cursor.clone())
+    };
     let mut result = serde_json::json!({"events": events});
+    if let Some(cursor) = read_to {
+        result["cursor"] = cursor.into();
+    }
     if more {
         result["more"] = true.into();
     }
@@ -12183,6 +12397,158 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    /// The disk has room again after [`refuse_writes`].
+    fn allow_writes(dir: &Path) {
+        let connection = Store::db(dir).unwrap();
+        for table in ["state", "records", "meta"] {
+            for change in ["INSERT", "UPDATE", "DELETE"] {
+                connection
+                    .execute_batch(&format!("DROP TRIGGER full_{table}_{change};"))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A failed save is answered "try again", but its change stays in memory.
+    /// The retry found it there and was answered as if it were done: a message
+    /// "duplicate" (the sender then drops its copy), a revocation "grant not
+    /// found", a send "queued" that nothing would send. Every retry fails the
+    /// same way until the state is saved, then says what is true.
+    #[test]
+    fn a_retry_is_not_answered_as_done_while_the_state_is_unsaved() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let don = IntroNode::new("unsaved-answers");
+        let key = idfon_core::IdentityKey::generate;
+        let (ana, stranger, other) = (key(), key(), key());
+        let ben = key().peer_id();
+        for (name, id) in [("Ana", ana.peer_id()), ("Ben", ben.clone())] {
+            don.rpc("peer.add", card(name, &id, &id, &id, None));
+        }
+        for capability in ["message.receive", "message.send"] {
+            don.rpc(
+                "access.grant",
+                serde_json::json!({"subject": ana.peer_id(), "capability": capability}),
+            );
+        }
+        don.rpc(
+            "access.grant",
+            serde_json::json!({"subject": ben, "capability": "mcp.transport"}),
+        );
+        assert!(
+            dispatch(
+                signed_text(&stranger, "hello", "hi, it's me", "hello", None),
+                &don.store
+            )
+            .ok
+        );
+        let request_id = don.store.lock().unwrap().contact_requests[0].request_id.clone();
+
+        let ask = |method: &str, params: serde_json::Value| Request {
+            version: PROTOCOL_VERSION,
+            id: method.into(),
+            method: method.into(),
+            params,
+        };
+        let calls = [
+            signed_text(&ana, "m1", "the plan", "m1", None),
+            signed_text(&other, "m2", "hello", "m2", None),
+            ask(
+                "access.revoke",
+                serde_json::json!({"subject": ben, "capability": "mcp.transport"}),
+            ),
+            ask(
+                "request.accept",
+                serde_json::json!({"request_id": request_id, "name": "Cy"}),
+            ),
+            ask(
+                "message.send",
+                serde_json::json!({"to": ana.peer_id(), "text": "yes", "idempotency_key": "s1"}),
+            ),
+        ];
+        // Each fails on its own first, then finds its own unsaved change.
+        for request in &calls {
+            let send = || dispatch_with_transport(request.clone(), &don.store, Some(&don.transport));
+            refuse_writes(&don.dir);
+            for attempt in 1..=3 {
+                let response = send();
+                assert!(
+                    matches!(&response.body, ResponseBody::Failure { error, .. } if error.retryable),
+                    "{}, try {attempt}: {response:?}",
+                    request.id
+                );
+            }
+            allow_writes(&don.dir);
+            let response = send();
+            assert!(response.ok, "{}: {response:?}", request.id);
+        }
+        refuse_writes(&don.dir);
+        for attempt in 1..=2 {
+            let handed_out = hand_out_card(&don.store, Some(&don.transport), ANONYMOUS_IDENTITY);
+            assert!(handed_out.is_err(), "a card, try {attempt}");
+        }
+        // Time-bound signals never wait for a save.
+        let join = "IDFON-LIVE/1\naction=join\nroom=r\ncall_id=c\nticket=t";
+        assert!(dispatch(signed_text(&ana, "j1", join, "j1", None), &don.store).ok);
+        allow_writes(&don.dir);
+        hand_out_card(&don.store, Some(&don.transport), ANONYMOUS_IDENTITY).unwrap();
+        let sent = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                don.fake.take_sent_to().into_iter().next()
+            })
+            .expect("the retried send goes out");
+        assert_eq!(sent.0, ana.peer_id());
+
+        // Removing a contact: gone here, back after a restart.
+        refuse_writes(&don.dir);
+        for attempt in 1..=2 {
+            let response = don.call("peer.remove", serde_json::json!({"ref": ben}));
+            assert!(
+                matches!(&response.body, ResponseBody::Failure { error, .. } if error.retryable),
+                "a removal, try {attempt}: {response:?}"
+            );
+        }
+        allow_writes(&don.dir);
+        assert!(don
+            .error("peer.remove", serde_json::json!({"ref": ben}))
+            .contains("not found"));
+
+        // What a restart finds: all of it, once.
+        let saved = Store::load(&don.dir).unwrap();
+        let received: Vec<&str> = saved
+            .events
+            .iter()
+            .filter(|event| event.r#type == "message.received")
+            .filter_map(|event| event.data["text"].as_str())
+            .collect();
+        assert_eq!(received, ["the plan", "hi, it's me"]);
+        assert!(saved
+            .peers
+            .iter()
+            .any(|peer| peer.id == stranger.peer_id() && peer.name == "Cy"));
+        assert!(!saved.peers.iter().any(|peer| peer.id == ben));
+        assert_eq!(saved.contact_requests.len(), 1, "the other stranger's");
+        assert!(saved
+            .identities
+            .iter()
+            .any(|identity| identity.anonymous && identity.handed_out));
+    }
+
+    /// Asking again to revoke what is revoked is done, not an error; what was
+    /// never granted still is one.
+    #[test]
+    fn revoking_twice_is_done_both_times() {
+        let don = IntroNode::new("revoke-twice");
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        don.rpc("peer.add", card("Ana", &ana, &ana, &ana, None));
+        let grant = serde_json::json!({"subject": ana, "capability": "resource.read"});
+        assert!(don.error("access.revoke", grant.clone()).contains("not found"));
+        don.rpc("access.grant", grant.clone());
+        don.rpc("access.revoke", grant.clone());
+        don.rpc("access.revoke", grant);
     }
 
     /// A full disk fails every save. Loading only re-saves what it read or
@@ -13732,7 +14098,7 @@ mod tests {
     /// through the real `media.resource.put` (what the agent bridge does), and a
     /// granted peer fetches it through the loopback gateway by account handle —
     /// no registration step anywhere.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn peer_fetches_a_shared_file_through_the_gateway() {
         no_relay();
         let producer_dir = temp_dir("artifact-producer");
@@ -13745,7 +14111,7 @@ mod tests {
         )
         .await;
 
-        producer_transport.add_identity("e2e", [43; 32]).await.unwrap();
+        producer_transport.ensure_identity("e2e", [43; 32]).unwrap();
         let producer = producer_transport
             .current_transport("e2e")
             .expect("producer transport bound");
@@ -14858,6 +15224,310 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `peer.add`'s params for a card: `account`'s, on `endpoint`, dialed at
+    /// `address`'s endpoint, with its device set.
+    fn card(name: &str, account: &str, endpoint: &str, address: &str, set: Option<&str>) -> serde_json::Value {
+        let address = EndpointAddr::new(address.parse().unwrap());
+        serde_json::json!({"contact_ticket": idfon_protocol::ContactTicket {
+            version: 1,
+            account_id: account.into(),
+            endpoint_id: endpoint.into(),
+            endpoint_addr: serde_json::to_string(&address).unwrap(),
+            label: Some(name.into()),
+            device_class: None,
+            capabilities: Vec::new(),
+            share: None,
+            device_set: set.map(str::to_owned),
+        }})
+    }
+
+    /// A device set is its signer's claim: a contact whose set names another
+    /// contact's account id as one of her devices must not take what is meant
+    /// for that contact. The other one here is an agent, whose account id is
+    /// its own endpoint id (the ordinary single-key contact), so nothing but
+    /// the lookup order tells the two apart.
+    #[test]
+    fn a_contact_cannot_claim_another_contacts_id_as_her_endpoint() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let don = IntroNode::new("claimed-id");
+        let agent = idfon_core::IdentityKey::generate().peer_id();
+        let mallory = idfon_core::IdentityKey::generate();
+        let hers = idfon_core::IdentityKey::generate().peer_id();
+        let set = device_set(&mallory, &[hers.clone(), agent.clone()]);
+        // Mallory first: she was the first match.
+        don.rpc(
+            "peer.add",
+            card("Mallory", &mallory.peer_id(), &hers, &hers, Some(&set)),
+        );
+        don.rpc("peer.add", card("Agent", &agent, &agent, &agent, None));
+        assert!(don.peer(&mallory.peer_id()).knows_endpoint(&agent), "she does claim it");
+        for id in [&mallory.peer_id(), &agent] {
+            don.store.lock().unwrap().grants.push(test_grant(id, "message.send"));
+        }
+
+        don.rpc(
+            "message.send",
+            serde_json::json!({"to": agent, "text": "the door code", "idempotency_key": "k1"}),
+        );
+        let sent = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                don.fake.take_sent_to().into_iter().next()
+            })
+            .expect("sent");
+        assert_eq!(sent.0, agent, "dialed the agent, not Mallory");
+        let to: Vec<String> = don
+            .store
+            .lock()
+            .unwrap()
+            .operations
+            .iter()
+            .filter_map(|operation| operation.target.clone())
+            .collect();
+        assert_eq!(to, std::slice::from_ref(&agent));
+
+        assert_eq!(
+            don.rpc("peer.show", serde_json::json!({"ref": agent}))["peer"]["id"],
+            agent.as_str()
+        );
+        let room = don.rpc("room.create", serde_json::json!({"name": "Two", "members": [agent]}));
+        assert_eq!(room["room"]["members"], serde_json::json!([agent]));
+        don.rpc(
+            "access.grant",
+            serde_json::json!({"peer": agent, "capability": "message.receive"}),
+        );
+        assert_eq!(don.store.lock().unwrap().grants.last().unwrap().subject, agent);
+        don.rpc("peer.update", serde_json::json!({"ref": agent, "pinned": true}));
+        assert!(don.peer(&agent).pinned);
+        assert!(!don.peer(&mallory.peer_id()).pinned);
+        don.rpc("peer.remove", serde_json::json!({"ref": agent}));
+        assert!(
+            don.store
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|peer| peer.id == mallory.peer_id()),
+            "only the one named is removed"
+        );
+    }
+
+    /// The second line: an endpoint that is another contact's identity key (it
+    /// has signed a device set, so it never runs an endpoint) or one of yours
+    /// is left out of the record that claims it, whichever of the two was
+    /// added first and however the claim arrives. The rest of the set stands.
+    #[test]
+    fn a_device_set_naming_another_identitys_key_does_not_use_it() {
+        let ben = idfon_core::IdentityKey::generate();
+        let phone = idfon_core::IdentityKey::generate().peer_id();
+        let bens = card(
+            "Ben",
+            &ben.peer_id(),
+            &phone,
+            &phone,
+            Some(&device_set(&ben, std::slice::from_ref(&phone))),
+        );
+        let hers = idfon_core::IdentityKey::generate().peer_id();
+        for mallory_first in [true, false] {
+            let don = IntroNode::new("claimed-key");
+            let mallory = idfon_core::IdentityKey::generate();
+            let set = device_set(&mallory, &[ben.peer_id(), hers.clone(), don.peer_id.clone()]);
+            let add = |card: &serde_json::Value| don.rpc("peer.add", card.clone());
+            // Her card's own endpoint is the claimed one.
+            let mallorys = card(
+                "Mallory",
+                &mallory.peer_id(),
+                &ben.peer_id(),
+                &ben.peer_id(),
+                Some(&set),
+            );
+            if mallory_first {
+                add(&mallorys);
+                add(&bens);
+            } else {
+                add(&bens);
+                add(&mallorys);
+            }
+            let record = don.peer(&mallory.peer_id());
+            assert_eq!(
+                record.endpoint_id.as_deref(),
+                Some(hers.as_str()),
+                "her own device is what is left"
+            );
+            assert!(record.devices.is_empty(), "{:?}", record.devices);
+            assert_eq!(
+                record.device_set.as_deref(),
+                Some(set.as_str()),
+                "the set still turns older ones away"
+            );
+            assert_eq!(don.peer(&ben.peer_id()).endpoint_id.as_deref(), Some(phone.as_str()));
+
+            // And from a message bringing a newer set.
+            let newer = idfon_core::devices::DeviceSet::sign(
+                &mallory,
+                idfon_core::devices::next_version(None) + 1,
+                &[hers.clone(), ben.peer_id()],
+            )
+            .unwrap()
+            .encode();
+            don.store
+                .lock()
+                .unwrap()
+                .grants
+                .push(test_grant(&mallory.peer_id(), "message.receive"));
+            let received = dispatch(from_device(&mallory, &hers, &hers, Some(&newer), "m1"), &don.store);
+            assert!(received.ok, "{received:?}");
+            let record = don.peer(&mallory.peer_id());
+            assert_eq!(record.device_set.as_deref(), Some(newer.as_str()));
+            assert!(!record.knows_endpoint(&ben.peer_id()));
+        }
+    }
+
+    /// A contact whose account id is its endpoint id (an agent, the edge; the
+    /// key signs and runs the endpoint) keeps it, also when another contact's
+    /// set names it: only a key that has signed a set is known to run none.
+    #[test]
+    fn a_contact_whose_id_is_its_endpoint_keeps_it() {
+        let don = IntroNode::new("single-key");
+        let agent = idfon_core::IdentityKey::generate().peer_id();
+        let mallory = idfon_core::IdentityKey::generate();
+        let set = device_set(&mallory, std::slice::from_ref(&agent));
+        don.rpc("peer.add", card("Agent", &agent, &agent, &agent, None));
+        don.rpc(
+            "peer.add",
+            card("Mallory", &mallory.peer_id(), &agent, &agent, Some(&set)),
+        );
+        let record = don.peer(&agent);
+        assert_eq!(record.endpoint_id.as_deref(), Some(agent.as_str()));
+        assert_eq!(
+            don.rpc("peer.show", serde_json::json!({"ref": agent}))["peer"]["id"],
+            agent.as_str()
+        );
+    }
+
+    /// A card's address is what gets dialed, and nothing signs it. One that is
+    /// another endpoint's is refused when a contact is added or edited, and a
+    /// stored one (from before the check) is not dialed or passed on.
+    #[test]
+    fn a_card_with_another_endpoints_address_is_refused() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let don = IntroNode::new("card-address");
+        let ana = idfon_core::IdentityKey::generate();
+        let phone = idfon_core::IdentityKey::generate().peer_id();
+        let mallory = idfon_core::IdentityKey::generate().peer_id();
+        let set = device_set(&ana, std::slice::from_ref(&phone));
+        let forged = card("Ana", &ana.peer_id(), &phone, &mallory, Some(&set));
+        assert!(don.error("peer.add", forged).contains("new card"));
+        assert!(don.store.lock().unwrap().peers.is_empty());
+        don.rpc("peer.add", card("Ana", &ana.peer_id(), &phone, &phone, Some(&set)));
+        let address = serde_json::to_string(&EndpointAddr::new(mallory.parse().unwrap())).unwrap();
+        don.error(
+            "peer.update",
+            serde_json::json!({"ref": ana.peer_id(), "endpoint_addr": address}),
+        );
+
+        don.store.lock().unwrap().peers[0].endpoint_addr = Some(address);
+        let record = don.peer(&ana.peer_id());
+        let card = peer_card(&record).unwrap();
+        assert!(!card.endpoint_addr.contains(&mallory), "not passed on");
+        don.store
+            .lock()
+            .unwrap()
+            .grants
+            .push(test_grant(&ana.peer_id(), "message.send"));
+        don.rpc(
+            "message.send",
+            serde_json::json!({"to": ana.peer_id(), "text": "hi", "idempotency_key": "k1"}),
+        );
+        let sent = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                don.fake.take_sent_to().into_iter().next()
+            })
+            .expect("sent");
+        assert_eq!(sent.0, phone, "the endpoint Ana signed for");
+    }
+
+    /// Someone's card that points at this device was taken for one of your
+    /// own identities' and "paired" back, which replaced the record of your own
+    /// linked devices. Refused, and in words. Your own card with a device your
+    /// account never signed for would make it one of yours: refused too. Your
+    /// own card, added here, changes nothing.
+    #[test]
+    fn a_card_pointing_at_this_device_is_refused_and_keeps_your_devices() {
+        let don = IntroNode::new("own-endpoint-card");
+        let laptop = idfon_core::IdentityKey::generate().peer_id();
+        let key = don.store.lock().unwrap().identity_key("default").unwrap();
+        let both = device_set(&key, &[laptop.clone(), don.endpoint.clone()]);
+        don.rpc("peer.add", card("Me", &don.peer_id, &laptop, &laptop, Some(&both)));
+        let linked = |step: &str| assert!(don.peer(&don.peer_id).knows_endpoint(&laptop), "{step}");
+        linked("the laptop's card, signed by the account");
+
+        let mallory = idfon_core::IdentityKey::generate();
+        for (name, account, set) in [
+            (
+                "signed by her",
+                mallory.peer_id(),
+                Some(device_set(&mallory, std::slice::from_ref(&don.endpoint))),
+            ),
+            ("an id that is no key", "someone".to_owned(), None),
+        ] {
+            let error = don.error(
+                "peer.add",
+                card("Mallory", &account, &don.endpoint, &don.endpoint, set.as_deref()),
+            );
+            assert!(error.contains("your own device"), "{name}: {error}");
+            linked(name);
+        }
+
+        let hers = idfon_core::IdentityKey::generate().peer_id();
+        let error = don.error("peer.add", card("Me", &don.peer_id, &hers, &hers, None));
+        assert!(error.contains("never signed"), "{error}");
+        linked("a card with your id on her device");
+        assert!(!don.peer(&don.peer_id).knows_endpoint(&hers));
+
+        let mine = don.store.lock().unwrap().identities[0].device_set.clone();
+        don.rpc(
+            "peer.add",
+            card("Me", &don.peer_id, &don.endpoint, &don.endpoint, mine.as_deref()),
+        );
+        linked("your own card");
+    }
+
+    /// Two contacts may name one endpoint, and the grant may be the second's:
+    /// the one without it, stored first, must not decide.
+    #[test]
+    fn a_grant_counts_for_any_contact_the_endpoint_belongs_to() {
+        let don = IntroNode::new("shared-endpoint");
+        let shared = idfon_core::IdentityKey::generate().peer_id();
+        let first = idfon_core::IdentityKey::generate();
+        let second = idfon_core::IdentityKey::generate();
+        for (name, key) in [("First", &first), ("Second", &second)] {
+            let set = device_set(key, std::slice::from_ref(&shared));
+            don.rpc("peer.add", card(name, &key.peer_id(), &shared, &shared, Some(&set)));
+        }
+        let provider = ProviderState {
+            store: Arc::clone(&don.store),
+            identity: DEFAULT_IDENTITY.into(),
+            peer_id: Some(don.peer_id.clone()),
+            root: don.dir.clone(),
+        };
+        let reads = || authorize_resource_read(&provider, &shared, "/fs/x", None).is_ok();
+        let relays = || mcp::inbound_allowed(&don.store, DEFAULT_IDENTITY, &shared);
+        assert!(!reads() && !relays(), "no grant, no access");
+        for capability in [CAPABILITY_RESOURCE_READ, "mcp.transport"] {
+            don.store
+                .lock()
+                .unwrap()
+                .grants
+                .push(test_grant(&second.peer_id(), capability));
+        }
+        assert!(reads(), "resource.read");
+        assert!(relays(), "mcp.transport");
+    }
+
     fn rpc_call(store: &Arc<Mutex<Store>>, method: &str, params: serde_json::Value) -> Response {
         dispatch(
             Request {
@@ -15175,9 +15845,62 @@ mod tests {
             );
         }
         assert!(store.lock().unwrap().contact_requests.is_empty());
-        assert!(!is_envelope("IDFON is great"));
-        assert!(!is_envelope("IDFON-FILE/one"));
+        assert!(!has_envelope("IDFON is great"));
+        assert!(!has_envelope("IDFON-FILE/one"));
+        assert!(has_envelope("hi\nIDFON-FILE/1\nticket=x"));
+        assert!(has_envelope("hi\r\n IDFON-CARD/1 \r\n"));
+        assert!(has_envelope("hi IDFON-FILE/1\nticket=x"));
+        assert!(!has_envelope("we use IDFON-FILE/1 for files"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The name, mentions and link preview that come after a first message's
+    /// text are held with it: refusing them turned away everyone who wrote
+    /// from your card. They excuse nothing else: not themselves as the whole
+    /// message, and not another envelope after them.
+    #[test]
+    fn a_first_message_is_held_with_its_name_mentions_and_link_preview() {
+        let name = "IDFON-FROM/1\nname=TWF5YQ==";
+        let mention = "IDFON-MENTION/1\npayload=W10=";
+        let link = "IDFON-LINK/1\nurl=https://example.com/a\ntitle=QQ==";
+        let file = "IDFON-FILE/1\nname=photo.png\nticket=t";
+        let held = |text: &str| {
+            let dir = temp_dir("request-trailers");
+            let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+            let sender = idfon_core::IdentityKey::generate();
+            let ok = dispatch(signed_text(&sender, "msg", text, "key", None), &store).ok;
+            let texts: Vec<String> =
+                store
+                    .lock()
+                    .unwrap()
+                    .contact_requests
+                    .iter()
+                    .fold(Vec::new(), |mut all, request| {
+                        all.extend(request.messages.iter().map(|message| message.text.clone()));
+                        all
+                    });
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(
+                texts,
+                if ok { vec![text.to_owned()] } else { Vec::new() },
+                "held whole or not at all"
+            );
+            ok
+        };
+        for trailer in [name, mention, link] {
+            assert!(held(&format!("hi\n{trailer}")), "{trailer}");
+            assert!(!held(trailer), "nothing but {trailer}");
+            assert!(!held(&format!("hi {trailer}")), "on the first line: {trailer}");
+            assert!(!held(&format!("hi\n{trailer}\n{file}")), "a file after {trailer}");
+        }
+        assert!(
+            held(&format!("hi\n{mention}\n{link}\n{name}")),
+            "as the iPhone app writes them"
+        );
+        assert!(
+            !held(&format!("hi\n{}", name.replace("FROM/1", "FROM/2"))),
+            "only the ones known here"
+        );
     }
 
     #[test]
@@ -17097,6 +17820,51 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A page says how far it read, past events of other types too, so a
+    /// follower of a rare type doesn't fall behind the retained history.
+    #[test]
+    fn a_filtered_page_says_how_far_it_read() {
+        let dir = temp_dir("events-read-to");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let event = |number: u64, kind: &str| idfon_protocol::Event {
+            event_id: format!("evt-{number}"),
+            cursor: format!("cur_{number:020}"),
+            r#type: kind.into(),
+            timestamp: now(),
+            identity: "default".into(),
+            data: serde_json::json!({}),
+        };
+        let read = |params: serde_json::Value| match dispatch(
+            Request {
+                version: PROTOCOL_VERSION,
+                id: "read".into(),
+                method: "event.list".into(),
+                params,
+            },
+            &store,
+        )
+        .body
+        {
+            ResponseBody::Success { result, .. } => result,
+            other => panic!("{other:?}"),
+        };
+        store.lock().unwrap().events = Vec::new().into();
+        assert!(read(serde_json::json!({})).get("cursor").is_none(), "nothing read yet");
+        store.lock().unwrap().events = vec![
+            event(1, "message.received"),
+            event(2, "peer.updated"),
+            event(3, "peer.updated"),
+        ]
+        .into();
+        let page = read(serde_json::json!({"type": "message.received"}));
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["cursor"], "cur_00000000000000000003");
+        let page = read(serde_json::json!({"type": "message.received", "after": page["cursor"]}));
+        assert!(page["events"].as_array().unwrap().is_empty());
+        assert_eq!(page["cursor"], "cur_00000000000000000003");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A cursor newer than every event here came from another store (the
     /// app's saved cursor survives an iCloud restore; the daemon's store,
     /// kept out of backups, starts over at 1). Taken as "after", it hid
@@ -17632,6 +18400,55 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// One event that does not sync (any received message) stopped the batch
+    /// at it, half applied and answered as a failure, every time. Those stay
+    /// on their device now, sent or received. A contact's record comes across
+    /// without taking them back to the devices they had when it was written,
+    /// and a revoked grant does not come across at all.
+    #[test]
+    fn a_sync_carries_what_can_be_applied_and_nothing_older() {
+        let dirs = [temp_dir("sync-from"), temp_dir("sync-to")];
+        let [mut phone, mut laptop] = [Store::load(&dirs[0]).unwrap(), Store::load(&dirs[1]).unwrap()];
+        let ana = idfon_core::IdentityKey::generate();
+        let endpoint = || iroh::SecretKey::generate().public().to_string();
+        let (old, new) = (endpoint(), endpoint());
+        let with_set = |version: u64, device: &str| {
+            let set = idfon_core::devices::DeviceSet::sign(&ana, version, &[device.to_owned()]).unwrap();
+            let mut peer = test_peer(&ana.peer_id(), DEFAULT_IDENTITY, "Ana");
+            devices::apply(&mut peer, &set, None);
+            peer
+        };
+        let record = |state: &mut Store, kind: &str, data: serde_json::Value| {
+            record_state_event(state, DEFAULT_IDENTITY, kind, data);
+        };
+        record(&mut phone, "message.received", serde_json::json!({"text": "hi"}));
+        record(
+            &mut phone,
+            "peer.created",
+            serde_json::json!({"peer": with_set(100, &old)}),
+        );
+        for (capability, revoked) in [("message.send", false), ("screen.read", true)] {
+            let mut grant = test_grant(&ana.peer_id(), capability);
+            record(&mut phone, "grant.created", serde_json::json!({"grant": grant}));
+            grant.revoked_at = revoked.then(now);
+            phone.grants.push(grant);
+        }
+        laptop.peers.push(with_set(101, &new));
+
+        let sent = events_to_sync(&phone, DEFAULT_IDENTITY);
+        let kinds: Vec<&str> = sent.iter().map(|event| event.r#type.as_str()).collect();
+        assert_eq!(kinds, ["peer.created", "grant.created"]);
+        // A device with an older build sends all it has.
+        let all: Vec<_> = phone.events.iter().cloned().collect();
+        let merged = merge_synced_events(&mut laptop, DEFAULT_IDENTITY, &all).expect("nothing stops the batch");
+        assert_eq!(merged, 3);
+        let kept = laptop.peers.iter().find(|peer| peer.id == ana.peer_id()).unwrap();
+        assert_eq!(kept.endpoint_id.as_ref(), Some(&new), "her newer devices");
+        for dir in dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn merged_events_take_local_cursors() {
         let dir = temp_dir("sync-cursors");
@@ -18009,6 +18826,48 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An identity whose endpoint failed at launch stayed off until its owner
+    /// used it: whoever held its card could not reach them. It is tried again
+    /// until it runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_did_not_start_is_tried_again() {
+        no_relay();
+        let dir = temp_dir("start-again");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let manager = Arc::new(idfon_core::transport::TransportManager::bind(None, None).await.unwrap());
+        let transport = Arc::new(TransportMode::Iroh(Arc::clone(&manager)));
+        // Its key cannot be read yet.
+        let key_file = dir.join(format!("endpoint-{ANONYMOUS_IDENTITY}.key"));
+        let key = std::fs::read(&key_file).unwrap();
+        std::fs::write(&key_file, "").unwrap();
+        start_identities(
+            &store,
+            &transport,
+            vec![ANONYMOUS_IDENTITY.into()],
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(manager.current(ANONYMOUS_IDENTITY).is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(&key_file, key).unwrap();
+        assert!(
+            eventually(Duration::from_secs(10), || manager
+                .current(ANONYMOUS_IDENTITY)
+                .is_some())
+            .await
+        );
+        let done = || {
+            let state = store.lock().unwrap();
+            state
+                .run
+                .identity_retries
+                .as_ref()
+                .is_some_and(AbortOnDrop::is_finished)
+        };
+        assert!(eventually(Duration::from_secs(10), done).await, "then it is left alone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Polls `done` every 20 ms for up to `limit`.
     async fn eventually(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         let started = std::time::Instant::now();
@@ -18121,7 +18980,7 @@ mod tests {
         assert!(!store.lock().unwrap().run.gossip.contains_key(key));
         // Its endpoint comes up a few retries later.
         tokio::time::sleep(GOSSIP_REJOIN_PAUSE * 4).await;
-        transport.add_identity("later", [53; 32]).await.unwrap();
+        transport.ensure_identity("later", [53; 32]).unwrap();
         let joined = eventually(Duration::from_secs(10), || {
             let state = store.lock().unwrap();
             state.run.gossip.get(key).is_some_and(|topic| !topic.task.is_finished())
@@ -18201,6 +19060,23 @@ mod tests {
         drop(ended);
         assert!(listed().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An `accept` that failed for lack of descriptors ended the daemon, and
+    /// the calls it carried. It is tried again; a listener that is gone still
+    /// ends it, so whoever runs the daemon starts a new one.
+    #[tokio::test]
+    async fn running_out_of_descriptors_does_not_end_the_daemon() {
+        let mut answers = vec![
+            Ok("a client"),
+            Err(libc::ECONNABORTED),
+            Err(libc::ENFILE),
+            Err(libc::EMFILE),
+        ];
+        let next = next_client(|| std::future::ready(answers.pop().unwrap().map_err(io::Error::from_raw_os_error)));
+        assert_eq!(next.await.unwrap(), "a client");
+        let gone = || std::future::ready(Err::<(), _>(io::Error::from_raw_os_error(libc::EBADF)));
+        assert_eq!(next_client(gone).await.unwrap_err().raw_os_error(), Some(libc::EBADF));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -18572,15 +19448,7 @@ mod tests {
         store.operations.push(record_operation("op_2"));
         store.operations.get_mut(0).unwrap().status = idfon_protocol::OperationStatus::Delivered;
         assert!(store.save(&dir).is_err());
-        let connection = Store::db(&dir).unwrap();
-        for table in ["state", "records", "meta"] {
-            for change in ["INSERT", "UPDATE", "DELETE"] {
-                connection
-                    .execute_batch(&format!("DROP TRIGGER full_{table}_{change};"))
-                    .unwrap();
-            }
-        }
-        drop(connection);
+        allow_writes(&dir);
         store.save(&dir).unwrap();
         assert_eq!(record_view(&Store::load(&dir).unwrap()), record_view(&store));
         std::fs::remove_dir_all(dir).unwrap();
@@ -18791,6 +19659,44 @@ mod tests {
         assert!(gate.is_allowed(&own_ipad));
     }
 
+    /// The relay lets in only endpoints it was told of. A person a swap adds
+    /// and a contact's new device both come in a message, not an RPC of ours,
+    /// and were off the relay until the enrollment's next tick, hours later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn people_and_devices_that_come_in_a_message_wake_the_enrollment() {
+        no_relay();
+        let don = IntroNode::new("wake-enrollment");
+        let manager = Arc::new(idfon_core::transport::TransportManager::bind(None, None).await.unwrap());
+        don.store.lock().unwrap().known_remotes = Some(KnownRemoteLists(Arc::clone(&manager)));
+        let endpoint = || iroh::SecretKey::generate().public().to_string();
+        let jane = idfon_core::IdentityKey::generate();
+        let (phone, ipad) = (endpoint(), endpoint());
+        let sign = |version: u64, endpoints: &[String]| {
+            idfon_core::devices::DeviceSet::sign(&jane, version, endpoints)
+                .unwrap()
+                .encode()
+        };
+        let first = sign(100, std::slice::from_ref(&phone));
+
+        let shown = don.rpc("contact.export", serde_json::json!({"swap": true}));
+        let link = idfon_protocol::vcf::add_link_from_str(shown["link"].as_str().unwrap()).unwrap();
+        let mut greeting = from_device(&jane, &phone, &phone, Some(&first), "m1");
+        greeting.params["swap"] = link.swap.into();
+        greeting.params[REMOTE_ADDR_PARAM] =
+            serde_json::to_string(&EndpointAddr::new(phone.parse::<iroh::EndpointId>().unwrap()))
+                .unwrap()
+                .into();
+        relay_auth::take_poke();
+        assert!(dispatch(greeting, &don.store).ok);
+        assert_eq!(don.peer(&jane.peer_id()).endpoint_id.as_ref(), Some(&phone));
+        assert!(relay_auth::take_poke(), "a swap added her");
+
+        let second = sign(101, &[phone.clone(), ipad.clone()]);
+        assert!(dispatch(from_device(&jane, &phone, &phone, Some(&second), "m2"), &don.store).ok);
+        assert!(don.peer(&jane.peer_id()).knows_endpoint(&ipad));
+        assert!(relay_auth::take_poke(), "her iPad is new");
+    }
+
     /// A save puts the identity's contacts (every device) and own devices,
     /// and nobody else, in its known lane: their messages can't be held up
     /// behind strangers' streams.
@@ -18830,6 +19736,8 @@ mod tests {
         store.save(&dir).unwrap();
         assert!(!known.contains(&phone) && !known.contains(&mac));
         assert!(known.contains(&own_ipad));
+        // Only a change wakes the relay enrollment, not every save.
+        assert!(!known.set([own_ipad]) && known.set([own_ipad, phone]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -21479,7 +22387,7 @@ mod tests {
         add_and_greet(&mallory, "Mallory", &qr, "m1");
         let (carried, response) = deliver(&mallory, "default", false);
         assert_eq!(carried.as_deref(), Some(token.as_str()));
-        assert!(response.ok);
+        assert!(response.ok, "{response:?}");
         assert!(don
             .store
             .lock()

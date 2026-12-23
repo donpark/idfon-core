@@ -26,7 +26,8 @@
 //!
 //! - **Join** goes to the room. Every joined member answers the joiner
 //!   directly with its own join (`reply=1`), so a late joiner learns the
-//!   roster without a roster service.
+//!   roster without a roster service. A member already in that joins with new
+//!   media announces it the same way and keeps its place (`since`).
 //! - **Leave** goes to the room. Losing a member's media transport counts as
 //!   one locally, and the lost member is probed: a direct join every
 //!   [`PROBE_MS`] that a live member answers, so a loss on our side (a tunnel,
@@ -46,7 +47,10 @@
 //!   while members play each other, a dead phone leaves through its media
 //!   transport (above), not through expiry.
 //! - **Glare.** Sessions started at once resolve to the lexically smallest
-//!   `call_id`; members of the other one re-join under it.
+//!   `call_id`; members of the other one re-join under it. One sender moves
+//!   the call at most [`MAX_MOVES`] times per [`EXPIRE_MS`]: every move cuts
+//!   the sound and has everyone announce again, and a member could name a
+//!   smaller id for ever.
 //! - **Cap: 12 people, by join time.** Every member orders the call by
 //!   (`since`, peer id), the same everywhere, and only the first 12 are in.
 //!   One ranked out withdraws and is told why (`full`, also sent as advice).
@@ -81,6 +85,10 @@ pub const ANNOUNCE_AFTER_JOIN_MS: [u64; 3] = [10_000, 30_000, 60_000];
 /// How often a member lost by its media transport is probed, for
 /// [`EXPIRE_MS`] after the loss.
 pub const PROBE_MS: u64 = 30_000;
+/// Moves to a smaller `call_id` one sender may cause per [`EXPIRE_MS`]. Glare
+/// needs one, or a few when sessions that met before meet again; a member past
+/// it is left to its own session.
+pub const MAX_MOVES: u32 = 3;
 /// How long a sender's last `seq` is kept after it is gone.
 const SEEN_KEEP_MS: u64 = 10 * 60_000;
 
@@ -304,6 +312,11 @@ pub struct RoomCall {
     /// When this member joined, in ms.
     #[serde(default)]
     pub since: u64,
+    /// When this member's current media was first announced, in ms: when it
+    /// joined, or joined again with new media. [`ANNOUNCE_AFTER_JOIN_MS`]
+    /// counts from here.
+    #[serde(default)]
+    media_since: u64,
     /// Remote members in the call, by peer id. Tracked even while this side is
     /// not in the call, so the app can show "call in progress (3)".
     pub members: BTreeMap<String, CallMember>,
@@ -333,6 +346,11 @@ pub struct RoomCall {
     /// peer id to (lost at, last probe), in ms.
     #[serde(default)]
     lost: BTreeMap<String, (u64, u64)>,
+    /// Moves to a smaller `call_id` by the sender that caused them: when the
+    /// first one was, in ms, and how many ([`MAX_MOVES`]).
+    // carried-state: scope=room, ends=tick() drops an entry EXPIRE_MS after its first move
+    #[serde(default)]
+    moves: BTreeMap<String, (u64, u32)>,
     #[serde(default, skip)]
     last_withdrawn: Option<LocalJoin>,
 }
@@ -345,6 +363,7 @@ impl RoomCall {
             call_id: None,
             joined: None,
             since: 0,
+            media_since: 0,
             members: BTreeMap::new(),
             auto_close,
             room_auto_close: auto_close,
@@ -356,6 +375,7 @@ impl RoomCall {
             last_refresh_ms: 0,
             refreshes_sent: 0,
             lost: BTreeMap::new(),
+            moves: BTreeMap::new(),
             last_withdrawn: None,
         }
     }
@@ -419,10 +439,20 @@ impl RoomCall {
     }
 
     /// This side joins at `now_ms`, starting a session with `new_call_id` if
-    /// none runs.
+    /// none runs. Already in, the same media changes nothing; new media (the
+    /// app left and joined while its first join was still under way) replaces
+    /// the old in the same call and the same place in line. Ignored, the
+    /// others kept the dead ticket and never heard this side.
     pub fn join(&mut self, local: LocalJoin, now_ms: u64, new_call_id: impl FnOnce() -> String) -> Vec<Effect> {
-        if self.joined.is_some() {
-            return Vec::new();
+        if let Some(held) = &self.joined {
+            if *held == local {
+                return Vec::new();
+            }
+            self.joined = Some(local);
+            self.media_since = now_ms;
+            self.last_refresh_ms = now_ms;
+            let join = self.join_control(false, now_ms);
+            return join.map(|join| Effect::SendRoom(join.encode())).into_iter().collect();
         }
         // Everyone known joined earlier: with 12 already in, there is no seat.
         // Wait for one.
@@ -439,6 +469,7 @@ impl RoomCall {
         }
         self.joined = Some(local);
         self.since = now_ms;
+        self.media_since = now_ms;
         self.last_refresh_ms = now_ms;
         let mut effects: Vec<Effect> = self.members.values().cloned().map(Effect::Subscribe).collect();
         if let Some(control) = self.join_control(false, now_ms) {
@@ -500,12 +531,12 @@ impl RoomCall {
     /// re-announcement in its first minute (everyone answers), `Some(true)`
     /// for a steady refresh (answered only by whoever did not know it).
     fn refresh_due(&self, now_ms: u64) -> Option<bool> {
-        let age = now_ms.saturating_sub(self.since);
+        let age = now_ms.saturating_sub(self.media_since);
         for step in ANNOUNCE_AFTER_JOIN_MS {
             if age < step {
                 return None;
             }
-            if self.last_refresh_ms < self.since.saturating_add(step) {
+            if self.last_refresh_ms < self.media_since.saturating_add(step) {
                 return Some(false);
             }
         }
@@ -562,6 +593,8 @@ impl RoomCall {
                 }
             }
         }
+        self.moves
+            .retain(|_, (first, _)| now_ms.saturating_sub(*first) <= EXPIRE_MS);
         // Probe the members lost by media: forget them once probing ran out.
         self.lost
             .retain(|_, (lost_at, _)| now_ms.saturating_sub(*lost_at) <= EXPIRE_MS);
@@ -683,7 +716,14 @@ impl RoomCall {
             None => adopt(self),
             Some(mine) if mine == control.call_id => {}
             Some(mine) if control.call_id < mine => {
-                // Glare, and theirs wins: move to it and re-announce.
+                // Glare, and theirs wins: move to it and re-announce, unless
+                // this sender keeps moving us. No answer either: it would
+                // answer back, and so on.
+                let (_, moves) = self.moves.entry(sender.to_string()).or_insert((now_ms, 0));
+                if *moves >= MAX_MOVES {
+                    return effects;
+                }
+                *moves += 1;
                 if self.joined.is_some() {
                     effects.extend(self.members.keys().cloned().map(Effect::Unsubscribe));
                 }
@@ -853,6 +893,76 @@ mod tests {
         b.receive("a", &leave, 2_100);
         b.receive("a", &join, 2_200);
         assert!(b.members.is_empty(), "the stale join stays dead");
+    }
+
+    /// Joining again with new media reaches the others: the new ticket, in the
+    /// same call and the same place in line, announced again as a first join
+    /// is. The same media again is nothing.
+    #[test]
+    fn joining_again_with_new_media_replaces_the_old() {
+        let mut a = RoomCall::new("r", "a", false);
+        let mut b = RoomCall::new("r", "b", false);
+        b.join(local("b"), 500, || "c1".into());
+        let first = sent(&a.join(local("a1"), 1_000, || "c1".into()));
+        b.receive("a", &first, 1_100);
+        // Past the announcements of the first join.
+        for second in 2..=100 {
+            a.tick(second * 1_000);
+        }
+
+        let effects = a.join(local("a2"), 100_500, || "c2".into());
+        assert_eq!(effects.len(), 1, "one join, to the room: {effects:?}");
+        let again = sent(&effects);
+        assert_eq!(again.ticket.as_deref(), Some("ilv1:a2"));
+        assert_eq!((again.call_id.as_str(), again.since), ("c1", first.since));
+        assert_eq!(a.since, 1_000);
+        assert_eq!(a.join(local("a2"), 100_600, || "c3".into()), []);
+
+        let heard = b.receive("a", &again, 100_700);
+        assert!(heard.contains(&Effect::Unsubscribe("a".into())), "{heard:?}");
+        assert_eq!(b.members["a"].ticket, "ilv1:a2");
+        assert_eq!(b.members["a"].since, 1_000);
+        assert_eq!(a.tick(105_000), [], "not before its time");
+        assert_eq!(
+            sent(&a.tick(110_500)).ticket.as_deref(),
+            Some("ilv1:a2"),
+            "announced again, for whoever missed it"
+        );
+    }
+
+    /// One member naming a smaller and smaller `call_id` cut the call and had
+    /// everyone announce again each time. It gets a few moves per five
+    /// minutes; another member's glare still counts, and so does its own later.
+    #[test]
+    fn a_member_cannot_keep_moving_the_call() {
+        let mut call = RoomCall::new("r", "me", false);
+        call.join(local("me"), 1_000, || "c9".into());
+        let mut seq = 0;
+        let mut join = |call: &mut RoomCall, sender: &str, id: &str, now_ms: u64| {
+            seq += 1;
+            let mut control = RoomCallControl::bare(RoomCallAction::Join, "r", id, seq);
+            control.ticket = Some(format!("ilv1:{sender}"));
+            call.receive(sender, &control, now_ms)
+        };
+        for id in ["c8", "c7", "c6"] {
+            assert!(!join(&mut call, "mallory", id, 2_000).is_empty());
+            assert_eq!(call.call_id.as_deref(), Some(id));
+        }
+        join(&mut call, "bob", "c6", 2_500);
+        let members = call.members.clone();
+        assert_eq!(join(&mut call, "mallory", "c5", 3_000), [], "no cut, nothing sent");
+        assert_eq!(call.call_id.as_deref(), Some("c6"));
+        assert_eq!(call.members, members);
+
+        join(&mut call, "bob", "c4", 4_000);
+        assert_eq!(call.call_id.as_deref(), Some("c4"), "Bob's glare is his own");
+        call.tick(2_000 + EXPIRE_MS + 1);
+        join(&mut call, "mallory", "c3", 2_000 + EXPIRE_MS + 2);
+        assert_eq!(
+            call.call_id.as_deref(),
+            Some("c3"),
+            "five minutes on, it is heard again"
+        );
     }
 
     #[test]

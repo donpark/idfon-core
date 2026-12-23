@@ -125,7 +125,7 @@ impl OpenAiCompatEngine {
     pub fn new(profile: Profile) -> Self {
         Self {
             profile,
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
         }
     }
 
@@ -221,8 +221,10 @@ impl OpenAiCompatEngine {
             // `pcm` is s16le at the requested format; other formats would need
             // decoding (an adapter concern, added per provider as needed).
             let samples: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
                 .collect();
             Ok(PcmChunk { format, samples })
         })

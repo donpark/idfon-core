@@ -42,6 +42,40 @@ pub(super) struct RoomCalls {
     outbox: Vec<Outbound>,
     /// The transport the outbox drains on, set when an identity comes online.
     live: Option<Arc<TransportMode>>,
+    /// The time every call here runs on.
+    clock: CallClock,
+}
+
+impl RoomCalls {
+    /// The state machines' time, in ms (join order, refresh, expiry).
+    fn now_ms(&mut self) -> u64 {
+        self.clock.read(!self.calls.is_empty(), wall_ms(), steady_ms())
+    }
+}
+
+/// The calls' clock: starts at the wall clock's time, since members compare
+/// their join times, and from there runs on [`steady_ms`]. On the wall clock
+/// itself, one set forward by over 5 min (by hand, or a phone finding its
+/// network time) dropped every member of a running call at once, and one set
+/// back stopped the refreshes until it had caught up, so the others dropped
+/// this side.
+#[derive(Default)]
+struct CallClock {
+    /// The wall clock and the steady clock when this began, in ms.
+    // carried-state: scope=room, ends=read() starts again from the wall clock once no call is kept
+    start: Option<(u64, u64)>,
+}
+
+impl CallClock {
+    /// The time now, given both clocks. `running`: a call is kept, so the
+    /// time must go on from where it was.
+    fn read(&mut self, running: bool, wall: u64, steady: u64) -> u64 {
+        if !running {
+            self.start = None;
+        }
+        let (began, from) = *self.start.get_or_insert((wall, steady));
+        began + steady.saturating_sub(from)
+    }
 }
 
 impl std::fmt::Debug for RoomCalls {
@@ -76,12 +110,33 @@ fn new_call_id() -> String {
     unique_key("call")
 }
 
-/// Wall clock in ms: the state machine's time (join order, refresh, expiry).
-fn now_ms() -> u64 {
+fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
+}
+
+/// A clock nobody sets, in ms, that goes on while the machine sleeps or iOS
+/// has the app suspended: members' silence is counted through both. On macOS
+/// and iOS that is `CLOCK_MONOTONIC_RAW`, on Linux and Android
+/// `CLOCK_BOOTTIME`. `Instant` is not it: it stops in sleep there.
+fn steady_ms() -> u64 {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        #[cfg(target_vendor = "apple")]
+        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+        #[cfg(not(target_vendor = "apple"))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `time` is a valid timespec for the call to fill.
+        if unsafe { libc::clock_gettime(CLOCK, &mut time) } == 0 {
+            return time.tv_sec as u64 * 1_000 + time.tv_nsec as u64 / 1_000_000;
+        }
+    }
+    // carried-state: scope=process, ends=process exit; only a zero to count from
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 /// This identity's peer id as other members see it (the sender id on its
@@ -158,6 +213,7 @@ pub(super) fn members_changed(state: &mut Store, room: &idfon_protocol::Room) {
 /// This identity leaves the room: it leaves its call too. Returns whether
 /// it was in one; then [`flush_live`], while the room is still there.
 pub(super) fn leave_room(state: &mut Store, identity: &str, room_id: &str) -> bool {
+    let now = state.room_calls.now_ms();
     let Some(call) = state.room_calls.calls.get_mut(&key(identity, room_id)) else {
         return false;
     };
@@ -165,7 +221,7 @@ pub(super) fn leave_room(state: &mut Store, identity: &str, room_id: &str) -> bo
         return false;
     }
     let before = call_json(call, false);
-    let effects = call.leave(now_ms());
+    let effects = call.leave(now);
     let call = call.clone();
     apply(state, identity, &call, effects, Some(before));
     true
@@ -186,9 +242,9 @@ fn drop_unused(state: &mut Store) {
 
 /// Run every call's clock: refreshes and expiry. Called about once a second.
 pub(super) fn tick_all(store: &Arc<Mutex<Store>>) {
-    let now = now_ms();
     let any = {
         let mut state = store.lock().expect("store mutex poisoned");
+        let now = state.room_calls.now_ms();
         let keys: Vec<String> = state.room_calls.calls.keys().cloned().collect();
         let mut any = false;
         for key in keys {
@@ -255,9 +311,10 @@ pub(super) fn on_received(
         tracing::warn!(target: "idfon.daemon", room = %room.id, sender = %sender, "room call control from outside the room; ignored");
         return true;
     }
+    let now = state.room_calls.now_ms();
     let call = call_for(state, identity, &room);
     let before = call_json(call, false);
-    let effects = call.receive(sender, &control, now_ms());
+    let effects = call.receive(sender, &control, now);
     let call = call.clone();
     // A refresh that changes nothing is the steady state: debug only.
     let changed = call_json(&call, false) != before;
@@ -371,11 +428,12 @@ pub(super) fn join(request: &Request, store: &Arc<Mutex<Store>>, transport: Opti
             Ok(found) => found,
             Err(response) => return response,
         };
+        let now = state.room_calls.now_ms();
         let call = call_for(&mut state, &identity, &room);
         call.room_auto_close = room.call_auto_close();
         let before = call_json(call, false);
         let had_call = call.call_id.is_some();
-        let effects = call.join(local, now_ms(), new_call_id);
+        let effects = call.join(local, now, new_call_id);
         let call = call.clone();
         apply(&mut state, &identity, &call, effects, Some(before));
         state.save_or_warn();
@@ -404,11 +462,12 @@ pub(super) fn leave(request: &Request, store: &Arc<Mutex<Store>>, transport: Opt
             Ok(found) => found,
             Err(response) => return response,
         };
+        let now = state.room_calls.now_ms();
         let Some(call) = state.room_calls.calls.get_mut(&key(&identity, &room.id)) else {
             return success(request, serde_json::json!({ "call": null }));
         };
         let before = call_json(call, false);
-        let effects = call.leave(now_ms());
+        let effects = call.leave(now);
         let call = call.clone();
         apply(&mut state, &identity, &call, effects, Some(before));
         state.save_or_warn();
@@ -436,12 +495,12 @@ pub(super) fn peer_lost(
         Ok(found) => found,
         Err(response) => return response,
     };
+    let now = state.room_calls.now_ms();
     let Some(call) = state.room_calls.calls.get_mut(&key(&identity, &room.id)) else {
         return success(request, serde_json::json!({ "call": null }));
     };
     let before = call_json(call, false);
     let heard = call.heard().into_iter().find(|heard| heard.peer == peer);
-    let now = now_ms();
     tracing::info!(
         target: "idfon.daemon",
         room = %room.id,
@@ -466,13 +525,14 @@ pub(super) fn peer_lost(
 
 /// `room.call.status { room }`: the room's call as this member sees it, or null.
 pub(super) fn status(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let state = store.lock().expect("store mutex poisoned");
+    let mut state = store.lock().expect("store mutex poisoned");
     let (identity, room) = match find_room(request, &state) {
         Ok(found) => found,
         Err(response) => return response,
     };
+    let now = state.room_calls.now_ms();
     let call = state.room_calls.calls.get(&key(&identity, &room.id));
-    let liveness = call.map(|call| liveness_json(call, now_ms()));
+    let liveness = call.map(|call| liveness_json(call, now));
     let call = call.map(|call| call_json(call, false));
     success(request, serde_json::json!({ "call": call, "liveness": liveness }))
 }
@@ -517,11 +577,54 @@ mod tests {
         .unwrap()
     }
 
+    /// Setting the clock during a call neither expires its members nor stops
+    /// this side's refreshes, and sleep counts: the calls' time follows the
+    /// steady clock from the wall time it began at.
+    #[test]
+    fn setting_the_clock_neither_expires_a_call_nor_stops_its_refreshes() {
+        const HOUR: u64 = 3_600_000;
+        let mut clock = CallClock::default();
+        let (wall, steady) = (1_800_000_000_000, 5_000);
+        let start = clock.read(false, wall, steady);
+        assert_eq!(start, wall, "join times are wall times, which members compare");
+        let mut call = RoomCall::new("r-1", "me", false);
+        let me = LocalJoin {
+            ticket: "t".into(),
+            addr: None,
+            audio_codec: None,
+        };
+        call.join(me, start, || "call-1".into());
+        let mut control = RoomCallControl::bare(RoomCallAction::Join, "r-1", "call-1", 1);
+        control.ticket = Some("ticket-bob".into());
+        call.receive("bob", &control, start);
+        // Past the first minute's announcements.
+        for step in 1..=61 {
+            call.tick(clock.read(true, wall + step * 1_000, steady + step * 1_000));
+        }
+
+        call.tick(clock.read(true, wall + HOUR, steady + 62_000));
+        assert_eq!(call.members.len(), 1, "set forward: Bob stays");
+        let sent = |call: &RoomCall| call.refreshes().0;
+        let before = sent(&call);
+        call.tick(clock.read(true, wall - HOUR, steady + 185_000));
+        assert_eq!(sent(&call), before + 1, "set back: the refresh still goes out");
+        call.tick(clock.read(true, wall, steady + 185_000 + 301_000));
+        assert!(call.members.is_empty(), "five minutes asleep are five minutes unheard");
+
+        assert_eq!(
+            clock.read(false, wall + HOUR, steady),
+            wall + HOUR,
+            "the next call starts afresh"
+        );
+        let (first, second) = (steady_ms(), steady_ms());
+        assert!(first > 0 && second >= first);
+    }
+
     /// Someone taken out of a group stayed in its running call until they
     /// expired; and leaving a group left you in its call.
     #[test]
     fn out_of_the_group_is_out_of_its_call() {
-        let dir = std::env::temp_dir().join(format!("idfond-room-out-{}", now_ms()));
+        let dir = std::env::temp_dir().join(format!("idfond-room-out-{}", wall_ms()));
         let mut state = Store::load(&dir).unwrap();
         let identity = crate::DEFAULT_IDENTITY;
         let mut group = room("r-1", true);
@@ -532,7 +635,7 @@ mod tests {
             addr: None,
             audio_codec: None,
         };
-        call_for(&mut state, identity, &group).join(me, now_ms(), || "call-1".into());
+        call_for(&mut state, identity, &group).join(me, wall_ms(), || "call-1".into());
         let join = |member: &str, seq| {
             let mut control = RoomCallControl::bare(RoomCallAction::Join, "r-1", "call-1", seq);
             control.ticket = Some(format!("ticket-{member}"));
@@ -572,7 +675,7 @@ mod tests {
     /// progress stays, and its room setting is read again on every use.
     #[test]
     fn unused_calls_are_dropped_and_settings_read_fresh() {
-        let dir = std::env::temp_dir().join(format!("idfond-room-calls-{}", now_ms()));
+        let dir = std::env::temp_dir().join(format!("idfond-room-calls-{}", wall_ms()));
         let mut state = Store::load(&dir).unwrap();
         let identity = crate::DEFAULT_IDENTITY;
         let (idle, live, gone) = (room("r-idle", true), room("r-live", true), room("r-gone", true));
@@ -583,8 +686,8 @@ mod tests {
             addr: None,
             audio_codec: None,
         };
-        call_for(&mut state, identity, &live).join(join(), now_ms(), || "call-1".into());
-        call_for(&mut state, identity, &gone).join(join(), now_ms(), || "call-2".into());
+        call_for(&mut state, identity, &live).join(join(), wall_ms(), || "call-1".into());
+        call_for(&mut state, identity, &gone).join(join(), wall_ms(), || "call-2".into());
         state.rooms.retain(|room| room.id != "r-gone");
         drop_unused(&mut state);
         let mut kept: Vec<&String> = state.room_calls.calls.keys().collect();

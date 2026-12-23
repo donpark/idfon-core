@@ -125,7 +125,11 @@ See `docs/identity.md`.
 
 ### Peers
 
-`ref` in every method matches peer id, name, alias, or endpoint id. A contact
+`ref` in every method matches peer id, name, alias, or endpoint id, and only
+the strongest kind of match counts: the account id (or the handle derived from
+it) first, then a name or alias, then an endpoint id. So a reference that is
+some contact's id is that contact, whatever other contacts are called or claim
+as their endpoints. `peer.remove` takes no endpoint id. A contact
 param (`to`, `peer`, `subject`, `from`, `ref`, `peer_id`, `members`) naming a
 contact only by one of its endpoint ids is taken as that contact's id.
 
@@ -135,8 +139,12 @@ card carries its owner's; `peer.add` and `peer.update` take one as
 `device_set`. An `endpoint_id` (or `devices` entry) that no set of the
 contact's account names is refused with `invalid_request`, unless it is the
 account id itself and no set is known (a single-key node such as the edge
-or an agent holder). Your own accounts and ids that are not keys take any
-endpoint. A newer set, from a card or a message, replaces the contact's
+or an agent holder). Ids that are not keys take any endpoint. A card with
+your own account id must name a device your account signed for
+(`peer.device.add` links one without). Also refused with `invalid_request`: an
+`endpoint_addr` that is another endpoint's address, and someone else's card
+that points at this device. An endpoint in a set that is another contact's
+identity key, or one of yours, is not used. A newer set, from a card or a message, replaces the contact's
 endpoints. When this device's own set changes, the daemon tells every contact
 holding a set with `IDFON-DEVICES/1` (docs/chat-envelopes.md), which the
 receiving daemon takes in and never surfaces.
@@ -421,7 +429,7 @@ as `contact.request` (see "Contact requests").
 
 | method | params | result |
 |---|---|---|
-| `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor, or later than the newest (a cursor saved from another store, e.g. before an iCloud restore), → `cursor_too_old` error, whose message names the cursor: read again without `after`; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive. A page carries at most about 1 MiB of events (a response is one frame) and always at least one: with `after`, the oldest ones after the cursor; without, the newest ones. `more: true` says matching events were left out: read on with `after` = the last event's cursor. An event no frame can carry arrives with `data` = `{ "oversized": true }`. |
+| `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor, or later than the newest (a cursor saved from another store, e.g. before an iCloud restore), → `cursor_too_old` error, whose message names the cursor: read again without `after`; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive, and stops after an error. A page carries at most about 1 MiB of events (a response is one frame) and always at least one: with `after`, the oldest ones after the cursor; without, the newest ones. `more: true` says matching events were left out: read on with `after` = the last event's cursor. `cursor` is how far the page read, events that did not match included: pass it as the next `after`, or a filter that rarely matches falls behind the retained history. An event no frame can carry arrives with `data` = `{ "oversized": true }`. |
 | `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event, or `{ events: [] }` on timeout (success — not an error) |
 
 ### Operations
@@ -502,7 +510,7 @@ id given as `subject` is taken as its account id.
 |---|---|---|
 | `access.check` | `{ subject, capability }` | `{ allowed, identity, subject, capability }` |
 | `access.grant` | `{ subject, capability, conversation?, expires_at? }` | `{ grant }`. `expires_at` is epoch seconds (a string or a number) or an RFC 3339 time, stored as epoch seconds; anything else is refused. A stored expiry that doesn't read as a time counts as passed (as does one in `policy.set`). |
-| `access.revoke` | `{ subject, capability }` | `{}` |
+| `access.revoke` | `{ subject, capability }` | `{ revoked }`; revoking again succeeds, `invalid_request` "grant not found" when there never was one |
 | `access.ticket` | `{ subject, capabilities: [..], expires_at?, path_scope?, conversation? }` | `{ ticket }` — an `rcan` delegation token (base32), subject-bound; a signature-valid ticket satisfies the receive gate. Presented in a message, it also grants its capabilities to the sender until it expires (the grant names it in `ticket_id`; a later ticket that lasts longer extends it); a `resource.read` with a `path_scope` grants nothing and only works where the ticket itself is presented |
 | `access.ticket.revoke` | `{ ticket_id }` | `{ ticket_id, issuer, revoked }` — refuses the ticket from now on and drops the grants it made |
 
@@ -529,11 +537,14 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
 
 - The sender gets an ordinary success acknowledgment (`status: "held"` in the
   `message.receive` result), so their outbox marks the message delivered.
-- Only **plain text** is held. A message that is an `IDFON-*/N` envelope (a
+- Only **plain text** is held. A message with an `IDFON-*/N` envelope in it (a
   file, call, receipt, card, typing…) is refused as before (`unauthorized`,
-  "sender is not a persisted peer"). Only the first line decides: text with
-  envelopes after it (the sender's name `IDFON-FROM/1`, a mention, a link
-  preview; `chat-envelopes.md`) is held whole, and the app splits them off.
+  "sender is not a persisted peer"), on whichever line the header ends: the
+  apps would open it once you accept. Three envelopes after the text only
+  describe it and are held with it, for the app to split off: the sender's
+  name `IDFON-FROM/1`, a mention `IDFON-MENTION/1` and a link preview
+  `IDFON-LINK/1` (`chat-envelopes.md`). On the first line they are refused
+  too, and so is anything else after them.
 - One request per sender per receiving identity, persisted with the rest of
   the state. Later messages append to it.
 - Bounds: at most 20 messages per sender, 8 KiB of text per message and

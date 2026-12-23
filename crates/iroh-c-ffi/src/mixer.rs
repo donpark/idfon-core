@@ -202,10 +202,40 @@ impl Member {
     }
 }
 
+/// The loudest sample a member adds. Over full scale on purpose: a decoder
+/// overshoots a little on loud music, and that must reach the limiter as it is.
+const MAX_SAMPLE: f32 = 2.0;
+
+/// `pcm` with samples no speaker can play taken out: 0 for one that is not a
+/// number or infinite, [`MAX_SAMPLE`] for one far over full scale.
+///
+/// WARNING: Regression Zone. Every sample a peer sends passes here before
+/// anything adds it up (Security invariant in AGENTS.md). A catalog may name
+/// "pcm", whose floats arrive as the peer wrote them: until 2026-12-23 one NaN
+/// or 1e30 in a group call set the limiter's gain to NaN or nothing, and every
+/// other member went silent, for good or while it lasted. Check:
+/// `a_members_bad_samples_do_not_silence_the_others`.
+fn playable(pcm: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    // Also false for a NaN.
+    if pcm.iter().all(|sample| sample.abs() <= MAX_SAMPLE) {
+        return pcm.into();
+    }
+    pcm.iter()
+        .map(|sample| {
+            if sample.is_finite() {
+                sample.clamp(-MAX_SAMPLE, MAX_SAMPLE)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 impl MemberInput {
     /// Queue interleaved f32 `pcm` with `channels` channels, converting to the
     /// mix's channel count. Discarded while the member is not audible.
     pub(crate) fn push(&self, pcm: &[f32], channels: u32) {
+        let pcm = &*playable(pcm);
         let mut members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
         let out = self.inner.channels.load(Ordering::Relaxed);
         let heard = members.values().filter(|member| member.audible()).count();
@@ -391,6 +421,55 @@ mod tests {
             Box::new(move |pcm: &[f32], _channels: u32| sink_out.lock().unwrap().extend_from_slice(pcm)),
             out,
         )
+    }
+
+    #[test]
+    fn a_members_bad_samples_do_not_silence_the_others() {
+        let (sink, out) = collect();
+        let mixer = Mixer::start(sink);
+        let bad = add(&mixer, "bad", 1);
+        let bad_chunk: Vec<f32> = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30, 0.0]
+            .into_iter()
+            .cycle()
+            .take(960)
+            .collect();
+        // Alone it passes straight through.
+        bad.push(&bad_chunk, 1);
+        let heard = std::mem::take(&mut *out.lock().unwrap());
+        assert_eq!(heard.len(), 960);
+        assert!(heard.iter().all(|x| x.abs() <= MAX_SAMPLE), "solo");
+
+        let good = add(&mixer, "good", 1);
+        for _ in 0..5 {
+            bad.push(&bad_chunk, 1);
+            good.push(&[0.5; 960], 1);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        drop(bad);
+        std::thread::sleep(TICK * 3);
+        let heard = std::mem::take(&mut *out.lock().unwrap());
+        assert!(heard.iter().all(|x| x.is_finite()), "a bad sample reached the mix");
+        // Where the bad member had a zero, the good one is heard.
+        let loudest = heard.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!((0.1..=1.0).contains(&loudest), "{loudest}");
+        let levels = mixer.levels(1);
+        assert!(levels.iter().all(|(_, level)| level.is_finite()), "{levels:?}");
+        // Still heard after it: the gain is no NaN and recovers.
+        let other = add(&mixer, "other", 1);
+        out.lock().unwrap().clear();
+        for _ in 0..40 {
+            good.push(&[0.25; 960], 1);
+            other.push(&[0.25; 960], 1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let peak = out.lock().unwrap().iter().cloned().fold(0.0f32, f32::max);
+        assert!((peak - 0.5).abs() < 0.05, "{peak}");
+    }
+
+    /// A little over full scale is a decoder's overshoot: passed on as it is.
+    #[test]
+    fn an_overshoot_passes_unchanged() {
+        assert!(matches!(playable(&[1.1, -1.2, 0.0]), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]

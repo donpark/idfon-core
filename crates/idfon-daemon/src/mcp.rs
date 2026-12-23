@@ -160,16 +160,15 @@ async fn inbound(
     Ok(())
 }
 
-/// Inbound authorization: map the remote endpoint id to a known peer's subject
-/// (public key) and require `mcp.transport` for this identity.
-fn inbound_allowed(store: &Arc<Mutex<Store>>, identity: &str, remote_endpoint_id: &str) -> bool {
+/// Inbound authorization: the remote endpoint is one of a known peer's, and
+/// that peer's subject (public key) holds `mcp.transport` for this identity.
+/// Any such peer will do: a contact's own signed set says which endpoints are
+/// its, so two may name one, and the first that did, without the grant, shut
+/// out the contact that has it. Naming another's endpoint shares only what
+/// the one naming it was granted.
+pub(crate) fn inbound_allowed(store: &Arc<Mutex<Store>>, identity: &str, remote_endpoint_id: &str) -> bool {
     let state = store.lock().expect("store mutex poisoned");
-    let subject = state
-        .peers
-        .iter()
-        .find(|peer| peer.identity == identity && peer.knows_endpoint(remote_endpoint_id))
-        .map(|peer| peer.id.clone());
-    subject.is_some_and(|subject| has_grant(&state, identity, &subject, &Capability::McpTransport))
+    crate::endpoint_holds_grant(&state, identity, remote_endpoint_id, &Capability::McpTransport)
 }
 
 /// `mcp.listen` — opens `<data_dir>/mcp/<peer>.sock`, waiting for one local
@@ -191,13 +190,7 @@ pub fn listen(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&A
     };
     let (peer_id, endpoint_addr, data_dir) = {
         let state = store.lock().expect("store mutex poisoned");
-        let Some(peer) = state.peers.iter().find(|peer| {
-            peer.identity == identity
-                && (peer.id == reference
-                    || peer.name == reference
-                    || peer.knows_endpoint(&reference)
-                    || peer.aliases.iter().any(|alias| alias == &reference))
-        }) else {
+        let Some(peer) = crate::contacts::find(&state.peers, Some(&identity), &reference) else {
             return error_response(
                 request.id.clone(),
                 method,

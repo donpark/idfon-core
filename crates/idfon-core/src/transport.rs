@@ -99,7 +99,8 @@ struct InboundLimits {
     stranger_frames: Arc<Semaphore>,
     /// Which lane a remote's frames take.
     known: Arc<KnownRemotes>,
-    /// [`INBOUND_FRAME_TIMEOUT`].
+    /// [`INBOUND_FRAME_TIMEOUT`], also the most a stream takes to accept its
+    /// answer.
     frame_timeout: Duration,
 }
 
@@ -134,9 +135,13 @@ impl InboundLimits {
 pub struct KnownRemotes(RwLock<HashSet<EndpointId>>);
 
 impl KnownRemotes {
-    /// Replaces the list.
-    pub fn set(&self, remotes: impl IntoIterator<Item = EndpointId>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = remotes.into_iter().collect();
+    /// Replaces the list; whether that changed it.
+    pub fn set(&self, remotes: impl IntoIterator<Item = EndpointId>) -> bool {
+        let remotes: HashSet<EndpointId> = remotes.into_iter().collect();
+        let mut known = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let changed = *known != remotes;
+        *known = remotes;
+        changed
     }
 
     pub fn contains(&self, remote: &EndpointId) -> bool {
@@ -228,17 +233,34 @@ where
     writer.shutdown().await
 }
 
+/// Who takes the inbound connections of each side-channel ALPN: the newest
+/// registration still held, the last of its list.
+type SideChannels = HashMap<Vec<u8>, Vec<mpsc::Sender<Connection>>>;
+
 /// Unregisters a side-channel forwarder when dropped (see
-/// [`IrohTransport::add_side_channel`]).
+/// [`IrohTransport::add_side_channel`]): its own only. An ALPN can be
+/// registered again before the older guard drops (a restarted server, a
+/// second call), and that drop removed the newer one: inbound connections
+/// were then closed for the rest of the run.
 pub struct SideChannelGuard {
     alpn: Vec<u8>,
-    // carried-state: scope=launch, ends=SideChannelGuard::drop removes this guard's ALPN from the transport's map
-    channels: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<Connection>>>>,
+    sender: mpsc::Sender<Connection>,
+    // carried-state: scope=launch, ends=SideChannelGuard::drop removes this guard's own sender from the transport's map
+    channels: Arc<Mutex<SideChannels>>,
 }
 
 impl Drop for SideChannelGuard {
     fn drop(&mut self) {
-        self.channels.lock().expect("side channels poisoned").remove(&self.alpn);
+        let mut channels = self.channels.lock().expect("side channels poisoned");
+        let Some(senders) = channels.get_mut(&self.alpn) else {
+            return;
+        };
+        if let Some(own) = senders.iter().rposition(|sender| sender.same_channel(&self.sender)) {
+            senders.remove(own);
+        }
+        if senders.is_empty() {
+            channels.remove(&self.alpn);
+        }
     }
 }
 
@@ -412,7 +434,7 @@ pub struct IrohTransport {
     /// path (e.g. MoQ sessions for 1:1 live calls).
     // carried-state: scope=launch, ends=SideChannelGuard::drop removes an entry;
     // the map drops with this transport (rebind, shutdown)
-    side_channels: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<Connection>>>>,
+    side_channels: Arc<Mutex<SideChannels>>,
     gossip: Arc<Mutex<Option<Arc<GossipService>>>>,
     /// Message connections kept for the next send to the same remote, each
     /// closed once idle ([`MESSAGE_IDLE`], [`ROOM_CALL_IDLE`]).
@@ -675,10 +697,6 @@ impl IrohTransport {
         Arc::clone(&self.inbound.known)
     }
 
-    /// Registers a side-channel ALPN: inbound connections speaking `alpn`
-    /// are forwarded to `sender`. The ALPN is added to the endpoint's
-    /// accepted set immediately; dropping the returned guard unregisters
-    /// the forwarder (the ALPN stays accepted — re-register on next use).
     pub fn enable_gossip(&self) -> Arc<GossipService> {
         let mut slot = self.gossip.lock().expect("gossip state poisoned");
         if let Some(service) = slot.as_ref() {
@@ -689,16 +707,22 @@ impl IrohTransport {
         service
     }
 
+    /// Registers a side-channel ALPN: inbound connections speaking `alpn`
+    /// are forwarded to `sender`. The ALPN is added to the endpoint's
+    /// accepted set immediately; dropping the returned guard unregisters
+    /// the forwarder (the ALPN stays accepted — re-register on next use) and
+    /// gives the ALPN back to the one registered before it, if still held.
     pub fn add_side_channel(&self, alpn: &[u8], sender: mpsc::Sender<Connection>) -> SideChannelGuard {
         {
             let mut channels = self.side_channels.lock().expect("side channels poisoned");
-            channels.insert(alpn.to_vec(), sender);
+            channels.entry(alpn.to_vec()).or_default().push(sender.clone());
             let mut accepted = vec![MESSAGE_ALPN.to_vec()];
             accepted.extend(channels.keys().cloned());
             self.endpoint.set_alpns(accepted);
         }
         SideChannelGuard {
             alpn: alpn.to_vec(),
+            sender,
             channels: self.side_channels.clone(),
         }
     }
@@ -806,7 +830,7 @@ impl IrohTransport {
                     .lock()
                     .expect("side channels poisoned")
                     .get(connection.alpn())
-                    .cloned();
+                    .and_then(|senders| senders.last().cloned());
                 if let Some(sender) = forwarder {
                     if sender.send(connection).await.is_err() {
                         tracing::warn!("side channel closed, inbound connection dropped");
@@ -884,9 +908,10 @@ where
     F: Fn(MessageEnvelope, EndpointId) -> Fut,
     Fut: Future<Output = Result<MessageAck, TransportError>>,
 {
-    // The frame slot is held until the message is answered: the decoded
-    // message is as large as its frame.
-    let (frame, _frame_slot) = tokio::time::timeout(limits.frame_timeout, async {
+    // The frame slot is held until the message is handled: the decoded
+    // message is as large as its frame. Not while the answer goes out: a
+    // sender that reads no answer kept its slot for as long as its connection.
+    let (frame, frame_slot) = tokio::time::timeout(limits.frame_timeout, async {
         let slot = limits
             .frames_for(&remote_id)
             .clone()
@@ -903,13 +928,17 @@ where
     .map_err(|_| TransportError::Failed("no whole message in time".into()))??;
     let message: MessageEnvelope =
         decode_frame(&frame).map_err(|error| TransportError::Failed(format!("invalid message: {error}")))?;
+    drop(frame);
     let ack = handler(message, remote_id).await?;
+    drop(frame_slot);
     if let AckStatus::Rejected(error) = &ack.status {
         tracing::info!(target: "idfon.core", remote = %remote_id, code = ?error.code, reason = %error.message, "message rejected");
     }
     let ack_frame = encode_frame(&ack).map_err(|_| TransportError::MessageTooLarge)?;
-    send.write_all(&ack_frame)
+    // The sender gives the credit this write needs, or doesn't.
+    tokio::time::timeout(limits.frame_timeout, send.write_all(&ack_frame))
         .await
+        .map_err(|_| TransportError::Failed("the answer was not taken in time".into()))?
         .map_err(|error| TransportError::Failed(error.to_string()))?;
     send.finish().map_err(|error| TransportError::Failed(error.to_string()))
 }
@@ -1985,6 +2014,87 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), connection.closed())
                 .await
                 .expect("the receiver closes a connection whose stream stalls");
+            task.abort();
+            client.endpoint().close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// A sender that gives no credit for its answer (a stream receive window
+    /// of 0) took a frame slot for as long as it stayed connected: 16 such
+    /// streams from strangers, or 64 from one contact, stopped every message
+    /// of their lane. The slot is free once the message is handled, and the
+    /// connection is closed when the answer isn't taken.
+    #[test]
+    fn a_sender_that_takes_no_answer_holds_no_frame_slot() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.inbound.stranger_frames = Arc::new(Semaphore::new(1));
+            receiver.inbound.frame_timeout = Duration::from_secs(2);
+            let receiver = Arc::new(receiver);
+            let task = accept_all(&receiver);
+            let addr = receiver.endpoint().addr();
+            let deaf = crate::relay::endpoint_builder()
+                .unwrap()
+                .transport_config(
+                    iroh::endpoint::QuicTransportConfig::builder()
+                        .stream_receive_window(0u8.into())
+                        .build(),
+                )
+                .bind()
+                .await
+                .unwrap();
+            let connection = deaf.connect(addr.clone(), MESSAGE_ALPN).await.unwrap();
+            let (mut send, _recv) = connection.open_bi().await.unwrap();
+            send.write_all(&encode_frame(&text_message("deaf")).unwrap())
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            // Handled, its answer still waiting for credit.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(connection.close_reason().is_none());
+            assert_eq!(receiver.inbound.stranger_frames.available_permits(), 1);
+
+            tokio::time::timeout(Duration::from_secs(5), connection.closed())
+                .await
+                .expect("closed: the answer is not taken");
+            task.abort();
+            deaf.close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// Dropping an older registration of a side channel leaves the newer one
+    /// in place, and dropping the newer gives the ALPN back to the older.
+    #[test]
+    fn a_side_channel_guard_removes_only_its_own_registration() {
+        const SIDE: &[u8] = b"idfon/test-side/1";
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let task = accept_all(&receiver);
+            let client = IrohTransport::builder().bind().await.unwrap();
+            let addr = receiver.endpoint().addr();
+            let (first_tx, mut first) = mpsc::channel(4);
+            let (second_tx, mut second) = mpsc::channel(4);
+            let (third_tx, mut third) = mpsc::channel(4);
+            let first_guard = receiver.add_side_channel(SIDE, first_tx);
+            let _second_guard = receiver.add_side_channel(SIDE, second_tx);
+            drop(first_guard);
+            let _connection = client.endpoint().connect(addr.clone(), SIDE).await.unwrap();
+            let arrived = tokio::time::timeout(Duration::from_secs(3), second.recv()).await;
+            assert!(matches!(arrived, Ok(Some(_))), "the newer one still takes them");
+            assert!(first.try_recv().is_err());
+
+            let third_guard = receiver.add_side_channel(SIDE, third_tx);
+            drop(third_guard);
+            let _connection = client.endpoint().connect(addr, SIDE).await.unwrap();
+            let arrived = tokio::time::timeout(Duration::from_secs(3), second.recv()).await;
+            assert!(matches!(arrived, Ok(Some(_))), "and again once the newest is gone");
+            assert!(third.try_recv().is_err());
             task.abort();
             client.endpoint().close().await;
             receiver.endpoint().close().await;

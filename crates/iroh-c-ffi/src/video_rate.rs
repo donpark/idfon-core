@@ -11,6 +11,9 @@
 //! its upload guard ([`idfon_adapt::upload_guard`], [`drive_room`]) owns the
 //! rate, from what most viewers report of our video.
 //!
+//! Either driver also sets a call's video again after its encoders failed
+//! ([`Revive`]).
+//!
 //! WARNING: Regression Zone. See the controller's module docs for the check.
 
 use std::collections::HashMap;
@@ -19,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use idfon_adapt::video_rate::{start_from, Link, RateControl, FLOOR_BPS, SENT_SPAN, TICK, VIDEO_IDLE};
 use iroh::Watcher as _;
+use iroh_live::media::{LocalBroadcast, SlotState, VideoEncoding};
 use moq_net::bandwidth::Rate;
 
 /// The running drivers, by call.
@@ -26,14 +30,20 @@ use moq_net::bandwidth::Rate;
 // media_call_close) removes and aborts it; start() replaces it
 static DRIVERS: Mutex<Option<HashMap<u64, tokio::task::JoinHandle<()>>>> = Mutex::new(None);
 
-/// Start following call `call`'s viewer with the encoders of `rungs` (name and
-/// configured bitrate, lowest first), replacing any driver the call has; for
-/// a room, start its upload guard.
-pub(crate) fn start(call: u64, rungs: Vec<(String, u64)>, room: bool) {
+/// Start following call `call`'s viewer with the encoders of `encoding`, the
+/// ladder its video was set with (lowest rung first), replacing any driver the
+/// call has; for a room, start its upload guard.
+pub(crate) fn start(call: u64, encoding: VideoEncoding, room: bool) {
+    let rungs = encoding
+        .renditions
+        .iter()
+        .filter_map(|rung| Some((rung.name.clone(), rung.config.bitrate?.as_bps())))
+        .collect();
+    let revive = Revive::new(encoding);
     let task = if room {
-        crate::util::TOKIO_EXECUTOR.spawn(drive_room(call, rungs))
+        crate::util::TOKIO_EXECUTOR.spawn(drive_room(call, rungs, revive))
     } else {
-        crate::util::TOKIO_EXECUTOR.spawn(drive(call, rungs))
+        crate::util::TOKIO_EXECUTOR.spawn(drive(call, rungs, revive))
     };
     let previous = DRIVERS
         .lock()
@@ -57,7 +67,89 @@ pub(crate) fn stop(call: u64) {
     }
 }
 
-async fn drive(call: u64, rungs: Vec<(String, u64)>) {
+/// The wait before a call's failed video is set again, doubling with each
+/// failure up to the longest; back to the first once it ran for [`REVIVED`].
+/// Setting it again probes the encoders, so it stays rare: on a device that
+/// cannot encode now (its encoder is taken, the app is in the background)
+/// that is one probe a minute.
+const REVIVE_FIRST: Duration = Duration::from_secs(2);
+const REVIVE_MAX: Duration = Duration::from_secs(60);
+const REVIVED: Duration = Duration::from_secs(60);
+
+/// Sets a call's video again when every encoder of it failed.
+///
+/// WARNING: Regression Zone. The publisher leaves a failed slot failed until
+/// its source is set again, and until 2026-12-23 nothing did: one encoder
+/// failure (hardware, then its fallback) froze our picture at the other end
+/// until hang-up, with our own preview running and the camera track saying
+/// `on`. While it is down the camera track says `paused`. Check:
+/// `a_failed_video_is_set_again`.
+struct Revive {
+    encoding: VideoEncoding,
+    wait: Duration,
+    /// When to set the failed video again.
+    at: Option<Instant>,
+    /// Since when it runs.
+    running: Option<Instant>,
+}
+
+impl Revive {
+    fn new(encoding: VideoEncoding) -> Self {
+        Self {
+            encoding,
+            wait: REVIVE_FIRST,
+            at: None,
+            running: None,
+        }
+    }
+
+    /// Whether the video, now in `state`, is due to be set again. A source
+    /// that ended did so with the call.
+    fn due(&mut self, now: Instant, state: &SlotState) -> bool {
+        if *state == SlotState::Running {
+            let since = *self.running.get_or_insert(now);
+            if now.saturating_duration_since(since) >= REVIVED {
+                self.wait = REVIVE_FIRST;
+            }
+        } else {
+            self.running = None;
+        }
+        if !matches!(state, SlotState::Failed(_)) {
+            self.at = None;
+            return false;
+        }
+        let at = *self.at.get_or_insert(now + self.wait);
+        if now < at {
+            return false;
+        }
+        self.at = None;
+        self.wait = (self.wait * 2).min(REVIVE_MAX);
+        true
+    }
+
+    /// Looks at call `call`'s video on a driver's tick. True when it was set
+    /// again: every rung is back at its configured rate then.
+    fn tick(&mut self, call: u64, broadcast: &LocalBroadcast, now: Instant) -> bool {
+        // Copied out: the borrow blocks the broadcast's own writes.
+        let state = broadcast.status().borrow().video.clone();
+        crate::media::note_video_failed(call, matches!(state, SlotState::Failed(_)));
+        if !self.due(now, &state) {
+            return false;
+        }
+        let result = crate::media::set_video_again(call, self.encoding.clone());
+        tracing::warn!(
+            target: "quality",
+            call,
+            ?state,
+            set = ?result,
+            next_wait_s = self.wait.as_secs(),
+            "our video failed: setting it again"
+        );
+        result.is_ok()
+    }
+}
+
+async fn drive(call: u64, rungs: Vec<(String, u64)>, mut revive: Revive) {
     let ceiling = rungs.iter().map(|(_, bps)| *bps).max().unwrap_or(FLOOR_BPS);
     let mut following: Option<(iroh::EndpointId, RateControl)> = None;
     let mut standing_down = None;
@@ -78,6 +170,13 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
             }
             continue;
         };
+        if revive.tick(call, &broadcast, Instant::now()) {
+            retune(
+                &broadcast,
+                &rungs,
+                following.as_ref().map(|(_, control)| control.applied()),
+            );
+        }
         let mut sessions = node.sessions().get();
         sessions.retain(|session| members.contains(&session.peer()));
         let mut peers: Vec<_> = sessions.iter().map(|session| session.peer()).collect();
@@ -205,7 +304,7 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>) {
 /// offered (when not, it encodes at the tile rate), and whether our video is
 /// held back (the camera track then says `paused`). One encoding feeds
 /// every viewer, so one late viewer moves nothing: most must agree.
-async fn drive_room(call: u64, rungs: Vec<(String, u64)>) {
+async fn drive_room(call: u64, rungs: Vec<(String, u64)>, mut revive: Revive) {
     use idfon_adapt::upload_guard::{UploadGuard, Viewers};
     let tile = rungs
         .iter()
@@ -227,6 +326,9 @@ async fn drive_room(call: u64, rungs: Vec<(String, u64)>) {
             return;
         };
         let now = Instant::now();
+        if revive.tick(call, &broadcast, now) {
+            applied = None;
+        }
         let mut viewers: Vec<_> = node
             .sessions()
             .get()
@@ -442,7 +544,7 @@ impl SentMeter {
 
 /// Retune every rung to `target`, capped at its configured rate, or back to
 /// its configured rate.
-fn retune(broadcast: &iroh_live::media::LocalBroadcast, rungs: &[(String, u64)], target: Option<u64>) {
+fn retune(broadcast: &LocalBroadcast, rungs: &[(String, u64)], target: Option<u64>) {
     for (name, configured) in rungs {
         let bps = target.map_or(*configured, |target| target.min(*configured));
         if let Err(err) = broadcast.set_video_bitrate(name, Rate::from_bps(bps)) {
@@ -504,6 +606,43 @@ mod tests {
         rendition.bitrate = encoding.then(|| Rate::from_bps(800_000));
         stats.sent.entry("high-1".into()).or_default().frames = frames;
         stats
+    }
+
+    /// Each failure doubles the wait, up to a minute; only a video that ran for
+    /// one starts over, and the call's end is no failure.
+    #[test]
+    fn a_failed_video_is_retried_less_and_less_often() {
+        let failed = || {
+            let error = iroh_live::media::LocalBroadcast::new().set_video_bitrate("none", Rate::from_bps(1));
+            SlotState::Failed(std::sync::Arc::new(error.expect_err("no video is set")).into())
+        };
+        let mut revive = Revive::new(VideoEncoding::ladder(Vec::new()));
+        let start = Instant::now();
+        // An hour of a device that cannot encode, a look every tick.
+        let mut tries = Vec::new();
+        for n in 0..3_600 * 5 {
+            let now = start + TICK * n;
+            if revive.due(now, &failed()) {
+                tries.push(now.duration_since(start).as_secs());
+            }
+        }
+        assert_eq!(tries[..5], [2, 6, 14, 30, 62], "{tries:?}");
+        assert!(tries.len() < 70, "{} probes in an hour", tries.len());
+
+        // A minute's running starts the wait over; a moment's does not.
+        let now = start + Duration::from_secs(3_600);
+        assert!(!revive.due(now, &SlotState::Running));
+        assert!(!revive.due(now + Duration::from_secs(5), &failed()));
+        assert!(!revive.due(now + Duration::from_secs(30), &failed()), "still a minute");
+        let now = now + Duration::from_secs(100);
+        assert!(!revive.due(now, &SlotState::Running));
+        assert!(!revive.due(now + REVIVED, &SlotState::Running));
+        assert!(!revive.due(now + REVIVED, &failed()));
+        assert!(revive.due(now + REVIVED + REVIVE_FIRST, &failed()));
+        assert!(
+            !revive.due(now + REVIVED + REVIVE_FIRST * 9, &SlotState::Ended),
+            "the call's end"
+        );
     }
 
     /// A camera flip (2026-12-13) stops the frames for 0.3-0.5 s. The tick

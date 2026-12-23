@@ -9,7 +9,9 @@
 //! (`media_live_set_video_enabled`, hold) and again every [`REPEAT`], so a
 //! reader that joins late has it soon. Each end reads the track from the
 //! broadcasts it subscribes to and keeps the last value per leg
-//! (`LegLink::camera`), for `media_live_member_video`.
+//! (`LegLink::camera`), for `media_live_member_video`. `paused` is a camera
+//! that is on with no video going out: the upload guard holds it back, or its
+//! encoders failed and are not up again yet (`crate::video_rate`).
 //!
 //! The value comes from a peer, so it is checked on the way in ([`clean`]):
 //! at most [`MAX_BYTES`] before parsing, and only the three words; anything

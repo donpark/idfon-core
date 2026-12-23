@@ -118,8 +118,10 @@ impl TtsSession for AppleTts {
         let samples = unsafe {
             let bytes = slice::from_raw_parts(ptr, len);
             let samples = bytes
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
                 .collect::<Vec<_>>();
             (bindings.free_bytes)(ptr, len);
             samples

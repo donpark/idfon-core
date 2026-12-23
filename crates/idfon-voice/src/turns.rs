@@ -36,6 +36,11 @@ pub const WARMUP_FRAMES: i32 = 6;
 pub const BARGE_PRE_S: f64 = 2.0;
 pub const ONSET_GAP_FRAMES: i32 = 8;
 pub const ONSET_MAX_S: f64 = 4.0;
+/// The turn's audio keeps at most this much, the newest. A listening session
+/// hears every hop as its turn until the head ends one, so a call with nobody
+/// speaking grew by 230 MB an hour (2026-12-23). The Python rules keep it all;
+/// only the audio handed over with the ENDPOINT differs, not one event.
+pub const TURN_MAX_S: f64 = 60.0;
 
 /// Per-80 ms-frame energy in dB (rules.frame_energy). `wav` is 16 kHz f32.
 pub fn frame_energy(wav: &[f32]) -> Vec<f32> {
@@ -206,6 +211,8 @@ pub struct TurnSession {
     pub win_u: Vec<f32>,
     pub win_a: Vec<f32>,
     pub turn_u: Vec<f32>,
+    /// Samples of this turn no longer in `turn_u` ([`TURN_MAX_S`]).
+    turn_dropped: usize,
     pub pre_u: Vec<f32>,
     pub seed_u: Option<Vec<f32>>,
     pub seg_s: f64,
@@ -235,6 +242,7 @@ impl TurnSession {
             win_u: Vec::new(),
             win_a: Vec::new(),
             turn_u: Vec::new(),
+            turn_dropped: 0,
             pre_u: Vec::new(),
             seed_u: None,
             seg_s: 0.0,
@@ -264,6 +272,7 @@ impl TurnSession {
         self.win_u.clear();
         self.win_a.clear();
         self.turn_u.clear();
+        self.turn_dropped = 0;
         self.seg_s = 0.0;
         self.segs.clear();
         self.pre_u.clear();
@@ -285,7 +294,7 @@ impl TurnSession {
     }
 
     pub fn turn_len_s(&self) -> f64 {
-        self.seg_s + self.turn_u.len() as f64 / SR as f64
+        self.seg_s + (self.turn_dropped + self.turn_u.len()) as f64 / SR as f64
     }
 
     /// Applied by the caller's thread before the next hop.
@@ -314,7 +323,7 @@ impl TurnSession {
         slide(&mut self.win_u, user_hop, (WINDOW_S * SR as f64) as usize);
         slide(&mut self.win_a, agent_hop, (WINDOW_S * SR as f64) as usize);
         if mode == "listen" {
-            self.turn_u.extend_from_slice(user_hop);
+            self.turn_dropped += slide(&mut self.turn_u, user_hop, (TURN_MAX_S * SR as f64) as usize);
         } else {
             slide(&mut self.pre_u, user_hop, (BARGE_PRE_S * SR as f64) as usize);
         }
@@ -444,6 +453,7 @@ impl TurnSession {
             ev.by = Some("head".into());
             ev.p_end = Some(r(pep, 3));
             let final_audio = std::mem::take(&mut self.turn_u);
+            self.turn_dropped = 0;
             events.push(ev.clone());
             self.voiced_ms = 0.0;
             self.in_turn = false;
@@ -486,10 +496,44 @@ impl TurnSession {
     }
 }
 
-fn slide(win: &mut Vec<f32>, hop: &[f32], cap: usize) {
+/// Appends `hop` and keeps the newest `cap` samples; how many it dropped.
+fn slide(win: &mut Vec<f32>, hop: &[f32], cap: usize) -> usize {
     win.extend_from_slice(hop);
-    if win.len() > cap {
-        let drop = win.len() - cap;
-        win.drain(0..drop);
+    let drop = win.len().saturating_sub(cap);
+    win.drain(0..drop);
+    drop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> TurnSession {
+        let th = serde_json::from_str("{}").expect("the default thresholds");
+        TurnSession::new(th)
+    }
+
+    /// An hour in which nobody ends a turn: the audio stays bounded, and the
+    /// turn's length still counts all of it.
+    #[test]
+    fn an_hour_without_an_endpoint_keeps_a_minute_of_audio() {
+        let mut session = session();
+        let hop = vec![0.0; HOP_N];
+        let hops = 3_600 * SR / HOP_N;
+        for _ in 0..hops {
+            session.begin_hop(&hop, &hop, "listen");
+        }
+        let max = (TURN_MAX_S * SR as f64) as usize;
+        assert_eq!(session.turn_u.len(), max);
+        assert!(session.turn_u.capacity() <= 3 * max, "{}", session.turn_u.capacity());
+        assert_eq!(session.turn_len_s(), (hops * HOP_N) as f64 / SR as f64);
+
+        session.reset();
+        session.begin_hop(&hop, &hop, "listen");
+        assert_eq!(
+            session.turn_len_s(),
+            HOP_N as f64 / SR as f64,
+            "a new turn counts from nothing"
+        );
     }
 }
