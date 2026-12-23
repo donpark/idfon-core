@@ -586,8 +586,8 @@ payload=<base64 of the JSON below>
 - Sent as an ordinary signed message with `conversation` = the group id, to
   every person in the sender's copy who is in, plus anyone the change took
   out. Never shown: it makes no `message.received` event.
-- Bounds: 512 people in all (past it the greatest ids are dropped, the same
-  everywhere), 512 KiB as text, ids 128 bytes, the name 256, a card 8 KiB. A
+- Bounds: 512 people in all (past it nobody new is taken, and nobody held is
+  dropped), 512 KiB as text, ids 128 bytes, the name 256, a card 8 KiB. A
   state past any is not read.
 - `idfon_core::group` (`GroupState`) is the reference: `decode`, `merge`,
   `encode`, `digest`, `brings_back`, `disowned`, `only`. A client without a
@@ -610,7 +610,9 @@ groups only) or from the sender named in `room.expect`.
   that fact (`GroupState::only`).
 - A device whose adder is out of the group, told by a member that it is out
   itself, leaves (`GroupState::disowned`).
-- A sender refused as "not in the group yet" (below) is sent the state.
+- A sender refused because they are out is sent a state holding only that
+  fact: they write, so they may not have heard. One refused as "not in the
+  group yet" (below) is sent nothing, since every link to a group has its id.
 
 #### The gate
 
@@ -697,8 +699,9 @@ who are not contacts are there, `group_only`); `me` is "You".
   from the group's call; cancels what is queued for them in that group.
 - When your own fact turns out: leaves the room and its call, keeps the fact
   (the newest 256 groups), and emits `room.left`.
-- Sends the state after every change, answers digests, and sends it to a
-  member refused as "not in the group yet".
+- Sends the state after every change and answers digests. A state's text is
+  kept with its send only until that ends.
+- Takes at most 128 groups with any one person in them from others' states.
 - Block: a blocked peer's messages, 1:1 and in groups, are acknowledged and
   dropped (no event; they can't tell); a blocked stranger is refused as
   before. Their group states still merge and their changes are in `changes`.
@@ -779,7 +782,9 @@ Unblocked, they are back at their next refresh.
 
 **Dropped peers.** A `group_only` peer who is in none of this identity's
 groups any more is dropped once the state that tells them has left; it is
-looked for at each group change and at start.
+looked for at each group change and at start. The account's other devices are
+not told (`this_device` on the event): there they may be a contact. A contact
+the owner removed is removed there too (`contact_removed` on `peer.updated`).
 
 ### Contact requests
 

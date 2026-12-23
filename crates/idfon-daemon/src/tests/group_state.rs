@@ -108,16 +108,38 @@ impl Box {
         self.hears(from, &state.encode().unwrap(), Some(&state.id), None)
     }
 
-    /// The group states sent or waiting to be sent to `peer`.
+    /// The group states sent or waiting to be sent to `peer`, once those
+    /// that can go have gone (a sent one is no longer in the store).
     fn states_to(&self, peer: &str) -> Vec<idfon_protocol::MessageEnvelope> {
+        let mut waiting = Vec::new();
+        for _ in 0..100 {
+            waiting = self
+                .store
+                .lock()
+                .unwrap()
+                .operations
+                .iter()
+                .filter(|operation| operation.target.as_deref() == Some(peer))
+                .filter_map(|operation| operation.outbound.clone())
+                .filter(is_state)
+                .collect();
+            if waiting.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let state = self.store.lock().unwrap();
-        state
-            .operations
-            .iter()
-            .filter(|operation| operation.target.as_deref() == Some(peer))
-            .filter_map(|operation| operation.outbound.clone())
-            .filter(|envelope| matches!(&envelope.content, idfon_protocol::MessageContent::Text { text } if GroupState::is_state(text)))
-            .collect()
+        let to_them = |envelope: &idfon_protocol::MessageEnvelope| {
+            state.operations.iter().any(|operation| {
+                operation.target.as_deref() == Some(peer)
+                    && operation.message_id.as_deref() == Some(envelope.message_id.as_str())
+            })
+        };
+        let mut all = self.fake.messages();
+        all.retain(|envelope| is_state(envelope) && to_them(envelope));
+        waiting.retain(|envelope| all.iter().all(|sent| sent.message_id != envelope.message_id));
+        all.extend(waiting);
+        all
     }
 
     fn peer(&self, id: &str) -> Option<serde_json::Value> {
@@ -169,12 +191,16 @@ fn sent_plain(envelope: &idfon_protocol::MessageEnvelope) -> String {
     )
 }
 
+fn is_state(envelope: &idfon_protocol::MessageEnvelope) -> bool {
+    matches!(&envelope.content, idfon_protocol::MessageContent::Text { text } if GroupState::is_state(text))
+}
+
 fn retryable(response: &Response, code: ErrorCode) -> bool {
     matches!(&response.body, ResponseBody::Failure { error, .. } if error.code == code && error.retryable)
 }
 
 /// Someone added seconds ago writes before this device has heard: "try
-/// again", and they are sent this copy. Once a member's state names them
+/// again". Once a member's state names them
 /// their messages are taken; once it takes them out, refused for good.
 #[test]
 fn someone_just_added_is_asked_to_try_again_and_one_taken_out_is_refused_for_good() {
@@ -183,7 +209,6 @@ fn someone_just_added_is_asked_to_try_again_and_one_taken_out_is_refused_for_goo
     let room = ann.group(&[&bob]);
     let early = ann.hears(&dee, "hello", Some(&room), None);
     assert!(retryable(&early, ErrorCode::Unauthorized), "{early:?}");
-    assert_eq!(ann.states_to(&dee.peer_id()).len(), 1, "and gets this copy");
 
     let mut at_bob = ann.held(&room);
     at_bob.put_in(&bob.peer_id(), &dee.peer_id(), Card::default()).unwrap();
@@ -416,14 +441,255 @@ fn copies_that_cannot_agree_go_quiet() {
         ann.hears(&bob, "hi", Some(&room), Some(at_bob.digest()));
     }
     assert_eq!(ann.states_to(&bob.peer_id()).len(), before + 3);
-    // A stranger to the group gets no answer at all.
+    // Someone not in the group gets no answer at all.
     let eve = ann.contact("Eve");
     ann.takes(&eve, &empty);
-    assert_eq!(
-        ann.states_to(&eve.peer_id()).len(),
-        1,
-        "only the copy sent with \"try again\""
+    assert!(ann.states_to(&eve.peer_id()).is_empty());
+}
+
+/// Every link to a group names its id: a contact who writes "into" it is
+/// told to try again (they may have just been added) and learns nothing.
+#[test]
+fn knowing_a_groups_id_shows_nobody_who_is_in_it() {
+    let ann = Box::new("group-outsider");
+    let (bob, eve) = (ann.contact("Bob"), ann.contact("Eve"));
+    let room = ann.group(&[&bob]);
+    let answer = ann.hears(&eve, "hi", Some(&room), Some("0".into()));
+    assert!(retryable(&answer, ErrorCode::Unauthorized), "{answer:?}");
+    assert!(ann.states_to(&eve.peer_id()).is_empty());
+}
+
+/// Someone taken out who never heard goes on writing: they are told, with
+/// their own fact and nothing else of the group.
+#[test]
+fn whoever_is_out_and_still_writes_is_told_so() {
+    let ann = Box::new("group-told-out");
+    let (bob, cy) = (ann.contact("Bob"), ann.contact("Cy"));
+    let room = ann.group(&[&bob, &cy]);
+    let theirs = ann.held(&room);
+    ann.rpc(
+        "room.remove",
+        serde_json::json!({"room": room, "member": bob.peer_id()}),
     );
+    let before = ann.states_to(&bob.peer_id()).len();
+    let answer = ann.hears(&bob, "still here?", Some(&room), Some(theirs.digest()));
+    assert!(refused_with(&answer, ErrorCode::CapabilityDenied));
+    let told = ann.states_to(&bob.peer_id());
+    assert_eq!(told.len(), before + 1);
+    let idfon_protocol::MessageContent::Text { text } = &told.last().unwrap().content;
+    let told = GroupState::decode(text).unwrap();
+    assert!(told.is_out(&bob.peer_id()));
+    assert_eq!(told.people.len(), 1, "his own fact only");
+    // His device takes it from her, and lets the group go.
+    let mut at_bob = theirs;
+    at_bob.merge(&told, u64::MAX);
+    assert!(at_bob.is_out(&bob.peer_id()) && at_bob.is_in(&cy.peer_id()));
+}
+
+/// A group this device is out of comes back only with a member's newer
+/// state: not by the end of a change of its own that ran meanwhile, nor by
+/// what another device of the same person still says.
+#[test]
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the RPC Response, as in groups::change"
+)]
+fn a_group_that_is_gone_is_not_made_again_from_an_old_copy() {
+    let ann = Box::new("group-ghost");
+    let bob = ann.contact("Bob");
+    let room = ann.group(&[&bob]);
+    let old = ann.store.lock().unwrap().rooms[0].clone();
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        id: "c1".into(),
+        method: "room.update".into(),
+        params: serde_json::json!({"room": room}),
+    };
+    let _entered = ann._runtime.enter();
+    // Bob's removal of her is taken in while her rename is on its way.
+    let mut taken = ann.held(&room);
+    taken.take_out(&bob.peer_id(), &ann.me());
+    let done = groups::change(
+        &request,
+        &ann.store,
+        Some(&ann.transport),
+        |state, identity, me, group| {
+            for mut record in state.groups.iter_mut() {
+                record.state = taken.clone();
+            }
+            assert!(groups::reconcile(state, identity, &group.id).left);
+            Ok(group.set_name(me, Some("Too late".into())).unwrap())
+        },
+    );
+    assert!(done.is_err());
+    let mut state = ann.store.lock().unwrap();
+    assert!(state.rooms.is_empty() && groups::held(&state, "default", &room).is_none());
+
+    record_state_event(&mut state, "default", "room.created", serde_json::json!({"room": old}));
+    let event = state.events.iter().next_back().unwrap().clone();
+    apply_state_event(&mut state, &event).unwrap();
+    assert!(state.rooms.is_empty() && groups::held(&state, "default", &room).is_none());
+}
+
+/// Blocked for every identity, contact or not: no request, no contact.
+#[test]
+fn a_blocked_stranger_makes_no_request() {
+    let ann = Box::new("group-block-stranger");
+    let eve = idfon_core::IdentityKey::generate();
+    ann.rpc("peer.block", serde_json::json!({"peer_id": eve.peer_id()}));
+    let answer = ann.hears(&eve, "hello", None, None);
+    assert!(!answer.ok, "{answer:?}");
+    assert_eq!(
+        ann.rpc("request.list", serde_json::json!({}))["requests"],
+        serde_json::json!([])
+    );
+}
+
+/// The daemon makes peers of a group's members by itself. That is not the
+/// owner adding someone, and ends no block of theirs.
+#[test]
+fn a_blocked_person_added_to_a_group_stays_blocked() {
+    let ann = Box::new("group-block-added");
+    let bob = ann.contact("Bob");
+    let room = ann.group(&[&bob]);
+    let eve = idfon_core::IdentityKey::generate();
+    ann.store.lock().unwrap().blocked_senders.push(BlockedSender {
+        identity: "default".into(),
+        peer_id: eve.peer_id(),
+        blocked_at: "0".into(),
+        name: None,
+    });
+    let mut theirs = ann.held(&room);
+    let endpoint = endpoint_of(&eve);
+    let card = Card {
+        endpoint_id: Some(endpoint.to_string()),
+        endpoint_addr: Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap()),
+        ..Card::default()
+    };
+    theirs.put_in(&bob.peer_id(), &eve.peer_id(), card).unwrap();
+    ann.takes(&bob, &theirs);
+    let known = ann.peer(&eve.peer_id()).expect("a member is a peer");
+    assert_eq!(known["blocked"], true);
+}
+
+/// Your other device learns who is known from groups only and whom you
+/// removed; it is not told to forget someone this one let go, who may be a
+/// contact there.
+#[test]
+fn what_your_other_device_hears_of_people_known_from_groups() {
+    let ann = Box::new("group-sync");
+    let (bob, eve) = (ann.contact("Bob"), idfon_core::IdentityKey::generate());
+    let room = ann.group(&[&bob]);
+    let add = |to: &Box, key: &idfon_core::IdentityKey, group_only: bool| {
+        to.rpc(
+            "peer.add",
+            serde_json::json!({"id": key.peer_id(), "name": key.peer_id(), "group_only": group_only,
+                "endpoint_id": endpoint_of(key).to_string()}),
+        )
+    };
+    add(&ann, &eve, true);
+    let last = |peer: &idfon_core::IdentityKey| {
+        events_to_sync(&ann.store.lock().unwrap(), "default")
+            .into_iter()
+            .rfind(|event| event.data["peer"]["id"] == peer.peer_id())
+            .unwrap()
+    };
+    let hears = |device: &Box, event: &idfon_protocol::Event| {
+        apply_state_event(&mut device.store.lock().unwrap(), event).unwrap();
+    };
+    // Known from a group: so there too, unless a contact there.
+    let (phone, tablet) = (Box::new("group-sync-phone"), Box::new("group-sync-tablet"));
+    hears(&phone, &last(&eve));
+    assert_eq!(phone.peer(&eve.peer_id()).unwrap()["group_only"], true);
+    add(&tablet, &eve, false);
+    hears(&tablet, &last(&eve));
+    assert!(tablet.peer(&eve.peer_id()).unwrap().get("group_only").is_none());
+
+    // Removed as a contact here, still in a group: gone from the contacts
+    // there, with the rights a contact has.
+    add(&phone, &bob, false);
+    phone.rpc(
+        "access.grant",
+        serde_json::json!({"subject": bob.peer_id(), "capability": "message.receive"}),
+    );
+    ann.rpc("peer.remove", serde_json::json!({"ref": bob.peer_id()}));
+    hears(&phone, &last(&bob));
+    assert!(phone.peer(&bob.peer_id()).is_none(), "no group there holds him");
+    assert!(phone.grants(&bob.peer_id()).is_empty());
+
+    // Let go with the group: nothing says so to the other device.
+    ann.rpc("room.leave", serde_json::json!({"room": room}));
+    let mut state = ann.store.lock().unwrap();
+    state.operations.retain(|_| false);
+    groups::sweep(&mut state, "default");
+    assert!(state.peers.iter().all(|peer| peer.id != bob.peer_id()));
+    assert_eq!(state.events.iter().next_back().unwrap().r#type, "peer.removed");
+    assert!(events_to_sync(&state, "default")
+        .iter()
+        .all(|event| event.r#type != "peer.removed"));
+}
+
+/// The owner's own `access.revoke` of everything outlives being marked: the
+/// group gives no right back.
+#[test]
+fn marking_does_not_undo_a_revoke() {
+    let ann = Box::new("group-revoked");
+    let bob = ann.contact("Bob");
+    ann.group(&[&bob]);
+    ann.rpc(
+        "access.revoke",
+        serde_json::json!({"subject": bob.peer_id(), "capability": "message.receive"}),
+    );
+    ann.rpc("peer.mark_group_only", serde_json::json!({"peer_ids": [bob.peer_id()]}));
+    let state = ann.store.lock().unwrap();
+    let receives = state.grants.iter().any(|grant| {
+        grant.subject == bob.peer_id()
+            && grant.capability == idfon_protocol::Capability::MessageReceive
+            && grant.revoked_at.is_none()
+    });
+    assert!(!receives);
+}
+
+/// A state is kept to be sent, not as history: with a photo, every change
+/// went into the store once more per member. A message stays.
+#[test]
+fn a_state_that_was_sent_is_not_kept() {
+    let ann = Box::new("group-light");
+    let bob = ann.contact("Bob");
+    let room = ann.group(&[&bob]);
+    ann.rpc("room.update", serde_json::json!({"room": room, "name": "Next"}));
+    ann.rpc(
+        "message.send",
+        serde_json::json!({"to": bob.peer_id(), "text": "hi", "idempotency_key": "hi", "durable": true}),
+    );
+    let sent = ann.states_to(&bob.peer_id()).len();
+    assert!(sent > 0);
+    let state = ann.store.lock().unwrap();
+    let kept: Vec<_> = state
+        .operations
+        .iter()
+        .filter_map(|operation| operation.outbound.clone())
+        .collect();
+    assert_eq!(kept.len(), 1, "the message");
+    assert!(!is_state(&kept[0]));
+}
+
+/// One contact can't use up every group this device can hold.
+#[test]
+fn one_person_adds_you_to_a_bounded_number_of_groups() {
+    let ann = Box::new("group-many");
+    let bob = ann.contact("Bob");
+    let me = ann.me();
+    for index in 0..=groups::MAX_GROUPS_BY_ONE {
+        let mut theirs = GroupState {
+            id: format!("r_{index:032x}"),
+            ..GroupState::default()
+        };
+        theirs.put_in(&bob.peer_id(), &bob.peer_id(), Card::default()).unwrap();
+        theirs.put_in(&bob.peer_id(), &me, Card::default()).unwrap();
+        ann.takes(&bob, &theirs);
+    }
+    assert_eq!(ann.store.lock().unwrap().groups.len(), groups::MAX_GROUPS_BY_ONE);
 }
 
 /// Not named in the state is not taken out of it: a wrong own id would end
@@ -645,6 +911,7 @@ fn leaving_returns_the_sends_that_tell_the_others() {
     assert_eq!(left["removed"], true);
     let ids: Vec<String> = serde_json::from_value(left["operation_ids"].clone()).unwrap();
     assert_eq!(ids.len(), 2);
+    let told: Vec<_> = [&bob, &cy].map(|member| ann.states_to(&member.peer_id())).concat();
     let state = ann.store.lock().unwrap();
     assert!(state.rooms.is_empty() && state.groups.is_empty());
     let me = groups::me(&state, "default");
@@ -654,7 +921,10 @@ fn leaving_returns_the_sends_that_tell_the_others() {
             .iter()
             .find(|operation| operation.operation_id == *id)
             .unwrap();
-        let idfon_protocol::MessageContent::Text { text } = &operation.outbound.as_ref().unwrap().content;
+        let envelope = told
+            .iter()
+            .find(|envelope| Some(&envelope.message_id) == operation.message_id.as_ref());
+        let idfon_protocol::MessageContent::Text { text } = &envelope.unwrap().content;
         assert!(GroupState::decode(text).unwrap().is_out(&me));
     }
     drop(state);

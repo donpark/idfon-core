@@ -13,6 +13,8 @@ use super::*;
 /// Groups one daemon holds, over all identities; a state for one more is
 /// not taken.
 const MAX_GROUPS: usize = 1024;
+/// Of those, the ones with any one person in them that a state may bring.
+pub(super) const MAX_GROUPS_BY_ONE: usize = 128;
 /// Groups remembered as left, the newest.
 const MAX_LEFT: usize = 256;
 /// Joins waited for per identity (`room.expect`), and for how long.
@@ -121,6 +123,14 @@ pub(super) fn digest_for(state: &Store, identity: &str, conversation: Option<&st
         .iter()
         .find(|record| record.identity == identity && record.state.id == room)
         .map(|record| record.digest.clone())
+}
+
+/// Whether this identity left (or was taken out of) the group here.
+pub(super) fn has_left(state: &Store, identity: &str, room: &str) -> bool {
+    state
+        .left_groups
+        .iter()
+        .any(|left| left.identity == identity && left.room == room)
 }
 
 fn put(state: &mut Store, identity: &str, group: GroupState) {
@@ -316,6 +326,15 @@ fn pending(status: &idfon_protocol::OperationStatus) -> bool {
 
 fn is_state_envelope(envelope: &idfon_protocol::MessageEnvelope) -> bool {
     matches!(&envelope.content, idfon_protocol::MessageContent::Text { text } if GroupState::is_state(text))
+}
+
+/// A group's state, once its send has ended, is kept by the group alone:
+/// with the send too, every change of a group stored its photo once more per
+/// member.
+pub(super) fn drop_sent_state(operation: &mut idfon_protocol::Operation) {
+    if operation.outbound.as_ref().is_some_and(is_state_envelope) {
+        operation.outbound = None;
+    }
 }
 
 /// Cancels what waits in `room_id` for anyone `gone` says is out, a state
@@ -535,7 +554,7 @@ fn leave_here(state: &mut Store, identity: &str, room_id: &str, me: &str, fact: 
 /// force), who is in none of its groups any more, once nothing waits to be
 /// sent to them. Someone only marked (`peer.mark_group_only`) or added by
 /// link has no such grant and stays.
-fn sweep(state: &mut Store, identity: &str) {
+pub(super) fn sweep(state: &mut Store, identity: &str) {
     let candidates: Vec<String> = state
         .group_peers
         .iter()
@@ -575,7 +594,10 @@ fn sweep(state: &mut Store, identity: &str) {
         state
             .group_tickets
             .retain(|(of, id, _)| !(of == identity && id == peer));
-        record_state_event(state, identity, "peer.removed", serde_json::json!({"peer": removed}));
+        // The other devices of this account let go by themselves, and there
+        // this may be a contact.
+        let event = serde_json::json!({"peer": removed, "this_device": true});
+        record_state_event(state, identity, "peer.removed", event);
     }
 }
 
@@ -806,6 +828,7 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportM
                     if older {
                         operation.status = idfon_protocol::OperationStatus::Cancelled;
                         operation.updated_at.clone_from(&stamp);
+                        drop_sent_state(&mut operation);
                     }
                 }
             }
@@ -992,7 +1015,7 @@ type Changed = (String, String, Vec<Change>, Vec<String>);
     clippy::result_large_err,
     reason = "the Err is the RPC Response the handler returns as is"
 )]
-fn change(
+pub(super) fn change(
     request: &Request,
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
@@ -1034,9 +1057,12 @@ fn change(
     let found = {
         let mut state = store.lock().expect("store mutex poisoned");
         let me = me(&state, &identity);
-        // Merged, not written over: a state taken in meanwhile stays.
-        let mut now = held(&state, &identity, &room).cloned().unwrap_or_default();
-        now.id.clone_from(&room);
+        // Merged, not written over: a state taken in meanwhile stays. One
+        // that took this identity out ended the group here; made again from
+        // the copy above, it was a group nobody else has this identity in.
+        let Some(mut now) = held(&state, &identity, &room).cloned() else {
+            return Err(refuse(request, ErrorCode::InvalidRequest, "room not found"));
+        };
         now.merge(&group, ceiling());
         // A setting of this device alone is nobody else's news.
         let is_news = held(&state, &identity, &room) != Some(&now);
@@ -1572,7 +1598,7 @@ pub(super) fn mark_group_only(request: &Request, store: &Arc<Mutex<Store>>) -> R
             .iter()
             .any(|item| item.identity == identity && item.id == peer);
         if known {
-            make_group_only(&mut state, &identity, &peer);
+            make_group_only(&mut state, &identity, &peer, false);
             marked.push(sent);
         }
     }
@@ -1584,8 +1610,10 @@ pub(super) fn mark_group_only(request: &Request, store: &Arc<Mutex<Store>>) -> R
 
 /// Makes that identity's record of a peer known from groups only: every
 /// grant but those for a group it holds with them goes; those stay (or are
-/// made).
-pub(super) fn make_group_only(state: &mut Store, identity: &str, peer: &str) {
+/// made). What the owner revoked stays revoked ([`reconcile`] looks for it).
+/// `removed`: the owner removed the contact, so the account's other devices
+/// do the same.
+pub(super) fn make_group_only(state: &mut Store, identity: &str, peer: &str, removed: bool) {
     let rooms: Vec<String> = state
         .groups
         .iter()
@@ -1594,7 +1622,11 @@ pub(super) fn make_group_only(state: &mut Store, identity: &str, peer: &str) {
         .collect();
     state.grants.retain(|grant| {
         let theirs = grant.identity == identity && grant.subject == peer;
-        !theirs || grant.conversation.as_ref().is_some_and(|room| rooms.contains(room))
+        !theirs
+            || match &grant.conversation {
+                Some(room) => rooms.contains(room),
+                None => grant.revoked_at.is_some(),
+            }
     });
     let was = is_group_only(state, identity, peer);
     set_group_only(state, identity, peer, true);
@@ -1603,7 +1635,11 @@ pub(super) fn make_group_only(state: &mut Store, identity: &str, peer: &str) {
     }
     if !was {
         if let Some(found) = peer_json(state, identity, peer) {
-            record_state_event(state, identity, "peer.updated", serde_json::json!({"peer": found}));
+            let mut event = serde_json::json!({"peer": found});
+            if removed {
+                event["contact_removed"] = true.into();
+            }
+            record_state_event(state, identity, "peer.updated", event);
         }
     }
 }
@@ -1723,7 +1759,13 @@ fn judge(
             && !is_group_only(state, identity, sender)
             && has_grant(state, identity, sender, &idfon_protocol::Capability::MessageReceive);
         let believed = !blocked && theirs.is_in(sender) && (contact || expects(state, identity, room, sender));
-        if believed && GroupState::brings_back(&theirs, &me, left.as_ref()) && state.groups.len() < MAX_GROUPS {
+        let with_them = state
+            .groups
+            .iter()
+            .filter(|record| record.state.people.contains_key(sender))
+            .count();
+        let has_room = state.groups.len() < MAX_GROUPS && with_them < MAX_GROUPS_BY_ONE;
+        if believed && has_room && GroupState::brings_back(&theirs, &me, left.as_ref()) {
             let mut group = GroupState {
                 id: room.into(),
                 ..GroupState::default()
@@ -1769,15 +1811,19 @@ fn judge(
         }
         return Some(delivered(request, envelope));
     };
-    if group.is_out(sender) {
+    if let Some(fact) = group.people.get(sender).filter(|_| group.is_out(sender)) {
+        // They write, so they may not have heard: told that, and nothing
+        // else of the group they are out of.
+        if known && !is_time_bound(text) {
+            let only = GroupState::only(room, sender, fact.clone());
+            heal(state, identity, room, sender, &only, envelope.group_digest.as_deref());
+        }
         return Some(refuse(request, ErrorCode::CapabilityDenied, "not in the group"));
     }
     if !group.is_in(sender) {
-        // Not named here: this copy may be behind (they were just added),
-        // or theirs is. Try again; meanwhile they get this copy.
-        if known && !is_time_bound(text) {
-            heal(state, identity, room, sender, &group, envelope.group_digest.as_deref());
-        }
+        // Not named here: just added, and the member who did it has yet to
+        // say so here. Try again. No copy for them meanwhile: anyone who has
+        // a link to the group knows its id.
         return Some(refuse_until_in_group(
             request,
             identity,

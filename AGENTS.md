@@ -460,13 +460,22 @@ reach, design the authorization first and add a negative test.
   good, someone not named yet is told to try again, and a state is believed
   only from a member (or, for a device that holds nothing, from a contact or
   an expected inviter that lists it). Turning out and losing the group's
-  grants and queued chat are one save, and a restart puts them in step. Open
-  rooms get none of this. Tests: `copies_end_equal_whatever_the_order_repeats_and_losses`,
+  grants and queued chat are one save, and a restart puts them in step. The
+  group's id is in every link to it, so writing "into" a group shows a
+  non-member nothing; made-up people never push out a real one; a group this
+  device is out of is made again only from a member's newer state. Open rooms
+  get none of this. Tests: `copies_end_equal_whatever_the_order_repeats_and_losses`,
   `out_of_a_group_is_out_of_its_chat`, `only_a_member_writes_in_a_group`,
   `two_renames_at_once_end_the_same_everywhere`,
   `someone_just_added_is_asked_to_try_again_and_one_taken_out_is_refused_for_good`,
   `after_a_restart_the_facts_the_grants_and_the_sends_agree`,
-  `an_open_room_gets_no_membership_gate`.
+  `an_open_room_gets_no_membership_gate`,
+  `knowing_a_groups_id_shows_nobody_who_is_in_it`,
+  `whoever_is_out_and_still_writes_is_told_so`,
+  `past_the_cap_nobody_held_is_dropped`,
+  `a_group_that_is_gone_is_not_made_again_from_an_old_copy`,
+  `one_person_adds_you_to_a_bounded_number_of_groups`,
+  `marking_does_not_undo_a_revoke`.
 - **A private nickname never leaves the device.** `Peer.name` is not written
   into a group's state (create, add, seeding), and the `names` of room events
   are not synced to other devices. Tests:
@@ -474,7 +483,11 @@ reach, design the authorization first and add a negative test.
   `a_large_merge_makes_bounded_events_and_names_stay_on_the_device`.
 - **A block holds in the daemon.** One list for every identity: a blocked
   contact's messages are taken and dropped, nothing 1:1 goes to them, and in
-  a group call they are off the roster at once. Tests:
+  a group call they are off the roster at once. A blocked stranger makes no
+  request, and only the owner adding someone ends a block of theirs, not a
+  group they turn up in. Tests:
+  `a_blocked_stranger_makes_no_request`,
+  `a_blocked_person_added_to_a_group_stays_blocked`,
   `a_blocked_contact_is_not_heard_and_not_written_to`,
   `a_blocked_member_is_not_in_the_group_call`,
   `a_block_during_a_call_takes_them_off_the_roster_at_once`.

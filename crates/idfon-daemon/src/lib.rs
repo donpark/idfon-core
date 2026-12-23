@@ -3030,6 +3030,7 @@ fn events_to_sync(state: &Store, identity: &str) -> Vec<idfon_protocol::Event> {
 fn synced_for(event: &idfon_protocol::Event, identity: &str) -> bool {
     event.identity == identity
         && SYNCED_EVENTS.contains(&event.r#type.as_str())
+        && event.data["this_device"] != true
         && event.data.as_object().is_none_or(|data| {
             data.values().all(|value| {
                 value
@@ -7640,6 +7641,14 @@ fn set_operation_status(
     }
     operation.status = status.clone();
     operation.updated_at = now();
+    if matches!(
+        status,
+        idfon_protocol::OperationStatus::Delivered
+            | idfon_protocol::OperationStatus::Failed
+            | idfon_protocol::OperationStatus::Expired
+    ) {
+        groups::drop_sent_state(&mut operation);
+    }
     let message_id = operation.message_id.clone();
     let failure = operation.failure.clone();
     let event_number = next_event_number(&state.events);
@@ -8430,11 +8439,7 @@ fn admit_by_swap(
         tracing::info!(target: "idfon.daemon", identity = %identity, sender = %sender, "swap token ignored: not over the sender's own connection");
         return false;
     };
-    if state
-        .blocked_senders
-        .iter()
-        .any(|blocked| blocked.identity == identity && &blocked.peer_id == sender)
-    {
+    if groups::is_blocked(&state, identity, sender) {
         return false;
     }
     let Some(used) = swaps::take(&mut state, identity, token, introductions::epoch_now()) else {
@@ -8559,11 +8564,7 @@ fn hold_contact_request(
     let idfon_protocol::MessageContent::Text { text } = &envelope.content;
     let sender = &envelope.sender.peer_id;
     let mut state = store.lock().expect("store mutex poisoned");
-    if state
-        .blocked_senders
-        .iter()
-        .any(|blocked| blocked.identity == identity && &blocked.peer_id == sender)
-    {
+    if groups::is_blocked(&state, identity, sender) {
         return refuse_unknown_sender(request, identity, envelope, "blocked");
     }
     if has_envelope(text) {
@@ -10817,7 +10818,6 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
     // someone new or already so. A plain add makes them a contact.
     let group_only = request.params.get("group_only").and_then(serde_json::Value::as_bool) == Some(true)
         && (existing.is_none() || groups::is_group_only(&state, &peer.identity, &peer.id));
-    groups::set_group_only(&mut state, &peer.identity, &peer.id, group_only);
     peer.share = match &device_ticket {
         Some(ticket) => ticket
             .share
@@ -10919,10 +10919,14 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             false,
         );
     }
-    // Adding someone deliberately overrides an earlier block of their requests.
-    state
-        .blocked_senders
-        .retain(|blocked| !(blocked.identity == peer.identity && blocked.peer_id == peer.id));
+    groups::set_group_only(&mut state, &peer.identity, &peer.id, group_only);
+    // Adding someone deliberately overrides an earlier block of their
+    // requests; the daemon making a peer of a group's member does not.
+    if !group_only {
+        state
+            .blocked_senders
+            .retain(|blocked| !(blocked.identity == peer.identity && blocked.peer_id == peer.id));
+    }
     state
         .peers
         .retain(|candidate| !(candidate.identity == peer.identity && candidate.id == peer.id));
@@ -11777,7 +11781,7 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             let id = peer.id.clone();
             state.peers.push(peer);
             groups::set_group_only(&mut state, &identity, &id, false);
-            groups::make_group_only(&mut state, &identity, &id);
+            groups::make_group_only(&mut state, &identity, &id, true);
             continue;
         }
         drop_grants(&mut state, &identity, &peer.id);
@@ -12243,14 +12247,26 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
                 .peers
                 .iter()
                 .find(|item| item.identity == peer.identity && item.id == peer.id);
+            // Known from a group there is no news about a contact here.
+            let group_only = payload["peer"]["group_only"] == true
+                && (held.is_none() || groups::is_group_only(state, &peer.identity, &peer.id));
             if let Some(held) = held {
                 devices::keep_newer_set(&mut peer, held);
             }
-            state
-                .peers
-                .retain(|item| !(item.identity == peer.identity && item.id == peer.id));
+            let (identity, id) = (peer.identity.clone(), peer.id.clone());
+            state.peers.retain(|item| !(item.identity == identity && item.id == id));
             state.peers.push(peer);
             state.leave_out_identity_keys();
+            if payload["contact_removed"] != true {
+                groups::set_group_only(state, &identity, &id, group_only);
+            } else if groups::in_a_group(state, &identity, &id) {
+                // Removed as a contact there, so here too.
+                groups::make_group_only(state, &identity, &id, false);
+            } else {
+                groups::set_group_only(state, &identity, &id, false);
+                state.peers.retain(|item| !(item.identity == identity && item.id == id));
+                drop_grants(state, &identity, &id);
+            }
         }
         "peer.removed" => {
             let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
@@ -12297,10 +12313,14 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
                     false,
                 )
             })?;
-            if !state
-                .rooms
-                .iter()
-                .any(|item| item.identity == room.identity && item.id == room.id)
+            // A group this account left comes back with a member's newer
+            // state only: made from the other device's old event, it was one
+            // that nobody else has this account in.
+            if !groups::has_left(state, &room.identity, &room.id)
+                && !state
+                    .rooms
+                    .iter()
+                    .any(|item| item.identity == room.identity && item.id == room.id)
             {
                 let (identity, id) = (room.identity.clone(), room.id.clone());
                 state.rooms.push(room);

@@ -219,7 +219,6 @@ impl GroupState {
                 },
             );
         }
-        state.trim();
         state
     }
 
@@ -421,7 +420,12 @@ impl GroupState {
         }
         for (id, person) in &theirs.people {
             let Some(mine) = self.people.get_mut(id) else {
-                if person.stamp.n <= ceiling && person.card.n <= ceiling {
+                // Full: whoever is held stays, and nobody new comes. Any other
+                // rule lets one state full of made-up people push real ones
+                // out. (Two devices can then hold different people; the
+                // digests say so, and that ends with an hourly answer.)
+                let fits = self.people.len() < MAX_PEOPLE;
+                if fits && person.stamp.n <= ceiling && person.card.n <= ceiling {
                     if person.is_in {
                         changes.push(Change::Added {
                             member: id.clone(),
@@ -449,24 +453,7 @@ impl GroupState {
             mine.stamp = person.stamp.clone();
             mine.is_in = person.is_in;
         }
-        let dropped = self.trim();
-        changes.retain(|change| match change {
-            Change::Added { member, .. } => !dropped.contains(member),
-            _ => true,
-        });
         changes
-    }
-
-    /// Past [`MAX_PEOPLE`] the greatest ids go: the least of a union are the
-    /// same whatever order it was made in.
-    fn trim(&mut self) -> Vec<String> {
-        let mut dropped = Vec::new();
-        while self.people.len() > MAX_PEOPLE {
-            if let Some((id, _)) = self.people.pop_last() {
-                dropped.push(id);
-            }
-        }
-        dropped
     }
 
     /// A short name for this exact copy: two devices whose digests match
@@ -880,24 +867,32 @@ mod tests {
         }
     }
 
-    /// The cap on people holds in any order too: the greatest ids go.
+    /// Full: a state with made-up people, however their ids sort, pushes
+    /// out nobody who is held, in or out, and changes to those still count.
     #[test]
-    fn past_the_cap_every_device_drops_the_same_people() {
-        let with = |range: std::ops::Range<usize>| {
-            let members = range.map(|index| (format!("p{index:04}"), Card::default()));
+    fn past_the_cap_nobody_held_is_dropped() {
+        let with = |prefix: &str, count: usize| {
+            let members = (0..count).map(|index| (format!("{prefix}{index:04}"), Card::default()));
             GroupState::seeded("r", None, Details::default(), members)
         };
-        let (a, b, c) = (with(0..400), with(300..700), with(650..900));
-        let mut one = a.clone();
-        one.merge(&b, CEILING);
-        one.merge(&c, CEILING);
-        let mut other = c.clone();
-        other.merge(&b, CEILING);
-        other.merge(&a, CEILING);
-        assert_eq!(one, other);
-        assert_eq!(one.people.len(), MAX_PEOPLE);
-        assert!(one.people.contains_key("p0000") && !one.people.contains_key("p0899"));
-        assert_eq!(one.put_in("p0000", "zzz", Card::default()), Err(Refused::Full));
+        let mut ours = with("m", 20);
+        ours.take_out("m0000", "m0019");
+        let real = ours.clone();
+        let mut made_up = with("a", MAX_PEOPLE - 1);
+        made_up.put_in("a0000", "m0000", Card::default()).unwrap();
+        made_up.take_out("a0000", "m0005");
+        let changes = ours.merge(&made_up, CEILING);
+        assert_eq!(ours.people.len(), MAX_PEOPLE);
+        assert!(real.people.keys().all(|id| ours.people.contains_key(id)));
+        assert!(ours.is_in("m0018") && ours.is_out("m0019"));
+        let added = changes
+            .iter()
+            .filter(|change| matches!(change, Change::Added { .. }))
+            .count();
+        assert_eq!(added, MAX_PEOPLE - real.people.len(), "only who came in is news");
+        assert_eq!(ours.put_in("m0000", "zzz", Card::default()), Err(Refused::Full));
+        ours.take_out("m0000", "m0018");
+        assert!(ours.put_in("m0000", "m0018", Card::default()).is_ok());
     }
 
     /// Removal against add at the same count: out. A newer add brings them
