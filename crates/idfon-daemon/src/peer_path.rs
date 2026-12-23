@@ -151,12 +151,18 @@ mod tests {
         path
     }
 
+    /// Plain iroh, on this Mac only, as every test.
+    #[expect(clippy::disallowed_methods, reason = "any iroh connection has a path to read")]
+    fn plain() -> iroh::endpoint::Builder {
+        idfon_core::relay::loopback_only(Endpoint::builder(iroh::endpoint::presets::Minimal))
+    }
+
     /// A loopback pair with no relay: direct. A stranger iroh never met, and
     /// an id that doesn't parse, read unknown.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_loopback_connection_reads_direct_and_a_stranger_unknown() {
         let bind = || {
-            Endpoint::builder(iroh::endpoint::presets::Minimal)
+            plain()
                 .relay_mode(iroh::RelayMode::Disabled)
                 .alpns(vec![ALPN.to_vec()])
                 .bind()
@@ -179,7 +185,7 @@ mod tests {
     async fn a_relay_only_connection_reads_relay() {
         let (map, _url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
         let bind = || {
-            Endpoint::builder(iroh::endpoint::presets::Minimal)
+            plain()
                 .relay_mode(iroh::RelayMode::Custom(map.clone()))
                 .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
                 .clear_ip_transports()

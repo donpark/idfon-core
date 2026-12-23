@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use idfon_core::tls::{builder_with, is_post_quantum, negotiated_group, KeyExchange};
+use idfon_core::{
+    relay::loopback_only,
+    tls::{builder_with, is_post_quantum, negotiated_group, KeyExchange},
+};
 use iroh::{
     endpoint::{presets, Builder, ConnectError, Connection},
     Endpoint, EndpointAddr, RelayMode,
@@ -40,8 +43,9 @@ fn requiring_hybrid() -> Builder {
 }
 
 /// Stock iroh with its default provider (X25519MLKEM768 first since 1.7).
+#[expect(clippy::disallowed_methods, reason = "plain iroh is what this tests")]
 fn stock() -> Builder {
-    Endpoint::builder(presets::Minimal)
+    loopback_only(Endpoint::builder(presets::Minimal))
 }
 
 /// A peer without ML-KEM, as iroh was before 1.7 (`ring`, X25519).
@@ -50,7 +54,7 @@ fn classical() -> Builder {
         kx_groups: vec![aws_lc_rs::kx_group::X25519],
         ..aws_lc_rs::default_provider()
     };
-    Endpoint::builder(presets::Minimal).crypto_provider(Arc::new(provider))
+    stock().crypto_provider(Arc::new(provider))
 }
 
 fn group(conn: &Connection) -> Option<NamedGroup> {

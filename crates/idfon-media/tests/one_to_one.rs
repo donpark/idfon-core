@@ -48,7 +48,7 @@ fn a_call_from_the_callers_identity_endpoint_is_answered() {
         .with_test_writer()
         .try_init();
     // Direct paths only: the caller dials the callee's loopback address.
-    idfon_core::relay::test_on_loopback();
+    idfon_core::relay::test_without_relay();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // Each side is a daemon's identity endpoint with its accept loop running
     // (the loop hands MoQ connections to the answer's side channel).

@@ -291,22 +291,31 @@ pub fn endpoint_builder() -> Result<Builder, RelayError> {
     apply(crate::tls::builder(), &resolve())
 }
 
-// carried-state: scope=process, ends=never cleared; only tests set it
-static ON_LOOPBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether this process's endpoints bind 127.0.0.1 only ([`test_on_loopback`]).
-pub(crate) fn on_loopback() -> bool {
-    ON_LOOPBACK.load(std::sync::atomic::Ordering::Relaxed)
+/// Whether this process's endpoints bind 127.0.0.1 only. `.cargo/config.toml`
+/// sets it for everything cargo runs, so for every test, here and in the repos
+/// that build on this one. On every interface, the macOS firewall asks about
+/// each new test binary (every version or dependency change makes one), and
+/// drops what comes to the LAN addresses until someone answers. Clippy refuses
+/// an endpoint that doesn't start from [`crate::tls::builder`] (`clippy.toml`).
+pub fn on_loopback() -> bool {
+    std::env::var_os("IDFON_TEST_LOOPBACK").is_some_and(|value| value == "1")
 }
 
-/// For tests: no relay, and every endpoint of this process binds 127.0.0.1
-/// only. On every interface an endpoint gives out its LAN addresses, and the
-/// macOS firewall drops what comes to those until someone answers its prompt
-/// for the test binary, which each version or dependency change makes new:
-/// tests that dial another endpoint then all time out.
+/// Has `builder` open no port that another device can reach: it binds
+/// 127.0.0.1, and asks no router for a port mapping. For tests that need an
+/// endpoint not made by [`crate::tls::builder`].
 #[doc(hidden)]
-pub fn test_on_loopback() {
-    ON_LOOPBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+pub fn loopback_only(builder: Builder) -> Builder {
+    builder
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_ip_transports()
+        .bind_addr(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+        .expect("a loopback address is valid")
+}
+
+/// For tests that need no relay.
+#[doc(hidden)]
+pub fn test_without_relay() {
     set_parameter_override(RelayConfig::disabled());
 }
 
@@ -321,11 +330,6 @@ pub fn apply(builder: Builder, config: &RelayConfig) -> Result<Builder, RelayErr
     };
     if config.only {
         builder = builder.clear_ip_transports();
-    } else if on_loopback() {
-        builder = builder
-            .clear_ip_transports()
-            .bind_addr(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
-            .expect("a loopback address is valid");
     }
     if let Some(ca) = ca_override() {
         builder = builder.ca_tls_config(ca);
@@ -456,6 +460,21 @@ fn relay_mode_from(urls: &str, token: Option<&str>) -> Result<RelayMode, RelayEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every test's endpoint, here and in the repos built on this one: a port
+    /// another device could reach has the macOS firewall ask about each new
+    /// test binary. Fails if `.cargo/config.toml` loses its setting.
+    #[tokio::test]
+    async fn a_tests_endpoint_is_reachable_from_this_mac_only() {
+        let endpoint = apply(crate::tls::builder(), &RelayConfig::disabled())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let sockets = endpoint.bound_sockets();
+        assert!(!sockets.is_empty());
+        assert!(sockets.iter().all(|socket| socket.ip().is_loopback()), "{sockets:?}");
+    }
 
     #[test]
     fn is_truthy_accepts_common_flags() {
