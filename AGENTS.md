@@ -219,6 +219,15 @@ reach, design the authorization first and add a negative test.
   field that is stored or logged joins `oversized_field`. Tests:
   `oversized_message_ids_are_refused_for_everyone`,
   `a_strangers_whole_message_is_capped`, `contact_request_bounds_hold`.
+- **A card can't leave a store that does not load.** The store is JSON, read
+  back only up to 128 levels deep, and an agent's card brings its own
+  `server/discover` answer, of any shape: one nested deep enough was saved and
+  the next start failed. `parse_contact_ticket` leaves that answer out past
+  64 levels or 64 KiB, and `peer.add` refuses a contact over 32 KiB, which
+  every contact list would carry. JSON of a peer's own shape that is stored
+  needs both bounds. Tests: `a_card_is_kept_within_bounds`, and the stress
+  tests in `crates/idfon-daemon/src/tests/stress.rs`, which load the store
+  again after any message, card, gossip or sync.
 - **The gateway's accept loop never ends and is bounded.** `idfon-gateway`
   serves the public edge (security review M11): an accept error (`EMFILE`)
   is logged and retried, never the end of the loop; a TLS handshake has 10 s;
@@ -275,6 +284,11 @@ reach, design the authorization first and add a negative test.
   voice, with it. Every sample passes `mixer::playable` first (0 for one
   that is not finite, at most 2.0). Never add a member's audio up before it.
   Test: `a_members_bad_samples_do_not_silence_the_others`.
+- **A call member's sound is opened only at a rate a call has.** The rate and
+  channels are the member's word: at 1 Hz one packet became 48,000 times its
+  size, enough to end the app. `media::audio_renditions` and the daemon's
+  listener take 8–192 kHz and 1–8 channels (`seam::opens_audio`). Test:
+  `audio_at_a_rate_no_call_has_is_not_opened`.
 - **A call peer's picture is shown only up to 1920 pixels a side.** Its size
   is the peer's word: an 8K rendition costs over 100 MB a frame here, which
   takes the app, and the call's sound, down. `video::ladder` leaves out a rung
@@ -412,7 +426,8 @@ reach, design the authorization first and add a negative test.
 - **No member can keep cutting a group call.** Two sessions that meet move to
   the smaller `call_id`, which cuts the sound and has everyone announce
   again, so a member naming ever smaller ids did that for ever: one sender
-  gets `MAX_MOVES` per 5 min and is then ignored without an answer. The calls'
+  gets `MAX_MOVES` per 5 min and is then ignored without an answer. An id over
+  256 bytes is not read: every member repeats it. The calls'
   time is `CallClock` (room_calls.rs), never the wall clock, which someone
   can set: that expired every member at once, or stopped this side's
   refreshes. Tests: `a_member_cannot_keep_moving_the_call`,
@@ -535,6 +550,9 @@ same way.
 - **Verify before retrying.** For network, device, or model checks, keep the returned operation ID and inspect that operation and its events before sending again. Reusing an idempotency key returns the existing operation; it does not re-run it. A new key creates a new request and may create another model turn.
 - **MAST repeat/contradiction warning.** Stop and reconcile the latest tool result with the current process/config state before taking another action. Do not repeat the last command; state what evidence changed or switch to a read-only check.
 
+- **A new parser of remote input gets a stress test** (`crates/idfon-stress`):
+  changed copies of valid samples, a fraction of a second in the suite, longer
+  with `IDFON_STRESS_SECS`.
 - Rebuild scope: `docs/build.md` maps a change to the subprojects that must be
   rebuilt. When you change something shared, say which subprojects to rebuild.
 - **Debugging calls/wakes/push: ask, don't grep.** Before any device-log

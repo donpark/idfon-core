@@ -2211,6 +2211,9 @@ checksum = "dfdd7caa900436d8f13b2346fe10257e0c05c1f1f9e351f4f5d57c03bd5f45da"
 [[package]]
 name = "idfon-adapt"
 version = "0.20.0"
+dependencies = [
+ "idfon-stress",
+]
 
 [[package]]
 name = "idfon-client"
@@ -2244,6 +2247,7 @@ dependencies = [
  "hex",
  "idfon-config",
  "idfon-protocol",
+ "idfon-stress",
  "iroh",
  "iroh-gossip",
  "iroh-relay",
@@ -2281,6 +2285,7 @@ dependencies = [
  "idfon-media",
  "idfon-protocol",
  "idfon-seal",
+ "idfon-stress",
  "idfon-telemetry",
  "iroh",
  "iroh-blobs",
@@ -2328,6 +2333,7 @@ dependencies = [
  "idfon-core",
  "idfon-h3",
  "idfon-protocol",
+ "idfon-stress",
  "iroh",
  "libc",
  "reqwest",
@@ -2378,6 +2384,7 @@ dependencies = [
  "bytes",
  "idfon-core",
  "idfon-protocol",
+ "idfon-stress",
  "iroh",
  "iroh-live",
  "iroh-mdns-address-lookup",
@@ -2400,6 +2407,7 @@ name = "idfon-protocol"
 version = "0.20.0"
 dependencies = [
  "base64 0.23.1",
+ "idfon-stress",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2410,7 +2418,12 @@ name = "idfon-seal"
 version = "0.20.0"
 dependencies = [
  "aws-lc-rs",
+ "idfon-stress",
 ]
+
+[[package]]
+name = "idfon-stress"
+version = "0.20.0"
 
 [[package]]
 name = "idfon-telemetry"
@@ -2676,6 +2689,7 @@ dependencies = [
  "idfon-media",
  "idfon-protocol",
  "idfon-seal",
+ "idfon-stress",
  "idfon-telemetry",
  "idfon-voice",
  "iroh",

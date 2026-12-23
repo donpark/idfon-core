@@ -598,6 +598,25 @@ async fn resolve(request: &Request, origins: &[String]) -> Result<serde_json::Va
     Ok(serde_json::json!({"link": link, "expires": body["expires"]}))
 }
 
+/// Any short link and any card's address, under changed input.
+#[cfg(test)]
+pub(crate) fn stress(address: &str) {
+    let origins = [PUBLIC_ORIGIN.to_owned()];
+    let short = format!("{PUBLIC_ORIGIN}/c/{}", "a".repeat(SLUG_LEN));
+    idfon_stress::text("short links", &[&short], |text| {
+        origin_of(text);
+        if let Ok(target) = short_link_target(text, &origins) {
+            assert!(target.starts_with(PUBLIC_ORIGIN) && target.len() == short.len());
+        }
+    });
+    assert!(relay_only(address, no_relay_yet).is_ok());
+    idfon_stress::text("relay addresses", &[address], |text| {
+        if let Ok(addr) = relay_only(text, no_relay_yet) {
+            assert!(!addr.contains("\"Ip\""));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

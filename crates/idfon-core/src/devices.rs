@@ -153,7 +153,7 @@ pub fn next_version(previous: Option<u64>) -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
     match previous {
-        Some(previous) if previous >= now => previous + 1,
+        Some(previous) if previous >= now => previous.saturating_add(1),
         _ => now,
     }
 }

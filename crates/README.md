@@ -57,6 +57,12 @@ the voice-agent runner live in idfon-sdk.
 | --- | --- |
 | `iroh-c-ffi` | The C ABI the iOS and mac apps link: daemon, client, media, and voice surfaces in one dylib/staticlib. |
 
+## Tests
+
+| Crate | What it is |
+| --- | --- |
+| `idfon-stress` | Seeded stress input for the parsers that take bytes or text from another device. A dev-dependency only. |
+
 ## Building one
 
 ```sh

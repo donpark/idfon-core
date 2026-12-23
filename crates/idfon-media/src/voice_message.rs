@@ -304,10 +304,11 @@ pub fn decode(ogg: &[u8], rate: u32) -> Result<Vec<i16>, VoiceMessageError> {
         out.extend_from_slice(&frame[..decoded]);
     }
     let mut out = out.split_off(skip.min(out.len()));
-    // The last page's granule says where the speech ends.
+    // The last page's granule says where the speech ends; one past the audio
+    // (any number fits there) trims nothing.
     if let Some(end) = end_granule.and_then(|granule| granule.checked_sub(pre_skip)) {
-        let length = (end * u64::from(rate) / u64::from(GRANULE_RATE)) as usize;
-        out.truncate(length);
+        let length = u128::from(end) * u128::from(rate) / u128::from(GRANULE_RATE);
+        out.truncate(usize::try_from(length).unwrap_or(usize::MAX));
     }
     if gain != 0 {
         let factor = 10f64.powf(f64::from(gain) / (20.0 * 256.0));
@@ -591,6 +592,45 @@ mod tests {
     fn ogg_crc_matches_the_reference() {
         // CRC-32/OGG ("123456789") = 0x89a1897f.
         assert_eq!(crc32(b"123456789"), 0x89a1_897f);
+    }
+
+    #[test]
+    fn an_end_past_the_audio_trims_nothing() {
+        let mut ogg = encode(&speechlike(16_000, 0.1), 16_000).unwrap();
+        let page = find_page(&ogg, 2);
+        for end in [u64::MAX - 1, u64::MAX / 16_000 + 1_000] {
+            ogg[page + 6..page + 14].copy_from_slice(&end.to_le_bytes());
+            refresh_crc(&mut ogg, page);
+            assert!(decode(&ogg, 16_000).unwrap().len() >= 1_600, "end {end}");
+        }
+    }
+
+    /// Any file a sender can make (crates/idfon-stress): with its page checks
+    /// made right again, so the changes reach the packets, the header and the
+    /// end position they protect.
+    #[test]
+    fn stress() {
+        let speech = encode(&speechlike(16_000, 0.3), 16_000).unwrap();
+        let empty = encode(&[], 8_000).unwrap();
+        idfon_stress::bytes("voice messages", &[&speech, &empty], |bytes| {
+            let _ = decode(bytes, 16_000);
+            let mut file = bytes.to_vec();
+            let (mut offset, mut sequence) = (0, 0u32);
+            while let Some(header) = file.get_mut(offset..offset + 27) {
+                header[18..22].copy_from_slice(&sequence.to_le_bytes());
+                let count = usize::from(header[26]);
+                let Some(lacing) = file.get(offset + 27..offset + 27 + count) else {
+                    break;
+                };
+                let end = offset + 27 + count + lacing.iter().map(|&value| usize::from(value)).sum::<usize>();
+                if end > file.len() {
+                    break;
+                }
+                refresh_crc(&mut file, offset);
+                (offset, sequence) = (end, sequence + 1);
+            }
+            let _ = decode(&file, 8_000);
+        });
     }
 
     fn find_page(ogg: &[u8], index: usize) -> usize {

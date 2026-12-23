@@ -474,4 +474,24 @@ mod tests {
         sender.set_sending(None);
         assert!(sender.take_value().is_none(), "following no one viewer");
     }
+
+    /// Any report a peer can publish (crates/idfon-stress).
+    #[test]
+    fn any_report() {
+        let sample = r#"{"peers":{"me":{"queue_us":4000,"p50_us":9000,"max_us":20000,"frames":6,"settling":true}},"sending_bps":300000}"#;
+        idfon_stress::text("delay reports", &[sample], |text| {
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                return;
+            };
+            let ours = Forward::default();
+            for wire in value.peers.values() {
+                ours.heard(id(1), *wire);
+            }
+            if let Some(bps) = value.sending_bps {
+                ours.sends(id(1), bps);
+            }
+            ours.queue_to(&id(1), Instant::now());
+            assert_eq!(ours.sending_from(&id(1), Instant::now()), value.sending_bps);
+        });
+    }
 }

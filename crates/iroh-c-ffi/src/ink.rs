@@ -541,4 +541,24 @@ mod tests {
         assert_eq!(pause_after(100), PERIOD);
         assert_eq!(pause_after(24 * 1024), Duration::from_secs(1));
     }
+
+    /// Any marks a peer can publish (crates/idfon-stress).
+    #[test]
+    fn any_marks_come_out_within_bounds() {
+        let sample = Value {
+            strokes: vec![stroke(1, "pen", 3), stroke(2, "a-later-tool", 1)],
+            size: Some([390, 844]),
+            screen: true,
+        };
+        let sample = serde_json::to_string(&sample).unwrap();
+        idfon_stress::text("marks", &[&sample], |text| {
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                return;
+            };
+            let value = clean(value);
+            assert!(value.strokes.len() <= MAX_STROKES);
+            assert!(value.strokes.iter().map(|s| s.p.len() / 2).sum::<usize>() <= MAX_TOTAL_POINTS);
+            assert_eq!(clean(value.clone()), value, "clean already");
+        });
+    }
 }

@@ -27,3 +27,4 @@ tokio-rustls = "0.26"
 [dev-dependencies]
 axum = "0.8"
 idfon-protocol = { path = "../idfon-protocol" }
+idfon-stress = { path = "../idfon-stress" }

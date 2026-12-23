@@ -10419,12 +10419,41 @@ fn requested_ring_score(request: &Request) -> Result<Option<Option<u8>>, Respons
         .map_err(|_| invalid("call_mode must be \"auto\", \"bar\" or \"call_kit\""))
 }
 
-/// Parses an M3 contact ticket passed as a JSON object or a JSON string.
+/// The largest contact record a card may make, as JSON: a name, a few devices
+/// and their addresses take a few KB. Every list of contacts carries it, and a
+/// list past a frame is an error the apps can't get out of.
+const MAX_PEER_BYTES: usize = 32 * 1024;
+
+/// What is kept of a card's cached `server/discover`: its size as JSON, and
+/// how deep it nests. The store is one JSON document, and one nested past what
+/// its reader takes (128) does not load at the next start.
+const MAX_DISCOVER_BYTES: usize = 64 * 1024;
+const MAX_DISCOVER_DEPTH: usize = 64;
+
+/// Whether `value` nests at most `depth` deep.
+fn nests_within(value: &serde_json::Value, depth: usize) -> bool {
+    let mut children: Box<dyn Iterator<Item = &serde_json::Value>> = match value {
+        serde_json::Value::Array(items) => Box::new(items.iter()),
+        serde_json::Value::Object(fields) => Box::new(fields.values()),
+        _ => return true,
+    };
+    depth > 0 && children.all(|child| nests_within(child, depth - 1))
+}
+
+/// Parses an M3 contact ticket passed as a JSON object or a JSON string. Its
+/// `discover` is a copy anyone can ask the agent for again, so one past the
+/// bounds above is left out rather than refused.
 fn parse_contact_ticket(value: &serde_json::Value) -> Result<idfon_protocol::McpContactTicket, String> {
-    match value {
-        serde_json::Value::String(text) => serde_json::from_str(text).map_err(|error| error.to_string()),
-        other => serde_json::from_value(other.clone()).map_err(|error| error.to_string()),
-    }
+    let mut ticket: idfon_protocol::McpContactTicket = match value {
+        serde_json::Value::String(text) => serde_json::from_str(text).map_err(|error| error.to_string())?,
+        other => serde_json::from_value(other.clone()).map_err(|error| error.to_string())?,
+    };
+    ticket.discover = ticket.discover.filter(|discover| {
+        nests_within(&discover.capabilities, MAX_DISCOVER_DEPTH)
+            && nests_within(&discover.server_info, MAX_DISCOVER_DEPTH)
+            && serde_json::to_vec(discover).is_ok_and(|json| json.len() <= MAX_DISCOVER_BYTES)
+    });
+    Ok(ticket)
 }
 
 /// Refuses a card that mixes up its owner and you. Someone else's card naming
@@ -10737,6 +10766,15 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             peer.endpoint_addr_at = held.endpoint_addr_at;
             peer.devices = held.devices.clone();
         }
+    }
+    if serde_json::to_vec(&peer).map_or(true, |json| json.len() > MAX_PEER_BYTES) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "this card is too large".into(),
+            false,
+        );
     }
     // Adding someone deliberately overrides an earlier block of their requests.
     state
@@ -12491,8 +12529,14 @@ impl Drop for SocketCleanup {
     }
 }
 
+/// Notes allocation sizes for the stress tests (crates/idfon-stress).
+#[cfg(test)]
+#[global_allocator]
+static METER: idfon_stress::Meter = idfon_stress::Meter;
+
 #[cfg(test)]
 mod tests {
+    mod stress;
 
     #[test]
     fn path_scope_matches_whole_segments() {

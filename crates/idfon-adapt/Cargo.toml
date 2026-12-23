@@ -14,6 +14,9 @@ sim = []
 
 [dependencies]
 
+[dev-dependencies]
+idfon-stress = { path = "../idfon-stress" }
+
 [[example]]
 name = "sim"
 required-features = ["sim"]

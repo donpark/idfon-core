@@ -328,13 +328,15 @@ pub fn media_live_set_audio_preference(call: u64, codec: char_p::Ref<'_>) -> u8 
     0
 }
 
-/// The catalog's audio renditions, for crate::audio_rendition.
+/// The catalog's audio renditions, for crate::audio_rendition, less those
+/// this side does not open (`opens_audio`).
 fn audio_renditions(catalog: &iroh_live::media::Catalog) -> Vec<crate::audio_rendition::Rendition> {
     crate::audio_rendition::in_publisher_order(
         catalog
             .audio
             .renditions
             .iter()
+            .filter(|(_, config)| idfon_media::seam::opens_audio(config.sample_rate, config.channel_count))
             .map(|(name, config)| {
                 let codec = config.codec.to_string();
                 let model = (codec == "liquid")
@@ -9548,5 +9550,75 @@ mod tests {
             crate::video::media_video_stop(handle);
             super::media_call_close(handle);
         }
+    }
+
+    fn an_audio_catalog() -> iroh_live::media::Catalog {
+        let track = |codec: &str, rate: u32, channels: u32| {
+            serde_json::json!({
+                "codec": codec, "container": { "kind": "legacy" },
+                "sampleRate": rate, "numberOfChannels": channels,
+            })
+        };
+        serde_json::from_value(serde_json::json!({ "audio": { "renditions": {
+            "0.opus": track("opus", 48_000, 2),
+            "1.liquid.pack-3": track("liquid", 24_000, 1),
+            "2.pcm": track("pcm", 24_000, 1),
+        }}}))
+        .expect("a catalog")
+    }
+
+    /// Security invariant: a call member's catalog names any rate it likes,
+    /// and the decoder sizes its buffers by it, so a track at a rate no audio
+    /// has is not offered.
+    #[test]
+    fn audio_at_a_rate_no_call_has_is_not_opened() {
+        let mut catalog = an_audio_catalog();
+        let names = |catalog: &iroh_live::media::Catalog| -> Vec<String> {
+            super::audio_renditions(catalog).into_iter().map(|r| r.name).collect()
+        };
+        assert_eq!(
+            names(&catalog),
+            ["0.opus", "1.liquid.pack-3", "2.pcm"],
+            "all our apps send"
+        );
+        for (rate, channels) in [(1, 1), (u32::MAX, 1), (24_000, 0), (24_000, 255)] {
+            let pcm = catalog.audio.renditions.get_mut("2.pcm").expect("it is there");
+            (pcm.sample_rate, pcm.channel_count) = (rate, channels);
+            assert_eq!(names(&catalog), ["0.opus", "1.liquid.pack-3"], "{rate} Hz, {channels}");
+        }
+    }
+
+    /// Any catalog and any timeline a call member can publish
+    /// (crates/idfon-stress).
+    #[test]
+    fn any_audio_offer_and_timeline() {
+        let sample = an_audio_catalog();
+        let text = serde_json::to_string(&sample).expect("JSON");
+        let policy = crate::audio_rendition::Policy::new();
+        idfon_stress::text("audio catalogs", &[&text], |text| {
+            let Ok(catalog) = serde_json::from_str::<iroh_live::media::Catalog>(text) else {
+                return;
+            };
+            let renditions = super::audio_renditions(&catalog);
+            let chosen = policy.choose(&renditions, Some("liquid"), crate::audio_rendition::decodable);
+            if let Some(chosen) = chosen {
+                let config = &catalog.audio.renditions[&chosen.name];
+                assert!(idfon_media::seam::opens_audio(config.sample_rate, config.channel_count));
+                super::offer_replaced(&sample, &catalog, chosen);
+            }
+        });
+        idfon_stress::rounds("audio cut-over", |rng| {
+            let mut heard_until = Some(u128::from(rng.number()));
+            for _ in 0..4 {
+                let pts = rng.number() % (1 << 61);
+                let frame = super::AudioFrame::new(
+                    moq_net::Timestamp::from_micros(pts).expect("in range"),
+                    vec![0; rng.below(2_000) * 8].into(),
+                );
+                if let Some(rest) = super::unheard(&mut heard_until, frame, 2) {
+                    assert_eq!(rest.data.len() % 8, 0, "whole samples");
+                }
+            }
+        });
     }
 }
