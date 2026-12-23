@@ -36,6 +36,9 @@ const MARKS: &str = "forget";
 /// is left then stays marked.
 const PURGE_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long it may take to close the store after that.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
 fn mark(root: &Path, hash: Hash) -> std::io::Result<()> {
     std::fs::create_dir_all(root.join(MARKS))?;
     std::fs::write(root.join(MARKS).join(hash.to_string()), [])
@@ -58,6 +61,10 @@ fn marked(root: &Path) -> HashSet<Hash> {
 /// the caller holds the lock its opens go through. A tagged blob (still
 /// served) stays, and its mark goes; so does every blob without a mark.
 pub(super) async fn purge(root: &Path) {
+    purge_within(root, PURGE_LIMIT).await;
+}
+
+async fn purge_within(root: &Path, limit: Duration) {
     let mut marks = marked(root);
     {
         let fetching = fetching();
@@ -67,9 +74,7 @@ pub(super) async fn purge(root: &Path) {
         return;
     }
     let done = if root.join("blobs.db").exists() {
-        tokio::time::timeout(PURGE_LIMIT, purge_store(root, &marks))
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+        purge_store(root, &marks, limit).await
     } else {
         Ok(())
     };
@@ -84,7 +89,10 @@ pub(super) async fn purge(root: &Path) {
     }
 }
 
-async fn purge_store(root: &Path, marks: &HashSet<Hash>) -> anyhow::Result<()> {
+/// Within `limit`, and the store is closed either way: the caller opens it
+/// next, which fails on one that was only dropped (it closes in the
+/// background).
+async fn purge_store(root: &Path, marks: &HashSet<Hash>, limit: Duration) -> anyhow::Result<()> {
     // What a collection keeps; nothing is collected before it is known.
     let keep: Arc<OnceLock<HashSet<Hash>>> = Arc::default();
     let mut options = Options::new(root);
@@ -107,7 +115,7 @@ async fn purge_store(root: &Path, marks: &HashSet<Hash>) -> anyhow::Result<()> {
         })),
     });
     let store = FsStore::load_with_opts(root.join("blobs.db"), options).await?;
-    let purged = async {
+    let purged = tokio::time::timeout(limit, async {
         let mut tagged = HashSet::new();
         let mut tags = store.tags().list().await?;
         while let Some(tag) = tags.next().await {
@@ -128,10 +136,14 @@ async fn purge_store(root: &Path, marks: &HashSet<Hash>) -> anyhow::Result<()> {
         }
         store.sync_db().await?;
         anyhow::Ok(())
-    }
-    .await;
-    store.wait_idle().await.ok();
-    store.shutdown().await?;
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+    tokio::time::timeout(CLOSE_LIMIT, async {
+        store.wait_idle().await.ok();
+        store.shutdown().await
+    })
+    .await??;
     purged
 }
 
@@ -297,6 +309,26 @@ mod tests {
             // Nothing marked: nothing runs.
             purge(&root).await;
             assert_eq!(holds(&root, &hashes[2..]).await, [true, true, true]);
+            let _ = std::fs::remove_dir_all(root);
+        });
+    }
+
+    /// The store opens to serve right after a purge, once per start: one cut
+    /// short must have closed it, or nothing sent before is served that run.
+    #[test]
+    fn a_purge_cut_short_leaves_the_store_closed() {
+        runtime().block_on(async {
+            let root = temp_dir("cut-short");
+            let hash = Hash::new([1; 100_000]);
+            let store = FsStore::load(&root).await.unwrap();
+            store.blobs().add_slice([1; 100_000]).await.unwrap();
+            store.shutdown().await.unwrap();
+            for limit in [0, 5, 10, 15] {
+                mark(&root, hash).unwrap();
+                purge_within(&root, Duration::from_millis(limit)).await;
+                let store = FsStore::load(&root).await.expect("the store is free");
+                store.shutdown().await.unwrap();
+            }
             let _ = std::fs::remove_dir_all(root);
         });
     }
