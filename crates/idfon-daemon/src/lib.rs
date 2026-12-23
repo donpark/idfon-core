@@ -3029,6 +3029,14 @@ fn refused(error: &io::Error) -> bool {
     too_large(error) || rejection(error).is_some_and(|error| !error.retryable)
 }
 
+/// The receiver is there but not in this group yet, or doesn't have us in
+/// it ([`refuse_until_in_group`]): only what we send to that group waits.
+fn not_in_group_yet(error: &io::Error) -> bool {
+    rejection(error).is_some_and(|error| {
+        error.retryable && matches!(error.code, ErrorCode::Unauthorized | ErrorCode::CapabilityDenied)
+    })
+}
+
 fn too_large(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -3379,6 +3387,7 @@ fn start_round(
     let round = OutboxRound {
         store: Arc::clone(store),
         queue: Some(queue.clone()),
+        not_yet: HashSet::new(),
     };
     let transport = Arc::clone(transport);
     tokio::spawn(async move { round.run(&transport, attempts).await });
@@ -3392,11 +3401,22 @@ fn start_round(
 struct OutboxRound {
     store: Arc<Mutex<Store>>,
     queue: Option<OutboxQueue>,
+    /// Groups the peer answered it isn't in with us yet
+    /// ([`not_in_group_yet`]). The rest of the round leaves out what waits
+    /// for them and goes on: a group the peer never joins must not hold up
+    /// their 1:1 chat for the outbox's two weeks.
+    not_yet: HashSet<String>,
+}
+
+/// The conversation an outbox item belongs to (a group's id).
+fn conversation_of(operation: &idfon_protocol::Operation) -> Option<&str> {
+    operation.outbound.as_ref()?.conversation.as_deref()
 }
 
 /// How an outbox item's attempt ended for its queue.
 enum Sent {
-    /// Delivered, refused, cancelled or gone: on to the next item.
+    /// Delivered, refused, cancelled, gone, or waiting only for its group:
+    /// on to the next item.
     Next,
     /// Undelivered: the queue waits behind it.
     Stop,
@@ -3468,6 +3488,7 @@ impl OutboxRound {
                     is_outbox_item(operation)
                         && operation.identity == identity
                         && operation.target.as_deref() == Some(peer_id.as_str())
+                        && conversation_of(operation).is_none_or(|group| !self.not_yet.contains(group))
                 })
                 .cloned()
             else {
@@ -3490,7 +3511,9 @@ impl OutboxRound {
                 changed = true;
                 continue;
             };
-            if outbox_item_waits(&head, now) {
+            // A peer that just answered is reachable, whatever this one's
+            // own put-off says.
+            if self.not_yet.is_empty() && outbox_item_waits(&head, now) {
                 break None;
             }
             set_operation_status(
@@ -3527,7 +3550,9 @@ impl OutboxRound {
 
     /// Sends one claimed item, up to `attempts` times, and records how it
     /// ended: delivered; failed (refused for good); or back at the head of
-    /// its queue, put off by [`outbox_retry_after`], which ends the round.
+    /// its queue, put off by [`outbox_retry_after`], which ends the round
+    /// (or, when the peer only isn't in its group yet, leaves that group out
+    /// of the rest of the round).
     async fn send(
         &mut self,
         transport: &Arc<TransportMode>,
@@ -3557,7 +3582,11 @@ impl OutboxRound {
                     tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
                 }
             }
-            if result.as_ref().map_or_else(refused, |_| true) {
+            // Not in the group yet: half a second changes nothing.
+            if result
+                .as_ref()
+                .map_or_else(|error| refused(error) || not_in_group_yet(error), |_| true)
+            {
                 break;
             }
             if attempt + 1 < attempts {
@@ -3585,7 +3614,7 @@ impl OutboxRound {
                 set_operation_failed(&mut state, &operation.operation_id, &operation.identity, "refused");
                 Sent::Next
             }
-            Err(_) => {
+            Err(error) => {
                 set_operation_status(
                     &mut state,
                     &operation.operation_id,
@@ -3593,6 +3622,7 @@ impl OutboxRound {
                     idfon_protocol::OperationStatus::Queued,
                 );
                 let now = now_secs();
+                let mut next = None;
                 if let Some(mut stored) = state
                     .operations
                     .iter_mut()
@@ -3600,13 +3630,36 @@ impl OutboxRound {
                 {
                     if stored.status == idfon_protocol::OperationStatus::Queued {
                         stored.attempts = stored.attempts.saturating_add(1);
-                        stored.next_attempt_at = Some(now + outbox_retry_after(stored.attempts));
+                        next = Some(now + outbox_retry_after(stored.attempts));
+                        stored.next_attempt_at = next;
                     }
                 }
-                if let Some(queue) = self.queue.take() {
-                    state.run.outbox_rounds.remove(&queue);
+                match conversation_of(&operation).filter(|_| not_in_group_yet(error)) {
+                    Some(group) => {
+                        self.not_yet.insert(group.to_owned());
+                        Sent::Next
+                    }
+                    None => {
+                        // The queue is due when its head is: a group left out
+                        // at the head must not keep this one waiting longer
+                        // than its own put-off.
+                        if let Some(next) = next.filter(|_| !self.not_yet.is_empty()) {
+                            for mut waiting in state.operations.iter_mut() {
+                                if is_outbox_item(&waiting)
+                                    && waiting.identity == operation.identity
+                                    && waiting.target == operation.target
+                                    && waiting.next_attempt_at.is_some_and(|at| at > next)
+                                {
+                                    waiting.next_attempt_at = Some(next);
+                                }
+                            }
+                        }
+                        if let Some(queue) = self.queue.take() {
+                            state.run.outbox_rounds.remove(&queue);
+                        }
+                        Sent::Stop
+                    }
                 }
-                Sent::Stop
             }
         };
         tracing::info!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, delivered = result.is_ok(), "outbox send finished");
@@ -7665,6 +7718,14 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             &idfon_protocol::Capability::MessageReceive,
             envelope.conversation.as_deref(),
         );
+    // Turned away on purpose, here or everywhere: not a matter of waiting.
+    let revoked = state.grants.iter().any(|grant| {
+        grant.identity == receiving_identity
+            && grant.subject == envelope.sender.peer_id
+            && grant.capability == idfon_protocol::Capability::MessageReceive
+            && grant.revoked_at.is_some()
+            && (grant.conversation.is_none() || grant.conversation == envelope.conversation)
+    });
     let blocked = !known_peer
         && state
             .blocked_senders
@@ -7699,11 +7760,19 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         if admit_by_swap(request, store, &receiving_identity, &envelope) {
             return receive_message(request, store);
         }
+        // Someone from a group we haven't been told of yet: they try again.
+        if !blocked && waits_for_its_group(&envelope) {
+            return refuse_until_in_group(request, &receiving_identity, &envelope, ErrorCode::Unauthorized);
+        }
         // Not a contact: hold plain text as a contact request instead of
         // refusing it (docs/protocol.md "Contact requests").
         return hold_contact_request(request, store, &receiving_identity, &envelope);
     }
     if !allowed {
+        // Known from another group only, and not yet from this one.
+        if !revoked && waits_for_its_group(&envelope) {
+            return refuse_until_in_group(request, &receiving_identity, &envelope, ErrorCode::CapabilityDenied);
+        }
         tracing::warn!(target: "idfon.daemon", identity = %receiving_identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, trace = ?envelope.trace, "message receive rejected: capability denied");
         return error_response(
             request.id.clone(),
@@ -8096,6 +8165,48 @@ fn refuse_unknown_sender(
         ErrorCode::Unauthorized,
         "sender is not a persisted peer".into(),
         false,
+    )
+}
+
+/// Whether `conversation` is a group's id: the shape [`random_room_id`]
+/// makes, `r_` and 32 hex digits, which no 1:1 chat has.
+fn names_a_group(conversation: Option<&str>) -> bool {
+    conversation.and_then(|id| id.strip_prefix("r_")).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// A message to a group that can wait for its receiver to be in it. A group
+/// call's control can't: the next refresh replaces it.
+fn waits_for_its_group(envelope: &idfon_protocol::MessageEnvelope) -> bool {
+    names_a_group(envelope.conversation.as_deref()) && !is_time_bound_envelope(envelope)
+}
+
+/// A group's message from someone this identity can't place in that group:
+/// the group's invite, which names its members, hasn't come yet (the phone
+/// that sent it is asleep, theirs is not). Refused retryably and not kept, so
+/// it waits in their outbox and arrives once the invite has. Held or refused
+/// for good, a text ended up in Message Requests and a photo was lost, both
+/// shown as sent.
+///
+/// Anyone can ask: a stranger learns only that they are a stranger here,
+/// never whether this identity has the group. The answer is the same.
+fn refuse_until_in_group(
+    request: &Request,
+    identity: &str,
+    envelope: &idfon_protocol::MessageEnvelope,
+    code: ErrorCode,
+) -> Response {
+    tracing::info!(target: "idfon.daemon", identity = %identity, message_id = %envelope.message_id, sender = %envelope.sender.peer_id, "message to a group not taken yet: the sender isn't known in it here");
+    error_response(
+        request.id.clone(),
+        &request.method,
+        code,
+        "not in this group with the sender yet".into(),
+        true,
     )
 }
 
@@ -16165,6 +16276,96 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A group's message can come before the group: its maker's phone sleeps,
+    /// a member's doesn't. It is refused for now, never held as a contact
+    /// request nor refused for good, so it waits in the sender's outbox. What
+    /// names no group is still a request, and a blocked sender learns nothing.
+    #[test]
+    fn a_groups_message_waits_until_its_sender_is_known_in_the_group() {
+        let dir = temp_dir("group-not-yet");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let cy = idfon_core::IdentityKey::generate();
+        let room = random_room_id();
+        let refusal = |response: Response| match response.body {
+            ResponseBody::Failure { error, .. } => (error.code, error.retryable),
+            ResponseBody::Success { result, .. } => panic!("taken: {result}"),
+        };
+        let mut key = 0;
+        let mut from_cy = |text: &str, conversation: Option<&str>| {
+            key += 1;
+            dispatch(
+                signed_text(&cy, &format!("msg-{key}"), text, &format!("k{key}"), conversation),
+                &store,
+            )
+        };
+        for text in ["hello all", "IDFON-FILE/1\nname=photo.png\nticket=t"] {
+            assert_eq!(
+                refusal(from_cy(text, Some(&room))),
+                (ErrorCode::Unauthorized, true),
+                "{text}: again later"
+            );
+        }
+        assert!(store.lock().unwrap().contact_requests.is_empty(), "nothing is kept");
+        // A group call's control is worth nothing later.
+        assert_eq!(
+            refusal(from_cy(&format!("IDFON-LIVE/1\nroom={room}\naction=join"), Some(&room))),
+            (ErrorCode::Unauthorized, false)
+        );
+        // Still a request: a first message, a join by a group's link, and a
+        // chat that only looks a little like a group.
+        for (text, conversation) in [
+            ("hi, it's me", None),
+            ("Cy would like to join.\nidfon-join: r_x token Cy", None),
+            ("about the boat", Some("r_boat")),
+        ] {
+            assert_eq!(result_of(&from_cy(text, conversation))["status"], "held", "{text}");
+        }
+
+        // The invite comes: Cy is let into that group, and the message with it.
+        let request_id = events_of(&store, "contact.request")[0]["request_id"].clone();
+        assert!(
+            rpc_call(
+                &store,
+                "request.accept",
+                serde_json::json!({"request_id": request_id, "conversation": room, "name": "Cy"}),
+            )
+            .ok
+        );
+        assert_eq!(result_of(&from_cy("hello all", Some(&room)))["status"], "delivered");
+        // Known from that group only: another one waits for its own invite.
+        assert_eq!(
+            refusal(from_cy("and here", Some(&random_room_id()))),
+            (ErrorCode::CapabilityDenied, true)
+        );
+        assert_eq!(refusal(from_cy("just you", None)), (ErrorCode::CapabilityDenied, false));
+        // Turned away on purpose is not waiting.
+        assert!(
+            rpc_call(
+                &store,
+                "access.revoke",
+                serde_json::json!({"subject": cy.peer_id(), "capability": "message.receive", "conversation": room}),
+            )
+            .ok
+        );
+        assert_eq!(
+            refusal(from_cy("hello?", Some(&room))),
+            (ErrorCode::CapabilityDenied, false)
+        );
+
+        // A blocked sender gets what every message of theirs gets.
+        let eve = idfon_core::IdentityKey::generate();
+        store.lock().unwrap().blocked_senders.push(BlockedSender {
+            identity: DEFAULT_IDENTITY.into(),
+            peer_id: eve.peer_id(),
+            blocked_at: now(),
+        });
+        for conversation in [None, Some(room.as_str())] {
+            let sent = signed_text(&eve, "msg-e", "let me in", "ke", conversation);
+            assert_eq!(refusal(dispatch(sent, &store)), (ErrorCode::Unauthorized, false));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The name, mentions and link preview that come after a first message's
     /// text are held with it: refusing them turned away everyone who wrote
     /// from your card. They excuse nothing else: not themselves as the whole
@@ -21142,6 +21343,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A peer who isn't in a group with us yet takes nothing of that group,
+    /// which waits, in order; the rest of their queue goes all the same.
+    /// Behind a group they never joined, their 1:1 chat waited two weeks.
+    #[test]
+    fn a_group_the_peer_is_not_in_yet_holds_up_only_itself() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-not-yet");
+        let room = random_room_id();
+        fake.set_not_yet(&room, true);
+        let send = |text: &str, conversation: Option<&str>| {
+            let mut params = serde_json::json!({
+                "to": bob, "text": text, "idempotency_key": format!("k-{text}"), "durable": true, "retries": 3});
+            if let Some(conversation) = conversation {
+                params["conversation"] = conversation.into();
+            }
+            let sent = dispatch_with_transport(rpc("message.send", params), &store, Some(&transport));
+            let id = result_of(&sent)["operation_id"].as_str().unwrap().to_owned();
+            wait_until(&runtime, "the round ends", || {
+                store.lock().unwrap().run.outbox_rounds.is_empty()
+            });
+            id
+        };
+        let texts = || -> Vec<String> {
+            fake.messages()
+                .into_iter()
+                .map(|message| {
+                    let idfon_protocol::MessageContent::Text { text } = message.content;
+                    text
+                })
+                .collect()
+        };
+        let first = send("group one", Some(&room));
+        assert_eq!(fake.attempts(), 1, "asked once a round");
+        let waiting = operation_named(&store, &first);
+        assert_eq!(waiting.status, idfon_protocol::OperationStatus::Queued);
+        assert!(waiting.next_attempt_at.is_some(), "and again later");
+        let second = send("group two", Some(&room));
+        assert_eq!(fake.attempts(), 2, "the group's first, not the one behind it");
+        send("just you", None);
+        assert_eq!(texts(), ["just you"], "the 1:1 chat goes on");
+
+        fake.set_not_yet(&room, false);
+        resume_queued(&store, &transport, Some(&bob), None, false, 1);
+        wait_until(&runtime, "the group's messages arrive", || {
+            [&first, &second]
+                .iter()
+                .all(|id| operation_named(&store, id).status == idfon_protocol::OperationStatus::Delivered)
+        });
+        assert_eq!(texts(), ["just you", "group one", "group two"], "in their order");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A durable send undelivered past the outbox's age limit ends failed
     /// (`too_old`) instead of being tried for ever, and the next one goes.
     #[test]
@@ -21289,6 +21543,7 @@ mod tests {
             state.run.outbox_rounds.insert((DEFAULT_IDENTITY.into(), "bob".into()));
         }
         drop(OutboxRound {
+            not_yet: HashSet::new(),
             store: Arc::clone(&store),
             queue: Some((DEFAULT_IDENTITY.into(), "bob".into())),
         });
