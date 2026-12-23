@@ -377,12 +377,21 @@ reach, design the authorization first and add a negative test.
   refuses a revoked ticket, one for a conversation, and one whose holder had
   `resource.read` revoked; a path scope holds after links are resolved
   (`within_scope`). `access.revoke` of `message.receive` beats every ticket its
-  subject holds (`revoked_here`). It stays a bearer ticket: an edge presents it
+  subject holds (`revoked_here`), one never shown too. It stays a bearer ticket: an edge presents it
   for its reader from its own endpoint, so the subject is never compared with
   the caller's. Tests:
   `a_ticket_works_through_an_edge_until_its_holder_is_revoked`,
   `a_link_does_not_lead_out_of_a_tickets_folder`,
   `revoking_a_ticket_takes_back_what_it_granted`.
+- **What the owner revoked stays revoked.** `access.revoke` (`access.rs`)
+  leaves an unscoped revoked grant even where none was held: without it, a
+  ticket not used yet still let its holder in, and the next change of a group
+  gave its member the right back. Whatever makes a grant by itself (a ticket,
+  a group, a first message) must look for that mark; only the owner's
+  `access.grant` or accept goes past it. Tests:
+  `revoking_beats_a_ticket_not_used_yet`,
+  `a_group_change_does_not_undo_a_revoke_of_someone_known_from_it`,
+  `marking_does_not_undo_a_revoke`.
 - **A saved token goes only to the configured edge.** `file.publish` takes a
   `url`; the saved upload tokens are attached only when it has the configured
   edge's scheme, host and port, and nothing is uploaded over plain http

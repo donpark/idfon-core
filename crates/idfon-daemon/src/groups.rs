@@ -314,7 +314,12 @@ const MESSAGING: [idfon_protocol::Capability; 2] = [
     idfon_protocol::Capability::MessageReceive,
 ];
 
-fn pending(status: &idfon_protocol::OperationStatus) -> bool {
+/// Whether a group state is still to be sent to someone.
+pub(super) fn sends_wait(state: &Store) -> bool {
+    !state.run.group_sends.queue.is_empty()
+}
+
+pub(super) fn pending(status: &idfon_protocol::OperationStatus) -> bool {
     !matches!(
         status,
         idfon_protocol::OperationStatus::Delivered
@@ -1696,14 +1701,7 @@ pub(super) fn received(
     if let Some(room) = room.filter(|_| !missing.is_empty()) {
         add_missing(store, None, identity, room, missing);
     }
-    let waits = !store
-        .lock()
-        .expect("store mutex poisoned")
-        .run
-        .group_sends
-        .queue
-        .is_empty();
-    if waits {
+    if sends_wait(&store.lock().expect("store mutex poisoned")) {
         flush(store, None);
     }
     if response.is_some() {

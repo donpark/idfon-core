@@ -23,6 +23,7 @@ macro_rules! info_unless {
     };
 }
 
+mod access;
 mod blob;
 pub mod blob_serve;
 mod build_info;
@@ -1616,8 +1617,8 @@ impl Store {
     ///
     /// A failed save is answered with an error, but the change stays in
     /// memory, so the retry finds nothing left to do: a message's was
-    /// answered "duplicate" and the sender dropped it, a revocation's "grant
-    /// not found", and a restart then brought back the old state. So an
+    /// answered "duplicate" and the sender dropped it, a removal's "not
+    /// found", and a restart then brought back the old state. So an
     /// answer that says a change is in place already, or that there is
     /// nothing to change, calls this first and passes its error on.
     fn save_unsaved(&self) -> io::Result<()> {
@@ -2571,9 +2572,8 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> R
     match method {
         // Lists and lookups answer for every identity; `peer.add` binds to
         // the contact's existing identity itself (`peer_add`).
-        "peer.add" | "peer.resolve" | "peer.show" | "peer.status" | "event.list" | "event.wait" | "contact.import" => {
-            None
-        }
+        "peer.add" | "peer.resolve" | "peer.show" | "peer.status" | "event.list" | "event.wait" | "contact.import"
+        | "access.list" => None,
         "room.send"
         | "room.leave"
         | "room.update"
@@ -5565,7 +5565,6 @@ fn provider_stop(request: &Request, store: &Arc<Mutex<Store>>, identity: &str) -
 /// Methods that answer by what is there without saving when it already is as
 /// asked, or already gone ([`Store::save_unsaved`]).
 const ANSWERED_WITHOUT_SAVING: &[&str] = &[
-    "access.revoke",
     "peer.remove",
     "peer.device.add",
     "peer.device.remove",
@@ -5814,7 +5813,8 @@ fn dispatch_with_transport(
         "access.grant" => access_grant(&request, store),
         "access.ticket" => capability_ticket_issue(&request, store),
         "access.ticket.revoke" => capability_ticket_revoke(&request, store),
-        "access.revoke" => access_revoke(&request, store),
+        "access.revoke" => access::revoke(&request, store),
+        "access.list" => access::list(&request, store),
         "access.check" => access_check(&request, store),
         "session.start" => media_session_start(&request, store),
         "session.stop" => media_session_stop(&request, store),
@@ -9435,72 +9435,6 @@ fn access_grant(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         );
     }
     success(request, serde_json::json!({"grant": grant}))
-}
-
-fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    // The subject's identity (`route_identity`), else `default`.
-    let identity = request_identity(request);
-    let identity = identity.as_str();
-    let Some(subject) = request.params.get("subject").and_then(serde_json::Value::as_str) else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "subject is required".into(),
-            false,
-        );
-    };
-    let Some(value) = request
-        .params
-        .get("capability")
-        .and_then(serde_json::Value::as_str)
-        .and_then(capability)
-    else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "unknown capability".into(),
-            false,
-        );
-    };
-    let mut state = store.lock().expect("store mutex poisoned");
-    let mut changed = false;
-    let mut revoked_before = false;
-    for mut grant in state.grants.iter_mut() {
-        if grant.identity == identity && grant.subject == subject && grant.capability == value {
-            if grant.revoked_at.is_none() {
-                grant.revoked_at = Some(now());
-                changed = true;
-            } else {
-                revoked_before = true;
-            }
-        }
-    }
-    // Asked again: done, not an error.
-    if !changed && revoked_before {
-        return success(request, serde_json::json!({"revoked": true}));
-    }
-    if !changed {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "grant not found".into(),
-            false,
-        );
-    }
-    let data_dir = state.data_dir.clone();
-    if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
-    }
-    success(request, serde_json::json!({"revoked": true}))
 }
 
 fn access_check(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
@@ -13142,18 +13076,18 @@ mod tests {
             .any(|identity| identity.anonymous && identity.handed_out));
     }
 
-    /// Asking again to revoke what is revoked is done, not an error; what was
-    /// never granted still is one.
+    /// Asking again to revoke what is revoked is done, not an error; so is
+    /// what was never granted, which a ticket or a group gives no more then.
     #[test]
     fn revoking_twice_is_done_both_times() {
         let don = IntroNode::new("revoke-twice");
         let ana = idfon_core::IdentityKey::generate().peer_id();
         don.rpc("peer.add", card("Ana", &ana, &ana, &ana, None));
         let grant = serde_json::json!({"subject": ana, "capability": "resource.read"});
-        assert!(don.error("access.revoke", grant.clone()).contains("not found"));
+        assert_eq!(don.rpc("access.revoke", grant.clone())["granted"], false);
         don.rpc("access.grant", grant.clone());
-        don.rpc("access.revoke", grant.clone());
-        don.rpc("access.revoke", grant);
+        assert_eq!(don.rpc("access.revoke", grant.clone())["granted"], true);
+        assert_eq!(don.rpc("access.revoke", grant)["granted"], false);
     }
 
     /// A full disk fails every save. Loading only re-saves what it read or
@@ -17718,6 +17652,88 @@ mod tests {
         let here: Vec<_> = alice.grants(live).into_iter().filter(in_force).collect();
         assert_eq!(here.len(), 1);
         assert_eq!((&here[0].ticket_id, &here[0].expires_at), (&None, &None));
+        std::fs::remove_dir_all(&alice.dir).unwrap();
+    }
+
+    /// A ticket nobody has shown yet makes no grant, so there was none to take
+    /// back: `access.revoke` failed, and the ticket still let its holder in.
+    #[test]
+    fn revoking_beats_a_ticket_not_used_yet() {
+        let alice = TicketHolder::new("ticket-unused");
+        let receive = serde_json::json!({"subject": alice.id, "capability": "message.receive"});
+        let revoked = rpc_ok(&alice.store, "access.revoke", receive.clone());
+        assert_eq!(revoked, serde_json::json!({"revoked": true, "granted": false}));
+        let ticket = || Some(alice.ticket("tk-1", &["message.receive"], None));
+        assert!(!alice.sends("m1", None, ticket()));
+        assert!(!alice.allowed("message.receive"));
+        // Given again by the owner, it counts.
+        rpc_ok(&alice.store, "access.grant", receive);
+        assert!(alice.sends("m2", None, ticket()));
+        std::fs::remove_dir_all(&alice.dir).unwrap();
+    }
+
+    /// `access.list`: what counts, once each, with the names people see, and
+    /// what was taken back.
+    #[test]
+    fn the_list_of_rights_says_who_may_do_what() {
+        let alice = TicketHolder::new("access-list");
+        let room = "r_00000000000000000000000000000001";
+        alice.store.lock().unwrap().rooms.push(idfon_protocol::Room {
+            id: room.into(),
+            identity: "default".into(),
+            name: Some("Crew".into()),
+            members: vec![alice.id.clone()],
+            ..serde_json::from_value(serde_json::json!({"id": "", "identity": "", "members": []})).unwrap()
+        });
+        let give = |params: serde_json::Value| rpc_ok(&alice.store, "access.grant", params);
+        let key = "5555555555555555555555555555555555555555555555555555555555555555";
+        give(serde_json::json!({"subject": alice.id, "capability": "screen.read", "expires_at": "4102444800"}));
+        give(serde_json::json!({"subject": alice.id, "capability": "screen.read", "expires_at": "4102444900"}));
+        give(serde_json::json!({"subject": alice.id, "capability": "screen.read", "conversation": room}));
+        give(serde_json::json!({"subject": alice.id, "capability": "screen.point", "expires_at": "1"}));
+        give(serde_json::json!({"subject": alice.id, "capability": "message.send"}));
+        give(serde_json::json!({"subject": alice.id, "capability": "message.receive", "active_at": "4102444800"}));
+        give(serde_json::json!({"subject": key, "capability": "resource.read"}));
+        for _ in 0..2 {
+            rpc_ok(
+                &alice.store,
+                "access.revoke",
+                serde_json::json!({"subject": alice.id, "capability": "message.send"}),
+            );
+        }
+        let list = rpc_ok(&alice.store, "access.list", serde_json::json!({}));
+        let row = |capability: &str, more: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "identity": "default", "subject": alice.id, "name": "Alice", "capability": capability});
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            row
+        };
+        assert_eq!(
+            list["grants"],
+            serde_json::json!([
+                row("message.receive", serde_json::json!({"active_at": "4102444800"})),
+                row("screen.read", serde_json::json!({"expires_at": "4102444900"})),
+                row(
+                    "screen.read",
+                    serde_json::json!({"conversation": room, "room_name": "Crew"})
+                ),
+                {"identity": "default", "subject": key, "capability": "resource.read"},
+            ])
+        );
+        let revoked = list["revoked"].as_array().unwrap();
+        assert_eq!(revoked.len(), 1, "{revoked:?}");
+        assert_eq!(
+            (&revoked[0]["capability"], &revoked[0]["name"]),
+            (&"message.send".into(), &"Alice".into())
+        );
+        // One person's, and nothing of anybody else's.
+        let one = rpc_ok(&alice.store, "access.list", serde_json::json!({"subject": key}));
+        assert_eq!(one["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(one["revoked"], serde_json::json!([]));
+        // Given again: no longer taken back.
+        give(serde_json::json!({"subject": alice.id, "capability": "message.send"}));
+        let list = rpc_ok(&alice.store, "access.list", serde_json::json!({"peer": alice.id}));
+        assert_eq!(list["revoked"], serde_json::json!([]));
         std::fs::remove_dir_all(&alice.dir).unwrap();
     }
 
