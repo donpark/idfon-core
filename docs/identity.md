@@ -29,7 +29,7 @@ key. Requests don't name an identity:
   `blob.get` (optional `peer`; else the contact whose endpoint the ticket
   names), `room.*` (the room's), `room.create` (the identity every member
   knows), `request.accept`/`decline`, `request.unblock`,
-  `contact.introduce` (`to`, else `ref`), `policy.*` (`subject`), and
+  `contact.introduce` (`to`, else `ref`), and
   `doorbell.seal` (the contact whose key it is).
 - **A reference both identities know is refused** (`AmbiguousPeer`, "pass
   identity"): the same person can be a contact of both, and acting as
@@ -195,7 +195,7 @@ store without the anonymous identity gets one:
 - **Contacts:** each non-default identity's contacts move to `default`, tagged
   with that identity's name. A contact under both is merged. A name clash gets
   the tag as a suffix ("Bob (Private)").
-- **Everything else:** its grants, rooms, events, operations, policies,
+- **Everything else:** its grants, rooms, events, operations,
   sessions and MCP records move to `default`, and each old identity becomes a
   tag rule with nothing hidden.
 - **Keys:** the old identity's key files stay on disk but no longer bind. A
