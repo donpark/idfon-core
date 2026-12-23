@@ -151,6 +151,9 @@ methods! {
     // Daemon
     "daemon.status" => DaemonStatus {}
     "daemon.shutdown" => DaemonShutdown {}
+    // Refuses, as "try again", all that arrives from others: a phone whose
+    // data is being moved to another one.
+    "inbound.hold" => InboundHold { pub hold: bool }
 
     // Pages: Markdown to sanitized HTML for the reader (idfon-home
     // docs/markdown-web.md). `base` is the page's absolute URL;
@@ -554,6 +557,12 @@ methods! {
     }
     "blob.cancel" => BlobCancel {
         pub blob_ticket: String,
+    }
+    "blob.forget" => BlobForget {
+        pub blob_tickets: Vec<String>,
+        /// Unsent for everyone: what we serve goes too.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub sent: bool,
     }
 
     // Live streams

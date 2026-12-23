@@ -31,6 +31,7 @@ mod devices;
 mod diag_views;
 mod doorbell;
 mod event_log;
+mod inbound_hold;
 mod introductions;
 mod links;
 mod live;
@@ -871,26 +872,53 @@ fn new_db_id() -> i64 {
     getrandom::u64().map_or_else(|_| now_secs() as i64, |id| (id >> 1) as i64)
 }
 
-/// One collection's rows, in order; `next_seq` ends past the largest.
+/// What a row that doesn't decode does to the load.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Undecodable {
+    /// Left out, counted in the log: one bad send or event must not cost
+    /// the person every contact and message (the daemon didn't start).
+    Skip,
+    /// Fails it: leaving out a grant, like a block, changes what others may
+    /// do without a word.
+    Fail,
+}
+
+/// One collection's rows, in order; `next_seq` ends past the largest. A row
+/// left out ([`Undecodable::Skip`]) stays in the database: saves only touch
+/// the rows read here, and `next_seq` is past it.
 fn read_rows<T: serde::de::DeserializeOwned>(
     connection: &rusqlite::Connection,
     collection: &str,
     next_seq: &mut i64,
+    undecodable: Undecodable,
 ) -> io::Result<Vec<Row<T>>> {
     let mut statement = connection
         .prepare_cached("SELECT seq, json FROM records WHERE collection = ?1 ORDER BY seq")
         .map_err(io::Error::other)?;
     let rows = statement
         .query_map([collection], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            // The value's own error (not text, or not UTF-8) is the row's;
+            // one from reading the database fails the load either way.
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)))
         })
         .map_err(io::Error::other)?;
     let mut out = Vec::new();
+    let mut skipped = 0usize;
     for row in rows {
         let (seq, json) = row.map_err(io::Error::other)?;
-        let record: T = serde_json::from_str(&json).map_err(io::Error::other)?;
         *next_seq = (*next_seq).max(seq + 1);
-        out.push((seq, Arc::new(record)));
+        let record = json
+            .map_err(io::Error::other)
+            .and_then(|json| serde_json::from_str::<T>(&json).map_err(io::Error::other));
+        match record {
+            Ok(record) => out.push((seq, Arc::new(record))),
+            Err(_) if undecodable == Undecodable::Skip => skipped += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    if skipped > 0 {
+        // Never what they hold, nor serde's message, which can quote it.
+        tracing::error!(target: "idfon.daemon", collection, skipped, loaded = out.len(), "records that can't be read were left out");
     }
     Ok(out)
 }
@@ -974,9 +1002,9 @@ impl Store {
         let older_build_saved = !(store.operations.is_empty() && store.events.is_empty() && store.grants.is_empty());
         if let Some((db_id, generation)) = meta.filter(|_| !older_build_saved) {
             let mut next_seq = 1;
-            let operations = read_rows(connection, "operations", &mut next_seq)?;
-            let events = read_rows(connection, "events", &mut next_seq)?;
-            let grants = read_rows(connection, "grants", &mut next_seq)?;
+            let operations = read_rows(connection, "operations", &mut next_seq, Undecodable::Skip)?;
+            let events = read_rows(connection, "events", &mut next_seq, Undecodable::Skip)?;
+            let grants = read_rows(connection, "grants", &mut next_seq, Undecodable::Fail)?;
             store.operations = Records::from_rows(&operations);
             store.events = event_log::EventLog::from_rows(&events);
             store.grants = Records::from_rows(&grants);
@@ -2945,6 +2973,9 @@ fn merge_state_events(
     envelope: &idfon_protocol::StateSyncEnvelope,
 ) -> io::Result<usize> {
     let mut state = store.lock().expect("store mutex poisoned");
+    if inbound_hold::refuses(&state.data_dir) {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, inbound_hold::REFUSAL));
+    }
     let added = merge_synced_events(&mut state, identity, &envelope.events)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state event"))?;
     let data_dir = state.data_dir.clone();
@@ -5490,6 +5521,7 @@ fn dispatch_with_transport(
 
     match request.method.as_str() {
         "message.receive" => receive_message(&request, store),
+        "inbound.hold" => inbound_hold::inbound_hold(&request, store),
         "message.send" => send_message(&request, store, transport),
         "room.create" => room_create(&request, store, transport),
         "room.join" => room_join(&request, store, transport),
@@ -5653,6 +5685,7 @@ fn dispatch_with_transport(
         "blob.get" => media_resource_fetch(&request, store, transport),
         "blob.progress" => media_resource_progress(&request, store),
         "blob.cancel" => media_resource_cancel(&request),
+        "blob.forget" => media_resource_forget(&request, store),
         "session.list" => media_sessions(&request, store),
         "live.publish" => live::live_publish(&request, store),
         "live.dial" => live_dial_dispatch(&request, store, transport),
@@ -7535,6 +7568,10 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
                 false,
             );
         }
+    }
+    // Before anything is stored, from anyone: see the module.
+    if inbound_hold::refuses(&state.data_dir) {
+        return inbound_hold::refusal(request);
     }
     // A newer set moves every record of the account to its devices.
     if let Some(set) = &sender_set {
@@ -9863,6 +9900,91 @@ fn media_resource_cancel(request: &Request) -> Response {
             ErrorCode::InvalidRequest,
             error.to_string(),
             false,
+        ),
+    }
+}
+
+/// The blobs named in the text of sends that may still go out: their
+/// receiver hasn't had the message yet, let alone the file.
+fn blobs_in_unsent(state: &Store) -> HashSet<iroh_blobs::Hash> {
+    use idfon_protocol::OperationStatus::{Cancelled, Delivered, Expired, Failed};
+    state
+        .operations
+        .iter()
+        .filter(|operation| !matches!(operation.status, Delivered | Failed | Expired | Cancelled))
+        .filter_map(|operation| operation.outbound.as_ref())
+        .flat_map(|envelope| {
+            let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+            text.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|word| word.starts_with("blob"))
+                .filter_map(|word| word.parse::<iroh_blobs::ticket::BlobTicket>().ok())
+                .map(|ticket| ticket.hash())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `blob.forget { blob_tickets, sent? }`: the person deleted these files'
+/// messages, so the copies `blob.get` made go; with `sent` (a message
+/// unsent for everyone) the ones `blob.put` made too, and nobody can fetch
+/// them any more. A blob an unsent message names, or one being fetched right
+/// now, is kept; whether another message still shows it is the caller's to
+/// know, and it must not ask then. `{ forgotten, kept }`. Local IPC only,
+/// like `blob.get`: a remote must never delete what is here.
+fn media_resource_forget(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    let invalid = |message: String| {
+        error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            message,
+            false,
+        )
+    };
+    let Some(tickets) = request
+        .params
+        .get("blob_tickets")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|tickets| {
+            tickets
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()
+        })
+    else {
+        return invalid("blob_tickets is required".into());
+    };
+    let mut parsed = Vec::with_capacity(tickets.len());
+    for ticket in tickets {
+        match ticket.parse::<iroh_blobs::ticket::BlobTicket>() {
+            Ok(ticket) => parsed.push(ticket),
+            Err(error) => return invalid(format!("invalid blob ticket: {error}")),
+        }
+    }
+    let sent = request
+        .params
+        .get("sent")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let asked = parsed.len();
+    let data_dir = {
+        let state = store.lock().expect("store mutex poisoned");
+        let unsent = blobs_in_unsent(&state);
+        parsed.retain(|ticket| !unsent.contains(&ticket.hash()));
+        state.data_dir.clone()
+    };
+    let served = sent.then(|| data_dir.join("blobs"));
+    match blob::run_forget(parsed, data_dir.join("blobs-fetched"), served) {
+        Ok(forgotten) => success(
+            request,
+            serde_json::json!({"forgotten": forgotten, "kept": asked - forgotten}),
+        ),
+        Err(error) => error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::Internal,
+            error.to_string(),
+            true,
         ),
     }
 }
@@ -12686,6 +12808,84 @@ mod tests {
             assert!(error.to_string().contains("cannot be opened"), "{error}");
             assert_eq!(std::fs::read(dir.join("state.db")).unwrap(), garbage, "left as it was");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// One stored send or event that no longer decodes is left out, and the
+    /// rest loads: it used to stop the daemon from starting, with every
+    /// contact and chat behind it. A grant or the state row (contacts,
+    /// blocks) that doesn't decode still does: leaving out a block or a
+    /// grant would change what others may do without a word.
+    #[test]
+    fn a_send_or_event_that_does_not_decode_is_left_out() {
+        let dir = temp_dir("load-bad-rows");
+        let mut state = Store::load(&dir).unwrap();
+        state.peers.push(test_peer("bob", "default", "Bob"));
+        state.grants.push(test_grant("bob", "message.send"));
+        for id in ["a", "b", "c"] {
+            let status = idfon_protocol::OperationStatus::Queued;
+            state
+                .operations
+                .push(stored_send(id, &format!("k-{id}"), "bob", status));
+            push_event(
+                &mut state,
+                "default",
+                format!("e-{id}"),
+                "test.event",
+                serde_json::json!({"n": id}),
+            );
+        }
+        state.save(&dir).unwrap();
+        let events = state.events.len();
+        drop(state);
+        let sql = |sql: &str| {
+            close_state_db(&dir);
+            let connection = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+            connection.execute_batch(sql).unwrap();
+        };
+        let ids = |state: &Store| -> Vec<String> {
+            let sends = state.operations.iter();
+            sends.map(|operation| operation.operation_id.clone()).collect()
+        };
+        // Of an older shape, not text at all, and not JSON.
+        sql(
+            "UPDATE records SET json = '{\"operation_id\":\"b\"}' WHERE collection = 'operations'
+                 AND seq = (SELECT seq FROM records WHERE collection = 'operations' ORDER BY seq LIMIT 1 OFFSET 1);
+             UPDATE records SET json = x'ff00fe' WHERE collection = 'events'
+                 AND seq = (SELECT MIN(seq) FROM records WHERE collection = 'events');
+             UPDATE records SET json = 'not json' WHERE collection = 'events'
+                 AND seq = (SELECT MAX(seq) FROM records WHERE collection = 'events');",
+        );
+        let mut state = Store::load(&dir).unwrap();
+        assert_eq!(ids(&state), ["a", "c"]);
+        assert_eq!(state.events.len(), events - 2);
+        assert!(state.peers.iter().any(|peer| peer.id == "bob"));
+        assert_eq!(state.grants.len(), 1);
+
+        // What is saved next doesn't land on the rows left out.
+        let status = idfon_protocol::OperationStatus::Queued;
+        state.operations.push(stored_send("d", "k-d", "bob", status));
+        push_event(
+            &mut state,
+            "default",
+            "e-d".into(),
+            "test.event",
+            serde_json::json!({"n": "d"}),
+        );
+        state.save(&dir).unwrap();
+        drop(state);
+        let state = Store::load(&dir).unwrap();
+        assert_eq!(ids(&state), ["a", "c", "d"]);
+        assert_eq!(state.events.iter().next_back().unwrap().data["n"], "d");
+        drop(state);
+
+        sql("UPDATE records SET json = '{}' WHERE collection = 'grants'");
+        Store::load(&dir).expect_err("a grant that doesn't decode");
+        sql("DELETE FROM records WHERE collection = 'grants'");
+        Store::load(&dir).unwrap();
+        sql("UPDATE state SET json = '{\"peers\":[{}]}'");
+        Store::load(&dir).expect_err("a contact that doesn't decode");
+        close_state_db(&dir);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16672,6 +16872,80 @@ mod tests {
         std::fs::remove_dir_all(&alice.dir).unwrap();
     }
 
+    /// A phone being moved to another takes nothing in once its data is
+    /// copied: a message it acknowledged then was erased with it, gone on
+    /// both sides. The refusal leaves the message in the sender's outbox.
+    #[test]
+    fn while_held_nothing_that_arrives_is_taken() {
+        let alice = TicketHolder::new("inbound-hold");
+        let hold = |hold: bool| {
+            let response = rpc_call(&alice.store, "inbound.hold", serde_json::json!({"hold": hold}));
+            assert_eq!(result_of(&response)["held"], hold);
+        };
+        assert!(!rpc_call(&alice.store, "inbound.hold", serde_json::json!({})).ok);
+        let ticket = || Some(alice.ticket("tk", &["message.receive"], None));
+        assert!(alice.sends("m1", None, ticket()));
+
+        hold(true);
+        hold(true);
+        let before = serde_json::to_value(&*alice.store.lock().unwrap()).unwrap();
+        let events = alice.store.lock().unwrap().events.len();
+        let message = idfon_core::sign_message_with_ticket(
+            &alice.key,
+            alice.id.as_str(),
+            "m2",
+            idfon_protocol::MessageContent::Text { text: "hello".into() },
+            "m2",
+            None,
+            ticket().map(|ticket| ticket.issue(&alice.issuer).unwrap()),
+        )
+        .unwrap();
+        let params = serde_json::to_value(&message).unwrap();
+        let ResponseBody::Failure { error, .. } = rpc_call(&alice.store, "message.receive", params.clone()).body else {
+            panic!("taken while held");
+        };
+        assert!(error.retryable);
+        let refusal = Err(io::Error::other(idfon_core::transport::TransportError::Rejected(error)));
+        assert_eq!(
+            final_send_status(&refusal, true),
+            idfon_protocol::OperationStatus::Queued,
+            "the sender keeps it"
+        );
+        // A stranger's request, and one of our own devices' changes.
+        let stranger = idfon_core::IdentityKey::generate();
+        let hello = signed_text(&stranger, "r1", "hi, it's me", "r1", None);
+        assert!(!dispatch(hello.clone(), &alice.store).ok);
+        let batch = idfon_core::sign_state_sync(
+            &alice.issuer,
+            alice.issuer.peer_id(),
+            "batch-1".into(),
+            vec![sync_event("grant-1", "cur_1", &alice.id)],
+        );
+        let error = merge_state_events(&alice.store, "default", &batch).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        {
+            let state = alice.store.lock().unwrap();
+            assert_eq!(serde_json::to_value(&*state).unwrap(), before, "nothing changed");
+            assert_eq!(state.events.len(), events);
+        }
+        // The rest of the daemon goes on, and another data dir isn't held.
+        assert!(rpc_call(&alice.store, "peer.list", serde_json::json!({})).ok);
+        let bob = TicketHolder::new("inbound-hold-other");
+        assert!(bob.sends("m1", None, Some(bob.ticket("tk", &["message.receive"], None))));
+        // A daemon that starts again in the same process is still held.
+        let again = Arc::new(Mutex::new(Store::load(&alice.dir).unwrap()));
+        assert!(!rpc_call(&again, "message.receive", params.clone()).ok);
+
+        hold(false);
+        hold(false);
+        assert!(rpc_call(&alice.store, "message.receive", params).ok);
+        assert!(dispatch(hello, &alice.store).ok);
+        assert_eq!(alice.store.lock().unwrap().contact_requests.len(), 1);
+        for dir in [&alice.dir, &bob.dir] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// Security review 2026-11-26 H4: revoking a ticket refused the ticket
     /// but left what it had granted.
     #[test]
@@ -18776,6 +19050,66 @@ mod tests {
                 ..
             }
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `blob.forget` drops what the daemon kept of a deleted message's file,
+    /// except a blob that a message still on its way names.
+    #[test]
+    fn blob_forget_keeps_what_an_unsent_message_names() {
+        no_relay();
+        let dir = temp_dir("blob-forget");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let call = |method: &str, params: serde_json::Value| result_of(&rpc_call(&store, method, params));
+        let tickets: Vec<String> = (1u8..=2)
+            .map(|byte| {
+                let put = serde_json::json!({"resource_id": format!("r-{byte}"), "bytes": vec![byte; 64]});
+                call("blob.put", put)["blob_ticket"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        let get = |ticket: &str| serde_json::json!({"resource_id": "r", "blob_ticket": ticket});
+        let state = |ticket: &str| call("blob.progress", serde_json::json!({"blob_ticket": ticket}))["state"].clone();
+        for ticket in &tickets {
+            call("blob.get", get(ticket));
+            assert_eq!(state(ticket), "cached");
+        }
+        // The second is in a send that waits for its receiver.
+        let signer = idfon_core::IdentityKey::generate();
+        let mut waiting = stored_send("w", "k-w", "bob", idfon_protocol::OperationStatus::Queued);
+        waiting.outbound = Some(
+            idfon_core::sign_message(
+                &signer,
+                "endpoint-a",
+                "w",
+                idfon_protocol::MessageContent::Text {
+                    text: format!("IDFON-FILE/1\nname=a.bin\nticket={}\n", tickets[1]),
+                },
+                "k-w",
+                None,
+            )
+            .unwrap(),
+        );
+        store.lock().unwrap().operations.push(waiting);
+
+        let forget = serde_json::json!({"blob_tickets": tickets, "sent": true});
+        let answer = call("blob.forget", forget.clone());
+        assert_eq!((&answer["forgotten"], &answer["kept"]), (&1.into(), &1.into()));
+        assert_eq!(state(&tickets[0]), "idle");
+        assert_eq!(state(&tickets[1]), "cached");
+        // Sent and gone: the file can go too, and asking again is fine.
+        for mut operation in store.lock().unwrap().operations.iter_mut() {
+            operation.status = idfon_protocol::OperationStatus::Delivered;
+        }
+        assert_eq!(call("blob.forget", forget)["forgotten"], 2);
+        assert_eq!(state(&tickets[1]), "idle");
+
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"blob_tickets": [1]}),
+            serde_json::json!({"blob_tickets": [tickets[0], "blobnonsense"]}),
+        ] {
+            assert!(!rpc_call(&store, "blob.forget", params).ok);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
