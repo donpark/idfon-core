@@ -6530,7 +6530,9 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
     if members_changed {
         room_calls::members_changed(&mut state, &room);
     }
-    state.save_or_warn();
+    // The change holds from here on, saved or not; a member taken out who
+    // would be back after a restart must not be answered as gone.
+    let saved = state.save(&state.data_dir);
     drop(state);
     if members_changed {
         room_calls::flush_live(store);
@@ -6546,6 +6548,9 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
                 join_gossip_room(identity, room_id, members, store, transport).await;
             });
         }
+    }
+    if let Err(error) = saved {
+        return not_saved(request, &error);
     }
     success(request, serde_json::json!({ "room": room }))
 }
@@ -6575,13 +6580,18 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .rooms
         .retain(|room| !(room.identity == identity_id && room_matches(room, &room_ref)));
     let removed = before != state.rooms.len();
-    state.save_or_warn();
+    // Answered as done, a group left while the disk was full came back at the
+    // next start.
+    let saved = state.save(&state.data_dir);
     drop(state);
     if let Some(room_id) = topic_room_id {
         let key = format!("{identity_id}:{room_id}");
         // Dropped: its reader stops.
         let left = store.lock().expect("store mutex poisoned").run.gossip.remove(&key);
         drop(left);
+    }
+    if let Err(error) = saved {
+        return not_saved(request, &error);
     }
     success(request, serde_json::json!({ "removed": removed }))
 }
@@ -8499,6 +8509,9 @@ fn admit_contact(state: &mut Store, identity: &str, who: Admitted<'_>) -> idfon_
                 && grant.capability == capability
                 && grant.conversation == who.conversation
                 && grant.revoked_at.is_none()
+                // One that ends is no contact's: accepted beside a ticket's
+                // grant that had run out, they stayed refused.
+                && grant.expires_at.is_none()
         }) {
             continue;
         }
@@ -10808,7 +10821,7 @@ fn peer_update(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         peer.name = name.into();
     }
     if let Some(endpoint_id) = request.params.get("endpoint_id").and_then(serde_json::Value::as_str) {
-        peer.endpoint_id = Some(endpoint_id.into());
+        devices::move_primary(peer, endpoint_id);
     }
     if let Some(endpoint_addr) = request.params.get("endpoint_addr").and_then(serde_json::Value::as_str) {
         if serde_json::from_str::<serde_json::Value>(endpoint_addr).is_err() {
@@ -12501,6 +12514,31 @@ mod tests {
             })
             .expect("the retried send goes out");
         assert_eq!(sent.0, ana.peer_id());
+
+        // A group's members and leaving it: as asked here, back after a
+        // restart.
+        don.rpc(
+            "room.create",
+            serde_json::json!({"id": "crew", "name": "Crew", "members": [ana.peer_id(), ben]}),
+        );
+        refuse_writes(&don.dir);
+        for (method, params) in [
+            (
+                "room.update",
+                serde_json::json!({"room": "crew", "members": [ana.peer_id()]}),
+            ),
+            ("room.leave", serde_json::json!({"room": "crew"})),
+        ] {
+            for attempt in 1..=2 {
+                let response = don.call(method, params.clone());
+                assert!(
+                    matches!(&response.body, ResponseBody::Failure { error, .. } if error.retryable),
+                    "{method}, try {attempt}: {response:?}"
+                );
+            }
+        }
+        allow_writes(&don.dir);
+        don.rpc("room.leave", serde_json::json!({"room": "crew"}));
 
         // Removing a contact: gone here, back after a restart.
         refuse_writes(&don.dir);
@@ -15428,6 +15466,22 @@ mod tests {
             serde_json::json!({"ref": ana.peer_id(), "endpoint_addr": address}),
         );
 
+        // Her other device, named without its address: not the old one's.
+        let tablet = idfon_core::IdentityKey::generate().peer_id();
+        let version = idfon_core::devices::next_version(None) + 1;
+        let both = idfon_core::devices::DeviceSet::sign(&ana, version, &[phone.clone(), tablet.clone()])
+            .unwrap()
+            .encode();
+        for endpoint in [&tablet, &phone] {
+            don.rpc(
+                "peer.update",
+                serde_json::json!({"ref": ana.peer_id(), "endpoint_id": endpoint, "device_set": both}),
+            );
+            let record = don.peer(&ana.peer_id());
+            assert_eq!(record.endpoint_id.as_ref(), Some(endpoint));
+            assert!(record.endpoint_addr.unwrap().contains(endpoint.as_str()));
+        }
+
         don.store.lock().unwrap().peers[0].endpoint_addr = Some(address);
         let record = don.peer(&ana.peer_id());
         let card = peer_card(&record).unwrap();
@@ -15680,10 +15734,29 @@ mod tests {
         );
         assert!(events_of(&store, "contact.request").len() == 1);
 
+        // Accepted beside a grant that ran out: a contact all the same.
+        let guest = idfon_core::IdentityKey::generate();
+        let mut lapsed = test_grant(&guest.peer_id(), "message.send");
+        lapsed.expires_at = Some("1".into());
+        store.lock().unwrap().grants.push(lapsed);
+        assert!(dispatch(signed_text(&guest, "msg-g", "hello", "kg", None), &store).ok);
+        let request_id = events_of(&store, "contact.request")[1]["request_id"].clone();
+        rpc_call(
+            &store,
+            "request.accept",
+            serde_json::json!({"request_id": request_id, "name": "Guest"}),
+        );
+        assert!(has_grant(
+            &store.lock().unwrap(),
+            "default",
+            &guest.peer_id(),
+            &idfon_protocol::Capability::MessageSend
+        ));
+
         // Unnamed accepts get a short id.
         let other = idfon_core::IdentityKey::generate();
         assert!(dispatch(signed_text(&other, "msg-3", "hey", "k3", None), &store).ok);
-        let request_id = events_of(&store, "contact.request")[1]["request_id"].clone();
+        let request_id = events_of(&store, "contact.request")[2]["request_id"].clone();
         let peer = result_of(&rpc_call(
             &store,
             "request.accept",
