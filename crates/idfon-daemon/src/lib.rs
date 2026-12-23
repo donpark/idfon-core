@@ -31,6 +31,7 @@ mod devices;
 mod diag_views;
 mod doorbell;
 mod event_log;
+mod groups;
 mod inbound_hold;
 mod introductions;
 mod links;
@@ -138,6 +139,8 @@ struct RunScoped {
     media: MediaService,
     /// Joined room topics, by `identity:room`.
     gossip: HashMap<String, GossipTopicHandle>,
+    /// Group states waiting to be sent, and what was answered lately.
+    group_sends: groups::Sends,
     gateways: HashMap<String, GatewayInstance>,
     providers: HashMap<String, ProviderInstance>,
     sync_guards: Vec<SideChannelGuard>,
@@ -551,6 +554,31 @@ struct Store {
     received: Vec<ReceivedKey>,
     #[serde(default, skip_serializing)]
     grants: Records<idfon_protocol::CapabilityGrant>,
+    /// Each group's shared state (`groups.rs`), a row per group: a photo
+    /// must not be rewritten with every save.
+    // carried-state: scope=room, ends=groups::reconcile drops it when this identity is out of the group;
+    //   bounded by MAX_GROUPS and idfon_core::group's caps
+    #[serde(default, skip_serializing)]
+    groups: Records<groups::GroupRecord>,
+    /// Groups this identity is out of, with the fact it went out by: only a
+    /// newer "in" brings it back.
+    // carried-state: scope=room, ends=a newer state that puts this identity back removes it; the newest MAX_LEFT
+    #[serde(default)]
+    left_groups: Vec<groups::LeftGroup>,
+    /// Groups a join was asked for by link (`room.expect`).
+    // carried-state: scope=request, ends=the join, or `until` (7 days); MAX_EXPECTED per identity
+    #[serde(default)]
+    expected_groups: Vec<groups::ExpectedGroup>,
+    /// Peers known from groups only (`Peer.group_only`): (identity, peer id).
+    // carried-state: scope=contact, ends=groups::sweep when they are in none of its groups, or once they are a contact
+    #[serde(default)]
+    group_peers: Vec<(String, String)>,
+    /// Capability tickets for a group's states, by the member who issued
+    /// each: (identity, peer id, ticket). Only ever put on an envelope to
+    /// that peer.
+    // carried-state: scope=contact, ends=groups::sweep with the peer; the newest groups::MAX_TICKETS
+    #[serde(default)]
+    group_tickets: Vec<(String, String, String)>,
     /// Local rooms (topic id + member list); see `docs/chatrooms.md`.
     #[serde(default)]
     rooms: Vec<idfon_protocol::Room>,
@@ -670,6 +698,7 @@ struct Persisted {
     operations: Vec<Row<idfon_protocol::Operation>>,
     events: Vec<Row<idfon_protocol::Event>>,
     grants: Vec<Row<idfon_protocol::CapabilityGrant>>,
+    groups: Vec<Row<groups::GroupRecord>>,
 }
 
 impl std::fmt::Debug for Persisted {
@@ -706,9 +735,13 @@ impl std::fmt::Debug for DirectGates {
 /// A sender blocked from making contact requests to `identity`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct BlockedSender {
+    /// The identity that blocked them; `*`: every identity (`peer.block`).
     identity: String,
     peer_id: String,
     blocked_at: String,
+    /// What the app called them, for its list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// Finished operations, and duplicate-index entries, kept before the oldest
@@ -1005,9 +1038,11 @@ impl Store {
             let operations = read_rows(connection, "operations", &mut next_seq, Undecodable::Skip)?;
             let events = read_rows(connection, "events", &mut next_seq, Undecodable::Skip)?;
             let grants = read_rows(connection, "grants", &mut next_seq, Undecodable::Fail)?;
+            let groups = read_rows(connection, "groups", &mut next_seq, Undecodable::Skip)?;
             store.operations = Records::from_rows(&operations);
             store.events = event_log::EventLog::from_rows(&events);
             store.grants = Records::from_rows(&grants);
+            store.groups = Records::from_rows(&groups);
             store.persisted = Mutex::new(Some(Persisted {
                 data_dir: data_dir.to_path_buf(),
                 db_id,
@@ -1017,6 +1052,7 @@ impl Store {
                 operations,
                 events,
                 grants,
+                groups,
             }));
         }
         Ok(Some(store))
@@ -1053,6 +1089,7 @@ impl Store {
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
                 store.migrate(data_dir);
+                groups::startup(&mut store);
                 return Ok(store);
             }
         }
@@ -1063,6 +1100,7 @@ impl Store {
                 store.data_dir = data_dir.to_path_buf();
                 store.ensure_identity_pair(data_dir)?;
                 store.migrate(data_dir);
+                groups::startup(&mut store);
                 Ok(store)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1084,6 +1122,11 @@ impl Store {
                     events: event_log::EventLog::default(),
                     received: Vec::new(),
                     grants: Records::default(),
+                    groups: Records::default(),
+                    left_groups: Vec::new(),
+                    expected_groups: Vec::new(),
+                    group_peers: Vec::new(),
+                    group_tickets: Vec::new(),
                     rooms: Vec::new(),
                     policies: Vec::new(),
                     revoked_tickets: Vec::new(),
@@ -1635,6 +1678,13 @@ impl Store {
                 &self.grants,
                 &mut next_seq,
             )?;
+            let groups = write_rows(
+                &transaction,
+                "groups",
+                base.map_or(&[][..], |last| &last.groups),
+                &self.groups,
+                &mut next_seq,
+            )?;
             if base.is_none_or(|last| last.state != state) {
                 count_rows(1);
                 transaction.execute(
@@ -1658,6 +1708,7 @@ impl Store {
                 operations,
                 events,
                 grants,
+                groups,
             })
         })?;
         // Only after the commit: a failed save leaves the base as the
@@ -2373,7 +2424,8 @@ fn acting_ref_params(method: &str) -> &'static [&'static str] {
         "contact.introduce" => &["to", "ref"],
         "peer.doorbell" | "session.start" | "blob.put" | "blob.get" => &["peer"],
         "policy.set" | "policy.dry_run" => &["subject"],
-        "room.create" | "room.update" => &["members"],
+        "room.create" | "room.update" | "room.add" => &["members"],
+        "room.expect" => &["from"],
         "request.unblock" => &["peer_id"],
         _ => match idfon_protocol::rpc::peer_param_key(method) {
             Some("ref") => &["ref"],
@@ -2525,6 +2577,10 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> R
         "room.send"
         | "room.leave"
         | "room.update"
+        | "room.add"
+        | "room.remove"
+        | "room.photo"
+        | "room.photo.set"
         | "room.join"
         | "room.call.join"
         | "room.call.leave"
@@ -2958,6 +3014,13 @@ fn events_to_sync(state: &Store, identity: &str) -> Vec<idfon_protocol::Event> {
         .iter()
         .filter(|event| synced_for(event, identity) && !revoked(event))
         .cloned()
+        .map(|mut event| {
+            // What this device's owner calls people stays on this device.
+            if let Some(data) = event.data.as_object_mut() {
+                data.remove("names");
+            }
+            event
+        })
         .collect()
 }
 
@@ -2967,6 +3030,7 @@ fn events_to_sync(state: &Store, identity: &str) -> Vec<idfon_protocol::Event> {
 fn synced_for(event: &idfon_protocol::Event, identity: &str) -> bool {
     event.identity == identity
         && SYNCED_EVENTS.contains(&event.r#type.as_str())
+        && event.data["this_device"] != true
         && event.data.as_object().is_none_or(|data| {
             data.values().all(|value| {
                 value
@@ -3700,6 +3764,7 @@ fn refresh_outbound(state: &Store, operation: &idfon_protocol::Operation) -> Opt
     let peer = operation.target.as_deref()?;
     let mut envelope = queued.clone();
     envelope.device_set = identity.device_set.clone();
+    envelope.group_digest = groups::digest_for(state, &identity.id, envelope.conversation.as_deref());
     envelope.introduction = introductions::pending_token(state, &identity.id, peer);
     envelope.swap = swaps::pending_token(state, &identity.id, peer, introductions::epoch_now());
     envelope.capability_ticket = current_ticket(state, operation, now_secs());
@@ -5590,8 +5655,17 @@ fn dispatch_with_transport(
         "room.join" => room_join(&request, store, transport),
         "room.list" => room_list(&request, store),
         "room.send" => room_send(&request, store, transport),
-        "room.leave" => room_leave(&request, store),
+        "room.leave" => room_leave(&request, store, transport),
         "room.update" => room_update(&request, store, transport),
+        "room.add" => groups::add(&request, store, transport),
+        "room.remove" => groups::remove(&request, store, transport),
+        "room.photo" => groups::photo(&request, store),
+        "room.photo.set" => groups::photo_set(&request, store, transport),
+        "room.expect" => groups::expect(&request, store),
+        "peer.block" => groups::block(&request, store),
+        "peer.unblock" | "request.unblock" => groups::unblock(&request, store),
+        "peer.blocked" => groups::blocked(&request, store),
+        "peer.mark_group_only" => groups::mark_group_only(&request, store),
         "room.call.join" => room_calls::join(&request, store, transport),
         "room.call.leave" => room_calls::leave(&request, store, transport),
         "room.call.status" => room_calls::status(&request, store),
@@ -5614,7 +5688,6 @@ fn dispatch_with_transport(
         "request.list" => request_list(&request, store),
         "request.accept" => request_accept(&request, store),
         "request.decline" => request_decline(&request, store),
-        "request.unblock" => request_unblock(&request, store),
         "markdown.render" => markdown::dispatch(&request),
         "daemon.status" => {
             let state = store.lock().expect("store mutex poisoned");
@@ -5664,6 +5737,7 @@ fn dispatch_with_transport(
                 .peers
                 .iter()
                 .filter(|peer| identity.as_deref().is_none_or(|value| peer.identity == value))
+                .map(|peer| groups::peer_view(&state, peer))
                 .collect();
             success(&request, serde_json::json!({"peers": peers}))
         }
@@ -6345,6 +6419,7 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
         .ok()?;
         // Members learn this identity's devices from its room messages too.
         envelope.device_set = identity.device_set.clone();
+        envelope.group_digest = groups::digest_for(&state, &identity.id, Some(&room.id));
         envelope.trace = Some(idfon_core::new_traceparent());
         envelope.telemetry = Some(idfon_telemetry::mode().to_string());
         let timestamp = now();
@@ -6496,15 +6571,36 @@ fn room_create(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
         icon,
         repo,
         call_auto_close,
+        photo: None,
+        me: None,
     };
-    state.rooms.push(room.clone());
+    let me = groups::me(&state, &room.identity);
+    let group = groups::is_group_id(&room.id);
+    if group {
+        // The group's state is made with the room, or neither is.
+        if let Err(response) = groups::created(request, &mut state, Some(transport), &room) {
+            return response;
+        }
+    } else {
+        state.rooms.push(room.clone());
+    }
+    let room = state
+        .rooms
+        .iter()
+        .find(|held| held.identity == room.identity && held.id == room.id)
+        .cloned()
+        .unwrap_or(room);
     record_state_event(
         &mut state,
         &room.identity,
         "room.created",
-        serde_json::json!({"room": room}),
+        serde_json::json!({"room": room, "me": me, "changes": [], "names": {}}),
     );
     state.save_or_warn();
+    drop(state);
+    if group {
+        groups::flush(store, Some(transport));
+    }
     let identity = room.identity.clone();
     let members = room.members.clone();
     let room_id = room.id.clone();
@@ -6550,6 +6646,16 @@ fn room_join(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Ar
             .find(|room| room.identity == identity_id && room.id == room_id)
         {
             return success(request, serde_json::json!({ "room": existing }));
+        }
+        // A group is joined by its state, from a member (`room.expect`).
+        if groups::is_group_id(&room_id) {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                "a group is joined through a member: room.expect".into(),
+                false,
+            );
         }
     }
     let mut params = request.params.clone();
@@ -6598,6 +6704,9 @@ fn room_list(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// apps tell the other members with their own invite message. A changed
 /// member list re-joins the gossip topic with the new peers.
 fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
+    if groups::names_held(request, store) {
+        return groups::update(request, store, transport);
+    }
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
     let identity_ref = request_identity(request);
     let member_refs: Option<Vec<String>> =
@@ -6690,7 +6799,10 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
 }
 
 /// `room.leave { room }` — local only; the other members are not told.
-fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+fn room_leave(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
+    if groups::names_held(request, store) {
+        return groups::leave(request, store, transport);
+    }
     let room_ref = request_text(&request.params, "room").unwrap_or_default();
     let identity_ref = request_identity(request);
     let mut state = store.lock().expect("store mutex poisoned");
@@ -6714,6 +6826,15 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .rooms
         .retain(|room| !(room.identity == identity_id && Some(&room.id) == topic_room_id.as_ref()));
     let removed = before != state.rooms.len();
+    if let (true, Some(room_id)) = (removed, topic_room_id.as_deref()) {
+        let me = groups::me(&state, &identity_id);
+        record_state_event(
+            &mut state,
+            &identity_id,
+            "room.left",
+            serde_json::json!({"room": room_id, "identity": identity_id, "me": me, "by": me, "reason": "left"}),
+        );
+    }
     // Answered as done, a group left while the disk was full came back at the
     // next start.
     let saved = state.save(&state.data_dir);
@@ -7023,13 +7144,28 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             false,
         );
     }
-    if !has_grant_for_conversation(
-        &state,
-        &identity.id,
-        &peer.id,
-        &idfon_protocol::Capability::MessageSend,
-        conversation.as_deref(),
-    ) {
+    // A group's state goes to whoever must hear it: a member just taken
+    // out, or one this device has no grant for yet.
+    let group_state = names_a_group(conversation.as_deref()) && idfon_core::group::GroupState::is_state(&text);
+    // Blocked: nothing 1:1 goes to them either (a call invite included).
+    if !names_a_group(conversation.as_deref()) && groups::is_blocked(&state, &identity.id, &peer.id) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::CapabilityDenied,
+            "blocked: unblock them to write".into(),
+            false,
+        );
+    }
+    if !group_state
+        && !has_grant_for_conversation(
+            &state,
+            &identity.id,
+            &peer.id,
+            &idfon_protocol::Capability::MessageSend,
+            conversation.as_deref(),
+        )
+    {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -7060,11 +7196,13 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     }
     // A successful send also establishes the local receive side of the reply path.
     let mut grant_added = false;
-    if !state.grants.iter().any(|grant| {
-        grant.identity == identity.id
-            && grant.subject == peer.id
-            && grant.capability == idfon_protocol::Capability::MessageReceive
-    }) {
+    if !group_state
+        && !state.grants.iter().any(|grant| {
+            grant.identity == identity.id
+                && grant.subject == peer.id
+                && grant.capability == idfon_protocol::Capability::MessageReceive
+        })
+    {
         state.grants.push(idfon_protocol::CapabilityGrant {
             capability: idfon_protocol::Capability::MessageReceive,
             identity: identity.id.clone(),
@@ -7147,6 +7285,7 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     // This identity's devices, signed: the receiver takes a message only from
     // an endpoint its sender's set names, and learns a new phone from it.
     envelope.device_set = identity.device_set.clone();
+    envelope.group_digest = groups::digest_for(&state, &identity.id, envelope.conversation.as_deref());
     // Advertise this process's telemetry participation alongside the trace.
     envelope.telemetry = envelope.trace.is_some().then(|| idfon_telemetry::mode().to_string());
     // Caller-pushed per-turn context (e.g. the active per-contact speech
@@ -7502,6 +7641,14 @@ fn set_operation_status(
     }
     operation.status = status.clone();
     operation.updated_at = now();
+    if matches!(
+        status,
+        idfon_protocol::OperationStatus::Delivered
+            | idfon_protocol::OperationStatus::Failed
+            | idfon_protocol::OperationStatus::Expired
+    ) {
+        groups::drop_sent_state(&mut operation);
+    }
     let message_id = operation.message_id.clone();
     let failure = operation.failure.clone();
     let event_number = next_event_number(&state.events);
@@ -7741,12 +7888,13 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             && grant.revoked_at.is_some()
             && (grant.conversation.is_none() || grant.conversation == envelope.conversation)
     });
-    let blocked = !known_peer
-        && state
-            .blocked_senders
-            .iter()
-            .any(|blocked| blocked.identity == receiving_identity && blocked.peer_id == envelope.sender.peer_id);
+    let blocked = !known_peer && groups::is_blocked(&state, &receiving_identity, &envelope.sender.peer_id);
     drop(state);
+    // A group asks its own state who may write in it, and a blocked
+    // contact's message is taken and dropped (docs/protocol.md "Groups").
+    if let Some(response) = groups::received(request, store, &receiving_identity, &envelope, text) {
+        return response;
+    }
     // A contact telling us its devices changed (`IDFON-DEVICES/1`): the set
     // taken in above is the whole message. Never shown: no event, no chat
     // row, no contact request. Anyone who can connect reaches this, a
@@ -8291,11 +8439,7 @@ fn admit_by_swap(
         tracing::info!(target: "idfon.daemon", identity = %identity, sender = %sender, "swap token ignored: not over the sender's own connection");
         return false;
     };
-    if state
-        .blocked_senders
-        .iter()
-        .any(|blocked| blocked.identity == identity && &blocked.peer_id == sender)
-    {
+    if groups::is_blocked(&state, identity, sender) {
         return false;
     }
     let Some(used) = swaps::take(&mut state, identity, token, introductions::epoch_now()) else {
@@ -8330,6 +8474,7 @@ fn admit_by_swap(
     if let Some(held) = &held {
         deliver_held(&mut state, held, None);
     }
+    groups::set_group_only(&mut state, identity, &peer.id, false);
     push_event(
         &mut state,
         identity,
@@ -8419,11 +8564,7 @@ fn hold_contact_request(
     let idfon_protocol::MessageContent::Text { text } = &envelope.content;
     let sender = &envelope.sender.peer_id;
     let mut state = store.lock().expect("store mutex poisoned");
-    if state
-        .blocked_senders
-        .iter()
-        .any(|blocked| blocked.identity == identity && &blocked.peer_id == sender)
-    {
+    if groups::is_blocked(&state, identity, sender) {
         return refuse_unknown_sender(request, identity, envelope, "blocked");
     }
     if has_envelope(text) {
@@ -8901,6 +9042,9 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             conversation: conversation.clone(),
         },
     );
+    if conversation.is_none() {
+        groups::set_group_only(&mut state, &identity, &held.peer_id, false);
+    }
     deliver_held(&mut state, &held, conversation.as_deref());
     state.contact_requests.remove(index);
     let data_dir = state.data_dir.clone();
@@ -8955,6 +9099,7 @@ fn request_decline(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             identity: held.identity.clone(),
             peer_id: held.peer_id.clone(),
             blocked_at: now(),
+            name: None,
         });
     }
     let data_dir = state.data_dir.clone();
@@ -8968,37 +9113,6 @@ fn request_decline(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         request,
         serde_json::json!({"request_id": request_id, "peer_id": held.peer_id, "blocked": block}),
     )
-}
-
-/// `request.unblock` — let a blocked sender make contact requests again.
-fn request_unblock(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(peer_id) = request_text(&request.params, "peer_id") else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "peer_id is required".into(),
-            false,
-        );
-    };
-    let identity = request_identity(request);
-    let mut state = store.lock().expect("store mutex poisoned");
-    let before = state.blocked_senders.len();
-    state
-        .blocked_senders
-        .retain(|blocked| !(blocked.identity == identity && blocked.peer_id == peer_id));
-    let unblocked = state.blocked_senders.len() != before;
-    let data_dir = state.data_dir.clone();
-    if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
-    }
-    success(request, serde_json::json!({"peer_id": peer_id, "unblocked": unblocked}))
 }
 
 fn operation_wait(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
@@ -10700,6 +10814,10 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         .iter()
         .find(|candidate| candidate.identity == peer.identity && candidate.id == peer.id)
         .cloned();
+    // Known from a group only (docs/protocol.md "Groups"): asked for, for
+    // someone new or already so. A plain add makes them a contact.
+    let group_only = request.params.get("group_only").and_then(serde_json::Value::as_bool) == Some(true)
+        && (existing.is_none() || groups::is_group_only(&state, &peer.identity, &peer.id));
     peer.share = match &device_ticket {
         Some(ticket) => ticket
             .share
@@ -10801,10 +10919,14 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             false,
         );
     }
-    // Adding someone deliberately overrides an earlier block of their requests.
-    state
-        .blocked_senders
-        .retain(|blocked| !(blocked.identity == peer.identity && blocked.peer_id == peer.id));
+    groups::set_group_only(&mut state, &peer.identity, &peer.id, group_only);
+    // Adding someone deliberately overrides an earlier block of their
+    // requests; the daemon making a peer of a group's member does not.
+    if !group_only {
+        state
+            .blocked_senders
+            .retain(|blocked| !(blocked.identity == peer.identity && blocked.peer_id == peer.id));
+    }
     state
         .peers
         .retain(|candidate| !(candidate.identity == peer.identity && candidate.id == peer.id));
@@ -11651,9 +11773,19 @@ fn peer_remove(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     for peer in removed {
         // A removed contact's grants, introduction or swap token are not
         // attached to a later re-add.
-        drop_grants(&mut state, &identity, &peer.id);
         introductions::clear_pending(&mut state, &identity, &peer.id);
         swaps::clear_pending(&mut state, &identity, &peer.id);
+        // Still in a group this identity holds: no contact any more, but
+        // the group goes on reaching them (`peer.updated`).
+        if groups::in_a_group(&state, &identity, &peer.id) {
+            let id = peer.id.clone();
+            state.peers.push(peer);
+            groups::set_group_only(&mut state, &identity, &id, false);
+            groups::make_group_only(&mut state, &identity, &id, true);
+            continue;
+        }
+        drop_grants(&mut state, &identity, &peer.id);
+        groups::set_group_only(&mut state, &identity, &peer.id, false);
         record_state_event(&mut state, &identity, "peer.removed", serde_json::json!({"peer": peer}));
     }
     let data_dir = state.data_dir.clone();
@@ -12115,14 +12247,26 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
                 .peers
                 .iter()
                 .find(|item| item.identity == peer.identity && item.id == peer.id);
+            // Known from a group there is no news about a contact here.
+            let group_only = payload["peer"]["group_only"] == true
+                && (held.is_none() || groups::is_group_only(state, &peer.identity, &peer.id));
             if let Some(held) = held {
                 devices::keep_newer_set(&mut peer, held);
             }
-            state
-                .peers
-                .retain(|item| !(item.identity == peer.identity && item.id == peer.id));
+            let (identity, id) = (peer.identity.clone(), peer.id.clone());
+            state.peers.retain(|item| !(item.identity == identity && item.id == id));
             state.peers.push(peer);
             state.leave_out_identity_keys();
+            if payload["contact_removed"] != true {
+                groups::set_group_only(state, &identity, &id, group_only);
+            } else if groups::in_a_group(state, &identity, &id) {
+                // Removed as a contact there, so here too.
+                groups::make_group_only(state, &identity, &id, false);
+            } else {
+                groups::set_group_only(state, &identity, &id, false);
+                state.peers.retain(|item| !(item.identity == identity && item.id == id));
+                drop_grants(state, &identity, &id);
+            }
         }
         "peer.removed" => {
             let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
@@ -12169,12 +12313,19 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
                     false,
                 )
             })?;
-            if !state
-                .rooms
-                .iter()
-                .any(|item| item.identity == room.identity && item.id == room.id)
+            // A group this account left comes back with a member's newer
+            // state only: made from the other device's old event, it was one
+            // that nobody else has this account in.
+            if !groups::has_left(state, &room.identity, &room.id)
+                && !state
+                    .rooms
+                    .iter()
+                    .any(|item| item.identity == room.identity && item.id == room.id)
             {
+                let (identity, id) = (room.identity.clone(), room.id.clone());
                 state.rooms.push(room);
+                // Seeded; the members' messages bring the real state.
+                groups::ensure(state, &identity, &id);
             }
         }
         _ => {
@@ -12419,7 +12570,32 @@ fn next_event_number(events: &Records<idfon_protocol::Event>) -> u64 {
     next.max(clock)
 }
 
-fn record_state_event(state: &mut Store, identity: &str, event_type: &str, data: serde_json::Value) {
+fn record_state_event(state: &mut Store, identity: &str, event_type: &str, mut data: serde_json::Value) {
+    // Every room event says who this identity is in the room, an open room
+    // too; every peer says whether it is known from groups only, or blocked.
+    if let Some(fields) = data.as_object_mut() {
+        if matches!(event_type, "room.created" | "room.updated" | "room.left") {
+            fields.entry("me").or_insert_with(|| groups::me(state, identity).into());
+            if event_type != "room.left" {
+                fields.entry("changes").or_insert_with(|| serde_json::json!([]));
+            }
+            fields.entry("names").or_insert_with(|| serde_json::json!({}));
+        }
+        if event_type.starts_with("peer.") {
+            if let Some(id) = fields
+                .get("peer")
+                .and_then(|peer| peer["id"].as_str())
+                .map(str::to_owned)
+            {
+                if groups::is_group_only(state, identity, &id) {
+                    fields["peer"]["group_only"] = true.into();
+                }
+                if groups::is_blocked(state, identity, &id) {
+                    fields["peer"]["blocked"] = true.into();
+                }
+            }
+        }
+    }
     let number = next_event_number(&state.events);
     state.events.push(idfon_protocol::Event {
         event_id: format!("state-{event_type}-{number}"),
@@ -12561,6 +12737,7 @@ static METER: idfon_stress::Meter = idfon_stress::Meter;
 
 #[cfg(test)]
 mod tests {
+    mod group_state;
     mod stress;
 
     #[test]
@@ -15250,6 +15427,7 @@ mod tests {
             identity: DEFAULT_IDENTITY.into(),
             peer_id: stranger.peer_id(),
             blocked_at: "0".into(),
+            name: None,
         });
         let announcement = dispatch(from_stranger(devices::ANNOUNCEMENT, "s2"), &ben_store);
         let message = dispatch(from_stranger("hi", "s3"), &ben_store);
@@ -16420,6 +16598,150 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// WARNING: Regression Zone. Taken out of a group, a member keeps what the
+    /// group gave them here: the grants scoped to it, and so their messages in
+    /// it are still taken. `room.update` changes the list and nothing else.
+    /// Expected to fail until a group's members are what lets a message into
+    /// it (fix/group-membership, DESIGN.md).
+    #[test]
+    fn out_of_a_group_is_out_of_its_chat() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("group-out-rights");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (bob, cy) = (idfon_core::IdentityKey::generate(), idfon_core::IdentityKey::generate());
+        let room = random_room_id();
+        met_in_a_group(&store, &bob, "Bob", &room);
+        met_in_a_group(&store, &cy, "Cy", &room);
+        rpc_ok(
+            &store,
+            "room.create",
+            serde_json::json!({"id": room, "name": "Crew", "members": [bob.peer_id(), cy.peer_id()]}),
+        );
+        let said = |key: &str| dispatch(signed_text(&bob, key, "hello", key, Some(&room)), &store);
+        assert_eq!(result_of(&said("k1"))["status"], "delivered", "a member's message");
+
+        rpc_ok(
+            &store,
+            "room.remove",
+            serde_json::json!({"room": room, "member": bob.peer_id()}),
+        );
+        let after = said("k2");
+        assert!(refused_with(&after, ErrorCode::CapabilityDenied), "for good: {after:?}");
+        let state = store.lock().unwrap();
+        for capability in [
+            idfon_protocol::Capability::MessageSend,
+            idfon_protocol::Capability::MessageReceive,
+        ] {
+            assert!(
+                !has_grant_for_conversation(&state, "default", &bob.peer_id(), &capability, Some(&room)),
+                "the group's {capability:?} grant is taken back"
+            );
+            assert!(
+                has_grant_for_conversation(&state, "default", &cy.peer_id(), &capability, Some(&room)),
+                "a member who stays keeps theirs"
+            );
+        }
+        drop(state);
+        assert!(!after.ok, "their message in the group is refused: {after:?}");
+        assert_eq!(events_of(&store, "message.received").len(), 1, "and never shown");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WARNING: Regression Zone. A contact may write to you anywhere, so one
+    /// who is in none of your groups can still put a message into any of them
+    /// by naming it: nothing asks whether the sender is in the group. The
+    /// apps show it there. Expected to fail until a group's members are what
+    /// lets a message into it (fix/group-membership, DESIGN.md).
+    #[test]
+    fn only_a_member_writes_in_a_group() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = temp_dir("group-members-only");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (ann, bob) = (idfon_core::IdentityKey::generate(), idfon_core::IdentityKey::generate());
+        for (who, name) in [(&ann, "Ann"), (&bob, "Bob")] {
+            rpc_ok(
+                &store,
+                "peer.add",
+                serde_json::json!({"id": who.peer_id(), "name": name, "endpoint_id": endpoint_of(who).to_string()}),
+            );
+            chat_grant(&store, &who.peer_id());
+        }
+        let room = random_room_id();
+        rpc_ok(
+            &store,
+            "room.create",
+            serde_json::json!({"id": room, "name": "Crew", "members": [bob.peer_id()]}),
+        );
+        let inside = dispatch(signed_text(&bob, "k1", "hello", "k1", Some(&room)), &store);
+        assert_eq!(result_of(&inside)["status"], "delivered");
+        let outside = dispatch(signed_text(&ann, "k2", "hello", "k2", Some(&room)), &store);
+        assert!(!outside.ok, "not in the group: {outside:?}");
+        // One to one she is a contact as before.
+        let direct = dispatch(signed_text(&ann, "k3", "hello", "k3", None), &store);
+        assert_eq!(result_of(&direct)["status"], "delivered");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WARNING: Regression Zone. A change to a group goes out as the whole
+    /// group, and each device keeps whichever came last. This test plays the
+    /// apps' part: two members rename at once, then each applies the other's
+    /// group as it arrives (`room.update`). They end up with each other's
+    /// name. Nothing in a room says which change is newer. Expected to fail
+    /// until changes carry an order every device agrees on
+    /// (fix/group-membership, DESIGN.md), which replaces this exchange.
+    #[test]
+    fn two_renames_at_once_end_the_same_everywhere() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let room = random_room_id();
+        let dir = temp_dir("group-rename");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let bob = idfon_core::IdentityKey::generate();
+        met_in_a_group(&store, &bob, "Bob", &room);
+        rpc_ok(
+            &store,
+            "room.create",
+            serde_json::json!({"id": room, "name": "Crew", "members": [bob.peer_id()]}),
+        );
+        // Bob's device holds the same group; each renames before hearing of
+        // the other's.
+        let mut at_bob = group_held(&store, &room);
+        rpc_ok(
+            &store,
+            "room.update",
+            serde_json::json!({"room": room, "name": "Sailing"}),
+        );
+        at_bob.set_name(&bob.peer_id(), Some("Regatta".into())).unwrap();
+        // The states cross.
+        let from_ann = group_held(&store, &room);
+        let taken = dispatch(group_state_from(&bob, &at_bob, "s1"), &store);
+        assert_eq!(result_of(&taken)["status"], "delivered");
+        at_bob.merge(&from_ann, u64::MAX);
+        let at_ann = group_held(&store, &room);
+        assert_eq!(at_ann.name, at_bob.name, "one group, one name");
+        assert_eq!(at_ann.digest(), at_bob.digest());
+        let name = store.lock().unwrap().rooms[0].name.clone();
+        assert_eq!(name, at_bob.name.v, "and the room shows it");
+        assert!(
+            events_of(&store, "message.received").is_empty(),
+            "a state is never a chat message"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn group_held(store: &Arc<Mutex<Store>>, room: &str) -> idfon_core::group::GroupState {
+        groups::held(&store.lock().unwrap(), "default", room)
+            .cloned()
+            .expect("the group is held")
+    }
+
+    /// `state` as its member `from` sends it.
+    fn group_state_from(from: &idfon_core::IdentityKey, state: &idfon_core::group::GroupState, id: &str) -> Request {
+        signed_text(from, id, &state.encode().unwrap(), id, Some(&state.id))
+    }
+
     /// `access.revoke` turned them away: no request, whether they were a
     /// contact or only a group's, and a group they are let into later doesn't
     /// undo it. Someone never granted anything is refused as before.
@@ -16683,6 +17005,7 @@ mod tests {
             identity: DEFAULT_IDENTITY.into(),
             peer_id: eve.peer_id(),
             blocked_at: now(),
+            name: None,
         });
         for conversation in [None, Some(room.as_str())] {
             let sent = signed_text(&eve, "msg-e", "let me in", "ke", conversation);
@@ -23188,80 +23511,6 @@ mod tests {
     impl Drop for IntroNode {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    /// A member as a group's invite names them (`IDFON-GROUP/1`), from the
-    /// inviter's record of them, and `peer.add`'s params for that entry: what
-    /// the apps send (idfon-ios Groups.swift).
-    fn as_a_group_member(record: &idfon_protocol::Peer, name: &str) -> serde_json::Value {
-        serde_json::json!({
-            "id": record.id, "name": name, "identity": "default",
-            "endpoint_id": record.endpoint_id, "endpoint_addr": record.endpoint_addr,
-            "device_set": record.device_set})
-    }
-
-    /// Two people in Ann's group who don't know each other meet through her
-    /// invite: each phone runs its own endpoint key, so the entry must carry
-    /// the member's signed device set. Without it `peer.add` refused every
-    /// member who wasn't a contact already, and each of them had a group of
-    /// two with Ann (2026-12-18 to 2026-12-23).
-    #[test]
-    fn members_who_are_not_contacts_meet_through_the_groups_invite() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let ann = IntroNode::new("group-ann");
-        let bob = IntroNode::new("group-bob");
-        let cy = IntroNode::new("group-cy");
-        ann.know(&bob, "Bob");
-        ann.know(&cy, "Cy");
-        for node in [&ann, &bob, &cy] {
-            assert_ne!(node.peer_id, node.endpoint, "identity and endpoint keys are two");
-        }
-        // Your own entry comes from your card, which carries your set.
-        let card = ann.rpc("contact.ticket", serde_json::json!({}));
-        assert!(card["device_set"].as_str().is_some_and(|set| set.starts_with("d1.")));
-
-        let room = random_room_id();
-        for (phone, met, name) in [(&bob, &cy, "Cy"), (&cy, &bob, "Bob")] {
-            let entry = as_a_group_member(&ann.peer(&met.peer_id), name);
-            let mut bare = entry.clone();
-            bare["device_set"] = serde_json::Value::Null;
-            assert!(phone.error("peer.add", bare).contains("did not sign"));
-            // The inviter's word is not enough: another device's endpoint.
-            let mut forged = entry.clone();
-            forged["endpoint_id"] = ann.endpoint.clone().into();
-            forged["endpoint_addr"] = serde_json::Value::Null;
-            phone.error("peer.add", forged);
-            phone.rpc("peer.add", entry);
-            for capability in ["message.send", "message.receive"] {
-                phone.rpc(
-                    "access.grant",
-                    serde_json::json!({"identity": "default", "subject": met.peer_id,
-                        "capability": capability, "conversation": room}),
-                );
-            }
-            phone.rpc(
-                "room.join",
-                serde_json::json!({"room": room, "kind": "group", "members": [met.peer_id]}),
-            );
-        }
-        for (from, to) in [(&bob, &cy), (&cy, &bob)] {
-            from.rpc(
-                "room.send",
-                serde_json::json!({"room": room, "text": "hello", "idempotency_key": "k", "durable": true}),
-            );
-            let mut sent = Vec::new();
-            wait_until(&runtime, "the message leaves", || {
-                sent.extend(from.fake.take_sent_to());
-                !sent.is_empty()
-            });
-            let (target, envelope) = sent.remove(0);
-            assert_eq!(target, to.endpoint, "to the other's device");
-            let mut params = serde_json::to_value(&envelope).unwrap();
-            params["identity"] = "default".into();
-            params[REMOTE_ID_PARAM] = from.endpoint.clone().into();
-            assert_eq!(to.rpc("message.receive", params)["status"], "delivered");
         }
     }
 

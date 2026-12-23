@@ -53,6 +53,7 @@ const B_NEW_PORT: u16 = 47_102;
 fn message(id: &str) -> MessageEnvelope {
     MessageEnvelope {
         device_set: None,
+        group_digest: None,
         message_id: id.into(),
         sender: PeerAuth {
             peer_id: "peer".into(),

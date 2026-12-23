@@ -127,6 +127,12 @@ pub struct MessageEnvelope {
     /// learns the sender's new phone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_set: Option<String>,
+    /// For a message in a group (docs/protocol.md "Groups"): the digest of
+    /// the sender's copy of the group's state. Outside the message signature
+    /// like `trace`; a receiver whose own differs sends its state. Older
+    /// receivers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1001,6 +1007,12 @@ pub struct Room {
     /// a session follows its starter's value (`room_call`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_auto_close: Option<bool>,
+    /// A group's photo, as a tag of its bytes (fetch with `room.photo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<String>,
+    /// A group: this identity's account id in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub me: Option<String>,
 }
 
 impl Room {
@@ -1262,6 +1274,7 @@ mod tests {
     fn message_envelope_round_trips_with_authentication_fields() {
         let message = MessageEnvelope {
             device_set: None,
+            group_digest: None,
             message_id: "msg_1".into(),
             sender: PeerAuth {
                 peer_id: "alice".into(),
