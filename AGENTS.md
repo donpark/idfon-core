@@ -379,6 +379,12 @@ reach, design the authorization first and add a negative test.
   call. Tests: `only_entries_this_daemon_made_are_revoked`,
   `nothing_changes_at_the_relay_without_its_list`,
   `people_and_devices_that_come_in_a_message_wake_the_enrollment`.
+- **A failed start or accept does not outlast its cause.** An identity whose
+  endpoint did not start is tried again until it runs (`start_identities`),
+  and running out of descriptors for a moment does not end the daemon with
+  its calls (`next_client`). Tests:
+  `an_identity_that_did_not_start_is_tried_again`,
+  `running_out_of_descriptors_does_not_end_the_daemon`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

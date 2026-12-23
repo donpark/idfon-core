@@ -149,6 +149,9 @@ struct RunScoped {
     outbox_rounds: HashSet<OutboxQueue>,
     /// The outbox clock (`OUTBOX_TICK`), dropped (aborted) with the run.
     outbox_ticker: Option<AbortOnDrop>,
+    /// Starts the identities whose endpoints failed to at launch
+    /// (`start_identities`); ends once all run.
+    identity_retries: Option<AbortOnDrop>,
 }
 
 impl std::fmt::Debug for RunScoped {
@@ -163,6 +166,7 @@ impl std::fmt::Debug for RunScoped {
             .field("live", &self.live.len())
             .field("outbox_rounds", &self.outbox_rounds.len())
             .field("outbox_ticker", &self.outbox_ticker.is_some())
+            .field("identity_retries", &self.identity_retries.is_some())
             .finish()
     }
 }
@@ -227,16 +231,6 @@ impl TransportMode {
             Self::Iroh(manager) => manager.current(identity),
             Self::Fake(_) => None,
         }
-    }
-
-    async fn add_identity(&self, identity: &str, key: [u8; 32]) -> io::Result<String> {
-        let Self::Iroh(manager) = self else {
-            // The fake transport binds no endpoints (tests, `--transport
-            // fake`); every identity being live at startup (D20) is a no-op
-            // for it, not an error.
-            return Ok(String::new());
-        };
-        manager.add_identity(identity, key).await.map_err(io::Error::other)
     }
 
     fn ensure_identity(&self, identity: &str, key: [u8; 32]) -> io::Result<Option<String>> {
@@ -1960,7 +1954,7 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // The endpoint key is separate from the identity (account) signing key for
     // identities created since the split; older ones fall back to the identity
     // key so their endpoint id — and peers' records — do not change.
-    let bound_keys: Vec<(String, [u8; 32])> = {
+    let in_use: Vec<String> = {
         let state = store.lock().expect("store mutex poisoned");
         // The named identity always binds; the anonymous one only once
         // someone can reach it (`Store::identity_in_use`), so a phone that
@@ -1969,12 +1963,7 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             .identities
             .iter()
             .filter(|identity| state.identity_in_use(&identity.id))
-            .filter_map(|identity| {
-                state
-                    .endpoint_key(&identity.id)
-                    .ok()
-                    .map(|key| (identity.id.clone(), key.secret_bytes()))
-            })
+            .map(|identity| identity.id.clone())
             .collect()
     };
     // On iroh, the other identities start below through
@@ -1997,10 +1986,8 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
         };
         store.lock().expect("store mutex poisoned").run.ticker = Some(AbortOnDrop::new(ticker));
     }
-    let (wired_here, started_live): (Vec<_>, Vec<_>) = bound_keys.iter().partition(|(id, _)| !iroh || id == "default");
-    for (identity, key) in wired_here.iter().filter(|(id, _)| id != "default") {
-        transport.add_identity(identity, *key).await?;
-    }
+    let (wired_here, started_live): (Vec<_>, Vec<_>) =
+        in_use.into_iter().partition(|id| !iroh || id == DEFAULT_IDENTITY);
     if let TransportMode::Iroh(manager) = transport.as_ref() {
         let mut state = store.lock().expect("store mutex poisoned");
         for identity in &mut state.identities {
@@ -2024,25 +2011,18 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     // `mcp.configure` value), so runtime configuration needs no
     // re-registration. The env var keeps the C ABI unchanged (same precedent
     // as IDFON_IDLE_EXIT_SECS).
-    for (identity, _) in &wired_here {
+    for identity in &wired_here {
         wire_identity(Arc::clone(&transport), Arc::clone(&store), identity.clone());
         wire_sync_identity(Arc::clone(&transport), Arc::clone(&store), identity.clone()).await;
     }
     // Blobs from an earlier run stay fetchable: serve the store on every
     // identity endpoint now, not only after this run's first `put`.
     if let TransportMode::Iroh(manager) = transport.as_ref() {
-        for (identity, _) in &wired_here {
+        for identity in &wired_here {
             serve_stored_blobs(&data_dir, manager, identity);
         }
     }
-    for (identity, _) in started_live {
-        let (store, transport, identity) = (Arc::clone(&store), Arc::clone(&transport), identity.clone());
-        // On a runtime worker: it blocks in place.
-        let started = tokio::spawn(async move { ensure_identity_live(&store, &transport, &identity) }).await;
-        if let Ok(Err(error)) | Err(error) = started.map_err(io::Error::other) {
-            tracing::warn!(target: "idfon.daemon", "an identity endpoint did not start: {error}");
-        }
-    }
+    start_identities(&store, &transport, started_live, IDENTITY_RETRY_FIRST).await;
     resume_pending_operations(Arc::clone(&store), Arc::clone(&transport));
     if iroh {
         // The outbox clock: a queue whose head's put-off ran out goes again.
@@ -2101,14 +2081,21 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     let serving = async {
         match listener {
             Some(listener) => {
-                accept_loop(
+                let ended = accept_loop(
                     listener,
                     store,
                     transport,
                     Arc::clone(&shutdown),
                     Arc::clone(&connections),
                 )
-                .await
+                .await;
+                match ended {
+                    Err(error) if !SOCKET_REQUIRED => {
+                        tracing::warn!(target: "idfon.daemon", error = %error, "the RPC socket ended; serving in-process callers only");
+                        std::future::pending().await
+                    }
+                    ended => ended,
+                }
             }
             // No socket (`listen`): in-process callers are all there is.
             None => std::future::pending().await,
@@ -2154,6 +2141,39 @@ fn listen(socket: &Path, required: bool) -> io::Result<Option<UnixListener>> {
     }
 }
 
+/// How long accepting pauses when the system is out of what it needs: the
+/// client stays in the listener's queue meanwhile, so an error returns at
+/// once, over and over.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(200);
+
+/// The next client. Running out of descriptors or memory for a moment is
+/// waited out: returned, it ended the daemon, its calls and transfers with
+/// it. Any other error means the listener itself is gone.
+async fn next_client<T, F>(mut accept: impl FnMut() -> F) -> io::Result<T>
+where
+    F: std::future::Future<Output = io::Result<T>>,
+{
+    let mut failing = false;
+    loop {
+        match accept().await {
+            Ok(client) => return Ok(client),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED | libc::EINTR)
+                ) =>
+            {
+                // Once, not five times a second.
+                if !std::mem::replace(&mut failing, true) {
+                    tracing::warn!(target: "idfon.daemon", error = %error, "accepting a client failed; trying again");
+                }
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn accept_loop(
     listener: UnixListener,
     store: Arc<Mutex<Store>>,
@@ -2162,7 +2182,7 @@ async fn accept_loop(
     connections: Arc<AtomicUsize>,
 ) -> io::Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = next_client(|| listener.accept()).await?;
         let store = Arc::clone(&store);
         let transport = Arc::clone(&transport);
         let shutdown = Arc::clone(&shutdown);
@@ -3797,6 +3817,60 @@ fn ensure_identity_live(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode
     relay_auth::poke();
     tracing::info!(target: "idfon.daemon", identity, "identity endpoint started");
     Ok(())
+}
+
+/// The first wait before an identity whose endpoint did not start is tried
+/// again; each further one doubles it, up to [`IDENTITY_RETRY_MAX`].
+const IDENTITY_RETRY_FIRST: Duration = Duration::from_secs(5);
+const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Starts `identities`' endpoints at launch. One that fails (no socket to be
+/// had, a key that cannot be read yet) is tried again until it runs: nothing
+/// else starts it before the owner uses that identity, and until then
+/// everyone who holds its card cannot reach them.
+async fn start_identities(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    identities: Vec<String>,
+    first_retry: Duration,
+) {
+    let mut waiting = start_each_identity(store, transport, identities).await;
+    if waiting.is_empty() {
+        return;
+    }
+    let retries = {
+        let (store, transport) = (Arc::clone(store), Arc::clone(transport));
+        tokio::spawn(async move {
+            let mut pause = first_retry;
+            while !waiting.is_empty() {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(IDENTITY_RETRY_MAX);
+                waiting = start_each_identity(&store, &transport, waiting).await;
+            }
+        })
+    };
+    store.lock().expect("store mutex poisoned").run.identity_retries = Some(AbortOnDrop::new(retries));
+}
+
+/// Starts each of `identities`' endpoints; the ones that did not start.
+async fn start_each_identity(
+    store: &Arc<Mutex<Store>>,
+    transport: &Arc<TransportMode>,
+    identities: Vec<String>,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    for identity in identities {
+        let started = tokio::spawn({
+            let (store, transport, identity) = (Arc::clone(store), Arc::clone(transport), identity.clone());
+            // On a runtime worker: it blocks in place.
+            async move { ensure_identity_live(&store, &transport, &identity) }
+        });
+        if let Err(error) = started.await.map_err(io::Error::other).flatten() {
+            tracing::warn!(target: "idfon.daemon", %identity, "an identity endpoint did not start; will retry: {error}");
+            failed.push(identity);
+        }
+    }
+    failed
 }
 
 /// Before an identity's own card leaves the device (`contact.export`,
@@ -13981,7 +14055,7 @@ mod tests {
     /// through the real `media.resource.put` (what the agent bridge does), and a
     /// granted peer fetches it through the loopback gateway by account handle —
     /// no registration step anywhere.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn peer_fetches_a_shared_file_through_the_gateway() {
         no_relay();
         let producer_dir = temp_dir("artifact-producer");
@@ -13994,7 +14068,7 @@ mod tests {
         )
         .await;
 
-        producer_transport.add_identity("e2e", [43; 32]).await.unwrap();
+        producer_transport.ensure_identity("e2e", [43; 32]).unwrap();
         let producer = producer_transport
             .current_transport("e2e")
             .expect("producer transport bound");
@@ -18660,6 +18734,48 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An identity whose endpoint failed at launch stayed off until its owner
+    /// used it: whoever held its card could not reach them. It is tried again
+    /// until it runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_did_not_start_is_tried_again() {
+        no_relay();
+        let dir = temp_dir("start-again");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let manager = Arc::new(idfon_core::transport::TransportManager::bind(None, None).await.unwrap());
+        let transport = Arc::new(TransportMode::Iroh(Arc::clone(&manager)));
+        // Its key cannot be read yet.
+        let key_file = dir.join(format!("endpoint-{ANONYMOUS_IDENTITY}.key"));
+        let key = std::fs::read(&key_file).unwrap();
+        std::fs::write(&key_file, "").unwrap();
+        start_identities(
+            &store,
+            &transport,
+            vec![ANONYMOUS_IDENTITY.into()],
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(manager.current(ANONYMOUS_IDENTITY).is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(&key_file, key).unwrap();
+        assert!(
+            eventually(Duration::from_secs(10), || manager
+                .current(ANONYMOUS_IDENTITY)
+                .is_some())
+            .await
+        );
+        let done = || {
+            let state = store.lock().unwrap();
+            state
+                .run
+                .identity_retries
+                .as_ref()
+                .is_some_and(AbortOnDrop::is_finished)
+        };
+        assert!(eventually(Duration::from_secs(10), done).await, "then it is left alone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Polls `done` every 20 ms for up to `limit`.
     async fn eventually(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         let started = std::time::Instant::now();
@@ -18772,7 +18888,7 @@ mod tests {
         assert!(!store.lock().unwrap().run.gossip.contains_key(key));
         // Its endpoint comes up a few retries later.
         tokio::time::sleep(GOSSIP_REJOIN_PAUSE * 4).await;
-        transport.add_identity("later", [53; 32]).await.unwrap();
+        transport.ensure_identity("later", [53; 32]).unwrap();
         let joined = eventually(Duration::from_secs(10), || {
             let state = store.lock().unwrap();
             state.run.gossip.get(key).is_some_and(|topic| !topic.task.is_finished())
@@ -18852,6 +18968,23 @@ mod tests {
         drop(ended);
         assert!(listed().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An `accept` that failed for lack of descriptors ended the daemon, and
+    /// the calls it carried. It is tried again; a listener that is gone still
+    /// ends it, so whoever runs the daemon starts a new one.
+    #[tokio::test]
+    async fn running_out_of_descriptors_does_not_end_the_daemon() {
+        let mut answers = vec![
+            Ok("a client"),
+            Err(libc::ECONNABORTED),
+            Err(libc::ENFILE),
+            Err(libc::EMFILE),
+        ];
+        let next = next_client(|| std::future::ready(answers.pop().unwrap().map_err(io::Error::from_raw_os_error)));
+        assert_eq!(next.await.unwrap(), "a client");
+        let gone = || std::future::ready(Err::<(), _>(io::Error::from_raw_os_error(libc::EBADF)));
+        assert_eq!(next_client(gone).await.unwrap_err().raw_os_error(), Some(libc::EBADF));
     }
 
     #[tokio::test(flavor = "multi_thread")]
