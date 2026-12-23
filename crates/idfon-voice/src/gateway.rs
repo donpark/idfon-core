@@ -21,6 +21,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::http::truncate;
 use crate::stub::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
 use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
@@ -320,23 +321,9 @@ impl TtsSession for GatewayTts {
     }
 }
 
-fn truncate(text: &str) -> String {
-    const MAX: usize = 200;
-    if text.len() <= MAX {
-        return text.to_string();
-    }
-    format!("{}…", &text[..MAX])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn truncate_caps_error_bodies() {
-        assert_eq!(truncate("short"), "short");
-        assert!(truncate(&"x".repeat(500)).chars().count() <= 201);
-    }
 
     #[test]
     fn profile_from_config_names_provider() {
