@@ -430,7 +430,7 @@ as `contact.request` (see "Contact requests").
 | method | params | result |
 |---|---|---|
 | `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor, or later than the newest (a cursor saved from another store, e.g. before an iCloud restore), → `cursor_too_old` error, whose message names the cursor: read again without `after`; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive, and stops after an error. A page carries at most about 1 MiB of events (a response is one frame) and always at least one: with `after`, the oldest ones after the cursor; without, the newest ones. `more: true` says matching events were left out: read on with `after` = the last event's cursor. `cursor` is how far the page read, events that did not match included: pass it as the next `after`, or a filter that rarely matches falls behind the retained history. An event no frame can carry arrives with `data` = `{ "oversized": true }`. |
-| `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event, or `{ events: [] }` on timeout (success — not an error) |
+| `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event as soon as it is added, or `{ events: [] }` on timeout (success — not an error) |
 
 ### Operations
 
