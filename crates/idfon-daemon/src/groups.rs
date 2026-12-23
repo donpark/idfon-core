@@ -1539,11 +1539,8 @@ pub(super) fn unblock(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
         return refuse(request, ErrorCode::InvalidRequest, "peer_id is required");
     };
     let mut state = store.lock().expect("store mutex poisoned");
-    let before = state.blocked_senders.len();
-    state.blocked_senders.retain(|blocked| blocked.peer_id != peer);
-    let unblocked = state.blocked_senders.len() != before;
+    let unblocked = lift_blocks(&mut state, &peer);
     if unblocked {
-        block_changed(&mut state, &peer, "peer.unblocked");
         if let Err(error) = state.save(&state.data_dir) {
             return not_saved(request, &error);
         }
@@ -1551,6 +1548,18 @@ pub(super) fn unblock(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     drop(state);
     room_calls::flush_live(store);
     success(request, serde_json::json!({"peer_id": peer, "unblocked": unblocked}))
+}
+
+/// Ends every block of `peer`, whichever identity it was made for; false when
+/// there was none. The caller saves, and flushes the live rooms.
+pub(super) fn lift_blocks(state: &mut Store, peer: &str) -> bool {
+    let before = state.blocked_senders.len();
+    state.blocked_senders.retain(|blocked| blocked.peer_id != peer);
+    let lifted = state.blocked_senders.len() != before;
+    if lifted {
+        block_changed(state, peer, "peer.unblocked");
+    }
+    lifted
 }
 
 fn block_changed(state: &mut Store, peer: &str, event: &str) {

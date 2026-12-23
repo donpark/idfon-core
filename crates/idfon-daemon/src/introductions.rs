@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use idfon_protocol::intro::{parse_share, share_label, MAX_INTRO_NOTE_CHARS};
 use idfon_protocol::{AddLink, ErrorCode, Introduction, Request, RequestIntroduction, Response};
 
-use super::{error_response, now, request_identity, request_text, success, Store};
+use super::{error_response, groups, now, request_identity, request_text, success, Store};
 
 /// An introduction token this identity attaches to every message it sends a
 /// contact until a message from that contact arrives (persisted).
@@ -41,11 +41,14 @@ pub(crate) fn is_valid_for(intro: &Introduction, subject: &str, recipient: &str)
         && intro.recipient.as_deref().is_none_or(|bound| bound == recipient)
 }
 
+/// Someone they added themselves: a person known only from a group vouches
+/// for nobody.
 fn is_contact(state: &Store, identity: &str, peer_id: &str) -> bool {
     state
         .peers
         .iter()
         .any(|peer| peer.identity == identity && peer.id == peer_id)
+        && !groups::is_group_only(state, identity, peer_id)
 }
 
 /// The token to attach to a message to `peer_id`, if one is pending.

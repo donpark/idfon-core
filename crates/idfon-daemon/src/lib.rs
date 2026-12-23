@@ -10676,13 +10676,11 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         );
     }
     groups::set_group_only(&mut state, &peer.identity, &peer.id, group_only);
-    // Adding someone deliberately overrides an earlier block of their
-    // requests; the daemon making a peer of a group's member does not.
-    if !group_only {
-        state
-            .blocked_senders
-            .retain(|blocked| !(blocked.identity == peer.identity && blocked.peer_id == peer.id));
-    }
+    // Adding someone deliberately ends an earlier block of them, `peer.block`'s
+    // for every identity too: left in place, the new contact was hidden and
+    // everything they sent dropped. The daemon making a peer of a group's
+    // member ends none.
+    let unblocked = !group_only && groups::lift_blocks(&mut state, &peer.id);
     state
         .peers
         .retain(|candidate| !(candidate.identity == peer.identity && candidate.id == peer.id));
@@ -10812,6 +10810,9 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         );
     }
     drop(state);
+    if unblocked {
+        room_calls::flush_live(store);
+    }
     // A contact bound to the anonymous identity reaches it on its own
     // endpoint, which starts now if it hasn't. The contact is stored either
     // way; a retry of the same add starts the endpoint again.
@@ -23484,6 +23485,12 @@ mod tests {
         assert_eq!(seen["intro"]["introducer_name"], "intro-don");
         assert_eq!(seen["intro"]["note"], "Stella does our taxes");
         assert_eq!(seen["intro"]["mutual"], true);
+        // Someone Bob knows from a group only vouches for nobody.
+        let known_from_a_group = |only: bool| {
+            groups::set_group_only(&mut bob.store.lock().unwrap(), "default", &don.peer_id, only);
+            bob.rpc("contact.inspect", serde_json::json!({"link": link}))["intro"]["introducer_is_contact"] == false
+        };
+        assert!(known_from_a_group(true) && !known_from_a_group(false));
         // The universal-link form reads the same.
         let universal = link.replace("idfon://add/", "https://idfon.net/go/add/");
         assert_eq!(bob.rpc("contact.inspect", serde_json::json!({"link": universal})), seen);
