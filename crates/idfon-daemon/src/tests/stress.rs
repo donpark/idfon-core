@@ -91,6 +91,11 @@ fn messages() {
         "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=t\naudio_codec=opus\n",
     ];
     let address = format!(r#"{{"id":"{endpoint}","addrs":[{{"Ip":"192.0.2.7:4433"}}]}}"#);
+    // As they are, once: on a busy computer the rounds end before a contact's
+    // and a stranger's message have both got through.
+    for (who, id) in [(&contact, "plain-1"), (&stranger, "plain-2")] {
+        assert!(dispatch(signed_text(who, id, "hello", id, None), &store).ok);
+    }
     let round = std::cell::Cell::new(0u64);
     idfon_stress::rounds("received messages", |rng| {
         let sender = if rng.one_in(4) { &stranger } else { &contact };

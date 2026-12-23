@@ -86,7 +86,7 @@ pub fn peer_param_key(method: &str) -> Option<&'static str> {
         "peer.add" | "peer.update" | "peer.remove" | "peer.resolve" | "peer.show" | "peer.status"
         | "peer.device.add" | "peer.device.update" | "peer.device.remove" | "web.url" | "contact.introduce" => "ref",
         "message.send" | "mcp.listen" | "live.dial" | "operation.find" => "to",
-        "access.check" | "access.grant" | "access.revoke" | "access.ticket" => "subject",
+        "access.check" | "access.grant" | "access.list" | "access.revoke" | "access.ticket" => "subject",
         "live.answer" => "from",
         _ => return None,
     })
@@ -562,6 +562,11 @@ methods! {
         #[serde(rename = "subject", alias = "peer")]
         pub peer: String,
         pub capability: String,
+    }
+    // Every contact's, or one's.
+    "access.list" => AccessList {
+        #[serde(rename = "subject", alias = "peer", default, skip_serializing_if = "Option::is_none")]
+        pub peer: Option<String>,
     }
     "access.ticket" => AccessTicket {
         #[serde(rename = "subject", alias = "peer")]

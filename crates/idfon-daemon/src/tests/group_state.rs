@@ -650,6 +650,46 @@ fn marking_does_not_undo_a_revoke() {
     assert!(!receives);
 }
 
+/// The same for someone known from the group only, whose one grant is for that
+/// group: its next change gave it back.
+#[test]
+fn a_group_change_does_not_undo_a_revoke_of_someone_known_from_it() {
+    let ann = Box::new("group-revoked-stranger");
+    let (bob, eve) = (ann.contact("Bob"), idfon_core::IdentityKey::generate());
+    let room = ann.group(&[&bob]);
+    let endpoint = endpoint_of(&eve);
+    ann.rpc(
+        "peer.add",
+        serde_json::json!({"id": eve.peer_id(), "name": "Eve", "group_only": true,
+            "endpoint_id": endpoint.to_string(),
+            "endpoint_addr": serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap()}),
+    );
+    ann.rpc(
+        "room.add",
+        serde_json::json!({"room": room, "members": [eve.peer_id()]}),
+    );
+    let may_write = || {
+        has_grant_for_conversation(
+            &ann.store.lock().unwrap(),
+            "default",
+            &eve.peer_id(),
+            &idfon_protocol::Capability::MessageReceive,
+            Some(&room),
+        )
+    };
+    assert!(may_write());
+    let right = serde_json::json!({"subject": eve.peer_id(), "capability": "message.receive"});
+    ann.rpc("access.revoke", right.clone());
+    assert!(!may_write());
+    ann.rpc("room.update", serde_json::json!({"room": room, "name": "Next"}));
+    assert!(!may_write(), "the group's next change gave it back");
+    let response = ann.hears(&eve, "hello all", Some(&room), None);
+    assert!(!response.ok, "{response:?}");
+    // Given back by the owner, it counts again.
+    ann.rpc("access.grant", right);
+    assert!(may_write());
+}
+
 /// A state is kept to be sent, not as history: with a photo, every change
 /// went into the store once more per member. A message stays.
 #[test]
@@ -1133,11 +1173,21 @@ fn members_who_are_not_contacts_meet_through_the_groups_state() {
             );
         }
     }
-    // Everything sent goes where it is addressed, until nothing is.
+    // Everything sent goes where it is addressed, until nothing is, or waits
+    // to be (on a busy computer a send takes longer than any silence).
+    let waits = |node: &IntroNode| {
+        let state = node.store.lock().unwrap();
+        groups::sends_wait(&state)
+            || state
+                .operations
+                .iter()
+                .any(|operation| groups::pending(&operation.status))
+    };
     let carry = || {
         let mut quiet = 0;
+        let started = std::time::Instant::now();
         while quiet < 15 {
-            let mut moved = false;
+            let mut moved = started.elapsed() < Duration::from_secs(30) && nodes.into_iter().any(waits);
             for from in nodes {
                 for (target, envelope) in from.fake.take_sent_to() {
                     let Some(to) = nodes.iter().find(|node| node.endpoint == target) else {
