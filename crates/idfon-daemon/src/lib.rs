@@ -4981,7 +4981,7 @@ fn authorize_resource_read(
     ticket: Option<&str>,
 ) -> Result<Option<String>, AxumResponse> {
     if let Some(raw) = ticket {
-        return match ticket_authorizes(state, remote, raw, path) {
+        return match ticket_authorizes(state, raw, path) {
             Some(ticket) => Ok(ticket.path_scope().map(str::to_owned)),
             None => Err((StatusCode::FORBIDDEN, "resource ticket not authorized").into_response()),
         };
@@ -5008,27 +5008,25 @@ fn authorize_resource_read(
 /// The ticket in `raw`, when it is a valid, unexpired and unrevoked
 /// `resource.read` ticket whose path prefix covers `path`, issued either by
 /// this peer or by a contact this peer granted `resource.read` (a delegate,
-/// e.g. the edge). One that names nobody is a bearer ticket; one that names
-/// its holder works only from the holder's own device (`remote`), so not
-/// through an edge.
-fn ticket_authorizes(
-    state: &ProviderState,
-    remote: &str,
-    raw: &str,
-    path: &str,
-) -> Option<idfon_core::CapabilityTicket> {
+/// e.g. the edge).
+///
+/// WARNING: Regression Zone. It is a bearer ticket, also when it names its
+/// holder: a page opened through an edge arrives from the edge's endpoint with
+/// the reader's ticket, so never compare the subject with the caller's
+/// endpoint (idfon-edge docs/idfon-edge.md "P3"; idfon-sdk
+/// `scripts/edge-e2e.sh`). What its holder may no longer read ends it instead.
+fn ticket_authorizes(state: &ProviderState, raw: &str, path: &str) -> Option<idfon_core::CapabilityTicket> {
     // Decoding verifies the issuer's signature.
     let ticket = idfon_core::CapabilityTicket::decode(raw.trim()).ok()?;
     let issuer = ticket.issuer();
     let store = state.store.lock().expect("store mutex poisoned");
-    if let Some(holder) = ticket.subject() {
-        let from_holder = store
-            .peers
-            .iter()
-            .any(|peer| peer.identity == state.identity && peer.id == holder && peer.knows_endpoint(remote));
-        if !from_holder && holder != remote {
-            return None;
-        }
+    let resource_read = idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ);
+    // Taking the right back from its holder takes back the ticket.
+    if ticket
+        .subject()
+        .is_some_and(|holder| revoked_here(&store, &state.identity, &holder, &resource_read))
+    {
+        return None;
     }
     // For one conversation, and a file is in none.
     if ticket.conversation().is_some() {
@@ -5047,20 +5045,11 @@ fn ticket_authorizes(
             .peers
             .iter()
             .any(|peer| peer.identity == state.identity && (peer.id == issuer || peer.knows_endpoint(&issuer)));
-        if !is_contact
-            || !has_grant(
-                &store,
-                &state.identity,
-                &issuer,
-                &idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ),
-            )
-        {
+        if !is_contact || !has_grant(&store, &state.identity, &issuer, &resource_read) {
             return None;
         }
     }
-    let reads = ticket
-        .capabilities()
-        .contains(&idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ));
+    let reads = ticket.capabilities().contains(&resource_read);
     let in_scope = ticket
         .path_scope()
         .is_none_or(|scope| idfon_core::path_in_scope(path, scope));
@@ -13092,7 +13081,7 @@ mod tests {
 
     /// A ticket in some stranger's hands.
     fn ticket_reads(state: &ProviderState, raw: &str, path: &str) -> bool {
-        ticket_authorizes(state, "a-stranger", raw, path).is_some()
+        ticket_authorizes(state, raw, path).is_some()
     }
 
     #[test]
@@ -13203,19 +13192,17 @@ mod tests {
     }
 
     /// Security review 2026-11-26 H4: `/fs` never looked at who a ticket was
-    /// for, so one made out to Alice worked for whoever had a copy.
+    /// for, so it outlived what its holder was allowed. (Its first fix took
+    /// it from the holder's own device only, which closed every page opened
+    /// through an edge.)
     #[test]
-    fn a_ticket_that_names_its_holder_reads_only_from_their_device() {
+    fn a_ticket_works_through_an_edge_until_its_holder_is_revoked() {
         let dir = temp_dir("resource-ticket-holder");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let owner = idfon_core::IdentityKey::generate();
         let alice = idfon_core::IdentityKey::generate().peer_id();
-        let device = idfon_core::IdentityKey::generate().peer_id();
-        let mut peer = test_peer(&alice, "default", "Alice");
-        peer.endpoint_id = Some(device.clone());
-        store.lock().unwrap().peers.push(peer);
         let state = ProviderState {
-            store,
+            store: Arc::clone(&store),
             identity: "default".into(),
             peer_id: Some(owner.peer_id()),
             root: dir.clone(),
@@ -13232,18 +13219,24 @@ mod tests {
             .unwrap()
             .token()
         };
-        let reads = |remote: &str, raw: &str| ticket_authorizes(&state, remote, raw, "/fs/x").is_some();
+        // From the edge's endpoint, which is no contact here.
+        let reads = |raw: &str| authorize_resource_read(&state, "the-edge", "/fs/x", Some(raw)).is_ok();
         let hers = ticket(Some(&alice), None);
-        assert!(reads(&device, &hers));
-        assert!(!reads("someone-else", &hers), "a copy of it");
-        assert!(
-            reads("someone-else", &ticket(None, None)),
-            "a bearer ticket names nobody"
-        );
-        assert!(
-            !reads(&device, &ticket(Some(&alice), Some("room-1"))),
-            "for a conversation"
-        );
+        assert!(reads(&hers));
+        assert!(reads(&ticket(None, None)));
+        assert!(!reads(&ticket(Some(&alice), Some("room-1"))), "for a conversation");
+
+        let mut revoked = test_grant(&alice, CAPABILITY_RESOURCE_READ);
+        revoked.revoked_at = Some("1".into());
+        store.lock().unwrap().grants.push(revoked);
+        assert!(!reads(&hers), "she may no longer read");
+        assert!(reads(&ticket(None, None)), "someone else's");
+        store
+            .lock()
+            .unwrap()
+            .grants
+            .push(test_grant(&alice, CAPABILITY_RESOURCE_READ));
+        assert!(reads(&hers), "allowed again");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -15913,7 +15906,7 @@ mod tests {
             .issue(&alice.key)
             .unwrap();
         assert!(!ticket_reads(&provider, &minted.token(), "/fs/private/x"));
-        let alice_reads = |path: &str| ticket_authorizes(&provider, &alice.id, &raw, path).is_some();
+        let alice_reads = |path: &str| ticket_authorizes(&provider, &raw, path).is_some();
         assert!(alice_reads("/fs/public/x"), "the ticket itself still reads its folder");
         assert!(!alice_reads("/fs/private/x"));
         std::fs::remove_dir_all(&alice.dir).unwrap();
