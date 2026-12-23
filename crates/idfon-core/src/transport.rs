@@ -550,12 +550,17 @@ impl IrohTransport {
             builder = builder.secret_key(SecretKey::from_bytes(&key));
         }
         if let Some(port) = port {
-            builder = builder
-                .clear_ip_transports()
-                .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
-                .map_err(|error| TransportError::Failed(error.to_string()))?
-                .bind_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
-                .map_err(|error| TransportError::Failed(error.to_string()))?;
+            let addresses: &[std::net::IpAddr] = if crate::relay::on_loopback() {
+                &[std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]
+            } else {
+                &[Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()]
+            };
+            builder = builder.clear_ip_transports();
+            for address in addresses {
+                builder = builder
+                    .bind_addr(SocketAddr::new(*address, port))
+                    .map_err(|error| TransportError::Failed(error.to_string()))?;
+            }
         }
         // Relay-only (enterprise NAT: direct UDP unavailable). Last, so it also
         // drops the pinned-port IP transports above; the endpoint then
@@ -1449,7 +1454,7 @@ mod tests {
 
     /// Direct on loopback: tests never use a public relay.
     fn no_relay() {
-        crate::relay::set_parameter_override(crate::relay::RelayConfig::disabled());
+        crate::relay::test_on_loopback();
     }
 
     #[test]

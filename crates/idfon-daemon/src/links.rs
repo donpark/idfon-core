@@ -994,11 +994,16 @@ mod tests {
         let link = idfon_protocol::vcf::add_link_from_str(body["link"].as_str().unwrap()).unwrap();
         assert_eq!(link.contact.account_id, anonymous_account);
         assert_eq!(link.contact.label.as_deref(), Some(anonymous_name.as_str()));
-        let card = serde_json::to_string(&link.contact).unwrap();
+        // The signed device set is base64: a short name can turn up in it by
+        // chance. What it signs for is checked by itself.
+        let mut contact = serde_json::to_value(&link.contact).unwrap();
+        let set = contact.as_object_mut().unwrap().remove("device_set").unwrap();
+        let set = idfon_core::devices::DeviceSet::decode(&anonymous_account, set.as_str().unwrap()).unwrap();
+        let card = format!("{contact} {:?}", set.endpoints());
         for value in &named {
             assert!(
                 !card.contains(value.as_str()),
-                "the card names the named identity: {card}"
+                "the card names the named identity ({value}): {card}"
             );
             assert!(
                 !path.contains(value.as_str()),

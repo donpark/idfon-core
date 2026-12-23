@@ -5056,7 +5056,7 @@ mod tests {
     /// Direct on loopback: tests never use a public relay. The relay
     /// selection is per process, and every test here wants the same.
     fn no_relay() {
-        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        idfon_core::relay::test_on_loopback();
     }
 
     /// Drop the shell playback callback (and the mixer that calls it).

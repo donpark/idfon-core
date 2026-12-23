@@ -94,6 +94,11 @@ startup stops only when going on would lose or replace something
 - **A database that cannot be opened stops it.** `state.db` that exists but
   does not open is an error, never "no state yet": a fresh store, or the
   older JSON export, would be saved over the real state later.
+- **One bad send or event does not stop it.** A row of `operations` or
+  `events` that no longer decodes is left out, counted in the log by
+  collection (never with what it holds), and stays in the database. A
+  contact, block or grant that doesn't decode does stop it: leaving one out
+  would change what others may do without a word (`read_rows`).
 - **A missing key stops it.** When the state records a public key for an
   identity and `identity-<id>.key` is gone, the daemon says so and exits
   instead of making a new key, which would be a new identity under the old

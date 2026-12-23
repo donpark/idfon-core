@@ -2329,6 +2329,7 @@ dependencies = [
  "idfon-h3",
  "idfon-protocol",
  "iroh",
+ "libc",
  "reqwest",
  "rustls",
  "thiserror 2.0.21",

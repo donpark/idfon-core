@@ -71,6 +71,13 @@ validated (DNS rebinding); `..` is rejected; GET only; responses carry
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a framing
 `Content-Security-Policy` (plus `Strict-Transport-Security` when TLS is on).
 
+Limits, for a gateway anyone may reach: connections in all and per public
+address, a TLS handshake that never ends, a client that stops reading, and
+(`IrohBackend::with_held_limit`, off by default) the memory that answers may
+use together. The numbers and their tests are in AGENTS.md ("Security
+invariants"). `Config::health` lets the server's own health probe answer 503
+with a few fixed words when something is wrong.
+
 `IrohBackend` is the default backend: it resolves the account ref to a dialable
 peer, then issues a `GET <path>` over HTTP/3 over iroh (`idfon/http3/1`, see
 `crates/idfon-h3`) and returns the response body and content type. The peer hosts

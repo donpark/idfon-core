@@ -134,7 +134,7 @@ mod tests {
     #[tokio::test]
     async fn router_serves_and_client_fetches_over_iroh() {
         // Direct on loopback: tests never use a public relay.
-        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        idfon_core::relay::test_on_loopback();
         let server = Arc::new(
             IrohTransport::builder()
                 .secret_key([7; 32])

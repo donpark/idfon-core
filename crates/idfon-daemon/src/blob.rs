@@ -16,6 +16,9 @@ use iroh_blobs::{
     api::remote::GetProgressItem, store::fs::FsStore, ticket::BlobTicket, BlobFormat, ALPN as BLOBS_ALPN,
 };
 
+mod forget;
+pub use forget::run_forget;
+
 /// A fetch that receives nothing for this long fails (`fetch_with`).
 const FETCH_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -108,6 +111,8 @@ async fn close_fetch_store(root: &Path) {
         store.shutdown().await
     })
     .await;
+    // Blobs forgotten while it was open.
+    forget::purge(root).await;
 }
 
 /// Shared runtime for the blocking `run_*` entry points. The blob provider's
@@ -284,6 +289,9 @@ async fn providers_with(root: &Path) -> anyhow::Result<Providers> {
         .lock()
         .await;
     if !providers.contains_key(root) {
+        // What was unsent in an earlier run goes before the store opens to
+        // stay open.
+        forget::purge(root).await;
         let store = FsStore::load(root).await?;
         providers.insert(
             root.to_path_buf(),
@@ -434,6 +442,7 @@ pub async fn fetch(
     // dial from a throwaway endpoint, as for any provider.
     let endpoint = endpoint.filter(|endpoint| endpoint.id() != ticket.addr().id);
     let guard = FetchingGuard::new(ticket.hash());
+    forget::unmark(&root, ticket.hash());
     let mut last = None;
     for attempt in 0..6 {
         if attempt > 0 {
@@ -750,7 +759,7 @@ mod tests {
     /// Direct on loopback: tests never use a public relay. The relay
     /// selection is per process; every test that binds an endpoint sets it.
     fn no_relay() {
-        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        idfon_core::relay::test_on_loopback();
     }
 
     /// Our own ticket is read from our store: no dial (which once never

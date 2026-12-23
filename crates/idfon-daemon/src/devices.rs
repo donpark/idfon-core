@@ -330,6 +330,28 @@ pub(crate) fn settle_local(
     Ok(())
 }
 
+/// Makes `endpoint` the one `peer` is dialed at first. The address stored is
+/// the old one's: `endpoint` gets its own if known, else is found by id.
+pub(crate) fn move_primary(peer: &mut Peer, endpoint: &str) {
+    if peer
+        .endpoint_id
+        .as_deref()
+        .is_some_and(|held| held.eq_ignore_ascii_case(endpoint))
+    {
+        return;
+    }
+    let known = peer
+        .devices
+        .iter()
+        .find(|device| device.endpoint_id.eq_ignore_ascii_case(endpoint));
+    let (address, at) = known.map_or((None, None), |device| {
+        (device.endpoint_addr.clone(), device.endpoint_addr_at)
+    });
+    peer.endpoint_addr_at = address.as_ref().and(at);
+    peer.endpoint_addr = address.or_else(|| id_only_addr(endpoint));
+    peer.endpoint_id = Some(endpoint.into());
+}
+
 /// Points `peer` at the endpoints `set` names, keeping what it knows of
 /// those still named. The primary stays when still named; else `via` (the
 /// device that just spoke, with its address) when named; else the set's
