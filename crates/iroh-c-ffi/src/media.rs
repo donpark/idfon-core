@@ -868,6 +868,9 @@ struct Capture {
     /// camera stays on, no frame reaches the encoder, and the camera track
     /// says `paused`.
     held: AtomicBool,
+    /// Every encoder of our video failed, and it is not set again yet
+    /// (crate::video_rate): the camera track says `paused` too.
+    video_failed: AtomicBool,
 }
 
 /// How long a camera that is on but that nobody watches keeps running
@@ -895,6 +898,7 @@ impl Capture {
             demand: Mutex::new(None),
             wanted_at: Mutex::new(None),
             held: AtomicBool::new(false),
+            video_failed: AtomicBool::new(false),
         }
     }
 
@@ -940,8 +944,9 @@ impl Capture {
         }
     }
 
-    fn video_held(&self) -> bool {
-        self.held.load(Ordering::Relaxed)
+    /// Our video is on but not going out: held back, or its encoders failed.
+    fn video_paused(&self) -> bool {
+        self.held.load(Ordering::Relaxed) || self.video_failed.load(Ordering::Relaxed)
     }
 
     fn audio_queue(&self) -> Arc<Mutex<VecDeque<f32>>> {
@@ -1176,7 +1181,7 @@ impl MediaCall {
 
     /// What our camera is, for the camera track (crate::camera).
     pub(crate) fn camera_state(&self) -> crate::camera::Camera {
-        match (self.capture.sending_video(), self.capture.video_held()) {
+        match (self.capture.sending_video(), self.capture.video_paused()) {
             (true, false) => crate::camera::Camera::On,
             (true, true) => crate::camera::Camera::Paused,
             (false, _) => crate::camera::Camera::Off,
@@ -1508,6 +1513,26 @@ pub(crate) fn call_publication(call: u64) -> Option<(Node, LocalBroadcast, BTree
         publication.broadcast().clone(),
         state.audience.get(),
     ))
+}
+
+/// Whether every encoder of call `call`'s video failed, for its camera track.
+pub(crate) fn note_video_failed(call: u64, failed: bool) {
+    if let Some(call) = lookup(call) {
+        call.capture.video_failed.store(failed, Ordering::Relaxed);
+    }
+}
+
+/// Sets the video of call `call`'s publication again, from the same camera
+/// queue and in the same tracks, after its encoders failed (crate::video_rate).
+pub(crate) fn set_video_again(call: u64, encoding: VideoEncoding) -> anyhow::Result<()> {
+    let call = lookup(call).ok_or_else(|| anyhow::anyhow!("the call is closed"))?;
+    // Under the lock, so a call that stops publishing meanwhile either closes
+    // what this set, or has it refused.
+    let state = call.state();
+    let publication = state.publication.as_ref();
+    let publication = publication.ok_or_else(|| anyhow::anyhow!("nothing is published"))?;
+    let source = shell_video_source(call.capture.clone());
+    Ok(publication.broadcast().set_video(source, encoding)?)
 }
 
 /// Each identity's plane, alive while anything holds it. Calls of one
@@ -2026,7 +2051,9 @@ fn audio_stream(
 /// and someone watches it. A frame parked while nobody watches is dropped
 /// unconverted: the encoders idle then, and so does this. It waits for a
 /// frame to be parked: every call publishes a video track, and polling for
-/// one woke the phone 100 times a second with the camera off.
+/// one woke the phone 100 times a second with the camera off. A frame that
+/// does not convert (an odd size while a window resizes, a short buffer) is
+/// skipped: ending the stream over it ended the call's video for good.
 fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
     let mut parked = capture.video_parked.subscribe();
     // A frame parked before this stream opened is its first.
@@ -2045,8 +2072,10 @@ fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
             }
             VIDEO_FRAMES_CONSUMED.fetch_add(1, Ordering::Relaxed);
             let size = Size { width, height };
-            let surface = Surface::rgba(&pixels, size).ok()?;
-            let timestamp = moq_net::Timestamp::from_micros(pts).ok()?;
+            let (Ok(surface), Ok(timestamp)) = (Surface::rgba(&pixels, size), moq_net::Timestamp::from_micros(pts))
+            else {
+                continue;
+            };
             return Some((VideoFrame::new(timestamp, surface), (capture, parked)));
         }
     }))
@@ -2417,15 +2446,13 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             // screen opens, so a room's join does not wait here.
             crate::switches::first_answer(std::time::Duration::from_millis(500)).await;
             let rungs = if room { group_video_rungs() } else { live_video_rungs() };
-            let rates = rungs
-                .iter()
-                .filter_map(|rung| Some((rung.name.clone(), rung.config.bitrate?.as_bps())))
-                .collect();
-            broadcast.set_video(shell_video_source(capture.clone()), VideoEncoding::ladder(rungs))?;
+            let encoding = VideoEncoding::ladder(rungs);
+            broadcast.set_video(shell_video_source(capture.clone()), encoding.clone())?;
             // Each rung's bitrate follows the viewer's link, or in a room
             // the upload guard (crate::video_rate).
             capture.hold_video(false);
-            crate::video_rate::start(call.id, rates, room);
+            capture.video_failed.store(false, Ordering::Relaxed);
+            crate::video_rate::start(call.id, encoding, room);
         }
         set_video_rotation(&broadcast, VIDEO_ROTATION.load(Ordering::Relaxed));
         tracing::info!(target: "idfon.media", "live track setup complete; creating ticket");
@@ -4805,7 +4832,7 @@ pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, he
     // no copy here, and the pump would drop the frame anyway.
     let targets: Vec<Arc<Capture>> = calls()
         .values()
-        .filter(|call| call.capture.sending_video() && !call.capture.video_held() && call.capture.watched())
+        .filter(|call| call.capture.sending_video() && !call.capture.video_paused() && call.capture.watched())
         .map(|call| call.capture.clone())
         .collect();
     let Some((last, rest)) = targets.split_last() else {
@@ -7957,6 +7984,184 @@ mod tests {
         assert!(dead.kick_skips_backoff(&call.call), "the next return counts again");
         dead.answer_kick(&call.call);
         assert!(!dead.kicked(&call.call) && !dead.kick_skips_backoff(&call.call));
+    }
+
+    /// A frame the encoder cannot take (an odd size while a window resizes)
+    /// is skipped; it used to end the source, and the call's video with it.
+    #[test]
+    fn a_frame_that_does_not_convert_is_skipped() {
+        let capture = Arc::new(super::Capture::new());
+        capture.video_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_watching, demand) = tokio::sync::watch::channel(true);
+        *super::lock(&capture.demand) = Some(demand);
+        let mut frames = super::video_stream(capture.clone());
+        let park = |width: u32, height: u32, len: usize| {
+            capture.park_frame(width, height, vec![0; len], 0, 0, std::time::Instant::now());
+        };
+        super::tokio_executor(async move {
+            use n0_future::StreamExt as _;
+            let mut next =
+                async |within: u64| tokio::time::timeout(std::time::Duration::from_millis(within), frames.next()).await;
+            park(5, 4, 5 * 4 * 4);
+            assert!(next(100).await.is_err(), "an odd width: skipped, the stream goes on");
+            park(4, 4, 7);
+            assert!(next(100).await.is_err(), "a short buffer");
+            park(4, 4, 4 * 4 * 4);
+            let frame = next(1_000).await.expect("in time").expect("the stream goes on");
+            assert_eq!((frame.surface.width(), frame.surface.height()), (4, 4));
+        });
+    }
+
+    /// The far side restarts its broadcast (an outage) before its camera was
+    /// ever on, and switches the camera on after: the picture still comes.
+    /// The rung it also offers in a size no app sends is not the one shown.
+    #[test]
+    #[cfg(target_os = "macos")] // Elsewhere a host may have no encoder at all.
+    fn a_watch_waiting_for_the_camera_survives_the_broadcasts_end() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        /// Pictures shown, and the longest side of any.
+        // carried-state: scope=test, ends=this test sets them to 0 first
+        static SHOWN: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+        unsafe extern "C" fn show(_: *const std::ffi::c_void, _: *const u8, len: usize, w: u32, h: u32, _: u64) {
+            if len > 0 {
+                SHOWN.0.fetch_add(1, Ordering::Relaxed);
+                SHOWN.1.fetch_max(u64::from(w.max(h)), Ordering::Relaxed);
+            }
+        }
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        let within = |secs: u64, what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "not in {secs} s: {what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        SHOWN.0.store(0, Ordering::Relaxed);
+        SHOWN.1.store(0, Ordering::Relaxed);
+        let far = tone_publisher(440.0);
+        let call = TestCall::open();
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        let ticket = std::ffi::CString::new(far.ticket.clone()).unwrap();
+        let addr = std::ffi::CString::new(far.addr.clone()).unwrap();
+        let listen =
+            super::media_live_subscribe_with_addrs(call.handle, ticket.as_c_str().into(), addr.as_c_str().into());
+        assert_eq!(listen, 0);
+        within(15, "the call plays", &|| {
+            super::media_live_state(call.handle) == super::SUB_PLAYING
+        });
+        crate::video::media_video_set_render_cb(call.handle, std::ptr::null(), show);
+        let watch = crate::video::media_video_start(call.handle, ticket.as_c_str().into());
+        assert_eq!(watch.to_str(), "ok");
+        // The watch has the audio-only catalog and waits for the camera.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        let old = far.broadcast.clone();
+        super::tokio_executor(async move { old.close() });
+        // Longer than the 3 s a broadcast's route may be gone before it reads
+        // as closed; a shorter gap it bridges by itself.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let node = far.node.clone();
+        let again = super::tokio_executor(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match super::LiveLayout::default().publish::<super::LocalBroadcast>(&node, "tone") {
+                    Ok(broadcast) => {
+                        set_tone(&broadcast, 440.0);
+                        break broadcast;
+                    }
+                    Err(error) => assert!(std::time::Instant::now() < deadline, "{error}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(SHOWN.0.load(Ordering::Relaxed), 0, "no camera yet");
+        let camera = again.clone();
+        super::tokio_executor(async move {
+            let rung = |name: &str, width: u32, height: u32, bps: u64| {
+                let mut rung = super::VideoRendition::new(name).with_size(super::Size { width, height });
+                rung.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(bps));
+                rung
+            };
+            let ladder = vec![rung("low", 640, 360, 200_000), rung("huge", 2_560, 1_440, 2_000_000)];
+            let size = super::Size {
+                width: 2_560,
+                height: 1_440,
+            };
+            let rate = moq_video::FrameRate::new(15, 1).unwrap();
+            let source = super::VideoSource::test_pattern(size, rate).expect("a picture");
+            camera
+                .set_video(source, super::VideoEncoding::ladder(ladder))
+                .expect("video");
+        });
+        within(20, "the picture shows", &|| SHOWN.0.load(Ordering::Relaxed) > 0);
+        assert_eq!(SHOWN.1.load(Ordering::Relaxed), 640, "the rung that fits");
+
+        crate::video::media_video_stop(call.handle);
+        super::media_live_unsubscribe(call.handle);
+        clear_playback_cb();
+        drop(call);
+        super::tokio_executor(async move {
+            again.close();
+            far.router.shutdown().await.ok();
+            far.node.shutdown().await;
+        });
+    }
+
+    /// Our video's encoders fail in the middle of a call: the camera track
+    /// says `paused`, and the video comes back in the same tracks.
+    #[test]
+    #[cfg(target_os = "macos")] // Elsewhere a host may have no encoder at all.
+    fn a_failed_video_is_set_again() {
+        use iroh_live::media::SlotState;
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        call.publish(AudioCodec::Opus, 48_000, 1);
+        let broadcast = call.call.state().publication.as_ref().unwrap().broadcast().clone();
+        call.call
+            .capture
+            .video_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let set = |rungs: Vec<super::VideoRendition>| {
+            let encoding = super::VideoEncoding::ladder(rungs);
+            let (broadcast, ladder, capture) = (broadcast.clone(), encoding.clone(), call.call.capture.clone());
+            super::tokio_executor(async move { broadcast.set_video(super::shell_video_source(capture), ladder) })
+                .expect("video");
+            encoding
+        };
+        let within = |secs: u64, what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "not in {secs} s: {what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let state = || broadcast.status().borrow().video.clone();
+        let rungs = || super::live_video_rungs_shaped(super::VideoCodec::H264, false);
+        let encoding = set(rungs());
+        crate::video_rate::start(call.handle, encoding, false);
+        within(10, "the video runs", &|| state() == SlotState::Running);
+        assert_eq!(call.call.camera_state(), crate::camera::Camera::On);
+
+        let mut broken = rungs();
+        for rung in &mut broken {
+            rung.config.backend = moq_video::encode::Backend::Named("none-such".into());
+        }
+        set(broken);
+        within(10, "the camera reads paused", &|| {
+            call.call.camera_state() == crate::camera::Camera::Paused
+        });
+        assert!(matches!(state(), SlotState::Failed(_)), "{:?}", state());
+        within(15, "the video runs again", &|| state() == SlotState::Running);
+        within(5, "the camera reads on", &|| {
+            call.call.camera_state() == crate::camera::Camera::On
+        });
+        super::media_live_stop(call.handle);
     }
 
     /// A tone pusher for the e2e tests: `bursts` 80 ms frames of 24 kHz mono at RMS ~0.177, a little

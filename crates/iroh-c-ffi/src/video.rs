@@ -1016,18 +1016,29 @@ async fn watch_run(
     // The publisher registers its video rendition only once the first camera
     // frame reaches the encoder, and a mic-first call may not switch the camera
     // on for a while. The first catalog is therefore audio-only or empty; wait
-    // for a rendition instead of failing on that snapshot.
+    // for a rendition (one this side shows, `ladder`) instead of failing on
+    // that snapshot.
     let mut catalog = remote.catalog();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        if catalog
-            .borrow()
-            .as_ref()
-            .is_some_and(|catalog| !catalog.video.renditions.is_empty())
-        {
+        if !ladder(&catalog.borrow()).is_empty() {
             break;
+        }
+        // WARNING: Regression Zone. The broadcast can end while this waits
+        // (an outage before the camera was ever on), and its catalog then
+        // stays as it is for good: until 2026-12-23 the wait never ended, the
+        // audio leg came back on a new session, and a camera switched on after
+        // that showed nothing until hang-up. End the run, so `video_loop`
+        // subscribes again. Check:
+        // `a_watch_waiting_for_the_camera_survives_the_broadcasts_end`.
+        if remote.is_closed() {
+            target.set_error("the broadcast ended before its video");
+            if member.is_some() {
+                render.clear();
+            }
+            return;
         }
         let _ = tokio::time::timeout(STOP_POLL, catalog.changed()).await;
     }
