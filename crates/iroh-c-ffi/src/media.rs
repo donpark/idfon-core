@@ -777,6 +777,9 @@ pub(crate) struct MediaCall {
     /// How late each peer's video reaches us, and what each viewer reports
     /// of ours (crate::forward).
     pub(crate) forward: crate::forward::Forward,
+    /// What the call shows about its quality (crate::call_quality).
+    // carried-state: scope=call, ends=the call's own field: a new call starts with nothing to say
+    pub(crate) quality: crate::call_quality::State,
     /// What we and each peer draw in the call (crate::ink).
     pub(crate) ink: crate::ink::Ink,
     /// The call's incoming video (crate::video).
@@ -1036,6 +1039,7 @@ impl MediaCall {
             av: crate::av::Clock::new(),
             audio_dry: Arc::new(AtomicU64::new(0)),
             forward: crate::forward::Forward::default(),
+            quality: crate::call_quality::State::default(),
             ink: crate::ink::Ink::default(),
             video: crate::video::CallVideo::new(),
             warm_plane: Mutex::new(None),
@@ -4175,6 +4179,9 @@ async fn subscribe_decode_once(
                     buffered_ms = playback.buffered().as_millis() as u64,
                     "audio starved"
                 );
+                if !group_leg {
+                    crate::call_quality::note(call, last_frame, |quality| quality.audio_dry(last_frame, *quiet));
+                }
             }
             crate::health::note_playout_trouble(call.id, &trouble);
             media_samples += frame_samples;

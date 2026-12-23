@@ -65,7 +65,8 @@ def load_side(run, name):
         return side
     for line in log.open(errors="replace"):
         if "per-call record" in line:
-            side["record"] = json.loads(line[line.index("{"):])
+            # The log line goes on after the record (` call=1`).
+            side["record"], _ = json.JSONDecoder().raw_decode(line[line.index("{"):])
             continue
         t = ts_ms(line)
         if "scratch sample" in line:

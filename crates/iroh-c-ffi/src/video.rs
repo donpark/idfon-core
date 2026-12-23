@@ -1312,6 +1312,12 @@ async fn play(
                     pin(&player, &abr, step, call.id);
                 }
                 if let Target::OneToOne(video) = target {
+                    let full = abr.rungs().iter().filter_map(|rung| rung.bitrate).max();
+                    crate::call_quality::note(call, now, |quality| match (cleared, sending, full) {
+                        (true, ..) => quality.no_video(),
+                        (false, Some(sending), Some(full)) => quality.video(now, sending, full),
+                        _ => {}
+                    });
                     if let Some(settled) = abr.settled_name() {
                         let mut kept = lock(&video.settled_rung);
                         if kept.as_deref() != Some(settled) {

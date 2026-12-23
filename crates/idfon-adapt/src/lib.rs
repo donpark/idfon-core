@@ -13,6 +13,7 @@
 //! - [`forward_delay`]: how late a peer's video arrives, measured by the
 //!   viewer and reported back to [`video_rate`].
 
+pub mod call_quality;
 pub mod forward_delay;
 pub mod link;
 #[cfg(feature = "sim")]

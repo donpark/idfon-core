@@ -2249,6 +2249,35 @@ Measure first — everything below needs the same instrumentation to prove out.
         for 42% less throughput. A mark says the queue is over a threshold,
         [not how much room is left](https://arxiv.org/html/2612.09183), and the
         slow router has to do the marking.
+35. **A 1:1 call says when it is poor and when the picture is on its way back
+    (2026-12-22).** A climb from the bottom takes the better part of a minute
+    (item 34), and a real call's picture had been written off before it was
+    back. So the call says so: `media_call_quality(call)` is 0 nothing, 1
+    "Poor connection", 2 "Video improving…"; `idfon_adapt::call_quality`
+    judges, one state per call, and each change logs a `call quality` line.
+    - **What it judges.** Only what this side receives: the rate the other
+      side says it sends its video at (`Forward::sending_from`, exact, five
+      times a second) and audio that ran dry (`starvations`, which leave out
+      any spell with a declared pause behind it, so a quiet far side never
+      counts).
+    - **Poor picture:** under 250 kbps for 5 s. A healthy call's rate falls
+      too, with a still picture, but never under 275 kbps for that
+      (`LOW_CAP_FLOOR`); at 300 kbps a good 90-minute call read as poor 17
+      times.
+    - **Poor audio:** 300 ms or more lost within 15 s, in at least two
+      dropouts of 40 ms or more. Counting dropouts instead would have marked
+      good calls: half of the 663 logged ones lasted 17 ms or less.
+    - **Improving:** only after poor, while the rate keeps making new highs,
+      until 90% of the top rung or 15 s without one (climbs on real calls
+      paused about that long).
+    - **Checked on real calls:** 67 logged views of calls (2026-12-03 to -22),
+      each viewer's own dropouts with the other side's rate, replayed through
+      it. 43 say nothing at all; the 90-minute call says "Poor connection"
+      for 10 s on one side and 35 s on the other, for audio that broke up; the
+      call that started this says it at 26 s and is done at 173 s, as its rate
+      reaches 2 Mbps. Check: `call_quality`'s tests, and the lab's
+      `--downlink 30:300 --download 0:40`, whose log should read `Poor`,
+      `Improving`, `Fine`.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
