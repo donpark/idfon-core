@@ -2873,9 +2873,18 @@ fn rejection(error: &io::Error) -> Option<&idfon_protocol::ApiError> {
     }
 }
 
-/// Refused for good: resending the same message gets the same answer.
+/// Refused for good: resending the same message gets the same answer. One
+/// too long to send at all is; held for another try, it kept every later
+/// message to that contact waiting behind it.
 fn refused(error: &io::Error) -> bool {
-    rejection(error).is_some_and(|error| !error.retryable)
+    too_large(error) || rejection(error).is_some_and(|error| !error.retryable)
+}
+
+fn too_large(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<idfon_core::transport::TransportError>())
+        .is_some_and(|error| matches!(error, idfon_core::transport::TransportError::MessageTooLarge))
 }
 
 /// Startup: an identity whose own devices changed since its contacts were
@@ -5796,6 +5805,18 @@ fn gossip_receive_request(content: &[u8], identity: &str, room_id: &str) -> Opti
         tracing::warn!(target: "idfon.daemon", room = %room_id, "room gossip dropped: a message not signed for this room");
         return None;
     }
+    // Its signature doesn't say when it was sent, and here any member may be
+    // passing it on: an old `leave` would take its signer out of today's
+    // call. Members send call controls to each other directly.
+    if object
+        .get("content")
+        .and_then(|content| content.get("text"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_time_bound)
+    {
+        tracing::warn!(target: "idfon.daemon", room = %room_id, "room gossip dropped: a call control");
+        return None;
+    }
     for param in [REMOTE_ADDR_PARAM, REMOTE_ID_PARAM] {
         object.remove(param);
         object.remove(&format!("{param}_bytes"));
@@ -6007,13 +6028,24 @@ fn rejoin_gossip_room_later(
     });
 }
 
+/// Whether a room message may go out as one broadcast on the room's topic,
+/// which nobody has to receive: neither a chat message nor a call control.
+fn may_broadcast(request: &Request, text: &str) -> bool {
+    let durable = request.params.get("durable").and_then(serde_json::Value::as_bool);
+    durable != Some(true) && !is_time_bound(text)
+}
+
 fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) -> Option<Response> {
     let identity_ref = request_identity(request);
     let room_ref = request_text(&request.params, "room")?;
     let text = request_text(&request.params, "text")?;
     let key = request_text(&request.params, "idempotency_key")?;
-    let time_bound = is_time_bound(&text);
-    if tokio::runtime::Handle::try_current().is_err() {
+    // A broadcast succeeds with nobody listening, and names no one it
+    // reached. A chat message (`durable`) must wait for each member who is
+    // away and say who has it; a call control lost this way leaves a member
+    // out of the call, and one off the topic proves nothing about when it was
+    // sent (`gossip_receive_request`). Both go to each member directly.
+    if !may_broadcast(request, &text) || tokio::runtime::Handle::try_current().is_err() {
         return None;
     }
     let (identity_id, room_id) = {
@@ -6061,14 +6093,9 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             return None;
         }
         let fingerprint = serde_json::to_string(&serde_json::json!({"room": room.id, "text": text})).ok()?;
-        let existing = if time_bound {
-            None
-        } else {
-            state.operations.iter().find(|operation| {
-                operation.target.as_deref() == Some(room.id.as_str())
-                    && operation.idempotency_key.as_deref() == Some(&key)
-            })
-        };
+        let existing = state.operations.iter().find(|operation| {
+            operation.target.as_deref() == Some(room.id.as_str()) && operation.idempotency_key.as_deref() == Some(&key)
+        });
         if let Some(existing) = existing {
             return Some(success(
                 request,
@@ -6087,14 +6114,10 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             capability_ticket,
         )
         .ok()?;
-        // A room call control joins no flow worth tracing: no trace id.
-        if !time_bound {
-            // Members learn this identity's devices from its room messages
-            // too; a call control's refreshes are left lean.
-            envelope.device_set = identity.device_set.clone();
-            envelope.trace = Some(idfon_core::new_traceparent());
-            envelope.telemetry = Some(idfon_telemetry::mode().to_string());
-        }
+        // Members learn this identity's devices from its room messages too.
+        envelope.device_set = identity.device_set.clone();
+        envelope.trace = Some(idfon_core::new_traceparent());
+        envelope.telemetry = Some(idfon_telemetry::mode().to_string());
         let timestamp = now();
         let operation = idfon_protocol::Operation {
             identity: identity.id,
@@ -6114,11 +6137,9 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             next_attempt_at: None,
             failure: None,
         };
-        if !time_bound {
-            state.operations.push(operation.clone());
-            state.trim_history();
-            state.save_or_warn();
-        }
+        state.operations.push(operation.clone());
+        state.trim_history();
+        state.save_or_warn();
         (operation, envelope, room.members)
     };
     let operation_id = operation.operation_id.clone();
@@ -6150,11 +6171,8 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             .await;
             fan_out_status(&results)
         };
-        if !time_bound {
-            let _ =
-                tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
-                    .await;
-        }
+        let _ = tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
+            .await;
     });
     Some(success(
         request,
@@ -6414,9 +6432,13 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
         "room.updated",
         serde_json::json!({"room": room}),
     );
+    if members_changed {
+        room_calls::members_changed(&mut state, &room);
+    }
     state.save_or_warn();
     drop(state);
     if members_changed {
+        room_calls::flush_live(store);
         let key = format!("{}:{}", room.identity, room.id);
         // Dropped: its reader stops.
         let left = store.lock().expect("store mutex poisoned").run.gossip.remove(&key);
@@ -6444,6 +6466,15 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .iter()
         .find(|room| room.identity == identity_id && room_matches(room, &room_ref))
         .map(|room| room.id.clone());
+    // Out of the group is out of its call; said while the room can still
+    // carry it.
+    if let Some(room_id) = topic_room_id.as_deref() {
+        if room_calls::leave_room(&mut state, &identity_id, room_id) {
+            drop(state);
+            room_calls::flush_live(store);
+            state = store.lock().expect("store mutex poisoned");
+        }
+    }
     let before = state.rooms.len();
     state
         .rooms
@@ -6680,6 +6711,16 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     let to = to.unwrap();
     let text = text.unwrap();
     let key = key.unwrap();
+    // What every receiver refuses (`receive_message`).
+    if text_exceeds_an_event(&text) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "message text is too long; send it as a file".into(),
+            false,
+        );
+    }
     let time_bound = is_time_bound(&text);
     let fingerprint =
         serde_json::to_string(&serde_json::json!({"to": to, "text": text, "conversation": conversation})).unwrap();
@@ -9254,9 +9295,11 @@ fn media_resource_put(
     {
         return media_resource_append(request, &resource_path, &identity, id, &data);
     }
-    let state = store.lock().expect("store mutex poisoned");
-    prune_staging(&state.data_dir.join("staging"));
-    let Some(path) = staging_file(&state.data_dir, &identity, id) else {
+    // Not under the store lock: publishing waits seconds for a relay when
+    // there is no network, and everything else waited with it.
+    let data_dir = store.lock().expect("store mutex poisoned").data_dir.clone();
+    prune_staging(&data_dir.join("staging"));
+    let Some(path) = staging_file(&data_dir, &identity, id) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -9285,9 +9328,21 @@ fn media_resource_put(
             true,
         );
     }
+    // `more`: the first chunk of several. Only the whole file is a blob.
+    if request
+        .params
+        .get("more")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return success(
+            request,
+            serde_json::json!({"identity": identity, "resource_id": id, "size_bytes": data.len()}),
+        );
+    }
     // Served on the identity's own endpoint (relay-admitted), not a blob one.
     let identity_transport = transport.and_then(|transport| transport.current_transport(&identity));
-    let blob_ticket = match blob::run_put(state.data_dir.join("blobs"), data.clone(), identity_transport) {
+    let blob_ticket = match blob::run_put(data_dir.join("blobs"), data.clone(), identity_transport) {
         Ok((ticket, _)) => ticket.to_string(),
         Err(error) => {
             return error_response(
@@ -9959,6 +10014,7 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         // folds FN into it), so cards name themselves.
         .or_else(|| device_ticket.as_ref().and_then(|ticket| ticket.label.clone()))
         .unwrap_or_else(|| id.clone());
+    let given = |param: &str| request.params.get(param).is_some_and(|value| !value.is_null());
     let ring_score = match requested_ring_score(request) {
         Ok(score) => score.flatten(),
         Err(response) => return response,
@@ -10082,7 +10138,27 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             .filter(|share| share == idfon_protocol::intro::SHARE_ASK),
         None => existing.as_ref().and_then(|existing| existing.share.clone()),
     };
-    peer.introduced_by = existing.and_then(|existing| existing.introduced_by);
+    // And everything you set for them, unless this request sets it: adding
+    // their new card is not starting over with them. A photo hidden from
+    // them showed again, and they fell out of Favorites.
+    if let Some(existing) = existing {
+        peer.introduced_by = existing.introduced_by;
+        peer.call_mode = existing.call_mode;
+        peer.pinned = existing.pinned;
+        peer.instant_call = existing.instant_call;
+        peer.visibility = existing.visibility;
+        peer.doorbell_key = existing.doorbell_key;
+        peer.doorbell_key_issued_at = existing.doorbell_key_issued_at;
+        if !given("ring_score") {
+            peer.ring_score = existing.ring_score;
+        }
+        if !given("tags") {
+            peer.tags = existing.tags;
+        }
+        if !given("aliases") {
+            peer.aliases = existing.aliases;
+        }
+    }
     let me = introductions::own_peer_id(&state, &peer.identity).unwrap_or_default();
     if let Some(intro) = intro.filter(|intro| introductions::is_valid_for(intro, &peer.id, &me)) {
         peer.introduced_by = Some(idfon_protocol::IntroducedBy::from(&intro));
@@ -15870,6 +15946,16 @@ mod tests {
                 .map(|request| receive_message(&request, &alice.store).ok)
         };
         assert_eq!(gossip("to the room", "g1", Some("room-1"), None), Some(true));
+        // An old `leave` of hers, published again by any member, took her out
+        // of the call the room is in now.
+        let control = idfon_protocol::room_call::RoomCallControl::bare(
+            idfon_protocol::room_call::RoomCallAction::Leave,
+            "room-1",
+            "call-1",
+            1,
+        );
+        assert!(is_time_bound(&control.encode()));
+        assert_eq!(gossip(&control.encode(), "g1b", Some("room-1"), None), None);
         assert_eq!(gossip("just to Mallory", "g2", None, None), None);
         assert_eq!(gossip("IDFON-LIVE/1\naction=start", "g3", None, None), None);
         assert_eq!(gossip("to another room", "g4", Some("room-2"), None), None);
@@ -17756,15 +17842,19 @@ mod tests {
         };
         let payload: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
         for (index, chunk) in payload.chunks(400).enumerate() {
-            call(
+            let put = call(
                 "put",
                 "blob.put",
                 serde_json::json!({
                     "resource_id": "res-b64",
                     "bytes_b64": STANDARD.encode(chunk),
                     "append": index > 0,
+                    "more": index == 0,
                 }),
             );
+            // The first piece of a file was published, and kept, as a file
+            // of its own.
+            assert!(put.get("blob_ticket").is_none(), "{put}");
         }
         let finished = call(
             "finish",
@@ -20244,6 +20334,106 @@ mod tests {
         );
         assert!(refused(rejected(false).as_ref().unwrap_err()));
         assert!(!refused(unreachable.as_ref().unwrap_err()));
+        // Too long to send at all: it went back to the head of the queue and
+        // held up the chat for as long as the outbox keeps a message.
+        let too_long = io::Error::other(idfon_core::transport::TransportError::MessageTooLarge);
+        assert!(refused(&too_long));
+        assert_eq!(
+            final_send_status(&Err(too_long), true),
+            idfon_protocol::OperationStatus::Failed
+        );
+    }
+
+    #[test]
+    fn a_message_too_long_to_receive_is_not_sent() {
+        let dir = temp_dir("send-too-long");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer("bob", "default", "Bob"));
+            state.grants.push(test_grant("bob", "message.send"));
+        }
+        let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let send = |text: String, key: &str| {
+            let params = serde_json::json!({"to": "bob", "text": text, "idempotency_key": key, "durable": true});
+            send_message(&rpc("message.send", params), &store, Some(&transport))
+        };
+        let refused = send("x".repeat(idfon_protocol::MAX_FRAME_BYTES), "k1");
+        assert!(
+            matches!(&refused.body, ResponseBody::Failure { error, .. } if error.message.contains("too long")),
+            "{refused:?}"
+        );
+        assert!(store.lock().unwrap().operations.is_empty(), "nothing waits");
+        let sent = send("x".repeat(100_000), "k2");
+        assert!(sent.ok, "{sent:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a group of six or more, a chat message went out as one broadcast:
+    /// a member whose phone slept never got it, and the sender's app, told
+    /// of no member's delivery, showed "Not delivered".
+    #[test]
+    fn chat_messages_and_call_controls_go_to_each_member() {
+        let send = |params: serde_json::Value| {
+            let text = params["text"].as_str().unwrap().to_owned();
+            may_broadcast(&rpc("room.send", params), &text)
+        };
+        assert!(!send(serde_json::json!({"room": "r", "text": "hi", "durable": true})));
+        assert!(send(serde_json::json!({"room": "r", "text": "hi"})));
+        let control = idfon_protocol::room_call::RoomCallControl::bare(
+            idfon_protocol::room_call::RoomCallAction::Leave,
+            "r",
+            "call-1",
+            1,
+        );
+        assert!(!send(serde_json::json!({"room": "r", "text": control.encode()})));
+    }
+
+    /// Adding a contact's new card is not starting over with them.
+    #[test]
+    fn adding_a_contact_again_keeps_what_you_set_for_them() {
+        let dir = temp_dir("re-add");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let id = idfon_core::IdentityKey::generate().peer_id();
+        let mut ann = test_peer(&id, "default", "Ann");
+        ann.endpoint_id = Some(id.clone());
+        ann.pinned = true;
+        ann.instant_call = true;
+        ann.ring_score = Some(20);
+        ann.tags = vec!["family".into()];
+        ann.aliases = vec!["annie".into()];
+        ann.doorbell_key = Some("key".into());
+        ann.visibility = Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        store.lock().unwrap().peers.push(ann.clone());
+        let again = |extra: serde_json::Value| {
+            let mut params = serde_json::json!({"id": id, "name": "Ann B", "endpoint_id": id});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let answer = rpc_call(&store, "peer.add", params);
+            assert!(answer.ok, "{answer:?}");
+            store
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .find(|peer| peer.id == id)
+                .unwrap()
+                .clone()
+        };
+        let kept = again(serde_json::json!({}));
+        assert_eq!(kept.name, "Ann B");
+        assert!(kept.pinned && kept.instant_call);
+        assert_eq!((kept.ring_score, &kept.tags), (Some(20), &ann.tags));
+        assert!(kept.aliases.contains(&"annie".to_owned()));
+        assert_eq!((kept.doorbell_key, kept.visibility), (ann.doorbell_key, ann.visibility));
+        let set = again(serde_json::json!({"pinned": false, "ring_score": 50, "tags": ["work"]}));
+        assert!(!set.pinned);
+        assert_eq!((set.ring_score, set.tags), (Some(50), vec!["work".to_owned()]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// §5.4: a screen capture leaves only for a peer holding `screen.read`

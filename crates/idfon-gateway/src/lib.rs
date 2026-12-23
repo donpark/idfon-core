@@ -1227,12 +1227,15 @@ where
     Ok(body)
 }
 
+/// Answers [`ResolveCache`] holds at once.
+const MAX_RESOLVED: usize = 10_000;
+
 /// Caches a resolver's `EndpointAddr` answers for a short TTL so the peer store
 /// is not re-read on every request. A miss re-resolves; `None` is not cached.
 struct ResolveCache {
     ttl: Duration,
     // carried-state: scope=cache, ends=resolve() re-resolves an entry older than its ttl (RESOLVE_TTL, 30 s);
-    // never removed
+    // past MAX_RESOLVED the lapsed ones go, and if none lapsed, all
     entries: Mutex<HashMap<String, (EndpointAddr, Instant)>>,
 }
 
@@ -1255,6 +1258,13 @@ impl ResolveCache {
         }
         let addr = resolver.resolve(account)?;
         if let Ok(mut entries) = self.entries.lock() {
+            // On an open edge every ref anyone asks for is an account.
+            if entries.len() >= MAX_RESOLVED && !entries.contains_key(account) {
+                entries.retain(|_, (_, at)| now.duration_since(*at) < self.ttl);
+                if entries.len() >= MAX_RESOLVED {
+                    entries.clear();
+                }
+            }
             entries.insert(account.to_owned(), (addr.clone(), now));
         }
         Some(addr)
@@ -1957,6 +1967,24 @@ mod tests {
         assert!(cache.resolve("nope", &resolver).is_none());
         assert!(cache.resolve("nope", &resolver).is_none());
         assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    /// The cache kept an address for every ref ever asked for, and on an open
+    /// edge anyone can ask for any number of made-up ones.
+    #[test]
+    fn resolve_cache_is_bounded() {
+        struct Everyone(EndpointAddr);
+        impl AccountResolver for Everyone {
+            fn resolve(&self, _account: &str) -> Option<EndpointAddr> {
+                Some(self.0.clone())
+            }
+        }
+        let resolver = Everyone(EndpointAddr::new(iroh::SecretKey::from_bytes(&[7u8; 32]).public()));
+        let cache = ResolveCache::new(Duration::from_secs(60));
+        for n in 0..MAX_RESOLVED * 2 + 5 {
+            assert!(cache.resolve(&format!("ref-{n}"), &resolver).is_some());
+        }
+        assert!(cache.entries.lock().unwrap().len() <= MAX_RESOLVED);
     }
 
     struct FailBackend;

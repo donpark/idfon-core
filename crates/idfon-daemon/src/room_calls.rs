@@ -141,6 +141,36 @@ fn apply(state: &mut Store, identity: &str, call: &RoomCall, effects: Vec<Effect
     }
 }
 
+/// The room's member list changed: whoever is no longer on it is out of its
+/// call here at once. Their own controls are ignored from now on, so they
+/// used to stay, heard and hearing, until they expired minutes later.
+/// Call [`flush_live`] after, outside the store lock.
+pub(super) fn members_changed(state: &mut Store, room: &idfon_protocol::Room) {
+    let Some(call) = state.room_calls.calls.get_mut(&key(&room.identity, &room.id)) else {
+        return;
+    };
+    let before = call_json(call, false);
+    let effects = call.keep_only(|peer| room.members.iter().any(|member| member == peer));
+    let call = call.clone();
+    apply(state, &room.identity, &call, effects, Some(before));
+}
+
+/// This identity leaves the room: it leaves its call too. Returns whether
+/// it was in one; then [`flush_live`], while the room is still there.
+pub(super) fn leave_room(state: &mut Store, identity: &str, room_id: &str) -> bool {
+    let Some(call) = state.room_calls.calls.get_mut(&key(identity, room_id)) else {
+        return false;
+    };
+    if call.joined.is_none() && call.waiting.is_none() {
+        return false;
+    }
+    let before = call_json(call, false);
+    let effects = call.leave(now_ms());
+    let call = call.clone();
+    apply(state, identity, &call, effects, Some(before));
+    true
+}
+
 /// Drops the calls nothing keeps: idle ones ([`RoomCall::is_idle`]), and
 /// those of rooms this identity no longer has (left or deleted). They were
 /// kept for the life of the process, along with the room setting they were
@@ -475,6 +505,7 @@ fn liveness_json(call: &RoomCall, now: u64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idfon_protocol::room_call::RoomCallAction;
 
     fn room(id: &str, auto_close: bool) -> idfon_protocol::Room {
         serde_json::from_value(serde_json::json!({
@@ -484,6 +515,56 @@ mod tests {
             "call_auto_close": auto_close,
         }))
         .unwrap()
+    }
+
+    /// Someone taken out of a group stayed in its running call until they
+    /// expired; and leaving a group left you in its call.
+    #[test]
+    fn out_of_the_group_is_out_of_its_call() {
+        let dir = std::env::temp_dir().join(format!("idfond-room-out-{}", now_ms()));
+        let mut state = Store::load(&dir).unwrap();
+        let identity = crate::DEFAULT_IDENTITY;
+        let mut group = room("r-1", true);
+        group.members = vec!["bob".into(), "cy".into()];
+        state.rooms.push(group.clone());
+        let me = LocalJoin {
+            ticket: "t".into(),
+            addr: None,
+            audio_codec: None,
+        };
+        call_for(&mut state, identity, &group).join(me, now_ms(), || "call-1".into());
+        let join = |member: &str, seq| {
+            let mut control = RoomCallControl::bare(RoomCallAction::Join, "r-1", "call-1", seq);
+            control.ticket = Some(format!("ticket-{member}"));
+            control.encode()
+        };
+        let members = |state: &Store| -> Vec<String> {
+            state.room_calls.calls[&key(identity, "r-1")]
+                .members
+                .keys()
+                .cloned()
+                .collect()
+        };
+        for member in ["bob", "cy"] {
+            assert!(on_received(&mut state, identity, member, Some("r-1"), &join(member, 1)));
+        }
+        assert_eq!(members(&state), ["bob", "cy"]);
+
+        let events = state.events.len();
+        group.members = vec!["bob".into()];
+        state.rooms[0] = group.clone();
+        members_changed(&mut state, &group);
+        assert_eq!(members(&state), ["bob"]);
+        assert_eq!(state.events[events].r#type, "room.call.updated");
+        on_received(&mut state, identity, "cy", Some("r-1"), &join("cy", 2));
+        assert_eq!(members(&state), ["bob"], "and does not get back in");
+
+        state.room_calls.outbox.clear();
+        assert!(leave_room(&mut state, identity, "r-1"));
+        assert!(state.room_calls.calls[&key(identity, "r-1")].joined.is_none());
+        assert_eq!(state.room_calls.outbox.len(), 1, "the others are told");
+        assert!(!leave_room(&mut state, identity, "r-1"), "once");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Calls nothing keeps are dropped on the clock: an idle one, and any

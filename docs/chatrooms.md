@@ -71,8 +71,11 @@ breaks when two peers disagree about who is present.
 ### Delivery (hybrid direct fan-out + gossip)
 
 The daemon keeps direct fan-out as the baseline and automatically uses gossip
-when a room has at least five members and its topic subscription is available.
-The transport is invisible to the UI and history layer.
+when a room has at least five members and its topic subscription is available,
+for messages that need no member's own delivery. A durable message (every chat
+message the apps send) and a group call's controls always go to each member:
+over gossip nobody learns who got one, so a member whose phone slept never
+got the message and its sender read "Not delivered".
 
 - **Direct path:** one signed envelope per member over `idfon/message/1`, with
   per-recipient operations, acknowledgments, retries, and partial-failure
@@ -91,7 +94,8 @@ The transport is invisible to the UI and history layer.
 
 Gossip topics are derived as `BLAKE3(room_id)` and use Iroh's gossip ALPN on
 the existing message endpoint. Topics are joined for persisted rooms and
-removed when a room is left. Direct fan-out remains the safe behavior for
+removed when a room is left. Someone taken out of a room, or who leaves it, is
+out of its call as well. Direct fan-out remains the safe behavior for
 small rooms and when gossip is unavailable.
 
 ### Confidentiality — decided: shared room key
@@ -159,7 +163,7 @@ Shell surface (v1, additive; unknown fields stay ignorable):
 | `room.create` | `{ id?, name?, members? }` | `{ room }` — generates a random id when omitted |
 | `room.join` | `{ room, name?, members? }` | `{ room }` — imports a copied room id into local state |
 | `room.list` | — | `{ rooms: [Room] }` |
-| `room.send` | `{ room, text, idempotency_key, durable? }` | `{ operation_ids: [...], deliveries: [{ peer, operation_id }], failures }` — direct path returns one per member; gossip returns one room operation. `durable: true` (chat messages; never call controls) makes each member's send an outbox item, as for 1:1: an unreachable member's waits `queued` and goes when they next message us or on `operation.resume` (the room or the member). `deliveries` names each member's operation so the apps can ring the doorbell of a member who stays unreachable |
+| `room.send` | `{ room, text, idempotency_key, durable? }` | `{ operation_ids: [...], deliveries: [{ peer, operation_id }], failures }` — direct path returns one per member; gossip (never for `durable` or a call control) returns one room operation. `durable: true` (chat messages; never call controls) makes each member's send an outbox item, as for 1:1: an unreachable member's waits `queued` and goes when they next message us or on `operation.resume` (the room or the member). `deliveries` names each member's operation so the apps can ring the doorbell of a member who stays unreachable |
 | `room.update` | `{ room, name?, members?, icon?, repo?, kind? }` | `{ room }` — replaces the given fields (`members` replaces the list); local only, re-joins gossip when members change. Apps announce changes to the other members themselves (the iOS app's `IDFON-GROUP/1` invite) |
 | `room.leave` | `{ room }` | `{}` — local only |
 

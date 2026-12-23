@@ -314,8 +314,15 @@ reach, design the authorization first and add a negative test.
   connection, so `gossip_receive_request` drops a message whose signed
   `conversation` isn't the topic's room. Without this a member passes on what
   a contact sent them 1:1, a call invite included, as if that contact had
-  sent it to everyone. Test:
-  `room_gossip_takes_only_messages_signed_for_the_room`.
+  sent it to everyone. A group call's controls are refused over gossip as
+  well: anyone on the topic could replay an old one ("left", "joined") under
+  its real signature. Tests:
+  `room_gossip_takes_only_messages_signed_for_the_room`,
+  `chat_messages_and_call_controls_go_to_each_member`.
+- **Out of the group is out of its call.** A member taken out of a room leaves
+  its call's roster at once, and this device leaves the call of a room it
+  leaves; before, the person removed kept hearing the call. Test:
+  `out_of_the_group_is_out_of_its_call`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

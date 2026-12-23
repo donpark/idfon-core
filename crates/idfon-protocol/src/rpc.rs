@@ -535,6 +535,9 @@ methods! {
         pub append: bool,
         #[serde(default)]
         pub finish: bool,
+        /// Others follow this first chunk: stage it, make no blob of it.
+        #[serde(default)]
+        pub more: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mime: Option<String>,
     }
