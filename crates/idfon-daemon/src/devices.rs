@@ -411,6 +411,20 @@ pub(crate) fn adopt(peers: &mut [Peer], set: &DeviceSet, via: Option<(&str, Opti
     changed
 }
 
+/// Keeps `held`'s set and devices on `peer`, another device's record of the
+/// same contact, unless `peer`'s set is as new: older devices would undo a
+/// move the contact has signed since.
+pub(crate) fn keep_newer_set(peer: &mut Peer, held: &Peer) {
+    let Some(set) = peer_set(held) else { return };
+    if peer_set(peer).is_none_or(|theirs| theirs.version() < set.version()) {
+        peer.device_set = held.device_set.clone();
+        peer.endpoint_id = held.endpoint_id.clone();
+        peer.endpoint_addr = held.endpoint_addr.clone();
+        peer.endpoint_addr_at = held.endpoint_addr_at;
+        peer.devices = held.devices.clone();
+    }
+}
+
 /// An address naming only `endpoint_id`: iroh finds it through the relays.
 fn id_only_addr(endpoint_id: &str) -> Option<String> {
     let id = endpoint_id.parse::<iroh::EndpointId>().ok()?;

@@ -38,9 +38,11 @@ reach, design the authorization first and add a negative test.
   for that account (`own_account`, `sync_sender_allowed` in idfon-daemon). A
   contact is a stored peer and can sign a batch with their own key; a batch can
   grant any capability (`mcp.transport` → `sh -c`) and rewrite or remove peers.
-  Merged events take local cursors; never keep a sender's. Tests:
-  `events_merge_refuses_a_batch_from_another_account`,
-  `sync_admits_only_own_enrolled_devices`, `merged_events_take_local_cursors`.
+  Merged events take local cursors; never keep a sender's. A grant revoked
+  since does not cross, nor devices older than the contact's newest set.
+  Tests: `events_merge_refuses_a_batch_from_another_account`,
+  `sync_admits_only_own_enrolled_devices`, `merged_events_take_local_cursors`,
+  `a_sync_carries_what_can_be_applied_and_nothing_older`.
 - **Call media is visible to call members only.** `LiveLayout`'s policy admits
   every peer with subscribe-anything, and on iOS the call rides the identity
   endpoint, whose id is on every contact card. So the call publication in

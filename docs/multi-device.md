@@ -280,8 +280,14 @@ the same own-account rule.
 > per-event authorization, not a wider gate here. The tests in
 > `AGENTS.md` "Security invariants" guard this.
 
-This is a log-union prototype, not a CRDT. Blobs continue to use existing
-tickets.
+Only contact, grant and room events travel (`SYNCED_EVENTS`); messages and the
+rest stay on their device. A grant revoked since is left out, and a contact
+keeps the newest devices they signed.
+
+This is a log-union prototype, not a CRDT. Known gaps: a grant the other device
+already holds stays there after it is revoked here (no event says so), and
+event IDs count per device, so two devices' events can share one and the second
+is taken for a duplicate. Blobs continue to use existing tickets.
 
 ## 7. Push wake — deferred optional infrastructure
 

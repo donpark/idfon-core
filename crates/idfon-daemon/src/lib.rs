@@ -2845,12 +2845,52 @@ fn merge_synced_events(state: &mut Store, identity: &str, events: &[idfon_protoc
     Ok(added)
 }
 
-/// Whether a synced event is about `identity` alone, the identity whose
+/// The events that sync between a person's own devices: the ones
+/// `apply_state_event` can apply. All others stay on their device; one of
+/// them (any received message) used to stop the batch at it, half applied.
+const SYNCED_EVENTS: &[&str] = &[
+    "peer.created",
+    "peer.updated",
+    "peer.device_added",
+    "peer.device_updated",
+    "peer.device_removed",
+    "peer.removed",
+    "grant.created",
+    "room.created",
+];
+
+/// What `event.sync` sends: `identity`'s events of those types, less the
+/// grants since revoked. No event says a grant was revoked, so the other
+/// device would allow what this one no longer does.
+fn events_to_sync(state: &Store, identity: &str) -> Vec<idfon_protocol::Event> {
+    let revoked = |event: &idfon_protocol::Event| {
+        event.r#type == "grant.created"
+            && serde_json::from_value::<idfon_protocol::CapabilityGrant>(event.data["grant"].clone()).is_ok_and(
+                |grant| {
+                    !state.grants.iter().any(|held| {
+                        held.identity == grant.identity
+                            && held.subject == grant.subject
+                            && held.capability == grant.capability
+                            && held.conversation == grant.conversation
+                            && held.revoked_at.is_none()
+                    })
+                },
+            )
+    };
+    state
+        .events
+        .iter()
+        .filter(|event| synced_for(event, identity) && !revoked(event))
+        .cloned()
+        .collect()
+}
+
+/// Whether an event syncs and is about `identity` alone, the identity whose
 /// devices sync it: each device has its own anonymous identity, so another
 /// identity's events (or a new identity) never come across.
 fn synced_for(event: &idfon_protocol::Event, identity: &str) -> bool {
     event.identity == identity
-        && event.r#type != "identity.created"
+        && SYNCED_EVENTS.contains(&event.r#type.as_str())
         && event.data.as_object().is_none_or(|data| {
             data.values().all(|value| {
                 value
@@ -11462,12 +11502,7 @@ fn events_sync(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
                 )
             }
         };
-        let events: Vec<idfon_protocol::Event> = state
-            .events
-            .iter()
-            .filter(|event| synced_for(event, &identity))
-            .cloned()
-            .collect();
+        let events = events_to_sync(&state, &identity);
         let batch_id = format!("{}-{}", identity, events.len());
         (
             identity,
@@ -11670,7 +11705,7 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
             }
         }
         "peer.created" | "peer.updated" | "peer.device_added" | "peer.device_updated" | "peer.device_removed" => {
-            let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
+            let mut peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
                 error_response(
                     "merge".into(),
                     "events.merge",
@@ -11679,10 +11714,18 @@ fn apply_state_event(state: &mut Store, event: &idfon_protocol::Event) -> Result
                     false,
                 )
             })?;
+            let held = state
+                .peers
+                .iter()
+                .find(|item| item.identity == peer.identity && item.id == peer.id);
+            if let Some(held) = held {
+                devices::keep_newer_set(&mut peer, held);
+            }
             state
                 .peers
                 .retain(|item| !(item.identity == peer.identity && item.id == peer.id));
             state.peers.push(peer);
+            state.leave_out_identity_keys();
         }
         "peer.removed" => {
             let peer: idfon_protocol::Peer = serde_json::from_value(payload["peer"].clone()).map_err(|_| {
@@ -18355,6 +18398,55 @@ mod tests {
             "{refused:?}"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// One event that does not sync (any received message) stopped the batch
+    /// at it, half applied and answered as a failure, every time. Those stay
+    /// on their device now, sent or received. A contact's record comes across
+    /// without taking them back to the devices they had when it was written,
+    /// and a revoked grant does not come across at all.
+    #[test]
+    fn a_sync_carries_what_can_be_applied_and_nothing_older() {
+        let dirs = [temp_dir("sync-from"), temp_dir("sync-to")];
+        let [mut phone, mut laptop] = [Store::load(&dirs[0]).unwrap(), Store::load(&dirs[1]).unwrap()];
+        let ana = idfon_core::IdentityKey::generate();
+        let endpoint = || iroh::SecretKey::generate().public().to_string();
+        let (old, new) = (endpoint(), endpoint());
+        let with_set = |version: u64, device: &str| {
+            let set = idfon_core::devices::DeviceSet::sign(&ana, version, &[device.to_owned()]).unwrap();
+            let mut peer = test_peer(&ana.peer_id(), DEFAULT_IDENTITY, "Ana");
+            devices::apply(&mut peer, &set, None);
+            peer
+        };
+        let record = |state: &mut Store, kind: &str, data: serde_json::Value| {
+            record_state_event(state, DEFAULT_IDENTITY, kind, data);
+        };
+        record(&mut phone, "message.received", serde_json::json!({"text": "hi"}));
+        record(
+            &mut phone,
+            "peer.created",
+            serde_json::json!({"peer": with_set(100, &old)}),
+        );
+        for (capability, revoked) in [("message.send", false), ("screen.read", true)] {
+            let mut grant = test_grant(&ana.peer_id(), capability);
+            record(&mut phone, "grant.created", serde_json::json!({"grant": grant}));
+            grant.revoked_at = revoked.then(now);
+            phone.grants.push(grant);
+        }
+        laptop.peers.push(with_set(101, &new));
+
+        let sent = events_to_sync(&phone, DEFAULT_IDENTITY);
+        let kinds: Vec<&str> = sent.iter().map(|event| event.r#type.as_str()).collect();
+        assert_eq!(kinds, ["peer.created", "grant.created"]);
+        // A device with an older build sends all it has.
+        let all: Vec<_> = phone.events.iter().cloned().collect();
+        let merged = merge_synced_events(&mut laptop, DEFAULT_IDENTITY, &all).expect("nothing stops the batch");
+        assert_eq!(merged, 3);
+        let kept = laptop.peers.iter().find(|peer| peer.id == ana.peer_id()).unwrap();
+        assert_eq!(kept.endpoint_id.as_ref(), Some(&new), "her newer devices");
+        for dir in dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
