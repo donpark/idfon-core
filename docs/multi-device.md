@@ -203,11 +203,24 @@ signature like `trace`: it carries its own); the contact record
    endpoint stays if still named, else the device that brought the set,
    else the set's first. Devices no longer named are dropped.
 5. Own accounts (a record of one of this store's identities) and virtual ids
-   (an MCP server's `--account-id`, not a key) take endpoints as given: the
-   first is what this device signs, the second can't sign a message.
+   (an MCP server's `--account-id`, not a key) take endpoints as given from
+   `peer.device.*` and `peer.update`: the first is what this device signs, the
+   second can't sign a message. A *card* for an own account (`peer.add`) must
+   name a device the account signed for, or it would add a stranger's device
+   to your set; someone else's card may not name this device.
 6. A request naming a contact by one of its endpoint ids acts on the
    contact's account (`endpoint_refs_to_accounts`): grants, tickets and
-   sessions are keyed on accounts.
+   sessions are keyed on accounts. An account id always means its own
+   contact first (`contacts.rs`), whoever else's set names it.
+7. A set is its signer's claim; the endpoints in it haven't agreed. One that
+   is another contact's identity key (known because that contact has signed a
+   set, and such a key runs no endpoint) or one of this store's is left out of
+   the record, while the set itself is kept, so older sets stay refused and
+   nobody can cut a contact off by getting a colliding card added. A contact
+   without a set is not protected this way, only by rule 6: its id is an
+   endpoint, and may honestly be in another record.
+8. Nothing signs an endpoint's *address*. One that names another endpoint is
+   refused with the card, and never dialed when an older build stored it.
 
 **What it buys.** No device can be cloned by copying files: the endpoint key
 stays behind, and a copy of the identity key alone dials nothing. A forged

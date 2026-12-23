@@ -125,7 +125,11 @@ See `docs/identity.md`.
 
 ### Peers
 
-`ref` in every method matches peer id, name, alias, or endpoint id. A contact
+`ref` in every method matches peer id, name, alias, or endpoint id, and only
+the strongest kind of match counts: the account id (or the handle derived from
+it) first, then a name or alias, then an endpoint id. So a reference that is
+some contact's id is that contact, whatever other contacts are called or claim
+as their endpoints. `peer.remove` takes no endpoint id. A contact
 param (`to`, `peer`, `subject`, `from`, `ref`, `peer_id`, `members`) naming a
 contact only by one of its endpoint ids is taken as that contact's id.
 
@@ -135,8 +139,12 @@ card carries its owner's; `peer.add` and `peer.update` take one as
 `device_set`. An `endpoint_id` (or `devices` entry) that no set of the
 contact's account names is refused with `invalid_request`, unless it is the
 account id itself and no set is known (a single-key node such as the edge
-or an agent holder). Your own accounts and ids that are not keys take any
-endpoint. A newer set, from a card or a message, replaces the contact's
+or an agent holder). Ids that are not keys take any endpoint. A card with
+your own account id must name a device your account signed for
+(`peer.device.add` links one without). Also refused with `invalid_request`: an
+`endpoint_addr` that is another endpoint's address, and someone else's card
+that points at this device. An endpoint in a set that is another contact's
+identity key, or one of yours, is not used. A newer set, from a card or a message, replaces the contact's
 endpoints. When this device's own set changes, the daemon tells every contact
 holding a set with `IDFON-DEVICES/1` (docs/chat-envelopes.md), which the
 receiving daemon takes in and never surfaces.

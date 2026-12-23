@@ -7,7 +7,15 @@
 //! single-key node (the edge, an agent holder, a build from before the
 //! split): its one endpoint is its account key, and once a set from that
 //! account has been seen, the account key is never an endpoint again.
+//!
+//! A set says what its signer claims, not what the endpoints agree to: it can
+//! name someone else's key. So a set never decides who a reference means
+//! (`contacts.rs`: an account id beats every endpoint), an endpoint that is
+//! another contact's identity key is not used ([`leave_out_identity_keys`]),
+//! and an address is only ever for the endpoint it is stored with
+//! ([`check_addresses`]).
 
+use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
@@ -185,6 +193,101 @@ pub(crate) fn endpoint_signed(peers: &[Peer], peer: &Peer, endpoint: &str, own_a
         }
 }
 
+/// Whether `address` (JSON) can be `endpoint`'s: false only when it is an
+/// endpoint address that names another endpoint. The dial goes to the endpoint
+/// the address names, whatever it is stored under.
+pub(crate) fn address_is_for(endpoint: &str, address: &str) -> bool {
+    match (
+        endpoint.parse::<iroh::EndpointId>(),
+        serde_json::from_str::<iroh::EndpointAddr>(address),
+    ) {
+        (Ok(endpoint), Ok(address)) => address.id == endpoint,
+        _ => true,
+    }
+}
+
+/// Every address given for `peer` is for the endpoint it is given with. A card
+/// carries both and only the endpoint is signed for: Ana's account, Ana's
+/// phone and Mallory's address sent Ana's messages to Mallory.
+pub(crate) fn check_addresses(peer: &Peer) -> Result<(), String> {
+    let primary = peer.endpoint_id.as_deref().zip(peer.endpoint_addr.as_deref());
+    let devices = peer
+        .devices
+        .iter()
+        .filter_map(|device| Some((device.endpoint_id.as_str(), device.endpoint_addr.as_deref()?)));
+    if primary
+        .into_iter()
+        .chain(devices)
+        .all(|(endpoint, address)| address_is_for(endpoint, address))
+    {
+        Ok(())
+    } else {
+        Err("the address is for a different device than the endpoint it comes with; ask them for a new card".into())
+    }
+}
+
+/// `address` for dialing `endpoint`: as it is, or an id-only address when it
+/// names another endpoint (a store from before [`check_addresses`]).
+pub(crate) fn address_for(endpoint: &str, address: String) -> String {
+    if address_is_for(endpoint, &address) {
+        address
+    } else {
+        id_only_addr(endpoint).unwrap_or(address)
+    }
+}
+
+/// Whether a card for one of this store's own accounts may bring `endpoint`:
+/// the account's key signed for it (the set the card carries, which only a
+/// device holding the account key can make, or the one held here). Without
+/// this a card with your account id and Mallory's endpoint made her endpoint
+/// one of your devices: your next set, signed here, told every contact so.
+pub(crate) fn own_endpoint_signed(account: &str, held: Option<&str>, offered: Option<&str>, endpoint: &str) -> bool {
+    held.into_iter()
+        .chain(offered)
+        .filter_map(|token| DeviceSet::decode(account, token).ok())
+        .any(|set| set.contains(endpoint))
+}
+
+/// Takes out of every contact's record the endpoints that are another
+/// identity's key: an account in `own`, or another contact whose key has
+/// signed a device set. Such a key signs and never runs an endpoint
+/// (`DeviceSet` refuses its own), so a set that names it is naming someone
+/// else. The set itself stays: its version still turns older ones away, and
+/// refusing it would let anyone who gets a colliding contact added cut its
+/// signer off. A contact with no set is left alone, because its account key
+/// *is* its endpoint (an agent, the edge) and the same endpoint may honestly
+/// be in another record; lookups give it to the account (`contacts.rs`).
+/// Records of `own` accounts and virtual ids keep what the person gave them.
+/// Returns whether anything changed.
+pub(crate) fn leave_out_identity_keys(peers: &mut [Peer], own: &[Identity]) -> bool {
+    let own: HashSet<String> = own.iter().filter_map(|identity| identity.public_key.clone()).collect();
+    let keys: HashSet<String> = peers
+        .iter()
+        .filter(|peer| peer.device_set.is_some())
+        .map(|peer| peer.id.clone())
+        .chain(own.iter().cloned())
+        .collect();
+    let mut changed = false;
+    for peer in peers {
+        if own.contains(&peer.id) || !is_account_key(&peer.id) {
+            continue;
+        }
+        let another = |endpoint: &str| endpoint != peer.id && keys.contains(endpoint);
+        if peer.devices.iter().any(|device| another(&device.endpoint_id)) {
+            peer.devices.retain(|device| !another(&device.endpoint_id));
+            changed = true;
+        }
+        if peer.endpoint_id.as_deref().is_some_and(another) {
+            let next = (!peer.devices.is_empty()).then(|| peer.devices.remove(0));
+            peer.endpoint_addr = next.as_ref().and_then(|device| device.endpoint_addr.clone());
+            peer.endpoint_addr_at = next.as_ref().and_then(|device| device.endpoint_addr_at);
+            peer.endpoint_id = next.map(|device| device.endpoint_id);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Settles a contact's endpoints when the person adds or edits it here
 /// (`peer.add`, `peer.update`, `peer.device.*`). Every endpoint given must be
 /// one a set signed by the contact's account names (`offered`, a card's or
@@ -198,6 +301,7 @@ pub(crate) fn settle_local(
     offered: Option<&str>,
     own_account: bool,
 ) -> Result<(), String> {
+    check_addresses(peer)?;
     if own_account || !is_account_key(&peer.id) {
         return Ok(());
     }

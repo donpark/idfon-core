@@ -263,6 +263,29 @@ reach, design the authorization first and add a negative test.
   `a_moved_device_is_announced_and_taken_in_silently` (the move's
   `IDFON-DEVICES/1` is consumed by the daemon, never shown or held as a
   contact request).
+- **A signed set or card says what its signer claims, no more.** A set can
+  name anyone's key, and nothing signs a card's address. So a contact is
+  looked up only through `contacts.rs` (idfon-daemon): an account id or its
+  handle beats everything, then names and aliases, then endpoints; never
+  search `peers` for the first that matches in any way. An endpoint that is
+  another contact's identity key (it has signed a set) or one of yours is
+  left out of the record that claims it (`devices::leave_out_identity_keys`);
+  a contact with no set keeps its id as its endpoint (agents, the edge). An
+  address is used only for the endpoint it names (`devices::check_addresses`,
+  `address_for`). Without these, a contact whose set named someone's account
+  id, or a card with your friend's signed set and another address, took their
+  messages. Tests: `a_contact_cannot_claim_another_contacts_id_as_her_endpoint`,
+  `a_device_set_naming_another_identitys_key_does_not_use_it`,
+  `a_contact_whose_id_is_its_endpoint_keeps_it`,
+  `a_card_with_another_endpoints_address_is_refused`,
+  `an_id_names_its_own_contact_whatever_others_claim`,
+  `an_id_known_to_another_identity_is_not_a_claimants`.
+- **A card never changes your own devices without your key.** `peer.add`
+  refuses someone else's card that points at this device (it was paired as
+  one of your identities and replaced the record of your linked devices) and
+  a card with your account id on a device your account didn't sign for (your
+  next set would have told every contact it is yours). Test:
+  `a_card_pointing_at_this_device_is_refused_and_keeps_your_devices`.
 - **What a ticket grants ends with the ticket.** Presenting a capability
   ticket in a message makes grants (`grant_from_ticket`), and the holder
   chooses when to present it, so a grant never gives more than the ticket: it

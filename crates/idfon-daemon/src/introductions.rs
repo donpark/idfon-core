@@ -121,13 +121,7 @@ fn invalid(request: &Request, message: &str) -> Response {
 }
 
 fn find_peer<'a>(state: &'a Store, identity: &str, reference: &str) -> Option<&'a idfon_protocol::Peer> {
-    state.peers.iter().find(|peer| {
-        peer.identity == identity
-            && (peer.id == reference
-                || peer.name == reference
-                || peer.aliases.iter().any(|alias| alias == reference)
-                || peer.knows_endpoint(reference))
-    })
+    crate::contacts::find(&state.peers, Some(identity), reference)
 }
 
 fn is_peer_id(value: &str) -> bool {
