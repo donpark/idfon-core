@@ -202,7 +202,7 @@ mod tests {
     use idfon_core::transport::IrohTransport;
 
     fn no_relay() {
-        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        idfon_core::relay::test_on_loopback();
     }
 
     fn temp_dir(name: &str) -> PathBuf {

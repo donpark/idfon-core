@@ -291,6 +291,25 @@ pub fn endpoint_builder() -> Result<Builder, RelayError> {
     apply(crate::tls::builder(), &resolve())
 }
 
+// carried-state: scope=process, ends=never cleared; only tests set it
+static ON_LOOPBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process's endpoints bind 127.0.0.1 only ([`test_on_loopback`]).
+pub(crate) fn on_loopback() -> bool {
+    ON_LOOPBACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// For tests: no relay, and every endpoint of this process binds 127.0.0.1
+/// only. On every interface an endpoint gives out its LAN addresses, and the
+/// macOS firewall drops what comes to those until someone answers its prompt
+/// for the test binary, which each version or dependency change makes new:
+/// tests that dial another endpoint then all time out.
+#[doc(hidden)]
+pub fn test_on_loopback() {
+    ON_LOOPBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+    set_parameter_override(RelayConfig::disabled());
+}
+
 /// Applies a config to a builder: its relay map and [`RelayLookup`], or no
 /// relay for `none`; no IP transports when relay-only.
 pub fn apply(builder: Builder, config: &RelayConfig) -> Result<Builder, RelayError> {
@@ -302,6 +321,11 @@ pub fn apply(builder: Builder, config: &RelayConfig) -> Result<Builder, RelayErr
     };
     if config.only {
         builder = builder.clear_ip_transports();
+    } else if on_loopback() {
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+            .expect("a loopback address is valid");
     }
     if let Some(ca) = ca_override() {
         builder = builder.ca_tls_config(ca);

@@ -14059,7 +14059,7 @@ mod tests {
     /// Direct on loopback: tests never use a public relay. The relay
     /// selection is per process; every test that binds an endpoint sets it.
     fn no_relay() {
-        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        idfon_core::relay::test_on_loopback();
     }
 
     /// A folder no other test, and no other run of the suite at the same time,

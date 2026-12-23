@@ -24,7 +24,7 @@ impl AccountResolver for OnePeer {
 #[tokio::test]
 async fn fetches_a_resource_from_a_peer_over_h3() {
     // Direct on loopback: tests never use a public relay.
-    idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+    idfon_core::relay::test_on_loopback();
     let server = Arc::new(
         IrohTransport::builder()
             .secret_key([11; 32])

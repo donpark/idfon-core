@@ -1780,7 +1780,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        idfon_core::relay::test_on_loopback();
         let call = crate::media::media_call_open(c"video".into());
         assert_eq!(media_video_set_render_cb(call, std::ptr::null(), ignore_frame), 0);
         // Nobody to reach: each run ends by itself.
