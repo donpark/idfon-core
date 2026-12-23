@@ -479,16 +479,17 @@ impl AudioArrival {
             // The longer of the two frames divides: the first frame after a
             // pause is short (~13.5 ms), and dividing by it counted ~1.5
             // frames for every one missing.
-            let expected = self.last_pts_us + self.last_pts_gap_us;
+            // The timestamps are the sender's: they may jump by any amount.
+            let expected = self.last_pts_us.saturating_add(self.last_pts_gap_us);
             let jump_us = pts_us.saturating_sub(expected);
             if self.pause_frames_left > 0 {
                 self.pause_frames_left = if jump_us > 0 { 0 } else { self.pause_frames_left - 1 };
             } else {
                 let frame_us = self.last_pts_gap_us.max(pts_gap_us).max(1);
                 let frames = jump_us / frame_us;
-                self.missing_frames += frames;
+                self.missing_frames = self.missing_frames.saturating_add(frames);
                 if frames > 0 {
-                    self.missing_us += jump_us;
+                    self.missing_us = self.missing_us.saturating_add(jump_us);
                 }
             }
         }
@@ -915,9 +916,10 @@ fn starving(leg: &Leg) -> bool {
 /// The far side heard this side's mic drop out often enough, or for long
 /// enough, to make the leg poor. One gap, or a few in a long call, is fair.
 fn mic_failing(leg: &Leg) -> bool {
-    // A leg without a window (an older peer's) reads the length alone.
-    let long =
-        leg.audio_mic_gap_ms >= MIC_GAP_POOR_MS && leg.audio_mic_gap_ms * 100 >= leg.window_ms * MIC_GAP_POOR_PCT;
+    // A leg without a window (an older peer's) reads the length alone. The
+    // far side's leg may hold any number.
+    let long = leg.audio_mic_gap_ms >= MIC_GAP_POOR_MS
+        && leg.audio_mic_gap_ms.saturating_mul(100) >= leg.window_ms.saturating_mul(MIC_GAP_POOR_PCT);
     often(leg.audio_mic_gaps, leg.window_ms) || long
 }
 
@@ -935,7 +937,7 @@ fn often(count: u64, window_ms: u64) -> bool {
 /// The round trip queued: fair at worst. No tip: the round trips cannot say
 /// where the queue sits ([`Action`]).
 fn queues(leg: &Leg) -> bool {
-    leg.rtt_ms_max >= QUEUE_MIN_MS && leg.rtt_ms_max >= leg.rtt_ms_min.max(1) * QUEUE_RATIO
+    leg.rtt_ms_max >= QUEUE_MIN_MS && leg.rtt_ms_max >= leg.rtt_ms_min.max(1).saturating_mul(QUEUE_RATIO)
 }
 
 fn rank(verdict: Verdict) -> u8 {
@@ -1604,5 +1606,33 @@ mod tests {
             .retain(|key, _| !key.starts_with("playout"));
         let old: AudioStats = serde_json::from_value(json).unwrap();
         assert_eq!(old.playout_p50_ms, None);
+    }
+
+    /// The far side writes its own leg and its frames' timestamps: any number
+    /// folds and gives a verdict (crates/idfon-stress).
+    #[test]
+    fn any_numbers_fold() {
+        idfon_stress::rounds("audio arrivals", |rng| {
+            let mut arrival = AudioArrival::new();
+            for _ in 0..8 {
+                if rng.one_in(4) {
+                    arrival.record_pause();
+                }
+                arrival.record(rng.below(1 << 40) as u64, rng.number(), rng.below(1 << 20) as u64);
+            }
+            let _ = arrival.stats(0);
+        });
+        let leg = serde_json::to_string(&Leg {
+            audio_mic_gap_ms: 1_200,
+            loss_pct_mean: 1.5,
+            goodput_kbps_mean: Some(500),
+            window_ms: 5_000,
+            ..Leg::default()
+        });
+        idfon_stress::text("health legs", &[&leg.unwrap()], |text| {
+            if let Ok(leg) = serde_json::from_str::<Leg>(text) {
+                Report::merged(Leg::default(), leg, Context::default());
+            }
+        });
     }
 }

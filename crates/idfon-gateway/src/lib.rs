@@ -1362,6 +1362,11 @@ impl Backend for EdgeBackend {
     }
 }
 
+/// Notes allocation sizes for the stress tests (crates/idfon-stress).
+#[cfg(test)]
+#[global_allocator]
+static METER: idfon_stress::Meter = idfon_stress::Meter;
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2348,5 +2353,86 @@ mod tests {
             .await
             .expect("stopped resolves once the loop is gone");
         assert!(error.to_string().contains("accept loop ended"));
+    }
+
+    /// Any request line and headers (crates/idfon-stress): they name one of
+    /// our hosts and a target, or nothing.
+    #[test]
+    fn any_request_target() {
+        let samples = [
+            "acct.localhost:8080",
+            "acct.example.net",
+            "[::1]:8080",
+            "http://acct.localhost:8080",
+            "/acct/public/a%2e/b.html?token=v1.2.3&x=1",
+            "a=b; idfon=v1.9.61.2f.00",
+            "Bearer v1.9.61.2f.00",
+        ];
+        idfon_stress::text("request targets", &samples, |text| {
+            if let Ok(value) = HeaderValue::from_str(text) {
+                let mut headers = HeaderMap::new();
+                for name in [header::HOST, header::ORIGIN, header::COOKIE, header::AUTHORIZATION] {
+                    headers.insert(name, value.clone());
+                }
+                for strict in [None, Some((8080, "http"))] {
+                    let allowed = hosts_allowed(&headers, Some("example.net"), strict);
+                    assert!(!allowed || text.contains("local") || text.contains("example.net") || text.contains("1"));
+                }
+                bearer(&headers);
+                cookie_value(&headers, "idfon");
+                target(&Uri::from_static("/x"), &headers, Some("example.net"));
+            }
+            if let Ok(uri) = text.parse::<Uri>() {
+                query_token(&uri);
+                effective_port(&uri);
+                if let Some((account, path)) = target(&uri, &HeaderMap::new(), None) {
+                    assert!(!account.is_empty() && path.starts_with('/'));
+                }
+            }
+        });
+    }
+
+    /// Any path under a page's scope, and any page token
+    /// (crates/idfon-stress): neither leaves the directory it was issued for.
+    #[test]
+    fn any_page_scope() {
+        let paths = [
+            "/public/site/a.html",
+            "/public/site/%2e%2e/b",
+            "/public/%252e%252e/x/",
+            "/",
+        ];
+        let scope = ResourceScope {
+            account: "acct".into(),
+            path_prefix: "/public/site/".into(),
+        };
+        idfon_stress::text("page scopes", &paths, |path| {
+            if scope.allows("acct", path) {
+                let mut decoded = path.to_owned();
+                for _ in 0..8 {
+                    decoded = percent_decode_path_segment(&decoded);
+                }
+                assert!(decoded.starts_with("/public/site/"));
+                assert!(!decoded.split('/').any(|part| part == ".."), "{decoded}");
+            }
+            if let Some(scope) = resource_scope_path(path) {
+                assert!(path.starts_with(&scope) && scope.ends_with('/'));
+            }
+        });
+        let token = issue_scoped_token("secret", "acct", "/public/site/", u64::MAX).unwrap();
+        let signed = token.split('.').skip(2).collect::<Vec<_>>();
+        assert!(verify_scoped_token("secret", &token).is_some());
+        idfon_stress::text("page tokens", &[&token], |text| {
+            if let Some(scope) = verify_scoped_token("secret", text) {
+                assert_eq!(
+                    (scope.account.as_str(), scope.path_prefix.as_str()),
+                    ("acct", "/public/site/")
+                );
+                // The time may be written another way ("09"), nothing else.
+                assert_eq!(text.split('.').skip(2).collect::<Vec<_>>(), signed);
+                let time = text.split('.').nth(1).and_then(|time| time.parse::<u64>().ok());
+                assert_eq!(time, Some(u64::MAX));
+            }
+        });
     }
 }

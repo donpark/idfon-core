@@ -49,6 +49,7 @@ comrak = { version = "1", default-features = false }
 url = "2"
 
 [dev-dependencies]
+idfon-stress = { path = "../idfon-stress" }
 idfon-mcp = { path = "../idfon-mcp" }
 # A local relay server for the blob path-policy tests (tests/blob_policy.rs).
 iroh = { version = "1.7", features = ["test-utils"] }

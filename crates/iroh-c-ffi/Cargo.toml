@@ -80,6 +80,7 @@ iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50f
 # without rt-multi-thread -> iroh-blobs fs-store failed to compile). Keep
 # them unconditional.
 [dev-dependencies]
+idfon-stress = { path = "../idfon-stress" }
 # Paused time: send-pump tests run on a virtual clock, not the host's load.
 tokio = { version = "1.45.1", features = ["rt-multi-thread", "test-util"] }
 

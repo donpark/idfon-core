@@ -1,0 +1,9 @@
+[package]
+name = "idfon-stress"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+description = "Seeded, repeatable stress input for the parsers that take bytes or text from another device. Tests only; standard library only."
+
+[dependencies]

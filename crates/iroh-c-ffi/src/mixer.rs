@@ -674,4 +674,20 @@ mod tests {
         voice.push(&[0.2; 2], 1);
         assert_eq!(last(), (1, vec![0.2; 2]), "mono again");
     }
+
+    /// Any samples, of any width (crates/idfon-stress): what plays is a number
+    /// a speaker takes.
+    #[test]
+    fn any_samples_play_as_numbers() {
+        let (sink, out) = collect();
+        let mixer = Mixer::start(sink);
+        let member = add(&mixer, "bad", 2);
+        idfon_stress::rounds("member samples", |rng| {
+            let pcm: Vec<f32> = (0..rng.below(64)).map(|_| f32::from_bits(rng.bits() as u32)).collect();
+            member.push(&pcm, rng.below(9) as u32);
+            let heard = std::mem::take(&mut *out.lock().unwrap());
+            assert!(heard.iter().all(|x| x.abs() <= MAX_SAMPLE), "{heard:?}");
+        });
+        assert!(mixer.levels(1).iter().all(|(_, level)| level.is_finite()));
+    }
 }

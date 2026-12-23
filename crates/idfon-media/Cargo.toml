@@ -55,6 +55,7 @@ serde = { version = "1", features = ["derive"] }
 opusic-sys = { version = "0.7", features = ["dred"] }
 
 [dev-dependencies]
+idfon-stress = { path = "../idfon-stress" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # A local relay for the loopback test (tests/loopback.rs).
 iroh-relay = { version = "1.7", features = ["server"] }

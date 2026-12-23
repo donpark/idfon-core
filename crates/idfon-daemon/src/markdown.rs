@@ -372,4 +372,58 @@ mod tests {
         let both = page(text).html;
         assert!(both.contains("chats-light") && both.contains("chats-dark"), "{both}");
     }
+
+    /// Any page renders, in time that follows its size.
+    #[test]
+    fn any_page() {
+        let base = Url::parse("https://idfon.net/files/help/calls.md").unwrap();
+        let pages = [
+            "---\ntitle: \"A page\"\nurlNext: b.md\n---\n# Calls\n\n[b](b.md) ![i](i.png#gh-dark-mode-only) <https://a.b>\n",
+            "| a | b |\n| - | :-: |\n| `c` | ~~d~~ |\n\n- [x] one\n  1. two\n\n> quote[^1]\n\n[^1]: note\n",
+            "a **b *c* d** `e` &amp; <b>f</b>\n===\n\n```rust\nlet a = 1;\n```\n\n[l]: https://a.b/c \"t\"\n[l]\n",
+        ];
+        idfon_stress::text("pages", &pages, |text| {
+            let page = render(text, &base, Some(Appearance::Light));
+            assert!(!page.html.contains("<script") && !page.html.contains("href=\"javascript:"));
+            for link in [page.prev, page.next].into_iter().flatten() {
+                assert!(Url::parse(&link).is_ok_and(|url| matches!(url.scheme(), "https" | "http")));
+            }
+        });
+        let parts = [
+            "> ",
+            "- ",
+            "[",
+            "](",
+            "![",
+            "*a ",
+            "_a",
+            "**",
+            "`",
+            "`a``",
+            "~",
+            "|a",
+            "|a|\n|-|\n",
+            "<",
+            "<!--",
+            "&",
+            "[^a]",
+            "[^a]: b\n",
+            "[a]: b\n",
+            "[a]",
+            "# ",
+            "#a\n",
+            "1. a\n",
+            "\\",
+            "www.a",
+            "a@b.c ",
+            "http://",
+            "\n",
+        ];
+        // 15 s for all of them, so only when asked.
+        if idfon_stress::long().is_some() {
+            idfon_stress::large("pages", &parts, |text| {
+                render(text, &base, Some(Appearance::Dark));
+            });
+        }
+    }
 }
