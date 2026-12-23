@@ -99,6 +99,11 @@ reach, design the authorization first and add a negative test.
   `old_and_future_doorbells_do_not_open`,
   `the_doorbell_opens_through_the_c_abi`,
   `seal_request_signs_as_the_identity`.
+- **A Markdown page names no neighbor on the reader's own network.** The apps
+  fetch a page's `prev` and `next` ahead, without asking, so
+  `markdown.render` returns only ones on a public host, or on the page's own
+  (a page someone opened at home). Test:
+  `prev_and_next_stay_off_the_local_network`.
 - **A holler names its sender, phrase and text only with the sender's
   signature.** The edge carries a holler only as the sealed payload of an
   ordinary doorbell and holds no audio; the phrase plays from the
