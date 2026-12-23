@@ -16,6 +16,8 @@
 //! so new clients keep working with older daemons. The daemon also accepts
 //! `peer` for all of these methods ([`peer_param_key`]).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{ContactTicket as ContactCard, DeliveryPolicy, Request, PROTOCOL_VERSION};
@@ -232,6 +234,10 @@ methods! {
         /// says `swap: true`; docs/protocol.md "Swap tokens").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub swap: Option<String>,
+        /// Known from a group only (docs/protocol.md "Groups"): no contact
+        /// rights. Changes nothing for someone who is a contact already.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub group_only: bool,
         /// The contact's signed device set (a `d1.` token): required with an
         /// `endpoint_id` other than `id` (docs/multi-device.md §5).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,6 +375,19 @@ methods! {
         pub block: bool,
     }
     "request.unblock" => RequestUnblock { pub peer_id: String }
+    // The block list: one for every identity, by account id (someone
+    // blocked need not be a peer).
+    "peer.block" => PeerBlock {
+        pub peer_id: String,
+        /// What the app calls them, for its list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+    }
+    "peer.unblock" => PeerUnblock { pub peer_id: String }
+    "peer.blocked" => PeerBlocked {}
+    // For the update, once: marks peers as known from groups only. Each id
+    // may name its identity (`<account id>@<identity>`).
+    "peer.mark_group_only" => PeerMarkGroupOnly { pub peer_ids: Vec<String> }
 
     // Messaging
     "message.send" => MessageSend {
@@ -419,7 +438,41 @@ methods! {
         /// `false` keeps a group call open when its last member leaves.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub call_auto_close: Option<bool>,
+        /// A group: capability tickets by the account id that issued each;
+        /// one goes on the group's states to that member only.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub tickets: BTreeMap<String, String>,
     }
+    // A group's shared state (docs/protocol.md "Groups").
+    "room.add" => RoomAdd {
+        pub room: String,
+        pub members: Vec<String>,
+        /// They asked by an invite link: refused for someone taken out.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub via_link: bool,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub tickets: BTreeMap<String, String>,
+    }
+    "room.remove" => RoomRemove { pub room: String, pub member: String }
+    "room.update" => RoomUpdate {
+        pub room: String,
+        /// Empty clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub call_auto_close: Option<bool>,
+    }
+    "room.photo" => RoomPhoto { pub room: String }
+    // `photo`: base64, empty to clear.
+    "room.photo.set" => RoomPhotoSet { pub room: String, pub photo: String }
+    // A join was asked of `from` by link: their state for `room` is taken.
+    "room.expect" => RoomExpect { pub room: String, pub from: String }
     "room.list" => RoomList {}
     "room.send" => RoomSend {
         pub room: String,
