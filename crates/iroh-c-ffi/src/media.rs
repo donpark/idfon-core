@@ -7115,14 +7115,17 @@ mod tests {
         let talker = Talker::stereo();
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let decoded_before = super::AUDIO_FRAMES_DECODED.load(Ordering::Relaxed);
         let watchdog = {
             let stop = stop.clone();
             std::thread::spawn(move || {
                 // Deadlock guard, not a latency budget: the round trip must
                 // finish eventually, however loaded the machine is. What the
                 // test asserts is the captured audio, not the wall clock.
+                // 4 s of it is plenty.
                 for _ in 0..150 {
-                    if stop.load(Ordering::Relaxed) {
+                    let decoded = super::AUDIO_FRAMES_DECODED.load(Ordering::Relaxed) - decoded_before;
+                    if stop.load(Ordering::Relaxed) || decoded >= 200 {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -7295,12 +7298,10 @@ mod tests {
         let watchdog = {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                for _ in 0..120 {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
+                // Until the whole push is sent, and a second more for its end
+                // to arrive.
+                pusher.join().unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(1));
                 stop.store(true, Ordering::Relaxed);
             })
         };
@@ -7325,7 +7326,6 @@ mod tests {
             )
             .await
         });
-        pusher.join().unwrap();
         stop.store(true, Ordering::Relaxed);
         watchdog.join().unwrap();
         super::media_live_stop(call.handle);
@@ -7339,7 +7339,7 @@ mod tests {
         assert_eq!(channels, 1, "liquid decodes mono");
         // Output is 48 kHz (resampled from the codec's 24 kHz). Skip the start (silence, then the resampler's ramp).
         assert!(samples.len() > 48_000, "capture too short: {}", samples.len());
-        // The push lasts 3 s of a ~12 s capture: measure 0.5-2.5 s after the signal starts.
+        // The push lasts 3 s: measure 0.5-2.5 s after the signal starts.
         let first = samples.iter().position(|s| s.abs() > 1e-3).expect("decoded signal");
         let tail = &samples[first + 24_000..first + 120_000];
         let mean = tail.iter().sum::<f32>() / tail.len() as f32;
