@@ -274,13 +274,14 @@ reach, design the authorization first and add a negative test.
   `a_ticket_extends_only_the_grant_a_ticket_made`,
   `revoking_a_ticket_takes_back_what_it_granted`,
   `a_ticket_for_one_path_makes_no_resource_grant`.
-- **A ticket that names its holder works only from their device.** `/fs`
-  (`ticket_authorizes`) takes the caller's QUIC remote id: a ticket with a
-  subject reads only from that contact's endpoint, one for a conversation
-  reads nothing, a revoked one is refused, and a path scope holds after links
-  are resolved (`within_scope`). `access.revoke` of `message.receive` beats
-  every ticket its subject holds (`revoked_here`). Tests:
-  `a_ticket_that_names_its_holder_reads_only_from_their_device`,
+- **A `/fs` ticket ends with what its holder may read.** `ticket_authorizes`
+  refuses a revoked ticket, one for a conversation, and one whose holder had
+  `resource.read` revoked; a path scope holds after links are resolved
+  (`within_scope`). `access.revoke` of `message.receive` beats every ticket its
+  subject holds (`revoked_here`). It stays a bearer ticket: an edge presents it
+  for its reader from its own endpoint, so the subject is never compared with
+  the caller's. Tests:
+  `a_ticket_works_through_an_edge_until_its_holder_is_revoked`,
   `a_link_does_not_lead_out_of_a_tickets_folder`,
   `revoking_a_ticket_takes_back_what_it_granted`.
 - **A saved token goes only to the configured edge.** `file.publish` takes a
