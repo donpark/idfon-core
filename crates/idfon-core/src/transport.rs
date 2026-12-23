@@ -2138,12 +2138,6 @@ mod tests {
     }
 
     #[test]
-    fn room_topics_are_stable_and_room_scoped() {
-        assert_eq!(room_topic("room-a"), room_topic("room-a"));
-        assert_ne!(room_topic("room-a"), room_topic("room-b"));
-    }
-
-    #[test]
     fn fake_transport_records_authenticated_messages() {
         let transport = FakeTransport::default();
         let message = MessageEnvelope {

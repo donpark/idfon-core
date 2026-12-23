@@ -193,13 +193,23 @@ impl StreamingSpeaker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AudioFormat, StubVoiceEngine, VoiceEngine};
+    use crate::{AudioFormat, PcmChunk};
+
+    /// One chunk for each text it is given.
+    struct OneChunk;
+
+    impl TtsSession for OneChunk {
+        fn push_text(&mut self, _delta: &str) -> Result<Vec<PcmChunk>> {
+            Ok(vec![PcmChunk::silence(AudioFormat::PCM_24K_MONO, 480)])
+        }
+
+        fn finish(&mut self) -> Result<Vec<PcmChunk>> {
+            Ok(Vec::new())
+        }
+    }
 
     fn speaker() -> StreamingSpeaker {
-        let tts = StubVoiceEngine::new()
-            .tts("default", AudioFormat::PCM_24K_MONO)
-            .unwrap();
-        StreamingSpeaker::new(tts)
+        StreamingSpeaker::new(Box::new(OneChunk))
     }
 
     #[test]

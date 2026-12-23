@@ -14,8 +14,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_websockets::{ClientBuilder, Message};
 
+use crate::endpointer::EnergyEndpointer;
 use crate::http::{block_on, truncate};
-use crate::stub::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
 use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 

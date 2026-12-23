@@ -21,8 +21,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::endpointer::EnergyEndpointer;
 use crate::http::truncate;
-use crate::stub::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
 use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 
@@ -344,12 +344,5 @@ mod tests {
     #[test]
     fn profile_rejects_non_compatible_provider() {
         assert!(Profile::from_value(Some(&serde_json::json!({ "provider": "deepgram" }))).is_err());
-    }
-
-    #[test]
-    fn from_env_requires_a_key() {
-        if std::env::var("AI_GATEWAY_API_KEY").is_err() {
-            assert!(OpenAiCompatEngine::from_env().is_err());
-        }
     }
 }

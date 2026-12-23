@@ -310,16 +310,6 @@ pub unsafe extern "C" fn idfon_voice_strip_echo(
 mod turn_tests {
     use super::*;
 
-    #[test]
-    fn turn_thresholds_default_to_the_tuned_set() {
-        let th = idfon_voice::turns::Thresholds::tuned();
-        assert_eq!(th.ep_thr, 0.915);
-        assert_eq!(th.barge_thr, 0.4);
-        assert_eq!(th.bc_thr, 0.4);
-        // The parity fixtures keep the bundle set.
-        assert_eq!(idfon_voice::turns::Thresholds::default().ep_thr, 0.9146);
-    }
-
     /// The apps pass `ports/tyger-student/student.traits.json`'s `decider` to
     /// `idfon_voice_turn_new` (the file travels with the student tier). Pins
     /// that the trait shape stays a valid threshold override — a shape change

@@ -7,8 +7,8 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use serde_json::Value;
 
+use crate::endpointer::EnergyEndpointer;
 use crate::http::{block_on, truncate};
-use crate::stub::EnergyEndpointer;
 use crate::{AudioFormat, AudioSink, Endpointer, PcmChunk, SttSession, TtsSession, VoiceEngine};
 
 fn default_base_url() -> String {

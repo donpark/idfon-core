@@ -2445,7 +2445,6 @@ version = "0.20.0"
 dependencies = [
  "anyhow",
  "futures-util",
- "idfon-protocol",
  "reqwest",
  "serde",
  "serde_json",

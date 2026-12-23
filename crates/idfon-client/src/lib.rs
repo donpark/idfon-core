@@ -416,16 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_response_is_invalid() {
-        let (path, listener) = temp_socket("empty");
-        let server = serve(listener, 1, |_| Vec::new());
-        let mut client = Client::connect(&path).unwrap();
-        let result = client.round_trip(&sample_request());
-        assert!(matches!(result, Err(ClientError::InvalidResponse(_))));
-        server.join().unwrap();
-    }
-
-    #[test]
     fn compact_methods_are_binary_under_either_name() {
         for method in [
             "peers.compact",

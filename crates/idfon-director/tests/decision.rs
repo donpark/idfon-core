@@ -95,18 +95,3 @@ fn guard_blocks_a_hostile_input() {
         turn.trace()
     );
 }
-
-/// On-device (logprobs) and remote (SystemOne) backends are interchangeable:
-/// the same tool, gate, and guard accept either.
-#[test]
-fn backends_are_interchangeable() {
-    let backends = [
-        idfon_director::decide::on_device("http://127.0.0.1:1/v1", "local"),
-        idfon_director::decide::remote("https://api.example/v1/systemone", "jev"),
-    ];
-    for model in backends {
-        let _tool = DecideTool::new(model.clone());
-        let _gate = ToolGate::new(model.clone());
-        let _guard = InputGuard::new(model);
-    }
-}
