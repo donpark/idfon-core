@@ -146,8 +146,10 @@ impl DeepgramEngine {
                 return Err(anyhow!("deepgram speak HTTP {status}: {}", truncate(&body)));
             }
             let samples: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
                 .collect();
             Ok(PcmChunk { format, samples })
         })
@@ -490,8 +492,10 @@ mod tests {
         let path = std::env::var("IDFON_STT_TEST_PCM").expect("IDFON_STT_TEST_PCM");
         let bytes = std::fs::read(&path).expect("read pcm");
         let pcm: Vec<i16> = bytes
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
             .collect();
         let engine = DeepgramEngine::from_config(&serde_json::json!({
             "provider": "deepgram", "model": "nova-3", "stream": true

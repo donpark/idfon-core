@@ -97,8 +97,10 @@ impl ElevenLabsTtsEngine {
                 continue;
             }
             let samples: Vec<i16> = carry[..usable]
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
                 .collect();
             carry.drain(..usable);
             sink(PcmChunk { format, samples });
@@ -135,8 +137,10 @@ impl ElevenLabsTtsEngine {
                 return Err(anyhow!("elevenlabs HTTP {status}: {}", truncate(&body)));
             }
             let samples: Vec<i16> = bytes
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
                 .collect();
             Ok(PcmChunk { format, samples })
         })
