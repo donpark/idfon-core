@@ -30,6 +30,7 @@ mod contacts;
 mod devices;
 mod diag_views;
 mod doorbell;
+mod event_log;
 mod introductions;
 mod links;
 mod live;
@@ -541,7 +542,7 @@ struct Store {
     #[serde(default, skip_serializing)]
     operations: Records<idfon_protocol::Operation>,
     #[serde(default, skip_serializing)]
-    events: Records<idfon_protocol::Event>,
+    events: event_log::EventLog,
     /// The receive path's duplicate index, newest last, capped by
     /// `trim_history`. Older stores kept whole envelopes under `messages`;
     /// that field is dropped on the next save.
@@ -977,7 +978,7 @@ impl Store {
             let events = read_rows(connection, "events", &mut next_seq)?;
             let grants = read_rows(connection, "grants", &mut next_seq)?;
             store.operations = Records::from_rows(&operations);
-            store.events = Records::from_rows(&events);
+            store.events = event_log::EventLog::from_rows(&events);
             store.grants = Records::from_rows(&grants);
             store.persisted = Mutex::new(Some(Persisted {
                 data_dir: data_dir.to_path_buf(),
@@ -1052,7 +1053,7 @@ impl Store {
                     }],
                     peers: Vec::new(),
                     operations: Records::default(),
-                    events: Records::default(),
+                    events: event_log::EventLog::default(),
                     received: Vec::new(),
                     grants: Records::default(),
                     rooms: Vec::new(),
@@ -1193,7 +1194,7 @@ impl Store {
     /// anything since; a contact added again keeps its own.
     fn drop_grants_of_removed_contacts(&mut self) {
         let mut removed: HashSet<(&str, &str)> = HashSet::new();
-        for event in &self.events {
+        for event in self.events.iter() {
             if let ("peer.removed", Some(id)) = (event.r#type.as_str(), event.data["peer"]["id"].as_str()) {
                 removed.insert((&event.identity, id));
             } else if let ("grant.created", Some(id)) = (event.r#type.as_str(), event.data["grant"]["subject"].as_str())
@@ -2600,6 +2601,44 @@ fn one_identity<'a>(identities: impl Iterator<Item = &'a String>) -> Option<Stri
     found.cloned()
 }
 
+/// How often `event.wait` looks again on its own. Every event added wakes it
+/// ([`event_log::EventLog::push`]), so this only bounds the delay if one ever
+/// didn't.
+const EVENT_RECHECK: Duration = Duration::from_secs(2);
+
+/// How long a woken `event.wait` lets the store settle before it looks. An
+/// event is added under the store lock, which is held until the save is
+/// done: looking at once would only block on it. A burst of events is one
+/// look, not one each.
+const EVENT_SETTLE: Duration = Duration::from_millis(5);
+
+/// Runs `check` now, and again whenever an event was added, until it says it
+/// is done (`true`) or `deadline` passes; then the last answer. The store is
+/// locked only to take the signal and by `check` itself, never while waiting.
+async fn at_each_event<T>(
+    store: &Arc<Mutex<Store>>,
+    deadline: tokio::time::Instant,
+    mut check: impl FnMut() -> (bool, T),
+) -> T {
+    loop {
+        // Listening starts here, before the look: an event added between the
+        // look and the wait still ends the wait.
+        let signal = store.lock().expect("store mutex poisoned").events.added();
+        let added = signal.notified();
+        let (done, answer) = check();
+        let now = tokio::time::Instant::now();
+        if done || now >= deadline {
+            return answer;
+        }
+        if tokio::time::timeout_at(deadline.min(now + EVENT_RECHECK), added)
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(EVENT_SETTLE).await;
+        }
+    }
+}
+
 /// One request through the feature pipeline — identity defaulting, the
 /// `wait` long-poll, the compact payloads, the gateway/provider/web methods,
 /// and `dispatch_with_transport` for everything else — returning the encoded
@@ -2625,16 +2664,15 @@ async fn handle_request(
             .unwrap_or(30_000)
             .min(300_000);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
-        loop {
+        let response = at_each_event(store, deadline, || {
             let response = dispatch_with_transport(request.clone(), store, transport);
             let found = matches!(&response.body, ResponseBody::Success { result, .. } if result.get("events").and_then(serde_json::Value::as_array).is_some_and(|events| !events.is_empty()));
             // A refusal (a cursor from another store) is the answer now: it
             // waited out the timeout first, and the reader's reset with it.
-            if found || !response.ok || tokio::time::Instant::now() >= deadline {
-                return encode_json(&response).map_err(io::Error::other);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+            (found || !response.ok, response)
+        })
+        .await;
+        return encode_json(&response).map_err(io::Error::other);
     }
     if request.method == "operation.wait" {
         // Without `timeout_ms` it answers at once (the CLI waits in rounds).
@@ -18236,6 +18274,94 @@ mod tests {
         );
         let response: Response = serde_json::from_slice(&frame).unwrap();
         assert!(!response.ok, "{response:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every `event.wait` that asked for an event gets it as soon as it is
+    /// added, not at the next slow look; one that asked for another type goes
+    /// on to its timeout. Waiting holds no lock: the events get in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_added_event_wakes_everyone_who_waits_for_it() {
+        let dir = temp_dir("events-wait-wakes");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let wait = |kind: &str, timeout_ms: u64| {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: "wait".into(),
+                method: "event.wait".into(),
+                params: serde_json::json!({"types": [kind], "timeout_ms": timeout_ms}),
+            };
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let frame = handle_request(request, &store, None).await.unwrap();
+                let response: Response = serde_json::from_slice(&frame).unwrap();
+                (result_of(&response)["events"].clone(), std::time::Instant::now())
+            })
+        };
+        let waiters = [wait("wanted", 20_000), wait("wanted", 20_000)];
+        // One that goes away while it waits takes nothing with it.
+        wait("wanted", 20_000).abort();
+        let other = wait("another", 600);
+        // They look once, find nothing, and wait.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let added = std::time::Instant::now();
+        record_state_event(
+            &mut store.lock().unwrap(),
+            DEFAULT_IDENTITY,
+            "wanted",
+            serde_json::json!({}),
+        );
+        for waiter in waiters {
+            let (events, answered) = waiter.await.unwrap();
+            assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+            assert_eq!(events[0]["type"], "wanted");
+            let took = answered.duration_since(added);
+            assert!(took < EVENT_RECHECK / 4, "woke {took:?} after the event");
+        }
+        let (events, answered) = other.await.unwrap();
+        assert_eq!(events, serde_json::json!([]));
+        assert!(answered.duration_since(added) > Duration::from_millis(300));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An event added after the look and before the wait still ends the wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_event_added_between_the_look_and_the_wait_is_not_missed() {
+        let dir = temp_dir("events-wait-between");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let started = tokio::time::Instant::now();
+        let mut looks = 0;
+        let found = at_each_event(&store, started + Duration::from_secs(20), || {
+            let mut state = store.lock().unwrap();
+            let found = !state.events.is_empty();
+            looks += 1;
+            if looks == 1 {
+                record_state_event(&mut state, DEFAULT_IDENTITY, "wanted", serde_json::json!({}));
+            }
+            (found, found)
+        })
+        .await;
+        assert!(found);
+        assert_eq!(looks, 2);
+        assert!(started.elapsed() < EVENT_RECHECK / 4, "took {:?}", started.elapsed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An event that came in without the signal is found by the slow look.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_event_without_its_signal_is_found_by_the_slow_look() {
+        let dir = temp_dir("events-wait-recheck");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let started = tokio::time::Instant::now();
+        let mut looks = 0;
+        let found = at_each_event(&store, started + Duration::from_secs(20), || {
+            looks += 1;
+            (looks == 2, looks == 2)
+        })
+        .await;
+        assert!(found);
+        let took = started.elapsed();
+        assert!(took >= EVENT_RECHECK && took < EVENT_RECHECK * 2, "took {took:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
