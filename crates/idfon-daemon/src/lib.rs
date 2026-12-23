@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
@@ -649,6 +649,11 @@ struct Store {
     /// What the last save (or the load) left in the database.
     #[serde(skip)]
     persisted: Mutex<Option<Persisted>>,
+    /// The last save failed: memory is ahead of the database, and a crash now
+    /// loses the difference. See [`Store::save_unsaved`].
+    // carried-state: scope=launch, ends=the next save that works clears it
+    #[serde(skip)]
+    unsaved: AtomicBool,
     /// What this store's run started (`RunScoped`).
     #[serde(skip)]
     run: RunScoped,
@@ -1084,6 +1089,7 @@ impl Store {
                     direct_gates: None,
                     known_remotes: None,
                     persisted: Mutex::new(None),
+                    unsaved: AtomicBool::new(false),
                     run: RunScoped::default(),
                 };
                 let mut store = store;
@@ -1533,6 +1539,30 @@ impl Store {
     }
 
     fn save(&self, data_dir: &Path) -> io::Result<()> {
+        let result = self.write(data_dir);
+        if self.unsaved.swap(result.is_err(), Ordering::Relaxed) && result.is_ok() {
+            tracing::info!(target: "idfon.daemon", "state saved again after saves had failed");
+        }
+        result
+    }
+
+    /// Saves what an earlier failed save left only in memory, if any did.
+    ///
+    /// A failed save is answered with an error, but the change stays in
+    /// memory, so the retry finds nothing left to do: a message's was
+    /// answered "duplicate" and the sender dropped it, a revocation's "grant
+    /// not found", and a restart then brought back the old state. So an
+    /// answer that says a change is in place already, or that there is
+    /// nothing to change, calls this first and passes its error on.
+    fn save_unsaved(&self) -> io::Result<()> {
+        if self.unsaved.load(Ordering::Relaxed) {
+            self.save(&self.data_dir)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write(&self, data_dir: &Path) -> io::Result<()> {
         // Every peer change is saved, whether made here, synced from our
         // other devices, or carried by a remote's accept.
         #[cfg(feature = "relay-gate")]
@@ -2018,9 +2048,14 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
                 loop {
                     interval.tick().await;
                     let (store, transport) = (Arc::clone(&store), Arc::clone(&transport));
-                    let _ =
-                        tokio::task::spawn_blocking(move || resume_queued(&store, &transport, None, None, false, 1))
-                            .await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        // What a full disk refused, once there is room.
+                        if let Err(error) = store.lock().expect("store mutex poisoned").save_unsaved() {
+                            tracing::debug!(target: "idfon.daemon", error = %error, "saving state still fails");
+                        }
+                        resume_queued(&store, &transport, None, None, false, 1);
+                    })
+                    .await;
                 }
             })
         };
@@ -3794,7 +3829,7 @@ fn hand_out_card(
             item.handed_out = true;
             state.save(&data_dir)
         }
-        None => Ok(()),
+        None => state.save_unsaved(),
     }
 }
 
@@ -5215,6 +5250,29 @@ fn provider_stop(request: &Request, store: &Arc<Mutex<Store>>, identity: &str) -
     success(request, serde_json::json!({"identity": identity, "stopped": stopped}))
 }
 
+/// Methods that answer by what is there without saving when it already is as
+/// asked, or already gone ([`Store::save_unsaved`]).
+const ANSWERED_WITHOUT_SAVING: &[&str] = &[
+    "access.revoke",
+    "peer.remove",
+    "peer.device.add",
+    "peer.device.remove",
+    "request.accept",
+    "request.decline",
+    "tag.rename",
+];
+
+/// An answer to try again: the state could not be saved.
+fn not_saved(request: &Request, error: &io::Error) -> Response {
+    error_response(
+        request.id.clone(),
+        &request.method,
+        ErrorCode::Internal,
+        error.to_string(),
+        true,
+    )
+}
+
 /// Mutations that change which endpoints the relay should admit
 /// (`relay_auth`, idfon-edge/docs/relay-auth.md §6); they poke the enrollment loop.
 const RELAY_ENROLL_MUTATIONS: &[&str] = &[
@@ -5283,6 +5341,11 @@ fn dispatch_with_transport(
             idfon_protocol::ProtocolError::FrameTooLarge => (ErrorCode::FrameTooLarge, "frame is too large".into()),
         };
         return error_response(request.id, &request.method, code, message, false);
+    }
+    if ANSWERED_WITHOUT_SAVING.contains(&request.method.as_str()) {
+        if let Err(error) = store.lock().expect("store mutex poisoned").save_unsaved() {
+            return not_saved(&request, &error);
+        }
     }
 
     let response = match request.method.as_str() {
@@ -6882,7 +6945,15 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     let result = if !time_bound {
         state.operations.push(operation.clone());
         state.trim_history();
-        state.save(&state.data_dir)
+        let saved = state.save(&state.data_dir);
+        if saved.is_err() {
+            // Not sent, and answered so: left here, the retry found this and
+            // was answered "queued" for a send nothing would ever start.
+            state
+                .operations
+                .retain(|kept| kept.identity != operation.identity || kept.operation_id != operation.operation_id);
+        }
+        saved
     } else if grant_added {
         state.save(&state.data_dir)
     } else {
@@ -6948,8 +7019,10 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
                 }
             })
             .await;
-            if transition.is_err() || transition.ok().and_then(Result::err).is_some() {
-                return;
+            // Sent all the same: the caller was told it is on its way, and a
+            // send given up here stayed "transmitting" until a restart.
+            if let Err(error) = transition.map_err(io::Error::other).flatten() {
+                tracing::warn!(target: "idfon.daemon", operation_id = %operation_id, error = %error, "saving a send's status failed; sending");
             }
         }
         let mut delivery = Err(io::Error::other("no transport attempt"));
@@ -7566,6 +7639,10 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             trace = ?envelope.trace,
             "message receive duplicate"
         );
+        // The sender forgets the message on this answer.
+        if let Err(error) = state.save_unsaved() {
+            return not_saved(request, &error);
+        }
         return success(
             request,
             serde_json::json!({
@@ -8066,6 +8143,9 @@ fn hold_contact_request(
                     false,
                 );
             }
+            if let Err(error) = state.save_unsaved() {
+                return not_saved(request, &error);
+            }
             return success(
                 request,
                 serde_json::json!({"message_id": existing.message_id, "status": "duplicate"}),
@@ -8470,17 +8550,13 @@ fn request_accept(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     );
     deliver_held(&mut state, &held, conversation.as_deref());
     state.contact_requests.remove(index);
-    tracing::info!(target: "idfon.daemon", identity = %identity, request_id = %request_id, peer = %peer.id, conversation = ?conversation, "contact request accepted");
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
+        // Still there to accept again, which repeats nothing done so far.
+        state.contact_requests.insert(index, held);
+        return not_saved(request, &error);
     }
+    tracing::info!(target: "idfon.daemon", identity = %identity, request_id = %request_id, peer = %peer.id, conversation = ?conversation, "contact request accepted");
     success(request, serde_json::json!({"peer": peer}))
 }
 
@@ -8528,17 +8604,13 @@ fn request_decline(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             blocked_at: now(),
         });
     }
-    tracing::info!(target: "idfon.daemon", identity = %held.identity, request_id = %request_id, block, "contact request declined");
     let data_dir = state.data_dir.clone();
     if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
+        // Still there to decline again.
+        state.contact_requests.insert(index, held);
+        return not_saved(request, &error);
     }
+    tracing::info!(target: "idfon.daemon", identity = %held.identity, request_id = %request_id, block, "contact request declined");
     success(
         request,
         serde_json::json!({"request_id": request_id, "peer_id": held.peer_id, "blocked": block}),
@@ -8927,15 +8999,20 @@ fn access_revoke(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     };
     let mut state = store.lock().expect("store mutex poisoned");
     let mut changed = false;
+    let mut revoked_before = false;
     for mut grant in state.grants.iter_mut() {
-        if grant.identity == identity
-            && grant.subject == subject
-            && grant.capability == value
-            && grant.revoked_at.is_none()
-        {
-            grant.revoked_at = Some(now());
-            changed = true;
+        if grant.identity == identity && grant.subject == subject && grant.capability == value {
+            if grant.revoked_at.is_none() {
+                grant.revoked_at = Some(now());
+                changed = true;
+            } else {
+                revoked_before = true;
+            }
         }
+    }
+    // Asked again: done, not an error.
+    if !changed && revoked_before {
+        return success(request, serde_json::json!({"revoked": true}));
     }
     if !changed {
         return error_response(
@@ -12223,6 +12300,158 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    /// The disk has room again after [`refuse_writes`].
+    fn allow_writes(dir: &Path) {
+        let connection = Store::db(dir).unwrap();
+        for table in ["state", "records", "meta"] {
+            for change in ["INSERT", "UPDATE", "DELETE"] {
+                connection
+                    .execute_batch(&format!("DROP TRIGGER full_{table}_{change};"))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A failed save is answered "try again", but its change stays in memory.
+    /// The retry found it there and was answered as if it were done: a message
+    /// "duplicate" (the sender then drops its copy), a revocation "grant not
+    /// found", a send "queued" that nothing would send. Every retry fails the
+    /// same way until the state is saved, then says what is true.
+    #[test]
+    fn a_retry_is_not_answered_as_done_while_the_state_is_unsaved() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let don = IntroNode::new("unsaved-answers");
+        let key = idfon_core::IdentityKey::generate;
+        let (ana, stranger, other) = (key(), key(), key());
+        let ben = key().peer_id();
+        for (name, id) in [("Ana", ana.peer_id()), ("Ben", ben.clone())] {
+            don.rpc("peer.add", card(name, &id, &id, &id, None));
+        }
+        for capability in ["message.receive", "message.send"] {
+            don.rpc(
+                "access.grant",
+                serde_json::json!({"subject": ana.peer_id(), "capability": capability}),
+            );
+        }
+        don.rpc(
+            "access.grant",
+            serde_json::json!({"subject": ben, "capability": "mcp.transport"}),
+        );
+        assert!(
+            dispatch(
+                signed_text(&stranger, "hello", "hi, it's me", "hello", None),
+                &don.store
+            )
+            .ok
+        );
+        let request_id = don.store.lock().unwrap().contact_requests[0].request_id.clone();
+
+        let ask = |method: &str, params: serde_json::Value| Request {
+            version: PROTOCOL_VERSION,
+            id: method.into(),
+            method: method.into(),
+            params,
+        };
+        let calls = [
+            signed_text(&ana, "m1", "the plan", "m1", None),
+            signed_text(&other, "m2", "hello", "m2", None),
+            ask(
+                "access.revoke",
+                serde_json::json!({"subject": ben, "capability": "mcp.transport"}),
+            ),
+            ask(
+                "request.accept",
+                serde_json::json!({"request_id": request_id, "name": "Cy"}),
+            ),
+            ask(
+                "message.send",
+                serde_json::json!({"to": ana.peer_id(), "text": "yes", "idempotency_key": "s1"}),
+            ),
+        ];
+        // Each fails on its own first, then finds its own unsaved change.
+        for request in &calls {
+            let send = || dispatch_with_transport(request.clone(), &don.store, Some(&don.transport));
+            refuse_writes(&don.dir);
+            for attempt in 1..=3 {
+                let response = send();
+                assert!(
+                    matches!(&response.body, ResponseBody::Failure { error, .. } if error.retryable),
+                    "{}, try {attempt}: {response:?}",
+                    request.id
+                );
+            }
+            allow_writes(&don.dir);
+            let response = send();
+            assert!(response.ok, "{}: {response:?}", request.id);
+        }
+        refuse_writes(&don.dir);
+        for attempt in 1..=2 {
+            let handed_out = hand_out_card(&don.store, Some(&don.transport), ANONYMOUS_IDENTITY);
+            assert!(handed_out.is_err(), "a card, try {attempt}");
+        }
+        // Time-bound signals never wait for a save.
+        let join = "IDFON-LIVE/1\naction=join\nroom=r\ncall_id=c\nticket=t";
+        assert!(dispatch(signed_text(&ana, "j1", join, "j1", None), &don.store).ok);
+        allow_writes(&don.dir);
+        hand_out_card(&don.store, Some(&don.transport), ANONYMOUS_IDENTITY).unwrap();
+        let sent = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                don.fake.take_sent_to().into_iter().next()
+            })
+            .expect("the retried send goes out");
+        assert_eq!(sent.0, ana.peer_id());
+
+        // Removing a contact: gone here, back after a restart.
+        refuse_writes(&don.dir);
+        for attempt in 1..=2 {
+            let response = don.call("peer.remove", serde_json::json!({"ref": ben}));
+            assert!(
+                matches!(&response.body, ResponseBody::Failure { error, .. } if error.retryable),
+                "a removal, try {attempt}: {response:?}"
+            );
+        }
+        allow_writes(&don.dir);
+        assert!(don
+            .error("peer.remove", serde_json::json!({"ref": ben}))
+            .contains("not found"));
+
+        // What a restart finds: all of it, once.
+        let saved = Store::load(&don.dir).unwrap();
+        let received: Vec<&str> = saved
+            .events
+            .iter()
+            .filter(|event| event.r#type == "message.received")
+            .filter_map(|event| event.data["text"].as_str())
+            .collect();
+        assert_eq!(received, ["the plan", "hi, it's me"]);
+        assert!(saved
+            .peers
+            .iter()
+            .any(|peer| peer.id == stranger.peer_id() && peer.name == "Cy"));
+        assert!(!saved.peers.iter().any(|peer| peer.id == ben));
+        assert_eq!(saved.contact_requests.len(), 1, "the other stranger's");
+        assert!(saved
+            .identities
+            .iter()
+            .any(|identity| identity.anonymous && identity.handed_out));
+    }
+
+    /// Asking again to revoke what is revoked is done, not an error; what was
+    /// never granted still is one.
+    #[test]
+    fn revoking_twice_is_done_both_times() {
+        let don = IntroNode::new("revoke-twice");
+        let ana = idfon_core::IdentityKey::generate().peer_id();
+        don.rpc("peer.add", card("Ana", &ana, &ana, &ana, None));
+        let grant = serde_json::json!({"subject": ana, "capability": "resource.read"});
+        assert!(don.error("access.revoke", grant.clone()).contains("not found"));
+        don.rpc("access.grant", grant.clone());
+        don.rpc("access.revoke", grant.clone());
+        don.rpc("access.revoke", grant);
     }
 
     /// A full disk fails every save. Loading only re-saves what it read or
@@ -19014,15 +19243,7 @@ mod tests {
         store.operations.push(record_operation("op_2"));
         store.operations.get_mut(0).unwrap().status = idfon_protocol::OperationStatus::Delivered;
         assert!(store.save(&dir).is_err());
-        let connection = Store::db(&dir).unwrap();
-        for table in ["state", "records", "meta"] {
-            for change in ["INSERT", "UPDATE", "DELETE"] {
-                connection
-                    .execute_batch(&format!("DROP TRIGGER full_{table}_{change};"))
-                    .unwrap();
-            }
-        }
-        drop(connection);
+        allow_writes(&dir);
         store.save(&dir).unwrap();
         assert_eq!(record_view(&Store::load(&dir).unwrap()), record_view(&store));
         std::fs::remove_dir_all(dir).unwrap();

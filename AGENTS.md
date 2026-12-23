@@ -364,6 +364,13 @@ reach, design the authorization first and add a negative test.
   can set: that expired every member at once, or stopped this side's
   refreshes. Tests: `a_member_cannot_keep_moving_the_call`,
   `setting_the_clock_neither_expires_a_call_nor_stops_its_refreshes`.
+- **"Done already" is answered only once it is saved.** A failed save leaves
+  its change in memory, so the retry finds it there. Answered "duplicate", a
+  sender dropped a message a restart then lost here, and a revoked grant came
+  back. A handler that answers without saving calls `Store::save_unsaved`
+  first, or is in `ANSWERED_WITHOUT_SAVING`; time-bound call signals never
+  wait for a save. Test:
+  `a_retry_is_not_answered_as_done_while_the_state_is_unsaved`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that
