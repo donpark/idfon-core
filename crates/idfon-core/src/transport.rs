@@ -335,6 +335,9 @@ pub struct FakeTransport {
     // carried-state: scope=test, ends=set_mode_for replaces an entry; dropped with the FakeTransport
     modes: Arc<Mutex<std::collections::HashMap<String, FakeMode>>>,
     attempts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Conversations the remote refuses for now, over the modes.
+    // carried-state: scope=test, ends=set_not_yet takes one out; dropped with the FakeTransport
+    not_yet: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl FakeTransport {
@@ -350,6 +353,17 @@ impl FakeTransport {
             .lock()
             .expect("fake transport poisoned")
             .insert(endpoint_id.to_owned(), mode);
+    }
+
+    /// Whether the remote refuses `conversation`'s messages for now, as one
+    /// not in that group yet does (a retryable [`TransportError::Rejected`]).
+    pub fn set_not_yet(&self, conversation: &str, refused: bool) {
+        let mut not_yet = self.not_yet.lock().expect("fake transport poisoned");
+        if refused {
+            not_yet.insert(conversation.to_owned());
+        } else {
+            not_yet.remove(conversation);
+        }
     }
 
     /// How many sends were attempted so far, whatever became of them.
@@ -413,6 +427,20 @@ impl MessageTransport for FakeTransport {
                 > MAX_FRAME_BYTES + 4
             {
                 return Err(TransportError::MessageTooLarge);
+            }
+            if message.conversation.as_ref().is_some_and(|conversation| {
+                self.not_yet
+                    .lock()
+                    .expect("fake transport poisoned")
+                    .contains(conversation)
+            }) {
+                return Err(TransportError::Rejected(ApiError {
+                    code: idfon_protocol::ErrorCode::Unauthorized,
+                    message: "not in this group with the sender yet".into(),
+                    retryable: true,
+                    retry_after_ms: None,
+                    next: Vec::new(),
+                }));
             }
             keep_newest(&self.sent, message.clone());
             keep_newest(&self.sent_to, (target.id.to_string(), message.clone()));

@@ -392,9 +392,23 @@ grant, a reused idempotency key) answers with a rejected acknowledgment,
 connection. The sender's transport returns it as an error without dialing
 again, and the send stops retrying: it ends `failed`, durable or not, since
 the same message would be refused again. Only a refusal with
-`retryable: true` (the receiver could not save it) is retried like an
-unreachable peer. The daemon logs `message send refused by the receiver`
+`retryable: true` is retried like an unreachable peer: the receiver could
+not save it, or it is a group's message that came before the group (next
+paragraph). The daemon logs `message send refused by the receiver`
 with the code.
+
+**A group's message before the group.** Room membership is local to each
+daemon, so a member's message can reach someone who hasn't had the group's
+invite yet, or whose invite didn't name that member yet. A message whose
+`conversation` has a group id's shape (`r_` and 32 hex digits), from a sender
+this identity doesn't know, or knows but gave no grant for it (a grant
+revoked for it or for everything is not "not yet"), is refused with
+`retryable: true` (`unauthorized` or `capability_denied`, "not in this group
+with the sender yet") and not kept, so it waits in the sender's outbox and
+arrives once the invite has. The shape alone decides: the refusal says
+nothing about which groups this identity is in. A blocked sender gets the
+refusal every message of theirs gets, and a group call's controls
+(time-bound) are refused for good as before.
 
 Outbound envelopes may carry `introduction` (an introduction token as JSON
 text, unsigned like `trace`): see "Introductions".
@@ -458,7 +472,11 @@ message or control never lands before an earlier one. A round of a queue
 stops at the first send that does not get through; that send is put off
 5 s, doubling with each failed round up to five minutes (`attempts`,
 `next_attempt_at` in Unix seconds, on the operation), and the sends
-behind it wait. That is also about how late a message can be once a peer
+behind it wait. One exception: a send the peer refused only because it isn't
+in that group with us yet ("Refusals") is put off with the rest of what is
+queued for that group, in order, and the round goes on with the others, so a
+group someone never joins doesn't hold up their 1:1 chat. The put-off is
+also about how late a message can be once a peer
 is back without saying so: a Mac that wakes, or an iPhone opened by
 hand, tells only the contacts who may see its presence. A queue goes
 again when its head is due (the daemon looks every 5 s while it runs),
@@ -537,6 +555,8 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
 
 - The sender gets an ordinary success acknowledgment (`status: "held"` in the
   `message.receive` result), so their outbox marks the message delivered.
+- A group's message (its `conversation` is a group id) is never held: it is
+  refused for now ("A group's message before the group").
 - Only **plain text** is held. A message with an `IDFON-*/N` envelope in it (a
   file, call, receipt, card, typing…) is refused as before (`unauthorized`,
   "sender is not a persisted peer"), on whichever line the header ends: the
