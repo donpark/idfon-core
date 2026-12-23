@@ -18,6 +18,10 @@
 //! Safety defaults: loopback bind, a required bearer token for any non-loopback
 //! bind, `Host`/`Origin` validation (DNS-rebinding), and `..` rejection.
 
+mod connections;
+pub use connections::{client_key, public_source};
+use connections::{reset, Moving, Places, Shares};
+
 use futures_util::FutureExt as _;
 use std::collections::HashMap;
 use std::future::Future;
@@ -43,7 +47,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -72,7 +76,9 @@ pub async fn collect_limited(body: Incoming, limit: usize) -> Result<Bytes, Stat
 #[derive(Debug, Clone)]
 pub struct Resource {
     pub content_type: String,
-    pub body: Vec<u8>,
+    /// The bytes; dropping the last copy of them ends whatever a backend
+    /// counts them against ([`IrohBackend::with_held_limit`]).
+    pub body: Bytes,
 }
 
 /// Fetches a resource for an account, given the path after the account.
@@ -357,6 +363,9 @@ pub enum GatewayError {
     Forbidden(String),
     #[error("backend: {0}")]
     Backend(String),
+    /// The backend holds as many answers as it may; trying again helps.
+    #[error("too many answers held at once")]
+    Busy,
 }
 
 /// TLS termination for the gateway's HTTP listener (PEM cert chain + private
@@ -366,6 +375,9 @@ pub struct TlsConfig {
     pub cert: PathBuf,
     pub key: PathBuf,
 }
+
+/// What is wrong with the server, if anything ([`Config::health`]).
+pub type HealthCheck = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
 
 /// Gateway configuration. `auth` is required for a non-loopback bind.
 #[derive(Clone)]
@@ -386,6 +398,9 @@ pub struct Config {
     /// When set, `GET <path>` returns `200 ok` before auth/host checks, for
     /// health probes.
     pub health_path: Option<String>,
+    /// Asked at each health probe: what is wrong (a few fixed words, since
+    /// anyone may ask), answered as a 503, or `None` for `ok`.
+    pub health: Option<HealthCheck>,
     /// When set, `GET <path>` (after auth) returns [`RequestObserver::render_metrics`].
     pub metrics_path: Option<String>,
     /// Per-request observer for logging/metrics. `None` disables both.
@@ -409,6 +424,7 @@ impl Default for Config {
             strict_origin: false,
             tls: None,
             health_path: None,
+            health: None,
             metrics_path: None,
             observer: None,
             security_headers: true,
@@ -458,10 +474,26 @@ impl Drop for GatewayHandle {
 /// dropped; without it a peer that connects and sends nothing holds a task
 /// and a socket for ever.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Connections served at once. Past it the accept loop waits for one to end
-/// (new connections queue in the kernel backlog), so a flood cannot grow the
-/// process without bound.
+/// Connections served at once, so a flood cannot grow the process without
+/// bound. Past it [`MAX_WAITING`] more wait for one to end.
 const MAX_CONNECTIONS: usize = 4096;
+/// Accepted connections waiting for their turn; the rest are refused. The
+/// loop goes on accepting, or a full server would not answer its own health
+/// probe.
+const MAX_WAITING: usize = 1024;
+/// What one public address may hold of both (an IPv4 address, or an IPv6
+/// /64): an eighth of the places. Many phones share an address behind a
+/// carrier's or an office's NAT, and each holds a handful of connections for
+/// seconds; no one address needs them all.
+const MAX_CLIENT_CONNECTIONS: usize = 512;
+/// Places on top of those for this machine and its private network: the
+/// health probe.
+const LOCAL_CONNECTIONS: usize = 64;
+/// How long a client may acknowledge nothing of what is written to it before
+/// the connection ends. Long: a phone that lost its network for 40 s sees the
+/// next retransmission only after another 40, and the apps' own requests give
+/// up after a minute without a byte.
+const WRITE_STALL: Duration = Duration::from_secs(120);
 /// The pause after a failed `accept` (out of file descriptors, a connection
 /// reset in the backlog) before trying again.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -470,7 +502,8 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy)]
 struct AcceptLimits {
     handshake_timeout: Duration,
-    max_connections: usize,
+    shares: Shares,
+    write_stall: Duration,
     retry_delay: Duration,
 }
 
@@ -478,20 +511,29 @@ impl Default for AcceptLimits {
     fn default() -> Self {
         Self {
             handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
-            max_connections: MAX_CONNECTIONS,
+            shares: Shares {
+                serving: MAX_CONNECTIONS,
+                waiting: MAX_WAITING,
+                per_client: MAX_CLIENT_CONNECTIONS,
+                local: LOCAL_CONNECTIONS,
+            },
+            write_stall: WRITE_STALL,
             retry_delay: ACCEPT_RETRY_DELAY,
         }
     }
 }
 
-/// Where connections come from: the TCP listener, or a failing one in tests.
+/// Where connections come from, and from whom: the TCP listener, or a failing
+/// one in tests.
 trait Accept: Send + 'static {
-    fn accept(&mut self) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
+    fn accept(&mut self) -> impl Future<Output = std::io::Result<(TcpStream, IpAddr)>> + Send;
 }
 
 impl Accept for TcpListener {
-    async fn accept(&mut self) -> std::io::Result<TcpStream> {
-        TcpListener::accept(self).await.map(|(stream, _peer)| stream)
+    async fn accept(&mut self) -> std::io::Result<(TcpStream, IpAddr)> {
+        TcpListener::accept(self)
+            .await
+            .map(|(stream, peer)| (stream, peer.ip()))
     }
 }
 
@@ -541,6 +583,7 @@ where
         origin_domain: config.origin_domain,
         strict_origin,
         health_path: config.health_path,
+        health: config.health,
         metrics_path: config.metrics_path,
         observer: config.observer,
         security_headers: config.security_headers,
@@ -566,27 +609,28 @@ async fn accept_loop<L, B, A>(
     B: Backend,
     A: Authorizer,
 {
-    let connections = Arc::new(Semaphore::new(limits.max_connections));
+    let places = Places::new(limits.shares);
+    let mut refused = Refused::default();
     loop {
-        // Taken before `accept`, so past the cap new connections wait in the
-        // kernel backlog instead of each costing a task here.
-        let Ok(permit) = connections.clone().acquire_owned().await else {
-            // Unreachable: the semaphore is never closed.
-            return;
-        };
-        let stream = match listener.accept().await {
-            Ok(stream) => stream,
+        let (stream, client) = match listener.accept().await {
+            Ok(accepted) => accepted,
             Err(error) => {
                 eprintln!("[idfon.gateway] accept failed, retrying: {error}");
                 tokio::time::sleep(limits.retry_delay).await;
                 continue;
             }
         };
+        let client = Some(client.to_canonical());
+        let Some(place) = places.take(client) else {
+            reset(&stream);
+            refused.count();
+            continue;
+        };
         let shared = shared.clone();
         let tls = tls.clone();
-        let client = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _place = place.turn().await;
+            let stream = Moving::new(stream, limits.write_stall);
             match tls {
                 Some(acceptor) => {
                     if let Ok(Ok(stream)) =
@@ -603,6 +647,33 @@ async fn accept_loop<L, B, A>(
     }
 }
 
+/// Refused connections, logged as a count at most once a minute: the first
+/// one at once, then what came since. No address: a log says that the limit
+/// was met, not by whom.
+#[derive(Default)]
+struct Refused {
+    count: u64,
+    logged: Option<Instant>,
+}
+
+impl Refused {
+    fn count(&mut self) {
+        self.count += 1;
+        if self
+            .logged
+            .is_some_and(|logged| logged.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        eprintln!(
+            "[idfon.gateway] refused {} connection(s): one address held its share, or every place was taken",
+            self.count
+        );
+        self.count = 0;
+        self.logged = Some(Instant::now());
+    }
+}
+
 struct Shared<B, A> {
     backend: B,
     authorizer: A,
@@ -610,6 +681,7 @@ struct Shared<B, A> {
     origin_domain: Option<String>,
     strict_origin: Option<(u16, &'static str)>,
     health_path: Option<String>,
+    health: Option<HealthCheck>,
     metrics_path: Option<String>,
     observer: Option<Arc<dyn RequestObserver>>,
     security_headers: bool,
@@ -852,7 +924,11 @@ async fn handle_inner<B: Backend, A: Authorizer>(
     }
     let headers = request.headers();
     if shared.health_path.as_deref() == Some(uri.path()) {
-        return (plain(StatusCode::OK, "ok"), None, None);
+        let response = match shared.health.as_ref().and_then(|health| health()) {
+            None => plain(StatusCode::OK, "ok"),
+            Some(trouble) => plain(StatusCode::SERVICE_UNAVAILABLE, trouble),
+        };
+        return (response, None, None);
     }
     if !hosts_allowed(headers, shared.origin_domain.as_deref(), shared.strict_origin) {
         return (plain(StatusCode::FORBIDDEN, "host not allowed"), None, None);
@@ -917,6 +993,13 @@ async fn handle_inner<B: Backend, A: Authorizer>(
             // not for whoever sent the request.
             eprintln!("[idfon.gateway] backend error (account={account}): {message}");
             plain(StatusCode::BAD_GATEWAY, "peer unavailable")
+        }
+        Err(GatewayError::Busy) => {
+            let mut response = plain(StatusCode::SERVICE_UNAVAILABLE, "busy; try again in a few seconds");
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            response
         }
     };
     (response, Some(subject), Some(account))
@@ -1140,6 +1223,8 @@ pub struct IrohBackend {
     client: H3Client,
     resolver: Arc<dyn AccountResolver>,
     cache: ResolveCache,
+    /// Bytes of answers that may be held at once; `None` is no limit.
+    held: Option<Arc<Semaphore>>,
 }
 
 /// How long a resolver answer is reused before the peer store is read again.
@@ -1155,7 +1240,19 @@ impl IrohBackend {
             client: H3Client::new(transport).map_err(|error| GatewayError::Backend(error.to_string()))?,
             resolver: Arc::new(resolver),
             cache: ResolveCache::new(RESOLVE_TTL),
+            held: None,
         })
+    }
+
+    /// Holds at most `bytes` of answers at once, each counted from its first
+    /// byte until the last has been written to whoever asked; past it a fetch
+    /// is [`GatewayError::Busy`] (a 503). For a server anyone may ask: an
+    /// answer is collected whole before it is sent, so without a limit the
+    /// slowest readers decide how much memory it takes. By bytes and not by
+    /// number, so requests that wait for an absent peer use up nothing.
+    pub fn with_held_limit(mut self, bytes: usize) -> Self {
+        self.held = Some(Arc::new(Semaphore::new(bytes)));
+        self
     }
 }
 
@@ -1202,29 +1299,64 @@ impl IrohBackend {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        let body = capped_body(response.bytes_stream()).await?;
+        let body = capped_body(response.bytes_stream(), self.held.as_ref()).await?;
         Ok(Resource { content_type, body })
     }
 }
 
+/// A collected body and the part of the held limit it uses, for as long as
+/// any of its bytes wait to be sent.
+struct HeldBody {
+    bytes: Vec<u8>,
+    _held: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for HeldBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Reads a body with a running cap: whoever answers must not make us buffer
-/// an unbounded body before its size is checked.
-async fn capped_body<B, E>(stream: impl futures_util::Stream<Item = Result<B, E>>) -> Result<Vec<u8>, GatewayError>
+/// an unbounded body before its size is checked. `held` is what all bodies
+/// together may use ([`IrohBackend::with_held_limit`]).
+async fn capped_body<B, E>(
+    stream: impl futures_util::Stream<Item = Result<B, E>>,
+    held: Option<&Arc<Semaphore>>,
+) -> Result<Bytes, GatewayError>
 where
     B: AsRef<[u8]>,
     E: std::fmt::Display,
 {
     let mut stream = std::pin::pin!(stream);
     let mut body = Vec::new();
+    let mut permit: Option<OwnedSemaphorePermit> = None;
     while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
         let chunk = chunk.map_err(|error| GatewayError::Backend(error.to_string()))?;
         let chunk = chunk.as_ref();
         if body.len() + chunk.len() > MAX_RESOURCE_BYTES {
             return Err(GatewayError::Backend("resource too large".to_owned()));
         }
+        if let Some(held) = held {
+            // At most MAX_RESOURCE_BYTES, so the length fits.
+            let more = held
+                .clone()
+                .try_acquire_many_owned(chunk.len() as u32)
+                .map_err(|_| GatewayError::Busy)?;
+            match &mut permit {
+                Some(permit) => permit.merge(more),
+                None => permit = Some(more),
+            }
+        }
         body.extend_from_slice(chunk);
     }
-    Ok(body)
+    Ok(match permit {
+        Some(held) => Bytes::from_owner(HeldBody {
+            bytes: body,
+            _held: held,
+        }),
+        None => body.into(),
+    })
 }
 
 /// Answers [`ResolveCache`] holds at once.
@@ -1357,7 +1489,7 @@ impl Backend for EdgeBackend {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        let body = capped_body(response.bytes_stream()).await?;
+        let body = capped_body(response.bytes_stream(), None).await?;
         Ok(Resource { content_type, body })
     }
 }
@@ -1378,7 +1510,7 @@ mod tests {
                 .get(&(account.to_owned(), path.to_owned()))
                 .map(|body| Resource {
                     content_type: "text/plain".to_owned(),
-                    body: body.clone(),
+                    body: body.clone().into(),
                 })
                 .ok_or_else(|| GatewayError::NotFound(path.to_owned()))
         }
@@ -2006,14 +2138,14 @@ mod tests {
         let backend = FallbackBackend::new(Static(primary), Static(HashMap::new()));
         assert_eq!(
             backend.fetch(&Caller::anonymous(), "acct", "/x").await.unwrap().body,
-            b"direct"
+            b"direct"[..]
         );
 
         // Primary transport failure: the secondary serves.
         let backend = FallbackBackend::new(FailBackend, Static(secondary));
         assert_eq!(
             backend.fetch(&Caller::anonymous(), "acct", "/x").await.unwrap().body,
-            b"edge"
+            b"edge"[..]
         );
 
         // A definitive primary 404 is not retried through the secondary.
@@ -2051,7 +2183,7 @@ mod tests {
             .fetch(&Caller::anonymous(), "acct", "/public/readme.txt")
             .await
             .expect("fetches");
-        assert_eq!(resource.body, b"via edge");
+        assert_eq!(resource.body, b"via edge"[..]);
 
         // A peer's explicit refusal stays a Forbidden, not a generic backend
         // error, so a client can tell "denied" from "transport failed".
@@ -2229,23 +2361,41 @@ mod tests {
     }
 
     /// A listener whose first accepts fail, as they do when the process is
-    /// out of file descriptors.
+    /// out of file descriptors. `from` stands in for the address of its first
+    /// connections, one each; the rest have their own.
     struct Flaky {
         inner: TcpListener,
         failures: usize,
+        from: Vec<IpAddr>,
     }
 
     impl Accept for Flaky {
-        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+        async fn accept(&mut self) -> std::io::Result<(TcpStream, IpAddr)> {
             if self.failures > 0 {
                 self.failures -= 1;
                 return Err(std::io::Error::other("too many open files"));
             }
-            Accept::accept(&mut self.inner).await
+            let (stream, peer) = Accept::accept(&mut self.inner).await?;
+            let from = if self.from.is_empty() {
+                peer
+            } else {
+                self.from.remove(0)
+            };
+            Ok((stream, from))
         }
     }
 
     async fn gateway_with(tls: Option<TlsConfig>, failures: usize, limits: AcceptLimits) -> GatewayHandle {
+        gateway_of(Static(HashMap::new()), tls, failures, limits, Vec::new()).await
+    }
+
+    async fn gateway_of(
+        backend: impl Backend,
+        tls: Option<TlsConfig>,
+        failures: usize,
+        limits: AcceptLimits,
+        from: Vec<IpAddr>,
+    ) -> GatewayHandle {
         let inner = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let addr = inner.local_addr().expect("addr");
         let config = Config {
@@ -2254,10 +2404,10 @@ mod tests {
             ..Config::default()
         };
         serve_on(
-            Flaky { inner, failures },
+            Flaky { inner, failures, from },
             addr,
             config,
-            Static(HashMap::new()),
+            backend,
             PublicOnly,
             limits,
         )
@@ -2267,9 +2417,21 @@ mod tests {
     fn quick_limits() -> AcceptLimits {
         AcceptLimits {
             handshake_timeout: Duration::from_millis(200),
-            max_connections: 8,
+            shares: Shares {
+                serving: 8,
+                waiting: 8,
+                per_client: 8,
+                local: 0,
+            },
+            write_stall: Duration::from_secs(5),
             retry_delay: Duration::from_millis(5),
         }
+    }
+
+    fn with_shares(change: impl FnOnce(&mut Shares)) -> AcceptLimits {
+        let mut limits = quick_limits();
+        change(&mut limits.shares);
+        limits
     }
 
     /// Security review M11: the loop ended on the first accept error while
@@ -2311,10 +2473,7 @@ mod tests {
 
     #[tokio::test]
     async fn connections_past_the_cap_wait_for_a_slot() {
-        let limits = AcceptLimits {
-            max_connections: 1,
-            ..quick_limits()
-        };
+        let limits = with_shares(|shares| shares.serving = 1);
         let handle = gateway_with(None, 0, limits).await;
         let addr = handle.local_addr();
 
@@ -2332,6 +2491,212 @@ mod tests {
             .expect("request task");
         assert_eq!(health.0, 200);
         handle.shutdown();
+    }
+
+    /// Whether a new connection is closed at once, not answered or left to
+    /// wait. The reset can arrive before `connect` returns.
+    async fn refused(addr: SocketAddr) -> bool {
+        let Ok(mut stream) = TcpStream::connect(addr).await else {
+            return true;
+        };
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await;
+        matches!(closed, Ok(Ok(0) | Err(_)))
+    }
+
+    #[tokio::test]
+    async fn an_address_with_its_share_is_refused_and_others_are_served() {
+        let limits = with_shares(|shares| shares.per_client = 1);
+        let crowd: IpAddr = "203.0.113.9".parse().unwrap();
+        let handle = gateway_of(
+            Static(HashMap::new()),
+            None,
+            0,
+            limits,
+            vec![crowd, crowd, "203.0.113.10".parse().unwrap()],
+        )
+        .await;
+        let addr = handle.local_addr();
+
+        let _idle = TcpStream::connect(addr).await.expect("connect");
+        assert!(refused(addr).await, "the address holds its share");
+
+        let other = get(addr, "/healthz", "127.0.0.1", None, None).await;
+        assert_eq!(other.0, 200, "another address is served");
+        handle.shutdown();
+    }
+
+    /// However full the server is, the health probe of its own machine gets
+    /// an answer.
+    #[tokio::test]
+    async fn a_full_server_answers_its_own_machine() {
+        let limits = with_shares(|shares| (shares.serving, shares.waiting, shares.local) = (1, 1, 1));
+        let from = (1..=3).map(|last| IpAddr::from([203, 0, 113, last])).collect();
+        let handle = gateway_of(Static(HashMap::new()), None, 0, limits, from).await;
+        let addr = handle.local_addr();
+        let _served = TcpStream::connect(addr).await.expect("connect");
+        let _waits = TcpStream::connect(addr).await.expect("connect");
+        assert!(refused(addr).await, "past the queue it is refused");
+
+        let health = tokio::time::timeout(Duration::from_secs(5), get(addr, "/healthz", "127.0.0.1", None, None))
+            .await
+            .expect("answered at once");
+        assert_eq!(health.0, 200);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_health_probe_says_what_is_wrong() {
+        let trouble: Arc<Mutex<Option<&'static str>>> = Arc::default();
+        let health = Arc::clone(&trouble);
+        let handle = serve(
+            Config {
+                health_path: Some("/healthz".to_owned()),
+                health: Some(Arc::new(move || *health.lock().unwrap())),
+                ..Config::default()
+            },
+            Static(HashMap::new()),
+            PublicOnly,
+        )
+        .await
+        .expect("gateway binds");
+        let addr = handle.local_addr();
+        let probe = || get(addr, "/healthz", "127.0.0.1", None, None);
+        assert_eq!(probe().await, (200, "ok".to_owned()));
+        *trouble.lock().unwrap() = Some("state not saved");
+        assert_eq!(probe().await, (503, "state not saved".to_owned()));
+        *trouble.lock().unwrap() = None;
+        assert_eq!(probe().await.0, 200);
+        handle.shutdown();
+    }
+
+    /// A body of the largest size, more than the kernel takes for a client
+    /// that does not read.
+    fn large() -> Static {
+        Static(HashMap::from([(
+            ("acct".to_owned(), "/public/large".to_owned()),
+            vec![7u8; MAX_RESOURCE_BYTES],
+        )]))
+    }
+
+    async fn ask(addr: SocketAddr, path: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .expect("request");
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_dropped_and_a_slow_one_is_not() {
+        let limits = AcceptLimits {
+            write_stall: Duration::from_millis(600),
+            ..with_shares(|shares| shares.serving = 1)
+        };
+        let handle = gateway_of(large(), None, 0, limits, Vec::new()).await;
+        let addr = handle.local_addr();
+
+        // Takes several times the limit, and never as long as it without a read.
+        let started = Instant::now();
+        let mut slow = ask(addr, "/acct/public/large").await;
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut taken = 0;
+        loop {
+            match slow.read(&mut buffer).await.expect("a slow reader is not cut off") {
+                0 => break,
+                read => taken += read,
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert!(taken > MAX_RESOURCE_BYTES, "the whole answer");
+        assert!(started.elapsed() > 2 * limits.write_stall, "slow enough to tell");
+
+        // Holds the only place until it is dropped.
+        let mut stuck = ask(addr, "/acct/public/large").await;
+        let health = tokio::time::timeout(Duration::from_secs(10), get(addr, "/healthz", "127.0.0.1", None, None))
+            .await
+            .expect("the stalled client's place is free again");
+        assert_eq!(health.0, 200);
+        let mut rest = Vec::new();
+        let _ = stuck.read_to_end(&mut rest).await;
+        assert!(rest.len() < MAX_RESOURCE_BYTES, "it was cut off");
+        handle.shutdown();
+    }
+
+    /// Answers after `0`, as a long poll does.
+    struct Late(Duration);
+
+    impl Backend for Late {
+        async fn fetch(&self, _: &Caller, _: &str, _: &str) -> Result<Resource, GatewayError> {
+            tokio::time::sleep(self.0).await;
+            Ok(Resource {
+                content_type: "text/plain".to_owned(),
+                body: Bytes::from_static(b"late"),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_long_in_coming_is_not_a_stall() {
+        let limits = AcceptLimits {
+            write_stall: Duration::from_millis(100),
+            ..quick_limits()
+        };
+        let handle = gateway_of(Late(6 * limits.write_stall), None, 0, limits, Vec::new()).await;
+        let late = get(handle.local_addr(), "/acct/public/x", "127.0.0.1", None, None).await;
+        assert_eq!(late, (200, "late".to_owned()));
+        handle.shutdown();
+    }
+
+    /// The peer backend's body collection under a held limit.
+    struct Held(Arc<Semaphore>);
+
+    impl Backend for Held {
+        async fn fetch(&self, _: &Caller, _: &str, _: &str) -> Result<Resource, GatewayError> {
+            let chunks = (0..MAX_RESOURCE_BYTES / 65536).map(|_| Ok::<_, std::io::Error>([7u8; 65536]));
+            let body = capped_body(futures_util::stream::iter(chunks), Some(&self.0)).await?;
+            Ok(Resource {
+                content_type: "text/plain".to_owned(),
+                body,
+            })
+        }
+    }
+
+    /// An answer counts until its reader has taken it, not until it is
+    /// handed to the connection: over TLS, as the edge serves, and without.
+    #[tokio::test]
+    async fn answers_past_the_held_limit_are_busy_until_one_is_sent() {
+        let dir = std::env::temp_dir().join(format!("idfon-gw-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert, TEST_CERT).unwrap();
+        std::fs::write(&key, TEST_KEY).unwrap();
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .expect("client builds");
+
+        for (scheme, tls) in [("http", None), ("https", Some(TlsConfig { cert, key }))] {
+            let held = Arc::new(Semaphore::new(MAX_RESOURCE_BYTES + 65536));
+            let handle = gateway_of(Held(Arc::clone(&held)), tls, 0, quick_limits(), Vec::new()).await;
+            let url = format!("{scheme}://{}/acct/public/x", handle.local_addr());
+            let ask = || async { client.get(&url).send().await.expect("answered") };
+
+            let first = ask().await;
+            assert_eq!(first.status(), 200);
+            let second = ask().await;
+            assert_eq!(second.status(), 503, "{scheme}: the first is still being sent");
+            assert_eq!(second.headers()[header::RETRY_AFTER], "5");
+            assert_eq!(held.available_permits(), 65536, "a refused answer holds nothing");
+
+            assert_eq!(first.bytes().await.expect("the answer").len(), MAX_RESOURCE_BYTES);
+            let third = ask().await;
+            assert_eq!(third.status(), 200, "{scheme}: served once the first was sent");
+            assert_eq!(third.bytes().await.expect("the answer").len(), MAX_RESOURCE_BYTES);
+            handle.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

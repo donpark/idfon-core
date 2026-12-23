@@ -1,6 +1,7 @@
 //! End-to-end proof of the H3 backend: a peer hosts an axum router, and the
 //! gateway's default backend fetches a resource from it over `idfon/http3/1`.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,14 +57,30 @@ async fn fetches_a_resource_from_a_peer_over_h3() {
             .await;
     });
 
-    let backend = IrohBackend::new(&transport, OnePeer(server.endpoint().addr())).expect("backend builds");
+    // Loopback, not the LAN address: a firewall drops that for a new test binary.
+    let port = server.endpoint().bound_sockets()[0].port();
+    let peer = EndpointAddr::new(server.endpoint().id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+    let backend = IrohBackend::new(&transport, OnePeer(peer.clone())).expect("backend builds");
 
     let resource = backend
         .fetch(&Caller::anonymous(), "acct", "/readme")
         .await
         .expect("fetches");
     assert_eq!(resource.content_type, "text/plain; charset=utf-8");
-    assert_eq!(resource.body, b"hello over h3");
+    assert_eq!(resource.body, b"hello over h3"[..]);
+
+    // Two of these answers are more than it may hold at once.
+    let limited = IrohBackend::new(&transport, OnePeer(peer))
+        .expect("backend builds")
+        .with_held_limit(20);
+    let caller = Caller::anonymous();
+    let first = limited.fetch(&caller, "acct", "/readme").await.expect("fetches");
+    assert!(matches!(
+        limited.fetch(&caller, "acct", "/readme").await,
+        Err(GatewayError::Busy)
+    ));
+    drop(first);
+    assert!(limited.fetch(&caller, "acct", "/readme").await.is_ok());
 
     // Unknown accounts never reach the peer.
     assert!(matches!(

@@ -217,12 +217,28 @@ reach, design the authorization first and add a negative test.
 - **The gateway's accept loop never ends and is bounded.** `idfon-gateway`
   serves the public edge (security review M11): an accept error (`EMFILE`)
   is logged and retried, never the end of the loop; a TLS handshake has 10 s;
-  at most 4096 connections are served at once, the rest wait in the kernel
-  backlog. A server awaits `GatewayHandle::stopped()` and exits if it ever
-  resolves. Tests: `an_accept_error_does_not_end_the_accept_loop`,
+  at most 4096 connections are served at once, 1024 more wait, the rest are
+  refused. One public address (`public_source`: an IPv4 address or an IPv6
+  /64) holds at most 512 of them, and 64 places are kept for this machine, so
+  its health probe is always answered. A client that acknowledges nothing for
+  120 s while an answer waits to be written is dropped (`Moving`): progress
+  counts, never total time, so a slow download goes on. A server awaits
+  `GatewayHandle::stopped()` and exits if it ever resolves. Tests:
+  `an_accept_error_does_not_end_the_accept_loop`,
   `a_stalled_tls_handshake_is_dropped`,
   `connections_past_the_cap_wait_for_a_slot`,
+  `an_address_with_its_share_is_refused_and_others_are_served`,
+  `a_full_server_answers_its_own_machine`,
+  `a_client_that_stops_reading_is_dropped_and_a_slow_one_is_not`,
+  `an_answer_that_is_long_in_coming_is_not_a_stall`,
   `stopped_reports_the_end_of_the_accept_loop`.
+- **A public gateway's answers are bounded together.** The gateway collects a
+  peer's answer whole before sending it, so slow readers of large answers
+  could use up its memory. A server for the public sets
+  `IrohBackend::with_held_limit(bytes)`: each answer counts from its first
+  byte until it is written, and past the limit a request is answered 503
+  with `Retry-After`. Test:
+  `answers_past_the_held_limit_are_busy_until_one_is_sent`.
 - **A call peer's marks are bounded before the app sees them.** The `ink`
   track (docs/ink.md) rides the call broadcast, so only call members read
   it, and every value from a peer passes `ink::clean`: at most 64 KiB before
