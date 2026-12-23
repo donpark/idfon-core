@@ -311,4 +311,16 @@ mod tests {
     fn the_reader_refuses_a_value_past_the_bound() {
         assert_eq!(read_config().max_size, Some(MAX_BYTES));
     }
+
+    /// Any value a peer can publish (crates/idfon-stress).
+    #[test]
+    fn any_camera_value() {
+        idfon_stress::text(
+            "camera words",
+            &[r#"{"camera":"on"}"#, r#"{"camera":"paused"}"#],
+            |text| {
+                parse(text);
+            },
+        );
+    }
 }

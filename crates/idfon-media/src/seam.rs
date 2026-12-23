@@ -25,6 +25,14 @@ pub struct AudioInput {
     pub channels: u32,
 }
 
+/// Whether this side opens an audio track offered at this rate and channel
+/// count. The offer is the sender's word and the decoder resamples whatever
+/// rate it names, so a rate no audio has would size its buffers. Calls send
+/// 24 or 48 kHz, one or two channels.
+pub fn opens_audio(sample_rate: u32, channels: u32) -> bool {
+    (8_000..=192_000).contains(&sample_rate) && (1..=8).contains(&channels)
+}
+
 /// Capture side: produces the [`AudioSource`] a publisher ingests.
 pub trait AudioCapture: Send {
     fn into_source(self: Box<Self>) -> AudioSource;

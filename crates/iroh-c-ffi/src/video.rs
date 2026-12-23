@@ -1429,7 +1429,9 @@ async fn play(
             }
             info.decoder = decoder;
         }
-        let pts_us = frame.timestamp.as_micros().unwrap_or(0) as u64;
+        // The sender's number, and its track may count in seconds: kept to
+        // one the lateness sums below can hold.
+        let pts_us = frame.timestamp.as_micros().unwrap_or(0).min(1 << 62) as u64;
         if let Some(watch) = target.member() {
             lock(&watch.trouble).frame(last_frame_at, pts_us);
         }
@@ -1780,7 +1782,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        idfon_core::relay::test_on_loopback();
         let call = crate::media::media_call_open(c"video".into());
         assert_eq!(media_video_set_render_cb(call, std::ptr::null(), ignore_frame), 0);
         // Nobody to reach: each run ends by itself.
@@ -1873,5 +1875,33 @@ mod tests {
         assert_eq!(last_error(call), STALE_HANDLE);
         media_video_stop(call);
         media_video_clear_render_cb(call);
+    }
+
+    /// Any video section a call member can publish (crates/idfon-stress).
+    #[test]
+    fn any_video_offer() {
+        let offer = serde_json::json!({ "video": { "rotation": 90.0, "renditions": {
+            "low": { "codec": "avc1.42001f", "container": { "kind": "legacy" },
+                "codedWidth": 360, "codedHeight": 640, "bitrate": 200_000 },
+            "tile": { "codec": "avc1.42001f", "container": { "kind": "legacy" } },
+        }}});
+        idfon_stress::text("video catalogs", &[&offer.to_string()], |text| {
+            let Ok(catalog) = serde_json::from_str::<Catalog>(text) else {
+                return;
+            };
+            let catalog = Some(Arc::new(catalog));
+            assert!(super::quarter_turns(&catalog) < 4);
+            let rungs = ladder(&catalog);
+            for focus in [false, true] {
+                let watched = super::member_ladder(rungs.clone(), focus);
+                assert_eq!(watched.is_empty(), rungs.is_empty());
+            }
+        });
+        idfon_stress::rounds("picture turns", |rng| {
+            let (width, height) = (rng.below(70) as u32, rng.below(70) as u32);
+            let pixels = vec![7u8; (width * height * 4) as usize];
+            let (turned, _, _) = super::turn_rgba(&pixels, width, height, rng.bits() as u32);
+            assert_eq!(turned, pixels);
+        });
     }
 }

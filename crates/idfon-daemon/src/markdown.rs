@@ -11,7 +11,7 @@ use std::sync::Arc;
 use comrak::nodes::{NodeHeading, NodeValue};
 use comrak::{Arena, Options};
 use idfon_protocol::{ErrorCode, Request, Response};
-use url::Url;
+use url::{Host, Url};
 
 use super::{error_response, request_text, success};
 
@@ -87,7 +87,8 @@ pub struct Rendered {
     /// Front-matter `description`, if any.
     pub description: Option<String>,
     /// Front-matter `urlPrev` and `urlNext`, absolute, http or https only
-    /// (§5.5): the pages before and after this one.
+    /// (§5.5): the pages before and after this one. The apps fetch them
+    /// without asking, so they are on a public host or the page's own (§6).
     pub prev: Option<String>,
     pub next: Option<String>,
 }
@@ -146,6 +147,7 @@ pub fn render(text: &str, base: &Url, appearance: Option<Appearance>) -> Rendere
         field(name)
             .and_then(|url| base.join(&url).ok())
             .filter(|url| matches!(url.scheme(), "https" | "http"))
+            .filter(|url| url.host() == base.host() || is_public_host(url))
             .map(String::from)
     };
 
@@ -159,6 +161,33 @@ pub fn render(text: &str, base: &Url, appearance: Option<Appearance>) -> Rendere
         prev: page_url("urlPrev"),
         next: page_url("urlNext"),
     }
+}
+
+/// Whether `url`'s host has a name a public site could have: dotted, not an
+/// IP address, and not a name of local networks. By its looks only: a name
+/// that resolves to a local address isn't told apart. The apps check again
+/// before they fetch, and at each redirect.
+fn is_public_host(url: &Url) -> bool {
+    const LOCAL: [&str; 9] = [
+        "local",
+        "localhost",
+        "localdomain",
+        "internal",
+        "intranet",
+        "private",
+        "home",
+        "lan",
+        "arpa",
+    ];
+    let Some(Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    let Some((_, last)) = host.rsplit_once('.') else {
+        return false;
+    };
+    let named = last.starts_with("xn--") || (last.len() >= 2 && last.chars().all(|c| c.is_ascii_alphabetic()));
+    named && !LOCAL.contains(&last)
 }
 
 /// Links: http, https and mailto (§6). A fragment stays relative, so the
@@ -356,6 +385,42 @@ mod tests {
         assert_eq!(page("Text\n").next, None);
     }
 
+    /// The apps fetch these without asking, so a page names no neighbor on
+    /// the reader's own network; a page read there keeps its own.
+    #[test]
+    fn prev_and_next_stay_off_the_local_network() {
+        let next = |base: &str, next: &str| {
+            let base = Url::parse(base).unwrap();
+            render(&format!("---\nurlNext: \"{next}\"\n---\n\nText\n"), &base, None).next
+        };
+        for host in [
+            "192.168.1.1",
+            "127.0.0.1",
+            "2130706433",
+            "[::1]",
+            "localhost",
+            "router",
+            "printer.local",
+            "nas.home.arpa",
+            "db.internal.",
+        ] {
+            assert_eq!(
+                next("https://idfon.net/a.md", &format!("http://{host}/b.md")),
+                None,
+                "{host}"
+            );
+        }
+        assert_eq!(
+            next("https://idfon.net/a.md", "https://xn--bcher-kva.example/b.md").as_deref(),
+            Some("https://xn--bcher-kva.example/b.md")
+        );
+        assert_eq!(
+            next("http://192.168.1.5:8000/a.md", "b.md").as_deref(),
+            Some("http://192.168.1.5:8000/b.md")
+        );
+        assert_eq!(next("http://192.168.1.5:8000/a.md", "http://192.168.1.1/b.md"), None);
+    }
+
     #[test]
     fn appearance_keeps_its_own_images() {
         let text = "![Chats](shots/chats-light.png#gh-light-mode-only)\
@@ -371,5 +436,59 @@ mod tests {
 
         let both = page(text).html;
         assert!(both.contains("chats-light") && both.contains("chats-dark"), "{both}");
+    }
+
+    /// Any page renders, in time that follows its size.
+    #[test]
+    fn any_page() {
+        let base = Url::parse("https://idfon.net/files/help/calls.md").unwrap();
+        let pages = [
+            "---\ntitle: \"A page\"\nurlNext: b.md\n---\n# Calls\n\n[b](b.md) ![i](i.png#gh-dark-mode-only) <https://a.b>\n",
+            "| a | b |\n| - | :-: |\n| `c` | ~~d~~ |\n\n- [x] one\n  1. two\n\n> quote[^1]\n\n[^1]: note\n",
+            "a **b *c* d** `e` &amp; <b>f</b>\n===\n\n```rust\nlet a = 1;\n```\n\n[l]: https://a.b/c \"t\"\n[l]\n",
+        ];
+        idfon_stress::text("pages", &pages, |text| {
+            let page = render(text, &base, Some(Appearance::Light));
+            assert!(!page.html.contains("<script") && !page.html.contains("href=\"javascript:"));
+            for link in [page.prev, page.next].into_iter().flatten() {
+                assert!(Url::parse(&link).is_ok_and(|url| matches!(url.scheme(), "https" | "http")));
+            }
+        });
+        let parts = [
+            "> ",
+            "- ",
+            "[",
+            "](",
+            "![",
+            "*a ",
+            "_a",
+            "**",
+            "`",
+            "`a``",
+            "~",
+            "|a",
+            "|a|\n|-|\n",
+            "<",
+            "<!--",
+            "&",
+            "[^a]",
+            "[^a]: b\n",
+            "[a]: b\n",
+            "[a]",
+            "# ",
+            "#a\n",
+            "1. a\n",
+            "\\",
+            "www.a",
+            "a@b.c ",
+            "http://",
+            "\n",
+        ];
+        // 15 s for all of them, so only when asked.
+        if idfon_stress::long().is_some() {
+            idfon_stress::large("pages", &parts, |text| {
+                render(text, &base, Some(Appearance::Dark));
+            });
+        }
     }
 }

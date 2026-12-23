@@ -15,3 +15,6 @@ crate-type = [
 # The aws-lc backend only (no ring-compat extras): the extension links this
 # crate alone.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+idfon-stress = { path = "../idfon-stress" }

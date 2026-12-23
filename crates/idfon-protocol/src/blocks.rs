@@ -20,6 +20,8 @@
 //! header one side knows and the other does not is a block that gets cut in the
 //! wrong place.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -161,21 +163,28 @@ pub fn upsert(blocks: &mut Vec<Block>, block: Block) {
 pub fn parse(wire: &str) -> Vec<Block> {
     let starts = envelope_starts(wire);
     let mut blocks: Vec<Block> = Vec::new();
+    // Where each id is, as [`upsert`] would find it: going over every block for
+    // each envelope took half a minute on a megabyte of small ones.
+    let mut places: HashMap<String, usize> = HashMap::new();
     let preamble_end = starts.first().copied().unwrap_or(wire.len());
     let preamble = wire[..preamble_end].trim();
     if !preamble.is_empty() {
-        blocks.push(Block::new(
-            BlockBody::Text {
-                text: preamble.to_string(),
-            },
-            0,
-        ));
+        let text = preamble.to_string();
+        let block = Block::new(BlockBody::Text { text }, 0);
+        places.insert(block.id.clone(), 0);
+        blocks.push(block);
     }
     for (index, start) in starts.iter().enumerate() {
         let end = starts.get(index + 1).copied().unwrap_or(wire.len());
         let envelope = wire[*start..end].trim();
-        let position = blocks.len();
-        upsert(&mut blocks, decode_envelope(envelope, position));
+        let block = decode_envelope(envelope, blocks.len());
+        match places.get(&block.id) {
+            Some(&place) => blocks[place] = block,
+            None => {
+                places.insert(block.id.clone(), blocks.len());
+                blocks.push(block);
+            }
+        }
     }
     blocks
 }
@@ -398,6 +407,8 @@ pub fn encode(blocks: &[Block]) -> String {
                         serde_json::to_value(selector).unwrap_or(Value::Null),
                     );
                     map.insert("note".to_string(), serde_json::to_value(note).unwrap_or(Value::Null));
+                } else if let (Some(note), Value::Object(map)) = (note, &mut body) {
+                    map.insert("note".to_string(), Value::String(note.clone()));
                 }
                 format!("{header}\n{body}")
             }
@@ -407,7 +418,8 @@ pub fn encode(blocks: &[Block]) -> String {
             }
             BlockBody::Unparsed { header, body } => {
                 if body.is_empty() {
-                    header.clone()
+                    // Without its line end it would read back as text.
+                    format!("{}\n", header.trim_end())
                 } else {
                     format!("{header}{body}")
                 }
@@ -619,5 +631,19 @@ mod tests {
         let once = parse(&wire);
         let twice = parse(&encode(&once));
         assert_eq!(once, twice, "parse(encode(parse(w))) is stable");
+    }
+
+    /// Also an envelope with only its header, and a SHOW with a note.
+    #[test]
+    fn a_note_and_an_empty_envelope_survive_a_round_trip() {
+        for wire in [
+            "IDFON-FILE/1\n",
+            "IDFON-SHOW/1\n{\"artifact_id\": \"a1\", \"note\": \"look here\"}",
+        ] {
+            let once = parse(wire);
+            assert_ne!(once[0].body.kind(), "text", "{once:?}");
+            assert!(!wire.contains("note") || encode(&once).contains("look here"));
+            assert_eq!(parse(&encode(&once)), once);
+        }
     }
 }

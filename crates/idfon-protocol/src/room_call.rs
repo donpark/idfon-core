@@ -89,6 +89,10 @@ pub const PROBE_MS: u64 = 30_000;
 /// needs one, or a few when sessions that met before meet again; a member past
 /// it is left to its own session.
 pub const MAX_MOVES: u32 = 3;
+/// The longest `call_id` read (ours are about 30 bytes). A member moves to a
+/// smaller id than its own and repeats it in every announcement, so one near a
+/// frame's size would leave no room for them.
+const MAX_CALL_ID_BYTES: usize = 256;
 /// How long a sender's last `seq` is kept after it is gone.
 const SEEN_KEEP_MS: u64 = 10 * 60_000;
 
@@ -198,7 +202,10 @@ impl RoomCallControl {
             _ => return None,
         };
         let room = fields.get("room").filter(|room| !room.is_empty())?.to_string();
-        let call_id = fields.get("call_id").filter(|id| !id.is_empty())?.to_string();
+        let call_id = fields
+            .get("call_id")
+            .filter(|id| (1..=MAX_CALL_ID_BYTES).contains(&id.len()))?
+            .to_string();
         let ticket = fields.get("ticket").filter(|t| !t.is_empty()).map(|t| t.to_string());
         let addr = fields.get("addr").and_then(|addr| {
             let bytes = base64::engine::general_purpose::STANDARD.decode(addr).ok()?;
@@ -864,6 +871,10 @@ mod tests {
             RoomCallControl::decode("IDFON-LIVE/1\naction=join\nroom=r\ncall_id=c"),
             None
         );
+        // So is one whose session id no announcement would have room for.
+        let id = "0".repeat(MAX_CALL_ID_BYTES + 1);
+        let long = RoomCallControl::bare(RoomCallAction::Leave, "r", &id, 1).encode();
+        assert_eq!(RoomCallControl::decode(&long), None);
     }
 
     fn local(name: &str) -> LocalJoin {

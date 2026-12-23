@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import IdfonStore
 
@@ -32,13 +33,225 @@ final class MessageDatabaseTests: XCTestCase {
         XCTAssertEqual(db.count, 3)
     }
 
-    /// A file the store can't read is left alone: never dropped or replaced.
-    func testAnUnreadableFileIsLeftAlone() throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // MARK: - Older, newer and damaged files
+
+    private var folder: URL { url.deletingLastPathComponent() }
+
+    private func files() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+            .filter { !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }.sorted()
+    }
+
+    /// Runs `sql` on the file at `file` (the test's own, unless named).
+    private func run(_ sql: String, on file: URL? = nil) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_open((file ?? url).path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(db)))
+    }
+
+    /// Overwrites the first page of the closed file that holds `text`.
+    private func damagePage(holding text: String) throws {
+        let page = 4096
+        var bytes = try Data(contentsOf: url)
+        let at = try XCTUnwrap(bytes.range(of: Data(text.utf8))).lowerBound / page * page
+        bytes.replaceSubrange(at..<at + page, with: Data(repeating: 0xFF, count: page))
+        try bytes.write(to: url)
+    }
+
+    /// The table as each earlier version made it (idfon-ios, 2026-11-24).
+    private static let olderShapes: [(version: Int, sql: String)] = [
+        (1, """
+            CREATE TABLE messages (id TEXT PRIMARY KEY, chat TEXT NOT NULL, ts REAL NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL);
+            CREATE INDEX messages_seq ON messages(seq);
+            CREATE INDEX messages_chat_ts ON messages(chat, ts);
+            INSERT INTO messages VALUES ('a', 'bob', 1800000000, 1, '{"old":1}'), ('b', 'bob', 1800000001, 2, '{"old":2}');
+            """),
+        (2, """
+            CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid', tokenize='trigram');
+            CREATE TABLE messages (id TEXT PRIMARY KEY, chat TEXT NOT NULL, ts REAL NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL, text TEXT);
+            CREATE INDEX messages_seq ON messages(seq);
+            CREATE INDEX messages_chat_ts ON messages(chat, ts);
+            CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
+            END;
+            CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+            END;
+            CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+                INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
+            END;
+            INSERT INTO messages VALUES ('a', 'bob', 1800000000, 1, '{"old":1}', 'dinner at noon'), ('b', 'bob', 1800000001, 2, '{"old":2}', NULL);
+            PRAGMA user_version = 2;
+            """),
+    ]
+
+    /// An app update must never cost a message: every shape a build has
+    /// written opens with its rows, which then update, search and delete.
+    func testEveryOlderShapeKeepsItsMessages() throws {
+        XCTAssertEqual(Self.olderShapes.map(\.version), Array(1..<MessageDatabase.schemaVersion),
+                       "a new schema version needs a step, and the shape it leaves here")
+        for shape in Self.olderShapes {
+            try? FileManager.default.removeItem(at: folder)
+            try run(shape.sql)
+            var db = try XCTUnwrap(MessageDatabase(url: url), "version \(shape.version)")
+            XCTAssertFalse(db.lostMessages)
+            XCTAssertEqual(db.all().map(\.id), ["a", "b"], "version \(shape.version)")
+            XCTAssertEqual(db.all().map { String(decoding: $0.body, as: UTF8.self) }, ["{\"old\":1}", "{\"old\":2}"])
+            if shape.version >= 2 { XCTAssertEqual(db.search("dinner").map(\.id), ["a"]) }
+            var edited = row("a", "{\"edited\":true}")
+            edited.text = "lunch at noon"
+            edited.pending = true
+            XCTAssertTrue(db.apply(rows: [edited, row("c", at: 9)], deletes: ["b"]))
+            db = try XCTUnwrap(MessageDatabase(url: url))
+            XCTAssertEqual(db.all().map(\.id), ["a", "c"])
+            XCTAssertEqual(db.search("lunch").map(\.id), ["a"])
+            XCTAssertTrue(db.search("dinner").isEmpty)
+            XCTAssertEqual(files(), ["messages.sqlite"], "nothing was set aside")
+        }
+    }
+
+    /// A build older than the database (TestFlight goes back too) starts a
+    /// new one and keeps the other; a build that knows the version puts its
+    /// messages back in front of the ones written since.
+    func testAnUnknownVersionIsSetAsideAndPutBack() throws {
+        var db: MessageDatabase? = MessageDatabase(url: url)
+        XCTAssertEqual(db?.apply(rows: [row("a", "{\"n\":\"old\"}"), row("b"), row("c")], deletes: []), true)
+        db = nil
+        try run("PRAGMA user_version = 9")
+
+        db = try XCTUnwrap(MessageDatabase(url: url))
+        XCTAssertEqual(db?.count, 0)
+        XCTAssertEqual(db?.lostMessages, false)
+        XCTAssertEqual(files(), ["messages.sqlite", "messages.v9.sqlite"])
+        // The daemon replays "b"; "d" is new.
+        var again = row("b", "{\"n\":\"new\"}")
+        again.text = "seen again"
+        XCTAssertEqual(db?.apply(rows: [again, row("d")], deletes: []), true)
+        // Still not known: it stays.
+        db = nil
+        db = try XCTUnwrap(MessageDatabase(url: url))
+        XCTAssertEqual(db?.all().map(\.id), ["b", "d"])
+        XCTAssertEqual(files(), ["messages.sqlite", "messages.v9.sqlite"])
+        db = nil
+
+        // "A build that knows 9" is this one, with the file named for a
+        // version it reads.
+        let known = MessageDatabase.schemaVersion
+        try run("PRAGMA user_version = \(known)", on: folder.appendingPathComponent("messages.v9.sqlite"))
+        try FileManager.default.moveItem(at: folder.appendingPathComponent("messages.v9.sqlite"),
+                                         to: folder.appendingPathComponent("messages.v\(known).sqlite"))
+        let back = try XCTUnwrap(MessageDatabase(url: url))
+        XCTAssertEqual(back.all().map(\.id), ["a", "b", "c", "d"])
+        XCTAssertEqual(back.row(id: "b").map { String(decoding: $0.body, as: UTF8.self) }, "{\"n\":\"new\"}")
+        XCTAssertEqual(back.search("seen again").map(\.id), ["b"])
+        XCTAssertEqual(files(), ["messages.sqlite"])
+        XCTAssertTrue(back.apply(rows: [row("e")], deletes: []))
+        XCTAssertEqual(back.all().last?.id, "e")
+    }
+
+    /// An older file set aside by a build that lacked its step comes back
+    /// through the steps this one has.
+    func testAnOlderFileSetAsideComesBackThroughItsSteps() throws {
+        try run(Self.olderShapes[1].sql, on: folder.appendingPathComponent("messages.v2.sqlite"))
+        let db = try XCTUnwrap(MessageDatabase(url: url))
+        XCTAssertEqual(db.all().map(\.id), ["a", "b"])
+        XCTAssertEqual(db.search("dinner").map(\.id), ["a"])
+        XCTAssertEqual(files(), ["messages.sqlite"])
+    }
+
+    /// Not a database at all: set aside as it is, and a new one works.
+    func testAFileThatIsNoDatabaseIsSetAside() throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let junk = Data(repeating: 0x5A, count: 8192)
         try junk.write(to: url)
+        var db = try XCTUnwrap(MessageDatabase(url: url))
+        XCTAssertTrue(db.lostMessages, "the person is told")
+        XCTAssertEqual(files(), ["messages.damaged.sqlite", "messages.sqlite"])
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("messages.damaged.sqlite")), junk)
+        XCTAssertTrue(MessageDatabase.isDamagedCopy("messages.damaged.sqlite"))
+        XCTAssertFalse(MessageDatabase.isDamagedCopy("messages.v9.sqlite"))
+        XCTAssertFalse(MessageDatabase.isDamagedCopy("messages.sqlite"))
+        XCTAssertTrue(db.apply(rows: [row("a")], deletes: []))
+        db = try XCTUnwrap(MessageDatabase(url: url))
+        XCTAssertFalse(db.lostMessages, "once")
+        XCTAssertEqual(db.all().map(\.id), ["a"])
+    }
+
+    /// Damage in the middle, found by a read: what is before and after it
+    /// moves to the new file, in order, and saves work again. Two damaged
+    /// files are kept, not more.
+    func testADamagedFileKeepsWhatCanBeRead() throws {
+        for round in 1...4 {
+            try? FileManager.default.removeItem(at: url)
+            var db: MessageDatabase? = MessageDatabase(url: url)
+            let body = "{\"text\":\"" + String(repeating: "x", count: 900) + "\"}"
+            XCTAssertEqual(db?.apply(rows: (0..<400).map { row(String(format: "m%03d", $0), at: Double($0), body) }, deletes: []), true)
+            db = nil
+            try damagePage(holding: "m200") // in the middle of the table
+
+            let damaged = try XCTUnwrap(MessageDatabase(url: url))
+            _ = damaged.all()
+            _ = damaged.rows(inChat: "bob")
+            XCTAssertTrue(damaged.isDamaged || damaged.lostMessages)
+            if !damaged.lostMessages { XCTAssertTrue(damaged.replaceDamaged()) }
+            XCTAssertTrue(damaged.lostMessages)
+            XCTAssertFalse(damaged.isDamaged)
+            let ids = damaged.all().map(\.id)
+            XCTAssertEqual(ids, ids.sorted())
+            XCTAssertGreaterThan(ids.count, 350, "round \(round)")
+            XCTAssertLessThan(ids.count, 400)
+            XCTAssertEqual(ids.first, "m000")
+            XCTAssertEqual(ids.last, "m399")
+            XCTAssertTrue(damaged.apply(rows: [row("n")], deletes: []))
+            XCTAssertEqual(damaged.all().last?.id, "n")
+            XCTAssertEqual(files().filter(MessageDatabase.isDamagedCopy).count, min(round, 2))
+        }
+    }
+
+    /// Damage in the search index alone, which SQLite calls the same: every
+    /// message is there afterwards, found again, and nobody is told of a loss.
+    func testADamagedSearchIndexLosesNothing() throws {
+        var db: MessageDatabase? = MessageDatabase(url: url)
+        var rows = (0..<50).map { row("m\($0)", at: Double($0)) }
+        for index in rows.indices { rows[index].text = "message number \(index)" }
+        XCTAssertEqual(db?.apply(rows: rows, deletes: []), true)
+        db = nil
+        // The page of the index's first trigram, " 10".
+        try damagePage(holding: "0 10")
+        let damaged = try XCTUnwrap(MessageDatabase(url: url))
+        _ = damaged.search("number 7")
+        XCTAssertTrue(damaged.isDamaged)
+        XCTAssertTrue(damaged.replaceDamaged())
+        XCTAssertFalse(damaged.lostMessages)
+        XCTAssertEqual(damaged.count, 50)
+        XCTAssertEqual(damaged.search("number 7").map(\.id), ["m7"])
+    }
+
+    /// Any other reason a file can't be opened leaves it exactly as it is:
+    /// another connection's lock, or no permission to read it (every file,
+    /// before the first unlock after a restart).
+    func testALockedOrForbiddenFileIsLeftAlone() throws {
+        var db: MessageDatabase? = MessageDatabase(url: url)
+        XCTAssertEqual(db?.apply(rows: [row("a")], deletes: []), true)
+        db = nil
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &other), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
         XCTAssertNil(MessageDatabase(url: url))
-        XCTAssertEqual(try Data(contentsOf: url), junk)
+        XCTAssertEqual(files(), ["messages.sqlite"])
+        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(other)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        XCTAssertNil(MessageDatabase(url: url))
+        XCTAssertEqual(files(), ["messages.sqlite"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        db = try XCTUnwrap(MessageDatabase(url: url))
+        XCTAssertEqual(db?.all().map(\.id), ["a"])
+        XCTAssertEqual(db?.lostMessages, false)
     }
 
     func testOneChatsRowsAreItsOwnOldestFirst() throws {

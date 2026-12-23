@@ -59,3 +59,4 @@ iroh = { version = "1.7", features = ["test-utils"] }
 iroh-relay = { version = "1.7", features = ["server", "test-utils"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+idfon-stress = { path = "../idfon-stress" }

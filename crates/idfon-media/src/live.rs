@@ -464,7 +464,7 @@ async fn record_remote(
     let (audio, config) = catalog
         .audio
         .ranked()
-        .next()
+        .find(|(_, config)| crate::seam::opens_audio(config.sample_rate, config.channel_count))
         .ok_or_else(|| anyhow::anyhow!("broadcast has no audio track"))?;
     let mut decode_config = AudioDecodeOptions::default();
     decode_config.output.format = Format::F32;
@@ -518,18 +518,7 @@ async fn record_remote(
     let max_gap_ms = intervals.iter().max().copied().unwrap_or(0) as u64;
     let stalls = intervals.iter().filter(|i| **i > 100).count() as u32;
 
-    // Missing packets: pts deltas much larger than the median pacing step.
-    let mut pts_deltas: Vec<u128> = pts.windows(2).map(|w| w[1] - w[0]).collect();
-    pts_deltas.sort_unstable();
-    let step = pts_deltas.get(pts_deltas.len() / 2).copied().unwrap_or(0);
-    let missing = if step > 0 {
-        pts.windows(2)
-            .filter(|w| w[1] > w[0] + step + step / 2)
-            .map(|w| ((w[1] - w[0]) as f64 / step as f64).round() as u32 - 1)
-            .sum::<u32>()
-    } else {
-        0
-    };
+    let missing = missing_packets(&pts);
 
     // Minimum prebuffer to play the capture without an underrun: replay
     // starts when the first packet arrives and advances at the publisher's
@@ -559,6 +548,22 @@ async fn record_remote(
         missing_packets: missing,
         prebuffer_ms: prebuffer,
     })
+}
+
+/// Packets missing from a timeline: its steps much larger than the median one.
+/// The sender's word: one may go back, or jump by any amount.
+fn missing_packets(pts: &[u128]) -> u32 {
+    let mut steps: Vec<u128> = pts.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
+    steps.sort_unstable();
+    let step = steps.get(steps.len() / 2).copied().unwrap_or(0);
+    if step == 0 {
+        return 0;
+    }
+    steps
+        .iter()
+        .filter(|&&this| this > step + step / 2)
+        .map(|&this| (this as f64 / step as f64).round() as u32 - 1)
+        .fold(0, u32::saturating_add)
 }
 
 async fn listen_wav(ticket: &str, out: &Path, seconds: u64, relay: bool) -> anyhow::Result<ListenStats> {
@@ -666,5 +671,16 @@ mod tests {
         let jitter =
             (intervals.iter().map(|i| (*i as f64 - mean).powi(2)).sum::<f64>() / intervals.len() as f64).sqrt();
         assert!(jitter.abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_packets_reads_any_timeline() {
+        assert_eq!(missing_packets(&[0, 20, 40, 60, 80]), 0);
+        assert_eq!(missing_packets(&[0, 20, 40, 100, 120]), 2);
+        assert_eq!(missing_packets(&[40, 60, 0, 20, 40, 60]), 0, "it may start over");
+        idfon_stress::rounds("audio timeline", |rng| {
+            let pts: Vec<u128> = (0..rng.below(9)).map(|_| u128::from(rng.number())).collect();
+            missing_packets(&pts);
+        });
     }
 }

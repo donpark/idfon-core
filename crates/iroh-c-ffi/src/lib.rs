@@ -25,3 +25,8 @@ pub mod voice_message;
 pub use idfon_seal::ffi as seal;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub mod voice;
+
+/// Notes allocation sizes for the stress tests (crates/idfon-stress).
+#[cfg(test)]
+#[global_allocator]
+static METER: idfon_stress::Meter = idfon_stress::Meter;

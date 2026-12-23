@@ -99,6 +99,11 @@ reach, design the authorization first and add a negative test.
   `old_and_future_doorbells_do_not_open`,
   `the_doorbell_opens_through_the_c_abi`,
   `seal_request_signs_as_the_identity`.
+- **A Markdown page names no neighbor on the reader's own network.** The apps
+  fetch a page's `prev` and `next` ahead, without asking, so
+  `markdown.render` returns only ones on a public host, or on the page's own
+  (a page someone opened at home). Test:
+  `prev_and_next_stay_off_the_local_network`.
 - **A holler names its sender, phrase and text only with the sender's
   signature.** The edge carries a holler only as the sealed payload of an
   ordinary doorbell and holds no audio; the phrase plays from the
@@ -214,15 +219,40 @@ reach, design the authorization first and add a negative test.
   field that is stored or logged joins `oversized_field`. Tests:
   `oversized_message_ids_are_refused_for_everyone`,
   `a_strangers_whole_message_is_capped`, `contact_request_bounds_hold`.
+- **A card can't leave a store that does not load.** The store is JSON, read
+  back only up to 128 levels deep, and an agent's card brings its own
+  `server/discover` answer, of any shape: one nested deep enough was saved and
+  the next start failed. `parse_contact_ticket` leaves that answer out past
+  64 levels or 64 KiB, and `peer.add` refuses a contact over 32 KiB, which
+  every contact list would carry. JSON of a peer's own shape that is stored
+  needs both bounds. Tests: `a_card_is_kept_within_bounds`, and the stress
+  tests in `crates/idfon-daemon/src/tests/stress.rs`, which load the store
+  again after any message, card, gossip or sync.
 - **The gateway's accept loop never ends and is bounded.** `idfon-gateway`
   serves the public edge (security review M11): an accept error (`EMFILE`)
   is logged and retried, never the end of the loop; a TLS handshake has 10 s;
-  at most 4096 connections are served at once, the rest wait in the kernel
-  backlog. A server awaits `GatewayHandle::stopped()` and exits if it ever
-  resolves. Tests: `an_accept_error_does_not_end_the_accept_loop`,
+  at most 4096 connections are served at once, 1024 more wait, the rest are
+  refused. One public address (`public_source`: an IPv4 address or an IPv6
+  /64) holds at most 512 of them, and 64 places are kept for this machine, so
+  its health probe is always answered. A client that acknowledges nothing for
+  120 s while an answer waits to be written is dropped (`Moving`): progress
+  counts, never total time, so a slow download goes on. A server awaits
+  `GatewayHandle::stopped()` and exits if it ever resolves. Tests:
+  `an_accept_error_does_not_end_the_accept_loop`,
   `a_stalled_tls_handshake_is_dropped`,
   `connections_past_the_cap_wait_for_a_slot`,
+  `an_address_with_its_share_is_refused_and_others_are_served`,
+  `a_full_server_answers_its_own_machine`,
+  `a_client_that_stops_reading_is_dropped_and_a_slow_one_is_not`,
+  `an_answer_that_is_long_in_coming_is_not_a_stall`,
   `stopped_reports_the_end_of_the_accept_loop`.
+- **A public gateway's answers are bounded together.** The gateway collects a
+  peer's answer whole before sending it, so slow readers of large answers
+  could use up its memory. A server for the public sets
+  `IrohBackend::with_held_limit(bytes)`: each answer counts from its first
+  byte until it is written, and past the limit a request is answered 503
+  with `Retry-After`. Test:
+  `answers_past_the_held_limit_are_busy_until_one_is_sent`.
 - **A call peer's marks are bounded before the app sees them.** The `ink`
   track (docs/ink.md) rides the call broadcast, so only call members read
   it, and every value from a peer passes `ink::clean`: at most 64 KiB before
@@ -254,6 +284,11 @@ reach, design the authorization first and add a negative test.
   voice, with it. Every sample passes `mixer::playable` first (0 for one
   that is not finite, at most 2.0). Never add a member's audio up before it.
   Test: `a_members_bad_samples_do_not_silence_the_others`.
+- **A call member's sound is opened only at a rate a call has.** The rate and
+  channels are the member's word: at 1 Hz one packet became 48,000 times its
+  size, enough to end the app. `media::audio_renditions` and the daemon's
+  listener take 8–192 kHz and 1–8 channels (`seam::opens_audio`). Test:
+  `audio_at_a_rate_no_call_has_is_not_opened`.
 - **A call peer's picture is shown only up to 1920 pixels a side.** Its size
   is the peer's word: an 8K rendition costs over 100 MB a frame here, which
   takes the app, and the call's sound, down. `video::ladder` leaves out a rung
@@ -391,7 +426,8 @@ reach, design the authorization first and add a negative test.
 - **No member can keep cutting a group call.** Two sessions that meet move to
   the smaller `call_id`, which cuts the sound and has everyone announce
   again, so a member naming ever smaller ids did that for ever: one sender
-  gets `MAX_MOVES` per 5 min and is then ignored without an answer. The calls'
+  gets `MAX_MOVES` per 5 min and is then ignored without an answer. An id over
+  256 bytes is not read: every member repeats it. The calls'
   time is `CallClock` (room_calls.rs), never the wall clock, which someone
   can set: that expired every member at once, or stopped this side's
   refreshes. Tests: `a_member_cannot_keep_moving_the_call`,
@@ -514,6 +550,9 @@ same way.
 - **Verify before retrying.** For network, device, or model checks, keep the returned operation ID and inspect that operation and its events before sending again. Reusing an idempotency key returns the existing operation; it does not re-run it. A new key creates a new request and may create another model turn.
 - **MAST repeat/contradiction warning.** Stop and reconcile the latest tool result with the current process/config state before taking another action. Do not repeat the last command; state what evidence changed or switch to a read-only check.
 
+- **A new parser of remote input gets a stress test** (`crates/idfon-stress`):
+  changed copies of valid samples, a fraction of a second in the suite, longer
+  with `IDFON_STRESS_SECS`.
 - Rebuild scope: `docs/build.md` maps a change to the subprojects that must be
   rebuilt. When you change something shared, say which subprojects to rebuild.
 - **Debugging calls/wakes/push: ask, don't grep.** Before any device-log

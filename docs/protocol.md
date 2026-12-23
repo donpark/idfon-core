@@ -90,6 +90,7 @@ session identity.
 |---|---|---|
 | `daemon.status` | — | `{ ready, daemon, protocol_version, identity: {id, name, active, public_key, endpoint_id}, ticket: [bytes], host, autostarted, clients, build: {image, stale} }` (ticket = endpoint addr ticket, JSON byte array; `host` = the executable's file name, `idfond` or the app hosting the daemon; `autostarted` = spawned by the `idfon` CLI (`IDFON_AUTOSTARTED=1`); `clients` = connected sockets, this one included; `build.stale` = the file holding the daemon code (`build.image`) changed on disk since start, so the CLI may restart an autostarted daemon that nobody else is using) |
 | `daemon.shutdown` | — | `{ shutdown: true }` |
+| `inbound.hold` | `{ hold }` | `{ held }` — while held, whatever arrives from others that would change the state (messages, contact requests, group and contact changes, a sync batch) is refused as `internal`, retryable, so durable sends stay in their senders' outboxes; calls don't ring. Kept in memory only, per data dir: `hold: false` or the end of the process lifts it. For an app that runs the daemon in its own process and copies its data (Transfer to New iPhone): with a daemon of its own, nothing would lift it once the client is gone. Local IPC only |
 
 ### Identity
 
@@ -392,9 +393,23 @@ grant, a reused idempotency key) answers with a rejected acknowledgment,
 connection. The sender's transport returns it as an error without dialing
 again, and the send stops retrying: it ends `failed`, durable or not, since
 the same message would be refused again. Only a refusal with
-`retryable: true` (the receiver could not save it) is retried like an
-unreachable peer. The daemon logs `message send refused by the receiver`
+`retryable: true` is retried like an unreachable peer: the receiver could
+not save it, or it is a group's message that came before the group (next
+paragraph). The daemon logs `message send refused by the receiver`
 with the code.
+
+**A group's message before the group.** Room membership is local to each
+daemon, so a member's message can reach someone who hasn't had the group's
+invite yet, or whose invite didn't name that member yet. A message whose
+`conversation` has a group id's shape (`r_` and 32 hex digits), from a sender
+this identity doesn't know, or knows but gave no grant for it (a grant
+revoked for it or for everything is not "not yet"), is refused with
+`retryable: true` (`unauthorized` or `capability_denied`, "not in this group
+with the sender yet") and not kept, so it waits in the sender's outbox and
+arrives once the invite has. The shape alone decides: the refusal says
+nothing about which groups this identity is in. A blocked sender gets the
+refusal every message of theirs gets, and a group call's controls
+(time-bound) are refused for good as before.
 
 Outbound envelopes may carry `introduction` (an introduction token as JSON
 text, unsigned like `trace`): see "Introductions".
@@ -430,7 +445,7 @@ as `contact.request` (see "Contact requests").
 | method | params | result |
 |---|---|---|
 | `event.list` | `{ follow?, after?, type?, types?, peer?, identity? }` | `{ events: [Event] }`, every identity's unless `identity` narrows it (`types`: any of these types); Event = `{ event_id, cursor, type, timestamp, identity, data }`. `after` earlier than the oldest retained cursor, or later than the newest (a cursor saved from another store, e.g. before an iCloud restore), → `cursor_too_old` error, whose message names the cursor: read again without `after`; empty-string `after` is allowed and means "from the start". `follow: true` streams responses as events arrive, and stops after an error. A page carries at most about 1 MiB of events (a response is one frame) and always at least one: with `after`, the oldest ones after the cursor; without, the newest ones. `more: true` says matching events were left out: read on with `after` = the last event's cursor. `cursor` is how far the page read, events that did not match included: pass it as the next `after`, or a filter that rarely matches falls behind the retained history. An event no frame can carry arrives with `data` = `{ "oversized": true }`. |
-| `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event, or `{ events: [] }` on timeout (success — not an error) |
+| `event.wait` | same as `event.list` + `timeout_ms` (default 30000, max 300000) | blocks server-side, returns the first matching event as soon as it is added, or `{ events: [] }` on timeout (success — not an error) |
 
 ### Operations
 
@@ -458,7 +473,11 @@ message or control never lands before an earlier one. A round of a queue
 stops at the first send that does not get through; that send is put off
 5 s, doubling with each failed round up to five minutes (`attempts`,
 `next_attempt_at` in Unix seconds, on the operation), and the sends
-behind it wait. That is also about how late a message can be once a peer
+behind it wait. One exception: a send the peer refused only because it isn't
+in that group with us yet ("Refusals") is put off with the rest of what is
+queued for that group, in order, and the round goes on with the others, so a
+group someone never joins doesn't hold up their 1:1 chat. The put-off is
+also about how late a message can be once a peer
 is back without saying so: a Mac that wakes, or an iPhone opened by
 hand, tells only the contacts who may see its presence. A queue goes
 again when its head is due (the daemon looks every 5 s while it runs),
@@ -529,7 +548,8 @@ pointer may open by itself during a call with them. The apps check that one.
 
 ### Contact requests
 
-A verified message from a sender who isn't a peer of the receiving identity is
+A verified message from a sender who isn't a peer of the receiving identity, or
+is one from groups only (below), is
 **held as a contact request** instead of refused, the way "unknown senders"
 work in phone messaging. This makes one-way adds work: someone who scanned your
 code or got your card adds you and writes; you see a request. It is also how a
@@ -537,6 +557,16 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
 
 - The sender gets an ordinary success acknowledgment (`status: "held"` in the
   `message.receive` result), so their outbox marks the message delivered.
+- A group's message (its `conversation` is a group id) is never held: it is
+  refused for now ("A group's message before the group").
+- **Someone known from groups only** is a stranger outside them: every
+  `message.receive` grant this identity gave them names a conversation, and none
+  was revoked. Their message with no `conversation` is held like a stranger's,
+  or adds them when it brings a swap token back. Accepted, they are named
+  `name` (a `peer.created` event says so) and get the ordinary grants beside
+  their groups'; declined or blocked, they stay in their groups. After an
+  `access.revoke` of `message.receive` their messages are refused
+  (`capability_denied`), as from a contact turned away.
 - Only **plain text** is held. A message with an `IDFON-*/N` envelope in it (a
   file, call, receipt, card, typing…) is refused as before (`unauthorized`,
   "sender is not a persisted peer"), on whichever line the header ends: the
@@ -577,7 +607,7 @@ peer_id, endpoint_id, conversation, text, idempotency_key, introduction? }`
 | method | params | result |
 |---|---|---|
 | `request.list` | — | `{ requests: [ContactRequest] }`, newest first. ContactRequest = `{ request_id, identity, peer_id, endpoint_id, endpoint_addr, received_at, messages: [{ message_id, text, conversation, idempotency_key, received_at }], introduction? }`; `endpoint_addr` is the sender's dial address (JSON text) as seen on the connection, or `null` |
-| `request.accept` | `{ request_id, name?, conversation? }` | `{ peer }` — adds the sender as a peer (named `name`, else a short prefix of their id; dialed at `endpoint_addr`, else by id through discovery), grants `message.send` and `message.receive` for them (scoped to `conversation` when given, like a group member's grants), then emits each held message the grant covers as an ordinary `message.received` event and removes the request. With `conversation`, held messages outside it are dropped |
+| `request.accept` | `{ request_id, name?, conversation? }` | `{ peer }` — adds the sender as a peer (named `name`, else a short prefix of their id; dialed at `endpoint_addr`, else by id through discovery), grants `message.send` and `message.receive` for them (scoped to `conversation` when given, like a group member's grants), then emits each held message the grant covers as an ordinary `message.received` event and removes the request. Someone who is a peer already keeps their record (`name` is ignored), unless they were known from groups only and `conversation` is not given. With `conversation`, held messages outside it are dropped |
 | `request.decline` | `{ request_id, block? }` | `{ request_id, peer_id, blocked }` — drops the request; `block: true` also refuses the sender's future messages |
 | `request.unblock` | `{ peer_id }` | `{ peer_id, unblocked }` |
 
@@ -630,6 +660,7 @@ fetch).
 | `blob.get` | `{ resource_id, blob_ticket, offset?, length?, encoding?, max_bytes?, peer? }` | `{ bytes: [..], total_size }`, or `{ bytes_b64, total_size }` with `encoding: "base64"` — chunked fetch; the ticket is required. The first chunk downloads the whole blob (cached under `blobs-fetched/`); later chunks read their range. A fetch fails after 30 s without progress, not after 30 s in all. With `max_bytes`, a blob that turns out larger stops the transfer (`invalid_request`, not retryable): automatic downloads pass a little more than the envelope's size |
 | `blob.progress` | `{ blob_ticket }` | `{ state: "fetching", received }` while a `blob.get` downloads it (`received` counts what a stopped fetch left), `{ state: "cached", total_size }` once it is cached, else `{ state: "idle" }` — for a progress bar while the first chunk blocks |
 | `blob.cancel` | `{ blob_ticket }` | `{ cancelled }` — stops the fetch of that blob under way; its `blob.get` answers `cancelled` (not retryable). What came down stays under `blobs-fetched/`, so the next `blob.get` downloads only the rest. `cancelled: false` when none was running |
+| `blob.forget` | `{ blob_tickets: [..], sent? }` | `{ forgotten, kept }` — the person deleted these files' messages: the copies `blob.get` keeps under `blobs-fetched/` go. With `sent: true` (a message unsent for everyone) the ones `blob.put` made go too: the endpoint each ticket names stops serving it at once, and the bytes are deleted when the daemon next starts. Kept: a blob named in a send that may still go out, or being fetched right now. Another message that shows the same file (the same content hash, whatever its ticket) is for the caller to check first. Nothing else deletes blobs. Local IPC only |
 | `live.publish` | `{ file, loop?, relay?, name? }` | `{ ticket, id }` — broadcast; ticket is a bearer capability |
 | `live.dial` | `{ to, file, loop?, seconds?, video? }` | 1:1 session, dialed from the identity's own endpoint (the callee's `live.answer` accepts only endpoint ids it knows); blocks until the callee hangs up; no ticket (session-scoped) |
 | `live.answer` | `{ from?, out?, seconds?, wait?, video?, quality? }` | callee side; blocks for a caller. Accepts every contact's endpoints, or with `from` (a contact's id, name, alias or endpoint id) all endpoints of that one contact; an ambiguous `from` is `ambiguous_peer`, and a `from` that is no contact must be an endpoint id |
@@ -656,7 +687,7 @@ URL is also the integrity check.
 
 | method | params | result |
 |---|---|---|
-| `markdown.render` | `{ text, base, appearance? }` (`base` = the page's absolute URL; text up to 5 MB; `appearance` = `light` or `dark`) | `{ html, title, description, prev, next }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; with `appearance`, images whose URL ends in the other one's `#gh-light-mode-only` / `#gh-dark-mode-only` are left out; `title` from front matter, else the first `#` heading, else the URL's last path part; `prev`/`next` = front-matter `urlPrev`/`urlNext`, absolute, http/https only (idfon-home `docs/markdown-web.md` §5.4–§5.6, §6) |
+| `markdown.render` | `{ text, base, appearance? }` (`base` = the page's absolute URL; text up to 5 MB; `appearance` = `light` or `dark`) | `{ html, title, description, prev, next }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; with `appearance`, images whose URL ends in the other one's `#gh-light-mode-only` / `#gh-dark-mode-only` are left out; `title` from front matter, else the first `#` heading, else the URL's last path part; `prev`/`next` = front-matter `urlPrev`/`urlNext`, absolute, http/https only, and only on a public host or the page's own, since the apps fetch them ahead (idfon-home `docs/markdown-web.md` §5.4–§5.6, §6) |
 
 ### Policy
 
