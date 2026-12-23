@@ -546,6 +546,170 @@ picture of your screen travels as an `IDFON-FILE/1` marked `screen=1`, and
 `expires_at`) or standing for "During calls". `screen.point` records that a peer's
 pointer may open by itself during a call with them. The apps check that one.
 
+### Groups
+
+A **group** is a room whose id is `r_` and 32 lowercase hex digits (what
+`room.create` makes when no `id` is given). Every other room (an open topic
+such as `idfon:room:design`) is as before: local members, no shared state, no
+membership gate, and none of the group methods below apply to it.
+
+Ids. A person is named by their **account id**: `Peer.id` for someone else,
+and for yourself the identity's account id (`contact.ticket`'s `account_id`).
+Events carry yours as `me`.
+
+#### Group state on the wire: `IDFON-GROUP/2`
+
+```
+IDFON-GROUP/2
+payload=<base64 of the JSON below>
+```
+
+```json
+{"id": "r_…",
+ "name":    {"n": 3, "by": "<account id>", "v": "Weekend"},
+ "details": {"n": 1, "by": "<account id>", "v": {"kind": "group", "icon": "⛵", "repo": "…"}},
+ "photo":   {"n": 0, "by": "", "v": ""},
+ "people":  {"<account id>": {"n": 2, "by": "<account id>", "in": true,
+             "card": {"name": "Ann", "endpoint_id": "…", "endpoint_addr": "…", "device_set": "d1.…"}}}}
+```
+
+- One fact each for the name (`v` null: none), the details (`kind` is
+  `group` or `project`; `icon`, `repo` optional), the photo (`v`: a square JPEG
+  in base64, at most 64 KiB of text; empty: none), and every person who is or
+  was in the group (`in` false: taken out, or left when `by` is that person).
+- `n`, `by`: the fact's stamp. A change sets `n` to one above the highest `n`
+  in the sender's copy. `n` 0 with an empty `by` is a fact nobody stated (a
+  room from before group state).
+- **Merge**, per fact: the greater wins, comparing `n`; then, for a person,
+  out before in; then `by`; then the value's JSON bytes. A fact whose `n` is
+  above `(unix seconds + 86 400) × 1024` is not taken.
+- Sent as an ordinary signed message with `conversation` = the group id, to
+  every person in the sender's copy who is in, plus anyone the change took
+  out. Never shown: it makes no `message.received` event.
+- Bounds: 512 people in all (past it the greatest ids are dropped, the same
+  everywhere), 512 KiB as text, ids 128 bytes, the name 256, a card 8 KiB. A
+  state past any is not read.
+- `idfon_core::group` (`GroupState`) is the reference: `decode`, `merge`,
+  `encode`, `digest`, `brings_back`, `disowned`, `only`. A client without a
+  daemon (an agent's holder) uses it directly and follows "Who is believed"
+  and "Healing" below.
+
+**Who is believed.** A device that holds the group merges a state only from a
+sender who is in, in its own copy. A device that does not hold it takes a
+state only if it lists the device as in, above the fact the device went out
+by (if any), and comes from an unblocked contact (not someone known from
+groups only) or from the sender named in `room.expect`.
+
+**Healing.**
+- Every message with `conversation` = a group carries `group_digest` on its
+  envelope (unsigned, like `trace`): 16 hex digits, the first 8 bytes of
+  BLAKE3 over the state's JSON. A receiver whose own digest differs sends its
+  state to that sender, at most once a minute per sender and group.
+- A device out of the group that gets a state still listing it as in (and
+  not newer than the fact it went out by) answers with a state holding only
+  that fact (`GroupState::only`).
+- A device whose adder is out of the group, told by a member that it is out
+  itself, leaves (`GroupState::disowned`).
+- A sender refused as "not in the group yet" (below) is sent the state.
+
+#### The gate
+
+For a message whose `conversation` is a group this identity holds:
+
+| sender, in this device's copy | answer |
+|---|---|
+| in | taken (a blocked sender's is acknowledged and dropped) |
+| out | refused for good: `capability_denied`, "not in the group" |
+| not named | refused for now: `unauthorized`, retryable ("A group's message before the group"), and they are sent the state |
+
+For a group this identity does not hold: a group state is judged as above;
+anything else is refused for now, as before. Group-call controls follow the
+same rule and are never retried.
+
+#### Methods
+
+All take `identity?` as the other room methods do. Errors are
+`invalid_request` unless said otherwise: "room not found", "not a group", a
+member who knows another of your identities (as `room.create` today), a
+member who is not a peer.
+
+| method | params | result |
+|---|---|---|
+| `room.create` | `{ id?, name?, members?: [peer ref], kind?, icon?, repo?, call_auto_close? }` | `{ room }`. For a group id: you and `members` are in; the state goes to them. `kind` defaults to `group` for a group id |
+| `room.add` | `{ room, members: [peer ref], via_link? }` | `{ room, added: [account id] }`. Each must be a peer of the group's identity. Someone already in is not added again: the state is sent to them once more. `via_link: true` refuses (`capability_denied`, "taken out of the group") someone another member took out; one who left may come back. Past 512 people: `invalid_request`, "the group has had too many people" |
+| `room.remove` | `{ room, member: peer ref }` | `{ room }`. Not in the group: nothing changes |
+| `room.update` | `{ room, name?, icon?, repo?, kind?, call_auto_close? }` | `{ room }`. An empty `name`, `icon` or `repo` clears it. `members` is refused for a group (`room.add`, `room.remove`); for other rooms it works as before. `call_auto_close` stays local |
+| `room.photo.set` | `{ room, photo }` | `{ room }`. `photo`: base64 JPEG, at most 64 KiB of text; `""` removes it |
+| `room.photo` | `{ room }` | `{ photo, by }`: the base64 JPEG, `""` when none; who set it |
+| `room.leave` | `{ room }` | `{ removed }`. For a group: the others are told first, then it is gone here |
+| `room.expect` | `{ room, from: peer ref }` | `{ room, from, until }`. For 7 days this identity takes that group's state from `from` though they are not a contact, and their messages in it (`message.receive`, scoped to it). At most 32 waiting per identity; the oldest goes |
+| `room.join` | as before | For a group id: the room when held, else `invalid_request` ("a group is joined by being added") |
+| `room.list` | as before | Unchanged shape |
+| `peer.block` | `{ peer_id, name? }` | `{ peer_id, blocked: true }`. Any account id, known or not, for every identity. `name` is kept for the list |
+| `peer.unblock` | `{ peer_id }` | `{ peer_id, unblocked }`. `request.unblock` is the same call |
+| `peer.blocked` | — | `{ blocked: [{ peer_id, name?, blocked_at }] }` |
+
+`Room` (in results, `room.list` and events) gains two fields for a group:
+`"photo": "<16 hex>"` (a tag of the photo's bytes; absent when none; fetch
+with `room.photo` when it differs from the one cached) and `"me": "<your
+account id in it>"`. `members` stays: the peer ids of everyone in, without
+you.
+
+`Peer` (`peer.list`) gains `"group_only": true` for someone known from groups
+only, and `"blocked": true`.
+
+#### Events
+
+| event | data |
+|---|---|
+| `room.created` | `{ "room": Room, "me": id, "changes": [Change] }`. You made the group, or were added: then `changes` has `{"kind":"added","member": me,"by": …}` |
+| `room.updated` | `{ "room": Room, "me": id, "changes": [Change] }`. Yours and everyone's alike; `changes` is empty for a local-only change (`call_auto_close`) |
+| `room.left` | `{ "room": "<id>", "identity": "…", "me": id, "by": id, "reason": "left" \| "removed" }`. The group is gone from this device. `left`: you left (`by` is you), here or on another device of yours, or the daemon left for you (see `disowned`) |
+| `peer.blocked`, `peer.unblocked` | `{ "peer_id": "…" }` |
+
+`Change`, one per fact that changed, in this order of kinds:
+
+```json
+{"kind": "renamed", "name": "Weekend", "by": "<id>"}        // name null: cleared
+{"kind": "details", "by": "<id>"}
+{"kind": "photo",   "by": "<id>", "removed": false}
+{"kind": "added",   "member": "<id>", "by": "<id>"}
+{"kind": "removed", "member": "<id>", "by": "<id>"}
+{"kind": "left",    "member": "<id>"}
+```
+
+`by` is who stated the fact, as the sender's copy says it (not signed: trust
+it as much as the member who sent it). An empty `by` is a room from before
+group state. For "Ann removed Bob" look both ids up in `peer.list` (members
+who are not contacts are there, `group_only`); `me` is "You".
+
+#### What the daemon does by itself
+
+- Reads `IDFON-GROUP/2`, merges it, and keeps the room in step (`Room.name`,
+  `kind`, `icon`, `repo`, `members`).
+- Makes a peer of each member it doesn't know, from their card (`group_only`;
+  named by the card, with their short id when a contact has that name), and
+  grants them `message.send` and `message.receive` for that group. A member
+  whose card has no address is listed in `members` by id and added when a
+  later state describes them.
+- When someone's fact turns out, in the same save: revokes their grants for
+  the group; drops a `group_only` peer who is in no other group; drops them
+  from the group's call; cancels what is queued for them in that group.
+- When your own fact turns out: leaves the room and its call, keeps the fact
+  (the newest 256 groups), and emits `room.left`.
+- Sends the state after every change, answers digests, and sends it to a
+  member refused as "not in the group yet".
+- Block: a blocked peer's messages, 1:1 and in groups, are acknowledged and
+  dropped (no event; they can't tell); a blocked stranger is refused as
+  before. Their group states still merge and their changes are in `changes`.
+  In a group call they are not in the roster the app gets, are not sent your
+  join, and their request for your audio is refused.
+- Rooms from before: at first load each group room becomes facts at `n` 0
+  (its name, details and members, in). Devices that seeded different copies
+  agree after one exchange. Photos and the apps' lists of who was taken out
+  are not carried: set the photo again; someone taken out before the update
+  whom any device still lists is back in.
+
 ### Contact requests
 
 A verified message from a sender who isn't a peer of the receiving identity, or
