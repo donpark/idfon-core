@@ -328,20 +328,38 @@ members who are not each other's contacts can still be told. Durable.
   "repo": "<optional repository link>",
   "kind": "group",
   "members": [
-    {"id": "<account id>", "name": "Ann", "endpointId": "<endpoint id>", "endpointAddr": "<address JSON>"}
+    {"id": "<account id>", "name": "Ann", "endpointId": "<endpoint id>", "endpointAddr": "<address JSON>",
+     "deviceSet": "<the account's signed device set>"}
   ],
+  "removed": ["<account id>"],
   "photo": "<base64 of a square JPEG, 192 px>"
 }
 ```
 
-- `members` lists everyone, the sender included. A sender who is leaving sends
-  it without themselves; a member left out by someone else was removed.
+- `members` lists everyone, the sender included, as far as the sender can
+  describe them: someone it has no record of is passed on as the last invite
+  described them, or by `id` alone. A sender who is leaving sends the list
+  without themselves.
+- `deviceSet` is the member's set (`d1.…`, `multi-device.md` §5), from the sender's record of
+  them or, for the sender, its own card. A phone's endpoint key is not its
+  account key, so the endpoint alone proves nothing: `peer.add` refuses a
+  member without the set. Builds before 2026-12-23 didn't send it, and only
+  members who were already contacts met. A receiver that was refused then adds
+  them from the next invite that has it.
+- `removed` lists who was taken out of the group and not put back (the newest
+  64). Whoever is in neither list stays: the sender couldn't tell. An invite
+  without `removed` is from a build before 2026-12-23, and in it a member left
+  out was removed.
 - A receiver accepts a new group only from an unblocked contact (or from the
   person whose group link it opened, see "Group links"), and a change only
-  from a current member.
-- A member the receiver doesn't know is added as a peer with message grants
+  from a current member. From a blocked member only a change to a group both
+  are in counts, or the two member lists would part.
+- A member the receiver doesn't know is added as a peer (`peer.add` with
+  `device_set`) with message grants
   scoped to that room (`access.grant` with `conversation`), and is not shown as
-  a contact.
+  a contact. Peer names are unique, so one whose name is taken is added under
+  another ("Ana (3f9a2c)"); that name is local, and invites carry the one on
+  the member's own card when the sender knows it.
 - `kind` is `group`, or `project` when the group has an icon or repository.
 - `photo` is the group photo, `""` when the group has none. A sender that
   doesn't carry photos leaves it out, and the receiver keeps the photo it has.
@@ -639,8 +657,10 @@ idfon://join/<payload>
 - `token` is 16 random bytes as hex. The inviter's app makes it the first time
   it shares a link to that group and keeps it; the token travels only inside
   the link and the join request below. Resetting the link makes a new one, and
-  links with the old token stop working. It is the app's check, not a daemon
-  capability.
+  links with the old token stop working; so does taking someone out of the
+  group, for everyone who shared a link to it, or the one removed could come
+  straight back with the link they joined by. It is the app's check, not a
+  daemon capability.
 
 ### Joining
 
