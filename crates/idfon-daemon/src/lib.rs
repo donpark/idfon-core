@@ -9728,8 +9728,9 @@ fn media_resource_put(
     }
     // Served on the identity's own endpoint (relay-admitted), not a blob one.
     let identity_transport = transport.and_then(|transport| transport.current_transport(&identity));
-    let blob_ticket = match blob::run_put(data_dir.join("blobs"), data.clone(), identity_transport) {
-        Ok((ticket, _)) => ticket.to_string(),
+    let size = data.len();
+    let blob_ticket = match blob::run_put(data_dir.join("blobs"), data, identity_transport) {
+        Ok(ticket) => ticket,
         Err(error) => {
             return error_response(
                 request.id.clone(),
@@ -9742,7 +9743,7 @@ fn media_resource_put(
     };
     success(
         request,
-        serde_json::json!({"identity": identity, "resource_id": id, "size_bytes": data.len(), "content_hash": blake3::hash(&data).to_hex().to_string(), "blob_ticket": blob_ticket}),
+        serde_json::json!({"identity": identity, "resource_id": id, "size_bytes": size, "content_hash": blob_ticket.hash().to_string(), "blob_ticket": blob_ticket.to_string()}),
     )
 }
 
@@ -9799,8 +9800,8 @@ fn media_resource_finish(
     store: &Arc<Mutex<Store>>,
     transport: Option<&Arc<TransportMode>>,
 ) -> Response {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let size = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return error_response(
                 request.id.clone(),
@@ -9823,8 +9824,12 @@ fn media_resource_finish(
     let data_dir = store.lock().expect("store mutex poisoned").data_dir.clone();
     // Served on the identity's own endpoint (relay-admitted), not a blob one.
     let identity_transport = transport.and_then(|transport| transport.current_transport(identity));
-    let blob_ticket = match blob::run_put(data_dir.join("blobs"), bytes.clone(), identity_transport) {
-        Ok((ticket, _)) => ticket.to_string(),
+    let blob_ticket = match blob::run_put(
+        data_dir.join("blobs"),
+        blob::Source::File(path.into()),
+        identity_transport,
+    ) {
+        Ok(ticket) => ticket,
         Err(error) => {
             return error_response(
                 request.id.clone(),
@@ -9839,7 +9844,7 @@ fn media_resource_finish(
     let _ = std::fs::remove_file(path);
     success(
         request,
-        serde_json::json!({"identity": identity, "resource_id": id, "size_bytes": bytes.len(), "content_hash": blake3::hash(&bytes).to_hex().to_string(), "blob_ticket": blob_ticket}),
+        serde_json::json!({"identity": identity, "resource_id": id, "size_bytes": size, "content_hash": blob_ticket.hash().to_string(), "blob_ticket": blob_ticket.to_string()}),
     )
 }
 
@@ -19658,6 +19663,70 @@ mod tests {
         // The staging accumulator is transient: consumed by the finish above.
         assert!(!dir.join("staging/default/res-c").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Publishing a file and reading it back never hold it in memory. On an
+    /// iPhone the daemon runs inside the app, and iOS kills an app that grows
+    /// too big: sending a 400 MB video took 1.2 GB. Measured in a process of
+    /// its own, where no other test adds to the peak.
+    #[test]
+    fn a_big_file_is_never_whole_in_memory() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::big_file_child", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "a_big_file_is_never_whole_in_memory runs it"]
+    fn big_file_child() {
+        const SIZE: u64 = 128 * 1024 * 1024;
+        no_relay();
+        let peak = || {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+            // Kilobytes, but bytes on Apple's systems.
+            let unit = if cfg!(target_vendor = "apple") { 1 } else { 1024 };
+            u64::try_from(usage.ru_maxrss).unwrap() * unit
+        };
+        let dir = temp_dir("big-file");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let call = |method: &str, params: serde_json::Value| result_of(&rpc_call(&store, method, params));
+        // A small one first: the store, the endpoint and the threads are up.
+        call(
+            "blob.put",
+            serde_json::json!({"resource_id": "small", "bytes": [1, 2, 3]}),
+        );
+        let staged = dir.join("staging/default/big");
+        std::fs::File::create(&staged).unwrap().set_len(SIZE).unwrap();
+
+        let before = peak();
+        let put = call("blob.put", serde_json::json!({"resource_id": "big", "finish": true}));
+        let sent = peak() - before;
+        let last = serde_json::json!({
+            "resource_id": "big", "blob_ticket": put["blob_ticket"], "offset": SIZE - 3, "length": 400_000,
+        });
+        let got = call("blob.get", last);
+        let read = peak() - before;
+        std::fs::remove_dir_all(dir).unwrap();
+
+        eprintln!(
+            "peak grew by {} MB to send, {} MB with the read",
+            sent >> 20,
+            read >> 20
+        );
+        assert_eq!(put["size_bytes"], SIZE);
+        assert_eq!(
+            (&got["total_size"], &got["bytes"]),
+            (&SIZE.into(), &serde_json::json!([0, 0, 0]))
+        );
+        assert!(read < SIZE / 4, "{read} bytes for a file of {SIZE}");
     }
 
     /// Base64 both ways (a third of the JSON-array size, which the apps
