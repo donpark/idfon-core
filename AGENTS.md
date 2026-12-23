@@ -184,7 +184,10 @@ reach, design the authorization first and add a negative test.
   shared pool let a stranger's one-byte streams hold every slot while
   contacts' messages timed out behind them), 10 s for a stream to deliver
   its frame or the connection closes, no unidirectional streams; sync
-  serves one batch per connection, 8 connections at once. A new
+  serves one batch per connection, 8 connections at once. The answer is
+  bounded too: the peer decides when it can be written, so the frame slot is
+  given back before it goes out and it has the same 10 s (streams that took
+  no answer held every slot). A new
   stream-reading handler needs the same three bounds (time, per
   connection, overall) and must not let strangers take contacts' share.
   Tests: `a_connection_is_served_a_few_message_streams_at_a_time`,
@@ -192,7 +195,13 @@ reach, design the authorization first and add a negative test.
   `strangers_cannot_hold_up_a_known_remotes_messages`,
   `saving_fills_the_known_lane_with_contacts_only`,
   `a_stalled_message_stream_closes_the_connection`,
+  `a_sender_that_takes_no_answer_holds_no_frame_slot`,
   `a_silent_sync_connection_is_closed`.
+- **A side channel's guard ends only its own registration**
+  (`SideChannelGuard`). An ALPN can be registered again before the older
+  guard drops, and removing whatever was there closed every later inbound
+  connection (calls, files, MCP) for the rest of the run. Test:
+  `a_side_channel_guard_removes_only_its_own_registration`.
 - **What a received message stores is bounded.** A frame allows a megabyte
   and only a stranger's text was capped: ids rode into held requests,
   operations, the duplicate table, every event and the log as sent.

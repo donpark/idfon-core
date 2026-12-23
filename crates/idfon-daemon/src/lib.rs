@@ -2718,7 +2718,10 @@ async fn serve_sync(
         }
         let added = merge_state_events(store, identity, &envelope)?;
         let response = serde_json::to_vec(&serde_json::json!({"added": added})).map_err(io::Error::other)?;
-        send.write_all(&response).await.map_err(io::Error::other)?;
+        tokio::time::timeout(read_timeout, send.write_all(&response))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the sync answer was not taken in time"))?
+            .map_err(io::Error::other)?;
         send.finish().map_err(io::Error::other)?;
         Ok::<(), io::Error>(())
     }
@@ -5176,21 +5179,25 @@ async fn provider_start(
             .find_identity(identity)
             .and_then(|candidate| candidate.public_key.clone())
     };
-    let h3 = serve_router(
-        &iroh,
-        provider_router(ProviderState {
-            store: Arc::clone(store),
-            identity: identity.to_owned(),
-            peer_id,
-            root,
-        }),
-    );
-    store
-        .lock()
-        .expect("store mutex poisoned")
-        .run
-        .providers
-        .insert(identity.to_owned(), ProviderInstance { _h3: h3 });
+    let router = provider_router(ProviderState {
+        store: Arc::clone(store),
+        identity: identity.to_owned(),
+        peer_id,
+        root,
+    });
+    // Looked up and started under one lock: two starts at once each took the
+    // endpoint's ALPN, and the one replaced here gave it up for both.
+    {
+        let mut state = store.lock().expect("store mutex poisoned");
+        if state.run.providers.contains_key(identity) {
+            return success(request, serde_json::json!({"identity": identity, "serving": true}));
+        }
+        let h3 = serve_router(&iroh, router);
+        state
+            .run
+            .providers
+            .insert(identity.to_owned(), ProviderInstance { _h3: h3 });
+    }
     success(
         request,
         serde_json::json!({"identity": identity, "serving": true, "root": served}),
