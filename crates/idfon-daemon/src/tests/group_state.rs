@@ -409,6 +409,13 @@ fn copies_that_cannot_agree_go_quiet() {
         before + 2,
         "and not again for the same two copies"
     );
+    // The answer may have been lost: a phone sleeps right after it writes.
+    // An hour on, the next message brings one more, and one only.
+    ann.store.lock().unwrap().run.group_sends.age(Duration::from_secs(3601));
+    for _ in 0..5 {
+        ann.hears(&bob, "hi", Some(&room), Some(at_bob.digest()));
+    }
+    assert_eq!(ann.states_to(&bob.peer_id()).len(), before + 3);
     // A stranger to the group gets no answer at all.
     let eve = ann.contact("Eve");
     ann.takes(&eve, &empty);
@@ -417,6 +424,59 @@ fn copies_that_cannot_agree_go_quiet() {
         1,
         "only the copy sent with \"try again\""
     );
+}
+
+/// Not named in the state is not taken out of it: a wrong own id would end
+/// every group on the device at once.
+#[test]
+fn only_a_fact_that_says_out_ends_a_group() {
+    let ann = Box::new("group-unnamed");
+    let bob = ann.contact("Bob");
+    let room = ann.group(&[&bob]);
+    let (me, mut state) = (ann.me(), ann.store.lock().unwrap());
+    for mut record in state.groups.iter_mut() {
+        record.state.people.remove(&me);
+    }
+    assert!(!groups::reconcile(&mut state, "default", &room).left);
+    assert!(state.rooms.iter().any(|held| held.id == room), "still here");
+}
+
+/// A setting of this device alone is not sent to anyone, and the event it
+/// makes has the new value.
+#[test]
+fn a_local_setting_is_nobody_elses_news() {
+    let ann = Box::new("group-local-setting");
+    let bob = ann.contact("Bob");
+    let room = ann.group(&[&bob]);
+    let before = ann.states_to(&bob.peer_id()).len();
+    ann.rpc(
+        "room.update",
+        serde_json::json!({"room": room, "call_auto_close": false}),
+    );
+    assert_eq!(ann.states_to(&bob.peer_id()).len(), before);
+    let state = ann.store.lock().unwrap();
+    let event = state
+        .events
+        .iter()
+        .rfind(|event| event.r#type == "room.updated")
+        .unwrap();
+    assert_eq!(event.data["room"]["call_auto_close"], false);
+    assert_eq!(event.data["changes"], serde_json::json!([]));
+}
+
+/// One list, whichever way someone got on it.
+#[test]
+fn either_unblock_ends_every_block() {
+    let ann = Box::new("group-unblock");
+    let bob = ann.contact("Bob").peer_id();
+    for method in ["peer.unblock", "request.unblock"] {
+        ann.rpc("peer.block", serde_json::json!({"peer_id": bob}));
+        assert_eq!(ann.rpc(method, serde_json::json!({"peer_id": bob}))["unblocked"], true);
+        assert_eq!(
+            ann.rpc("peer.blocked", serde_json::json!({}))["blocked"],
+            serde_json::json!([])
+        );
+    }
 }
 
 /// For someone offline only the newest state of a group waits, and one too

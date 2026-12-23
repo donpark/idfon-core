@@ -5662,7 +5662,7 @@ fn dispatch_with_transport(
         "room.photo.set" => groups::photo_set(&request, store, transport),
         "room.expect" => groups::expect(&request, store),
         "peer.block" => groups::block(&request, store),
-        "peer.unblock" => groups::unblock(&request, store),
+        "peer.unblock" | "request.unblock" => groups::unblock(&request, store),
         "peer.blocked" => groups::blocked(&request, store),
         "peer.mark_group_only" => groups::mark_group_only(&request, store),
         "room.call.join" => room_calls::join(&request, store, transport),
@@ -5687,7 +5687,6 @@ fn dispatch_with_transport(
         "request.list" => request_list(&request, store),
         "request.accept" => request_accept(&request, store),
         "request.decline" => request_decline(&request, store),
-        "request.unblock" => request_unblock(&request, store),
         "markdown.render" => markdown::dispatch(&request),
         "daemon.status" => {
             let state = store.lock().expect("store mutex poisoned");
@@ -9113,37 +9112,6 @@ fn request_decline(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         request,
         serde_json::json!({"request_id": request_id, "peer_id": held.peer_id, "blocked": block}),
     )
-}
-
-/// `request.unblock` — let a blocked sender make contact requests again.
-fn request_unblock(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let Some(peer_id) = request_text(&request.params, "peer_id") else {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "peer_id is required".into(),
-            false,
-        );
-    };
-    let identity = request_identity(request);
-    let mut state = store.lock().expect("store mutex poisoned");
-    let before = state.blocked_senders.len();
-    state
-        .blocked_senders
-        .retain(|blocked| !(blocked.identity == identity && blocked.peer_id == peer_id));
-    let unblocked = state.blocked_senders.len() != before;
-    let data_dir = state.data_dir.clone();
-    if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
-    }
-    success(request, serde_json::json!({"peer_id": peer_id, "unblocked": unblocked}))
 }
 
 fn operation_wait(request: &Request, store: &Arc<Mutex<Store>>) -> Response {

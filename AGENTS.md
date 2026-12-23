@@ -479,8 +479,8 @@ reach, design the authorization first and add a negative test.
   `a_blocked_member_is_not_in_the_group_call`,
   `a_block_during_a_call_takes_them_off_the_roster_at_once`.
 - **Nothing a group sends can loop or grow without end.** Healing answers
-  are limited per sender and group (once a minute, never the same pair of
-  digests twice), a ticket goes only to its issuer, and only the newest state
+  are limited per sender and group (once a minute, once an hour for the same
+  pair of digests), a ticket goes only to its issuer, and only the newest state
   waits for someone offline. Tests: `copies_that_cannot_agree_go_quiet`,
   `a_ticket_goes_only_on_the_envelope_to_its_issuer`,
   `only_the_newest_state_waits_and_one_too_large_changes_nothing`.

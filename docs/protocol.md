@@ -743,8 +743,9 @@ ticket it has for them. A ticket is never in a state, an event or an error.
 device whose state differs from the one received sends its own. So a device
 that holds nothing gets the state by sending one with only the `id`, if it
 is in, in the receiver's copy. Per sender and group a device remembers the
-last pair of digests (its own, theirs) it answered and does not answer the
-same pair again; at most one answer a minute.
+last pair of digests (its own, theirs) it answered: the same pair is answered
+again only after an hour (the answer may have been lost), any other at most
+once a minute.
 
 **Joining.** A device that takes in a group for the first time sends its
 state (with its own card) to every member.
@@ -819,7 +820,7 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
   one drops the oldest request).
 - A sender blocked with `request.decline { block: true }` is refused with the
   same `unauthorized` error an unknown sender used to get, and makes no
-  request. The block lasts until `request.unblock` or until they are added as
+  request. The block lasts until `request.unblock` or `peer.unblock` (one call), or until they are added as
   a peer (`peer.add`, `request.accept`).
 - Nothing is accepted automatically, introduced or not, except a sender
   who brings back a swap token this identity minted ("Swap tokens").

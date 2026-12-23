@@ -22,6 +22,10 @@ const EXPECT_SECS: u64 = 7 * 24 * 3600;
 /// yet, to a state that still lists this device): one per peer and group in
 /// this long.
 const HEAL_EVERY: Duration = Duration::from_secs(60);
+/// The same two copies are answered again only after this long. Not never:
+/// the answer may not have arrived (a phone sleeps right after it writes),
+/// and nothing else would bring the two together.
+const HEAL_SAME_EVERY: Duration = Duration::from_secs(3600);
 /// Members made peers from one state's cards in one go.
 const MAX_ADDS: usize = 64;
 /// Tickets kept for states (`room.add`'s `tickets`).
@@ -70,8 +74,9 @@ struct Outgoing {
 pub(super) struct Sends {
     queue: Vec<Outgoing>,
     /// identity|room|peer: when a healing state last went, and the digests
-    /// (ours, theirs) it answered. The same pair is never answered twice in
-    /// a row: two devices that can't agree go quiet.
+    /// (ours, theirs) it answered. The same pair waits [`HEAL_SAME_EVERY`]:
+    /// two devices that can't agree go quiet, and only a chat message
+    /// between them starts it again.
     // carried-state: scope=launch, ends=cleared whole past MAX entries; dropped with the run
     healed: HashMap<String, (std::time::Instant, String, String)>,
     /// Tests: no once-a-minute wait between healing states.
@@ -81,6 +86,14 @@ pub(super) struct Sends {
 
 impl Sends {
     const MAX: usize = 4096;
+
+    /// As if every healing state went `by` earlier.
+    #[cfg(test)]
+    pub(super) fn age(&mut self, by: Duration) {
+        for (at, ..) in self.healed.values_mut() {
+            *at = at.checked_sub(by).expect("the clock has run that long");
+        }
+    }
 }
 
 pub(super) fn is_group_id(id: &str) -> bool {
@@ -332,6 +345,12 @@ pub(super) fn reconcile(state: &mut Store, identity: &str, room_id: &str) -> Rec
     };
     let me = me(state, identity);
     if !group.is_in(&me) {
+        // Only a fact that says so ends a group. Not being named is no such
+        // fact: a wrong own id would drop every group at once, for good.
+        if !group.is_out(&me) {
+            tracing::warn!(target: "idfon.daemon", room = %room_id, "this identity is not named in the group's state; left as it is");
+            return Reconciled::default();
+        }
         let fact = group.people.get(&me).cloned();
         leave_here(state, identity, room_id, &me, fact);
         return Reconciled {
@@ -728,8 +747,8 @@ fn queue(state: &mut Store, identity: &str, room: &str, to: &str, text: &str, du
     });
 }
 
-/// Queues a healing state for `to`, unless one went in the last minute or
-/// the same pair of digests (`ours`, `theirs`) was the last one answered.
+/// Queues a healing state for `to`, unless one went in the last minute, or
+/// in the last hour for the same pair of digests (`ours`, `theirs`).
 fn queue_heal(state: &mut Store, identity: &str, room: &str, to: &str, text: &str, ours: &str, theirs: &str) {
     let key = format!("{identity}|{room}|{to}");
     let sends = &mut state.run.group_sends;
@@ -738,7 +757,8 @@ fn queue_heal(state: &mut Store, identity: &str, room: &str, to: &str, text: &st
     #[cfg(not(test))]
     let wait = HEAL_EVERY;
     if let Some((at, last_ours, last_theirs)) = sends.healed.get(&key) {
-        if at.elapsed() < wait || (last_ours == ours && last_theirs == theirs) {
+        let same = last_ours == ours && last_theirs == theirs;
+        if at.elapsed() < wait || (same && at.elapsed() < HEAL_SAME_EVERY) {
             return;
         }
     }
@@ -1018,7 +1038,9 @@ fn change(
         let mut now = held(&state, &identity, &room).cloned().unwrap_or_default();
         now.id.clone_from(&room);
         now.merge(&group, ceiling());
-        let members: Vec<String> = now.members().filter(|id| **id != me).cloned().collect();
+        // A setting of this device alone is nobody else's news.
+        let is_news = held(&state, &identity, &room) != Some(&now);
+        let members: Vec<String> = now.members().filter(|id| is_news && **id != me).cloned().collect();
         let names = change_names(&state, &identity, &changes);
         put(&mut state, &identity, now);
         let found = reconcile(&mut state, &identity, &room);
@@ -1268,8 +1290,12 @@ pub(super) fn update(request: &Request, store: &Arc<Mutex<Store>>, transport: Op
             "a group's members change with room.add and room.remove",
         );
     }
+    let auto_close = request
+        .params
+        .get("call_auto_close")
+        .and_then(serde_json::Value::as_bool);
     let text = |key: &str| request_text(&request.params, key);
-    let done = change(request, store, transport, |_, _, me, group| {
+    let done = change(request, store, transport, |state, identity, me, group| {
         let mut changes = Vec::new();
         if let Some(name) = text("name") {
             let name = (!name.is_empty()).then_some(name);
@@ -1290,25 +1316,18 @@ pub(super) fn update(request: &Request, store: &Arc<Mutex<Store>>, transport: Op
                 .set_details(me, details)
                 .map_err(|error| refused(request, &error))?,
         );
+        // Stays on this device, and is in the event the change makes.
+        if let Some(auto_close) = auto_close {
+            if let Some(found) = state
+                .rooms
+                .iter_mut()
+                .find(|item| item.identity == identity && item.id == group.id)
+            {
+                found.call_auto_close = Some(auto_close);
+            }
+        }
         Ok(changes)
     });
-    if let (Ok((identity, room, ..)), Some(auto_close)) = (
-        &done,
-        request
-            .params
-            .get("call_auto_close")
-            .and_then(serde_json::Value::as_bool),
-    ) {
-        let mut state = store.lock().expect("store mutex poisoned");
-        if let Some(found) = state
-            .rooms
-            .iter_mut()
-            .find(|item| item.identity == *identity && item.id == *room)
-        {
-            found.call_auto_close = Some(auto_close);
-        }
-        state.save_or_warn();
-    }
     answer(request, store, done)
 }
 
@@ -1482,11 +1501,11 @@ pub(super) fn block(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     success(request, serde_json::json!({"peer_id": peer, "blocked": true}))
 }
 
-/// `peer.unblock { peer_id }`: every block of them.
+/// `peer.unblock { peer_id }`, and `request.unblock`: every block of them,
+/// from a message request or not.
 pub(super) fn unblock(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let peer = match account_id(request) {
-        Ok(peer) => peer,
-        Err(response) => return response,
+    let Some(peer) = request_text(&request.params, "peer_id") else {
+        return refuse(request, ErrorCode::InvalidRequest, "peer_id is required");
     };
     let mut state = store.lock().expect("store mutex poisoned");
     let before = state.blocked_senders.len();
