@@ -442,6 +442,14 @@ same way.
   patchbay `weak-4g`, `slow-3g` and `congested-cellular` with
   `--jitter-ms 0`, several runs before and after (the simulator misses the
   second effect).
+- Audio rendition switch (`iroh-c-ffi/src/media.rs` `open_beside`): the
+  playing track is read on until the next one has reached it. Awaiting the
+  next one in the read loop cut the talker off for up to 1 s at each try;
+  what the listener heard is cut from the new track, once. Check:
+  `the_old_track_plays_on_while_the_next_one_opens`,
+  `a_cut_over_plays_nothing_twice`,
+  `a_track_that_ends_mid_switch_hands_over_to_the_next_one` and
+  `audio_renditions_switch_mid_call_without_a_gap`.
 - Dead-link test of a listen leg (`iroh-c-ffi/src/media.rs` `link_dead`):
   only a closed connection, or one with no open path, is dead. Reading the
   path selection there ended live attempts during declared pauses (a real

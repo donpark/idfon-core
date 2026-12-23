@@ -747,9 +747,10 @@ pub(crate) struct MediaCall {
     broadcast_name: String,
     /// What the call's listen legs are doing (`SUB_*`, `media_live_state`).
     sub_state: AtomicU8,
-    /// Set by the shell (foreground return) to shorten the stall window and
-    /// skip the retry backoff; cleared as soon as a frame arrives again.
-    sub_kick: AtomicBool,
+    /// How often the shell came back to the foreground (`media_live_reconnect`):
+    /// each shortens a leg's stall window, and skips one retry wait, until
+    /// that leg has a frame again ([`LegRetry::kicked`]).
+    sub_kick: AtomicU64,
     last_error: Mutex<Option<String>>,
     live_config: Mutex<Option<LiveConfig>>,
     /// The codec the call's invite names (`audio_codec=`): the rendition a
@@ -1028,7 +1029,7 @@ impl MediaCall {
             capture: Arc::new(Capture::new()),
             broadcast_name: format!("idfon-live-{:016x}", rand::random::<u64>()),
             sub_state: AtomicU8::new(SUB_IDLE),
-            sub_kick: AtomicBool::new(false),
+            sub_kick: AtomicU64::new(0),
             last_error: Mutex::new(None),
             live_config: Mutex::new(None),
             audio_preference: Mutex::new(None),
@@ -2871,7 +2872,7 @@ pub fn media_live_state(call: u64) -> u8 {
 #[ffi_export]
 pub fn media_live_reconnect() {
     for call in calls().values() {
-        call.sub_kick.store(true, Ordering::Relaxed);
+        call.sub_kick.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2950,6 +2951,10 @@ pub(crate) struct LegRetry {
     pub(crate) liquid_faults: u32,
     /// Since when LiquidCodec frames have decoded without a fault.
     pub(crate) liquid_ok_since: Option<std::time::Instant>,
+    /// The call's kicks (`MediaCall::sub_kick`) this leg has answered with a
+    /// frame, and the last one that skipped a retry's wait.
+    pub(crate) kick_answered: u64,
+    pub(crate) kick_skipped: u64,
 }
 
 /// Whether the publisher put other audio in the place of what this leg plays
@@ -3021,7 +3026,183 @@ fn codec_fault(error: &moq_audio::Error) -> bool {
     matches!(error, UnsupportedConfig(_) | Unsupported(_) | Codec(_) | Decode(_))
 }
 
+/// How often a leg looks at its choice of rendition again.
+const CHOICE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a rendition may take to open alongside the playing one and reach
+/// what it plays. Nothing waits for it, so this only bounds what an opening
+/// that goes nowhere costs the publisher.
+const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The longest rest between openings that failed in a row (the first is
+/// [`CHOICE_EVERY`]).
+const OPENING_REST_MAX: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// A track opening alongside is ready once its audio is at most this far
+/// behind the playing one's. A live track always is a little: LiquidCodec
+/// sends 80 ms at a time where Opus sends 20.
+const OPENING_BEHIND: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A rendition to move to, and the catalog that offered it.
+struct Want {
+    rendition: crate::audio_rendition::Rendition,
+    offer: Arc<iroh_live::media::Catalog>,
+}
+
+/// A rendition opening alongside the playing one ([`open_beside`]).
+type Opening = std::pin::Pin<Box<dyn std::future::Future<Output = (Want, Opened)> + Send>>;
+
+/// How an [`Opening`] ended.
+enum Opened {
+    /// Its audio reached what plays: the consumer, and the first frame to
+    /// play from it.
+    Ready(Box<moq_audio::decode::Consumer>, AudioFrame),
+    Failed(moq_audio::Error),
+    /// No audio, or none near what plays, within [`OPENING_WAIT`].
+    NoAudio,
+}
+
+/// Opens `want` and reads it up to what plays now (`playhead`,
+/// the end of the playing audio in µs of the call's timeline).
+///
+/// WARNING: Regression Zone. The playing track is read on all the while: a
+/// switch is a better codec, a gap is a lost word. Until 2026-12-23 the
+/// read loop itself waited for the new track's first frame, up to 1 s: every
+/// switch to a slow one cut the talker off (playout holds 60-200 ms), and one
+/// that never came did so again every 1.5 s. It also dropped the switch when
+/// the old track ended while the new one opened, and only the first frame was
+/// cut at what had been heard, so up to 250 ms played again. Check:
+/// `the_old_track_plays_on_while_the_next_one_opens`,
+/// `a_track_that_ends_mid_switch_hands_over_to_the_next_one`,
+/// `a_cut_over_plays_nothing_twice`.
+async fn open_beside(
+    broadcast: moq_net::broadcast::Consumer,
+    want: Want,
+    decode: moq_audio::decode::Options,
+    channels: u32,
+    playhead: Arc<AtomicU64>,
+) -> (Want, Opened) {
+    let open = async {
+        let name = &want.rendition.name;
+        let Some(config) = want.offer.audio.renditions.get(name) else {
+            return Ok(Opened::NoAudio);
+        };
+        let mut consumer = moq_audio::decode::Consumer::new(&broadcast, config, name.clone(), decode).await?;
+        while let Some(frame) = next_frame(&mut consumer).await? {
+            let end = frame.timestamp.as_micros().unwrap_or(0) + frame_pts_gap_us(&frame.data, channels);
+            if end + OPENING_BEHIND.as_micros() >= u128::from(playhead.load(Ordering::Relaxed)) {
+                return Ok(Opened::Ready(Box::new(consumer), frame));
+            }
+        }
+        Ok(Opened::NoAudio)
+    };
+    let opened = match tokio::time::timeout(OPENING_WAIT, open).await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => Opened::Failed(error),
+        Err(_) => Opened::NoAudio,
+    };
+    (want, opened)
+}
+
+/// The part of `frame` past `heard_until` (µs of the call's timeline), after
+/// a cut-over to a track that starts a little before it; `None` when all of
+/// it was heard. The first frame that reaches past it ends the cut.
+fn unheard(heard_until: &mut Option<u128>, mut frame: AudioFrame, channels: u32) -> Option<AudioFrame> {
+    let Some(until) = *heard_until else {
+        return Some(frame);
+    };
+    let pts = frame.timestamp.as_micros().unwrap_or(0);
+    let behind = until.saturating_sub(pts);
+    if pts + frame_pts_gap_us(&frame.data, channels) <= until {
+        // Far behind is not "heard already": the track counts from elsewhere,
+        // and dropping it would silence the talker.
+        if behind <= 2 * OPENING_BEHIND.as_micros() {
+            return None;
+        }
+    } else if behind > 0 {
+        let skip = (behind * 48_000 / 1_000_000) as usize * channels as usize * 4;
+        frame.data = frame.data.slice(skip.min(frame.data.len())..);
+        frame.timestamp = moq_net::Timestamp::from_micros(until as u64).unwrap_or(frame.timestamp);
+    }
+    *heard_until = None;
+    Some(frame)
+}
+
+/// What the read loop of a leg does next.
+enum Step {
+    Frame(AudioFrame),
+    /// Move to this rendition, whose next frame is this.
+    Switch(Want, Box<moq_audio::decode::Consumer>, AudioFrame),
+    /// The playing track ended, or failed.
+    Ended(Option<moq_audio::Error>),
+}
+
+/// What follows a playing track that ended.
+enum AfterEnd {
+    /// The publisher put other audio in its place ([`offer_replaced`]).
+    Replaced,
+    /// The track that was opening alongside takes over.
+    Switch(Want, Box<moq_audio::decode::Consumer>, AudioFrame),
+    Over,
+}
+
+/// Waits up to [`REPLACED_OFFER_WAIT`] for what follows a track that ended;
+/// `fault` when it failed to decode here, which the publisher has no part in.
+async fn after_track_end(
+    leg: &mut LegRetry,
+    mut opening: Option<Opening>,
+    fault: bool,
+    catalog: &mut tokio::sync::watch::Receiver<Option<Arc<iroh_live::media::Catalog>>>,
+    offered: &iroh_live::media::Catalog,
+    current: &crate::audio_rendition::Rendition,
+    stop: &AtomicBool,
+) -> AfterEnd {
+    let replaced = async {
+        if fault {
+            tokio::time::timeout(REPLACED_OFFER_WAIT, wait_for_stop(stop))
+                .await
+                .ok();
+            return false;
+        }
+        replaced_soon(catalog, offered, current, stop).await
+    };
+    tokio::pin!(replaced);
+    while !fault || opening.is_some() {
+        tokio::select! {
+            biased;
+            replaced = &mut replaced => {
+                return if replaced { AfterEnd::Replaced } else { AfterEnd::Over };
+            }
+            (want, opened) = async { opening.as_mut().expect("guarded").await }, if opening.is_some() => {
+                opening = None;
+                match opened {
+                    Opened::Ready(next, first) => return AfterEnd::Switch(want, next, first),
+                    failed => leg.not_opened(&want, &failed),
+                }
+            }
+        }
+    }
+    AfterEnd::Over
+}
+
 impl LegRetry {
+    /// A rendition did not open alongside the playing one, which plays on.
+    /// A LiquidCodec that failed to decode is counted, so it is not tried for
+    /// the whole call.
+    fn not_opened(&mut self, want: &Want, opened: &Opened) {
+        let codec = &want.rendition.codec;
+        let error = match opened {
+            Opened::Failed(error) => error.to_string(),
+            _ => "no audio in time".into(),
+        };
+        if let Opened::Failed(error) = opened {
+            if codec == "liquid" && codec_fault(error) {
+                self.liquid_failed(error);
+            }
+        }
+        tracing::warn!(target: "idfon.media", to = %codec, error, "audio rendition switch failed; staying");
+    }
+
     /// Whether this leg may choose `rendition` now: decodable here (for
     /// LiquidCodec, from the model this side loaded), and not a LiquidCodec
     /// this leg has given up on.
@@ -3073,6 +3254,36 @@ impl LegRetry {
         }
         self.failures_in_row += 1;
         std::time::Duration::from_millis((100u64 << self.failures_in_row.min(4)).min(1_000))
+    }
+
+    /// The shell came back to the foreground, and this leg has had no frame
+    /// since.
+    ///
+    /// WARNING: Regression Zone. Each leg answers a kick for itself. Until
+    /// 2026-12-23 the kick was one flag of the call, cleared by whichever
+    /// leg had a frame first: in a group call one member still arriving kept
+    /// the others' dead legs on the 4 s window and the full backoff after
+    /// every return to the app. Check: `each_leg_answers_a_kick_itself`.
+    fn kicked(&self, call: &MediaCall) -> bool {
+        call.sub_kick.load(Ordering::Relaxed) != self.kick_answered
+    }
+
+    /// Frames arrive on this leg: the kicks so far have done their job.
+    fn answer_kick(&mut self, call: &MediaCall) {
+        self.kick_answered = call.sub_kick.load(Ordering::Relaxed);
+    }
+
+    /// Whether a kick ends the wait before the next attempt now. Once per
+    /// kick, and the wait starts from its shortest again: a member who is
+    /// gone would otherwise be retried without any wait until hang-up.
+    fn kick_skips_backoff(&mut self, call: &MediaCall) -> bool {
+        let kick = call.sub_kick.load(Ordering::Relaxed);
+        if kick == self.kick_answered || kick == self.kick_skipped {
+            return false;
+        }
+        self.kick_skipped = kick;
+        self.failures_in_row = 0;
+        true
     }
 
     /// The publisher replaced its audio: the attempt ends, and the next one
@@ -3138,10 +3349,13 @@ fn setup_stalled(
 /// has nothing to notice. The change is process-wide and was never cleared,
 /// so every attempt for 15 s after it got the short window; iOS reported
 /// one at launch, and calls placed then cut their first attempts short.
-fn stall_window(call: &MediaCall, relay: bool, attempt_started: std::time::Instant) -> std::time::Duration {
+///
+/// `kicked`: the shell came back to the foreground and the leg has had no
+/// frame since ([`LegRetry::kicked`]).
+fn stall_window(kicked: bool, relay: bool, attempt_started: std::time::Instant) -> std::time::Duration {
     let changed_at = *PATH_CHANGED_AT.lock().unwrap_or_else(|poison| poison.into_inner());
     let recent_path = changed_at.is_some_and(|at| attempt_started < at && at.elapsed() < PATH_CHANGE_GRACE);
-    if recent_path || call.sub_kick.load(Ordering::Relaxed) {
+    if recent_path || kicked {
         std::time::Duration::from_millis(1_500)
     } else {
         normal_stall_window(relay)
@@ -3273,7 +3487,6 @@ pub fn media_live_subscribe_with_addrs(call: u64, ticket: char_p::Ref<'_>, addrs
         return 1;
     };
     drain_legs(&call);
-    call.sub_kick.store(false, Ordering::Relaxed);
     call.set_sub_state(SUB_CONNECTING);
     // A ticket names the publisher's id only. The shell holds the contact's
     // dial address (the invite's `addr=`), which dials without discovery.
@@ -3323,6 +3536,8 @@ fn start_listen_leg(
             let mut attempt = 0u32;
             // Stalls, a declared pause and the link state, carried across attempts.
             let mut leg = LegRetry { link: Some(leg_link.clone()), ..LegRetry::default() };
+            // The kicks before this leg were for others.
+            leg.answer_kick(&call);
             let result: anyhow::Result<()>;
             loop {
                 if thread_stop.load(Ordering::Relaxed) {
@@ -3382,9 +3597,7 @@ fn start_listen_leg(
                         // and a hang-up ends it: poll instead of one long sleep.
                         let deadline = tokio::time::Instant::now() + backoff;
                         while tokio::time::Instant::now() < deadline {
-                            if call.sub_kick.load(Ordering::Relaxed)
-                                || thread_stop.load(Ordering::Relaxed)
-                            {
+                            if leg.kick_skips_backoff(&call) || thread_stop.load(Ordering::Relaxed) {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -3688,6 +3901,12 @@ async fn subscribe_decode_once(
             {
                 break catalog;
             }
+            // Gone before its audio came: nothing more to wait for here.
+            if remote.is_closed() {
+                tracing::warn!(attempt, "the broadcast ended before its audio");
+                call.set_sub_state(SUB_RECONNECTING);
+                return Err(anyhow::anyhow!(SubscribeEndError::Transient));
+            }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(100), catalog_watch.changed()).await;
         };
         // A publisher may offer the same audio in several codecs (LiquidCodec + Opus); the subscriber
@@ -3720,7 +3939,7 @@ async fn subscribe_decode_once(
             .ok_or_else(|| anyhow::anyhow!("audio catalog missing"))?
             .clone();
         let name = chosen.name.clone();
-        let offered = catalog.clone();
+        let mut offered = catalog.clone();
         let mut current = chosen;
         let liquid_track = current.codec == "liquid";
         *lock(&call.incoming_codec) = Some(current.codec.clone());
@@ -3887,17 +4106,15 @@ async fn subscribe_decode_once(
         }
         let mut first_frame_seen = false;
         let mut last_choice = std::time::Instant::now();
-        type PendingSwitch = std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = (
-                            crate::audio_rendition::Rendition,
-                            Result<moq_audio::decode::Consumer, moq_audio::Error>,
-                        ),
-                    > + Send,
-            >,
-        >;
-        let mut pending_switch: Option<PendingSwitch> = None;
+        // The track opening alongside the playing one, and how long to rest
+        // after one that did not get there.
+        let mut opening: Option<Opening> = None;
+        let mut opening_rest = CHOICE_EVERY;
+        let mut open_after = last_choice;
+        // Where the playing audio ends (`expected_pts_us`), for `opening`.
+        let playhead = Arc::new(AtomicU64::new(0));
+        // After a cut-over: the listener has heard the call up to here.
+        let mut heard_until: Option<u128> = None;
         // The current consumer's loss counters already folded into the health record.
         let mut losses_seen = moq_audio::decode::Losses::default();
         // The wait for a missing packet, and the current consumer's.
@@ -3925,9 +4142,9 @@ async fn subscribe_decode_once(
                     pause_backstop()
                 }
             } else if first_frame_seen {
-                stall_window(call, relay, attempt_started)
+                stall_window(leg.kicked(call), relay, attempt_started)
             } else {
-                stall_window(call, relay, attempt_started).max(normal_stall_window(relay))
+                stall_window(leg.kicked(call), relay, attempt_started).max(normal_stall_window(relay))
             };
             if last_frame.elapsed() >= window {
                 let open_paths = peer_conn.as_ref().map(|conn| conn.paths().len());
@@ -3964,7 +4181,7 @@ async fn subscribe_decode_once(
             }
             // Rendition choice: re-checked every 500 ms against the catalog, what this side can
             // decode now, and the network. A change opens the new track alongside the old one.
-            if pending_switch.is_none() && last_choice.elapsed() >= std::time::Duration::from_millis(500) {
+            if last_choice.elapsed() >= CHOICE_EVERY {
                 last_choice = std::time::Instant::now();
                 let losses = consumer.losses();
                 let loss = incoming_loss.read(
@@ -3982,23 +4199,27 @@ async fn subscribe_decode_once(
                     return Err(leg.replaced(&current, attempt));
                 }
                 let renditions = audio_renditions(&catalog);
-                let want = policy
-                    .choose(&renditions, preferred.as_deref(), |rendition| leg.can_decode(rendition))
+                // Rest after a failed opening only while the playing track is
+                // still offered.
+                let rested = last_choice >= open_after || !renditions.iter().any(|r| r.name == current.name);
+                let want = (opening.is_none() && rested)
+                    .then(|| policy.choose(&renditions, preferred.as_deref(), |rendition| leg.can_decode(rendition)))
+                    .flatten()
                     .filter(|want| want.name != current.name)
                     .cloned();
-                let want_config = want
-                    .as_ref()
-                    .and_then(|want| catalog.audio.renditions.get(&want.name).cloned());
-                if let (Some(want), Some(want_config)) = (want, want_config) {
+                if let Some(want) = want {
                     tracing::info!(target: "idfon.media", from = %current.codec, to = %want.codec,
                         constrained = policy.constrained(), "audio rendition switch: opening");
-                    let bc = broadcast.clone();
-                    let decode = decode.clone();
-                    pending_switch = Some(Box::pin(async move {
-                        let consumer =
-                            moq_audio::decode::Consumer::new(&bc, &want_config, want.name.clone(), decode).await;
-                        (want, consumer)
-                    }));
+                    opening = Some(Box::pin(open_beside(
+                        broadcast.clone(),
+                        Want {
+                            rendition: want,
+                            offer: catalog,
+                        },
+                        decode.clone(),
+                        input.channels,
+                        playhead.clone(),
+                    )));
                 }
             }
             let rtt = subscription
@@ -4009,62 +4230,15 @@ async fn subscribe_decode_once(
                 consumer.set_max_delay(wait);
                 decode_wait_set = wait;
             }
-            let frame = tokio::select! {
-                ready = async { pending_switch.as_mut().expect("guarded").await }, if pending_switch.is_some() => {
-                    pending_switch = None;
-                    match ready {
-                        (want, Ok(mut next)) => {
-                            // Cut over at the stream position: drop what the old track already
-                            // played, trim an overlapping frame, accept a small gap.
-                            match tokio::time::timeout(std::time::Duration::from_millis(1_000), next_frame(&mut next)).await {
-                                Ok(Ok(Some(mut first))) => {
-                                    if let Some(expected) = expected_pts_us {
-                                        let pts = first.timestamp.as_micros().unwrap_or(0);
-                                        if pts < expected {
-                                            let skip = ((expected - pts) * 48_000 / 1_000_000) as usize
-                                                * input.channels as usize * 4;
-                                            first.data = first.data.slice(skip.min(first.data.len())..);
-                                            first.timestamp = moq_net::Timestamp::from_micros(expected as u64)
-                                                .unwrap_or(first.timestamp);
-                                        }
-                                    }
-                                    tracing::info!(target: "idfon.media", from = %current.codec, to = %want.codec,
-                                        "audio rendition switch: cut over");
-                                    if let Some(handle) = playout_handle.as_ref() {
-                                        handle.set_floor(if want.codec == "liquid" {
-                                            std::time::Duration::from_millis(LIQUID_PLAYOUT_FLOOR_MS)
-                                        } else {
-                                            std::time::Duration::ZERO
-                                        });
-                                    }
-                                    *lock(&call.incoming_codec) = Some(want.codec.clone());
-                                    consumer = next;
-                                    decode_wait_set = DECODE_WAIT_MAX;
-                                    losses_seen = moq_audio::decode::Losses::default();
-                                    incoming_loss.reset();
-                                    current = want;
-                                    if first.data.is_empty() { continue; }
-                                    Some(first)
-                                }
-                                first => {
-                                    // Its decoder failed on the first packet: counted, so
-                                    // the switch is not tried every 500 ms for the whole call.
-                                    if let (Ok(Err(error)), "liquid") = (&first, want.codec.as_str()) {
-                                        if codec_fault(error) {
-                                            leg.liquid_failed(error);
-                                        }
-                                    }
-                                    tracing::warn!(target: "idfon.media", to = %want.codec,
-                                        "audio rendition switch: new track gave no audio; staying");
-                                    continue;
-                                }
-                            }
-                        }
-                        (want, Err(err)) => {
-                            if want.codec == "liquid" && codec_fault(&err) {
-                                leg.liquid_failed(&err);
-                            }
-                            tracing::warn!(target: "idfon.media", error = %err, "audio rendition switch failed; staying");
+            let step = tokio::select! {
+                opened = async { opening.as_mut().expect("guarded").await }, if opening.is_some() => {
+                    opening = None;
+                    match opened {
+                        (want, Opened::Ready(next, first)) => Step::Switch(want, next, first),
+                        (want, failed) => {
+                            leg.not_opened(&want, &failed);
+                            open_after = std::time::Instant::now() + opening_rest;
+                            opening_rest = (opening_rest * 2).min(OPENING_REST_MAX);
                             continue;
                         }
                     }
@@ -4089,54 +4263,97 @@ async fn subscribe_decode_once(
                         last_frame = std::time::Instant::now();
                         continue;
                     }
-                    Ok(Ok(Some(Next::Frame(frame)))) => {
-                        if paused {
-                            playback.set_paused(false);
-                            if let Some(link) = leg.link.as_ref() {
-                                link.silent.store(false, Ordering::Relaxed);
-                            }
-                        }
-                        paused = false;
-                        leg.paused = false;
-                        Some(frame)
-                    }
-                    Ok(Ok(None)) => None,
-                    Ok(Err(err)) => {
-                        if !codec_fault(&err) && replaced_soon(&mut catalog_watch, &offered, &current, stop).await {
-                            return Err(leg.replaced(&current, attempt));
-                        }
-                        // The retry chooses again: without LiquidCodec once it
-                        // has failed enough on this leg.
-                        if current.codec == "liquid" && codec_fault(&err) {
-                            leg.liquid_failed(&err);
-                        }
-                        return Err(err.into());
-                    }
+                    Ok(Ok(Some(Next::Frame(frame)))) => Step::Frame(frame),
+                    Ok(Ok(None)) => Step::Ended(None),
+                    Ok(Err(err)) => Step::Ended(Some(err)),
                     Err(_) => continue,
                 },
             };
-            let Some(frame) = frame else {
-                // Track ended. The publisher may have put other audio in its
-                // place (music mode), which is no outage.
-                if replaced_soon(&mut catalog_watch, &offered, &current, stop).await {
-                    return Err(leg.replaced(&current, attempt));
+            let (switched, frame) = match step {
+                Step::Frame(frame) => (None, frame),
+                Step::Switch(want, next, first) => (Some((want, next)), first),
+                Step::Ended(error) => {
+                    let fault = error.as_ref().is_some_and(codec_fault);
+                    if let Some(error) = error.as_ref().filter(|_| fault && current.codec == "liquid") {
+                        // The next choice is without LiquidCodec once it has
+                        // failed enough on this leg.
+                        leg.liquid_failed(error);
+                    }
+                    match after_track_end(leg, opening.take(), fault, &mut catalog_watch, &offered, &current, stop)
+                        .await
+                    {
+                        AfterEnd::Replaced => return Err(leg.replaced(&current, attempt)),
+                        AfterEnd::Switch(want, next, first) => (Some((want, next)), first),
+                        AfterEnd::Over => {
+                            if let Some(error) = error {
+                                return Err(error.into());
+                            }
+                            // Normal only if the caller stopped it; otherwise
+                            // the holder is still publishing and this is a transient break.
+                            let media_secs = media_samples as f64 / (48_000.0 * input.channels as f64);
+                            tracing::warn!(
+                                attempt,
+                                decoded = decoded_total,
+                                media_secs,
+                                wall_secs = capture_started.elapsed().as_secs_f64(),
+                                "subscribe track ended early"
+                            );
+                            return Err(anyhow::anyhow!(SubscribeEndError::Transient));
+                        }
+                    }
                 }
-                // Normal only if the caller stopped it; otherwise
-                // the holder is still publishing and this is a transient break.
-                let media_secs = media_samples as f64 / (48_000.0 * input.channels as f64);
-                tracing::warn!(
-                    attempt,
-                    decoded = decoded_total,
-                    media_secs,
-                    wall_secs = capture_started.elapsed().as_secs_f64(),
-                    "subscribe track ended early"
-                );
-                return Err(anyhow::anyhow!(SubscribeEndError::Transient));
             };
+            if let Some((want, next)) = switched {
+                // Measured from this offer now: against the attempt's first
+                // one, a track that came later reads as "replaced", and the
+                // leg subscribed all over again half a second after moving
+                // to it.
+                offered = want.offer;
+                let want = want.rendition;
+                tracing::info!(target: "idfon.media", from = %current.codec, to = %want.codec,
+                    "audio rendition switch: cut over");
+                let floor = if want.codec == "liquid" {
+                    std::time::Duration::from_millis(LIQUID_PLAYOUT_FLOOR_MS)
+                } else {
+                    std::time::Duration::ZERO
+                };
+                // Go on where the old track stopped. A codec that needs more
+                // audio queued than there is takes the difference from what
+                // was just played: heard twice (at most the floor), where it
+                // would otherwise be a dropout a little longer than that. In
+                // a pause there is nothing to bridge, and nothing to repeat.
+                let short = if paused {
+                    std::time::Duration::ZERO
+                } else {
+                    floor.saturating_sub(playback.buffered())
+                };
+                heard_until = expected_pts_us.map(|until| until.saturating_sub(short.as_micros()));
+                if let Some(handle) = playout_handle.as_ref() {
+                    handle.set_floor(floor);
+                }
+                *lock(&call.incoming_codec) = Some(want.codec.clone());
+                consumer = *next;
+                decode_wait_set = DECODE_WAIT_MAX;
+                losses_seen = moq_audio::decode::Losses::default();
+                incoming_loss.reset();
+                current = want;
+                opening_rest = CHOICE_EVERY;
+            }
             last_frame = std::time::Instant::now();
             if current.codec == "liquid" {
                 leg.liquid_decoded(last_frame);
             }
+            let Some(frame) = unheard(&mut heard_until, frame, input.channels) else {
+                continue;
+            };
+            if paused {
+                playback.set_paused(false);
+                if let Some(link) = leg.link.as_ref() {
+                    link.silent.store(false, Ordering::Relaxed);
+                }
+            }
+            paused = false;
+            leg.paused = false;
             if !first_frame_seen {
                 first_frame_seen = true;
                 leg.delivered();
@@ -4149,7 +4366,7 @@ async fn subscribe_decode_once(
                 );
             }
             // Frames flow again: the foreground kick has done its job.
-            call.sub_kick.store(false, Ordering::Relaxed);
+            leg.answer_kick(call);
             let decoded = AUDIO_FRAMES_DECODED.fetch_add(1, Ordering::Relaxed) + 1;
             *decoded_total = decoded as usize;
             let arrived = std::time::Instant::now();
@@ -4164,6 +4381,7 @@ async fn subscribe_decode_once(
             let frame_samples = frame.data.len() / 4;
             let pts_gap_us = frame_pts_gap_us(frame.data.as_ref(), input.channels);
             expected_pts_us = Some(pts_us + pts_gap_us);
+            playhead.store((pts_us + pts_gap_us) as u64, Ordering::Relaxed);
             last_arrival = Some(arrived);
             // Per-call quality record: one fold tick per decoded frame (§C1).
             crate::health::note_frame(call.id, pts_us as u64, pts_gap_us as u64);
@@ -4386,7 +4604,6 @@ fn unsubscribe(call: &MediaCall) {
     *lock(&call.incoming_codec) = None;
     *lock(&call.audio_preference) = None;
     release_playback_if_idle();
-    call.sub_kick.store(false, Ordering::Relaxed);
     call.set_sub_state(SUB_IDLE);
 }
 
@@ -5909,49 +6126,50 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         let call = TestCall::open();
         *super::PATH_CHANGED_AT.lock().unwrap() = None;
-        call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut leg = super::LegRetry::default();
+        leg.answer_kick(&call.call);
         let started = std::time::Instant::now();
         // A direct path going quiet is usually a cell handover that resumes
         // on its own; a relay path has no such behavior.
         assert_eq!(
-            super::stall_window(&call.call, false, started),
+            super::stall_window(leg.kicked(&call.call), false, started),
             std::time::Duration::from_secs(4)
         );
         assert_eq!(
-            super::stall_window(&call.call, true, started),
+            super::stall_window(leg.kicked(&call.call), true, started),
             std::time::Duration::from_secs(2)
         );
 
         super::media_live_reconnect();
         assert_eq!(
-            super::stall_window(&call.call, false, started),
+            super::stall_window(leg.kicked(&call.call), false, started),
             std::time::Duration::from_millis(1_500)
         );
         assert_eq!(
-            super::stall_window(&call.call, true, started),
+            super::stall_window(leg.kicked(&call.call), true, started),
             std::time::Duration::from_millis(1_500)
         );
-        call.call.sub_kick.store(false, std::sync::atomic::Ordering::Relaxed);
+        leg.answer_kick(&call.call);
 
         std::thread::sleep(std::time::Duration::from_millis(2));
         super::media_live_path_changed();
         assert_eq!(
-            super::stall_window(&call.call, false, started),
+            super::stall_window(leg.kicked(&call.call), false, started),
             std::time::Duration::from_millis(1_500)
         );
         assert_eq!(
-            super::stall_window(&call.call, true, started),
+            super::stall_window(leg.kicked(&call.call), true, started),
             std::time::Duration::from_millis(1_500)
         );
         // An attempt that started after the change runs on the new network.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let after = std::time::Instant::now();
         assert_eq!(
-            super::stall_window(&call.call, false, after),
+            super::stall_window(leg.kicked(&call.call), false, after),
             std::time::Duration::from_secs(4)
         );
         assert_eq!(
-            super::stall_window(&call.call, true, after),
+            super::stall_window(leg.kicked(&call.call), true, after),
             std::time::Duration::from_secs(2)
         );
         // And the change ages out for the attempt that predates it.
@@ -5959,7 +6177,7 @@ mod tests {
             Some(std::time::Instant::now() - super::PATH_CHANGE_GRACE - std::time::Duration::from_millis(1));
         let long_before = std::time::Instant::now() - super::PATH_CHANGE_GRACE * 2;
         assert_eq!(
-            super::stall_window(&call.call, false, long_before),
+            super::stall_window(leg.kicked(&call.call), false, long_before),
             std::time::Duration::from_secs(4)
         );
 
@@ -7429,6 +7647,318 @@ mod tests {
         assert!(quiet <= 1, "{quiet} silent 100 ms windows around the switch");
     }
 
+    /// A hand-made broadcast of Opus tracks, each written 20 ms at a time by
+    /// the test's own clock: what a switch between renditions meets when one
+    /// of them is slow, or ends.
+    struct Tracks {
+        broadcast: moq_net::broadcast::Producer,
+        catalog: moq_mux::catalog::Producer,
+    }
+
+    impl Tracks {
+        /// Offers `name`; nothing is on it yet. The leg plays the lowest
+        /// number it is offered (`N.opus`).
+        fn offer(&self, name: &str) -> moq_audio::encode::Producer {
+            let mono = moq_audio::Layout::from_channels(1).unwrap();
+            let mut options = moq_audio::encode::Options::default();
+            options.track = Some(name.into());
+            options.config = moq_audio::encode::Config::new(48_000, mono);
+            options.config.codec = moq_audio::encode::Codec::Opus;
+            let input = moq_audio::encode::Input::new(48_000, mono);
+            moq_audio::encode::Producer::new(&self.broadcast, self.catalog.clone(), input, &options).expect("track")
+        }
+    }
+
+    /// Writes tick `n` (20 ms from `n * 20 ms`) of a tone.
+    fn write_tone(track: &mut moq_audio::encode::Producer, n: u64, hz: f32) {
+        let pcm: Vec<u8> = (n * 960..(n + 1) * 960)
+            .flat_map(|at| {
+                let t = (at % 48_000) as f32 / 48_000.0;
+                ((2.0 * std::f32::consts::PI * hz * t).sin() * 0.25).to_le_bytes()
+            })
+            .collect();
+        let timestamp = moq_net::Timestamp::from_micros(n * 20_000).unwrap();
+        track
+            .write(&super::AudioFrame::new(timestamp, bytes::Bytes::from(pcm)))
+            .expect("write");
+    }
+
+    /// What one attempt of a leg played of a [`Tracks`] broadcast.
+    struct Played {
+        result: anyhow::Result<bool>,
+        samples: Vec<f32>,
+        /// Each written frame: arrival, first timestamp and length, in µs.
+        frames: Vec<(u64, u64, u64)>,
+    }
+
+    impl Played {
+        /// The longest wait between two frames that arrived past `from` µs.
+        fn longest_wait(&self, from: u64) -> u64 {
+            let frames = self.frames.windows(2).filter(|pair| pair[0].0 >= from);
+            frames.map(|pair| pair[1].0 - pair[0].0).max().unwrap_or(u64::MAX)
+        }
+
+        /// The most that played twice, and that was left out, between two frames.
+        fn overlap_and_gap(&self) -> (u64, u64) {
+            self.frames.windows(2).fold((0, 0), |(overlap, gap), pair| {
+                let (end, next) = (pair[0].1 + pair[0].2, pair[1].1);
+                (overlap.max(end.saturating_sub(next)), gap.max(next.saturating_sub(end)))
+            })
+        }
+
+        /// Whether the last half second is the tone `hz`, not `other`.
+        fn ends_on(&self, hz: f32, other: f32) -> bool {
+            let tail = &self.samples[self.samples.len().saturating_sub(24_000)..];
+            tone_power(tail, hz) > 100.0 * tone_power(tail, other)
+        }
+    }
+
+    /// Runs one attempt of a leg on a [`Tracks`] broadcast for `ticks` of
+    /// 20 ms; `script` is called at each with its number, in real time.
+    fn hear_tracks(ticks: u64, script: impl FnOnce(&Tracks) -> Box<dyn FnMut(u64) + Send>) -> Played {
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        let call = TestCall::open();
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        let mut far: Publisher<moq_net::broadcast::Producer> = publisher();
+        let catalog = moq_mux::catalog::Producer::new(&mut far.broadcast, moq_mux::catalog::Config::default());
+        let tracks = Tracks {
+            broadcast: far.broadcast.clone(),
+            catalog: catalog.expect("catalog"),
+        };
+        let mut tick = script(&tracks);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clock = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                for n in 0..ticks {
+                    let due = started + std::time::Duration::from_millis(20) * n as u32;
+                    std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                    tick(n);
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                tick
+            })
+        };
+        let listener = unadmitted_listener();
+        let ticket: super::BroadcastTicket = far.ticket.parse().expect("ticket");
+        let addr = serde_json::from_str(&far.addr).expect("addr");
+        let (mut samples, mut timing) = (Vec::new(), String::new());
+        let result = super::tokio_executor(super::subscribe_decode_once(
+            &call.call,
+            listener.clone(),
+            ticket,
+            Some(addr),
+            &stop,
+            Some(&mut samples),
+            Some(&mut timing),
+            &mut 0,
+            std::time::Instant::now(),
+            1,
+            &mut 0,
+            &mut super::LegRetry::default(),
+        ));
+        // An attempt that ended before the script did leaves it to run out.
+        drop(clock.join().unwrap());
+        clear_playback_cb();
+        super::tokio_executor(async move {
+            listener.node.shutdown().await;
+            listener.endpoint.close().await;
+            far.router.shutdown().await.ok();
+            far.node.shutdown().await;
+            far.endpoint.close().await;
+        });
+        let frames = timing
+            .lines()
+            .map(|line| {
+                let row: Vec<&str> = line.split(',').collect();
+                let number = |at: usize| row[at].parse::<u64>().expect("a timing row");
+                (number(1), number(3), number(5) * 1_000_000 / 48_000)
+            })
+            .collect();
+        Played {
+            result,
+            samples,
+            frames,
+        }
+    }
+
+    /// The offered rendition's encoder is slow, or never delivers: the leg
+    /// reads the one it plays all the while, however often it tries.
+    #[test]
+    fn the_old_track_plays_on_while_the_next_one_opens() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // Offered at 2 s, and silent until 8 s: past one whole opening.
+        let heard = hear_tracks(600, |tracks| {
+            let mut old = tracks.offer("1.opus");
+            let tracks = Tracks {
+                broadcast: tracks.broadcast.clone(),
+                catalog: tracks.catalog.clone(),
+            };
+            let mut new = None;
+            Box::new(move |n| {
+                write_tone(&mut old, n, 440.0);
+                if n == 100 {
+                    new = Some(tracks.offer("0.opus"));
+                }
+                if let Some(new) = new.as_mut().filter(|_| n >= 400) {
+                    write_tone(new, n, 880.0);
+                }
+            })
+        });
+        assert!(heard.result.as_ref().expect("the attempt lasts"), "ended by the test");
+        let wait = heard.longest_wait(1_000_000) / 1_000;
+        assert!(wait < 400, "no audio for {wait} ms while a track opened");
+        assert!(heard.ends_on(880.0, 440.0), "moved once the track delivered");
+    }
+
+    /// The new track starts with what the publisher still holds of it, up to
+    /// 250 ms back: every frame of that was heard on the old one.
+    #[test]
+    fn a_cut_over_plays_nothing_twice() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let heard = hear_tracks(300, |tracks| {
+            let mut old = tracks.offer("1.opus");
+            let tracks = Tracks {
+                broadcast: tracks.broadcast.clone(),
+                catalog: tracks.catalog.clone(),
+            };
+            let mut new = None;
+            Box::new(move |n| {
+                write_tone(&mut old, n, 440.0);
+                if n == 100 {
+                    let mut track = tracks.offer("0.opus");
+                    for back in 60..100 {
+                        write_tone(&mut track, back, 880.0);
+                    }
+                    new = Some(track);
+                }
+                if let Some(new) = new.as_mut() {
+                    write_tone(new, n, 880.0);
+                }
+            })
+        });
+        assert!(heard.result.as_ref().expect("the attempt lasts"), "ended by the test");
+        assert!(heard.ends_on(880.0, 440.0), "moved to the new track");
+        let (overlap, gap) = heard.overlap_and_gap();
+        assert!(overlap <= 100, "{overlap} us played twice");
+        assert!(gap <= 60_000, "{gap} us left out");
+    }
+
+    /// The old track ends while the new one opens (its encoder gave up): the
+    /// opening goes on, and the attempt with it.
+    #[test]
+    fn a_track_that_ends_mid_switch_hands_over_to_the_next_one() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let heard = hear_tracks(350, |tracks| {
+            let mut old = Some(tracks.offer("1.opus"));
+            let tracks = Tracks {
+                broadcast: tracks.broadcast.clone(),
+                catalog: tracks.catalog.clone(),
+            };
+            let (mut new, mut ended) = (None, None);
+            Box::new(move |n| {
+                if let Some(old) = old.as_mut() {
+                    write_tone(old, n, 440.0);
+                }
+                match n {
+                    100 => new = Some(tracks.offer("0.opus")),
+                    // Up to 500 ms to the next look at the catalog, and well
+                    // inside the opening that starts then.
+                    160 => ended = old.take().map(|old| old.finish().expect("finish")),
+                    _ => {}
+                }
+                if let Some(new) = new.as_mut().filter(|_| n >= 165) {
+                    write_tone(new, n, 880.0);
+                }
+                let _ = &ended;
+            })
+        });
+        assert!(
+            heard.result.as_ref().expect("the attempt outlives its first track"),
+            "ended by the test"
+        );
+        assert!(heard.ends_on(880.0, 440.0), "moved to the new track");
+        let wait = heard.longest_wait(1_000_000) / 1_000;
+        assert!(wait < 600, "no audio for {wait} ms");
+    }
+
+    #[test]
+    fn a_cut_over_drops_what_was_heard_and_never_mutes_the_new_track() {
+        let frame = |pts_ms: u64, ms: usize| {
+            let timestamp = moq_net::Timestamp::from_micros(pts_ms * 1_000).unwrap();
+            // Stereo: each frame's samples count up, so a trim shows.
+            let pcm: Vec<u8> = (0..ms * 48)
+                .flat_map(|n| [n as f32, -(n as f32)])
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            super::AudioFrame::new(timestamp, bytes::Bytes::from(pcm))
+        };
+        let ms = |frame: &super::AudioFrame| {
+            let samples = frame.data.len() / 4 / 2;
+            (frame.timestamp.as_micros().unwrap() / 1_000, samples / 48)
+        };
+        let mut heard = Some(1_000_000);
+        assert!(super::unheard(&mut heard, frame(900, 20), 2).is_none());
+        assert!(
+            super::unheard(&mut heard, frame(980, 20), 2).is_none(),
+            "up to it exactly"
+        );
+        let first = super::unheard(&mut heard, frame(990, 20), 2).expect("reaches past it");
+        assert_eq!(ms(&first), (1_000, 10), "only the rest of it");
+        assert_eq!(first.data[..4], 480f32.to_le_bytes());
+        assert_eq!(first.data[4..8], (-480f32).to_le_bytes(), "the channels stay in place");
+        assert_eq!(heard, None);
+        // Reordered later, nothing is dropped any more.
+        assert_eq!(ms(&super::unheard(&mut heard, frame(500, 20), 2).unwrap()), (500, 20));
+
+        // A track counting from elsewhere plays from its first frame.
+        let mut heard = Some(90_000_000);
+        let first = super::unheard(&mut heard, frame(20, 20), 2).expect("another timeline");
+        assert_eq!((ms(&first), heard), ((20, 20), None));
+    }
+
+    /// A group call back in the foreground: one member still arriving does
+    /// not answer for the others, whose dead legs keep the short window until
+    /// they have audio of their own; and a member who is gone costs one quick
+    /// retry, not a retry without a wait for the rest of the call.
+    #[test]
+    fn each_leg_answers_a_kick_itself() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        let (mut alive, mut dead) = (super::LegRetry::default(), super::LegRetry::default());
+        for _ in 0..5 {
+            dead.retry_backoff();
+        }
+        assert!(!dead.kicked(&call.call) && !dead.kick_skips_backoff(&call.call));
+
+        super::media_live_reconnect();
+        assert!(alive.kicked(&call.call) && dead.kicked(&call.call));
+        alive.answer_kick(&call.call);
+        assert!(!alive.kicked(&call.call), "its frames arrive");
+        assert!(dead.kicked(&call.call), "another leg's do not");
+
+        assert!(dead.kick_skips_backoff(&call.call), "tried again at once");
+        assert_eq!(
+            dead.retry_backoff(),
+            std::time::Duration::from_millis(200),
+            "and soon after"
+        );
+        assert!(!dead.kick_skips_backoff(&call.call), "once per kick");
+        super::media_live_reconnect();
+        assert!(dead.kick_skips_backoff(&call.call), "the next return counts again");
+        dead.answer_kick(&call.call);
+        assert!(!dead.kicked(&call.call) && !dead.kick_skips_backoff(&call.call));
+    }
+
     /// A tone pusher for the e2e tests: `bursts` 80 ms frames of 24 kHz mono at RMS ~0.177, a little
     /// faster than real time, starting once `start` returns.
     fn push_tone(bursts: u32, start: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
@@ -7992,32 +8522,50 @@ mod tests {
         (s1 * s1 + s2 * s2 - coeff * s1 * s2) / (samples.len() as f32).powi(2)
     }
 
-    /// A remote member publishing a continuous tone, as a far phone would.
-    struct TonePublisher {
+    /// A remote member on its own endpoint, as a far phone would be, whose
+    /// broadcast the test holds.
+    struct Publisher<B> {
         endpoint: iroh::Endpoint,
         node: super::Node,
         router: iroh::protocol::Router,
-        _broadcast: super::LocalBroadcast,
+        broadcast: B,
         ticket: String,
         addr: String,
     }
 
+    /// One publishing a continuous tone.
+    type TonePublisher = Publisher<super::LocalBroadcast>;
+
     fn tone_publisher(hz: f32) -> TonePublisher {
+        let publisher: TonePublisher = publisher();
+        let broadcast = publisher.broadcast.clone();
+        super::tokio_executor(async move { set_tone(&broadcast, hz) });
+        publisher
+    }
+
+    /// Inside the runtime: the source starts its task there.
+    fn set_tone(broadcast: &super::LocalBroadcast, hz: f32) {
+        let renditions = super::call_renditions(super::redundancy::AUTO, AudioCodec::Opus, 48_000, 1, false, true)
+            .expect("renditions");
+        broadcast
+            .set_audio_renditions(
+                super::AudioSource::tone(hz, moq_audio::Layout::from_channels(1).unwrap()).expect("tone"),
+                super::audio_renditions_of(renditions),
+            )
+            .expect("audio");
+    }
+
+    fn publisher<B>() -> Publisher<B>
+    where
+        B: TryFrom<moq_net::broadcast::Producer, Error: std::error::Error + Send + Sync + 'static> + Send + 'static,
+    {
         no_relay();
         super::tokio_executor(async move {
             let endpoint = super::bind_call_endpoint().await.expect("publisher endpoint");
             let layout = super::LiveLayout::default();
             let node = super::Node::new(endpoint.clone(), layout.config());
             let router = node.mount(iroh::protocol::Router::builder(endpoint.clone())).spawn();
-            let broadcast: super::LocalBroadcast = layout.publish(&node, "tone").expect("publish");
-            let renditions = super::call_renditions(super::redundancy::AUTO, AudioCodec::Opus, 48_000, 1, false, true)
-                .expect("renditions");
-            broadcast
-                .set_audio_renditions(
-                    super::AudioSource::tone(hz, moq_audio::Layout::from_channels(1).unwrap()).expect("tone"),
-                    super::audio_renditions_of(renditions),
-                )
-                .expect("audio");
+            let broadcast: B = layout.publish(&node, "tone").expect("publish");
             let ticket = layout.ticket(node.id(), "tone").expect("ticket").to_string();
             // Loopback on the bound ports: a fresh test binary may lack local-network permission.
             let mut addr = endpoint.addr();
@@ -8031,11 +8579,11 @@ mod tests {
                     .insert(iroh::TransportAddr::Ip(std::net::SocketAddr::new(ip, socket.port())));
             }
             let addr = serde_json::to_string(&addr).expect("addr json");
-            TonePublisher {
+            Publisher {
                 endpoint,
                 node,
                 router,
-                _broadcast: broadcast,
+                broadcast,
                 ticket,
                 addr,
             }
