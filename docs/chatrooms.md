@@ -228,10 +228,15 @@ ride the room's channel, members join and leave with `room.call.join` /
 `room.call.leave`, and every roster change is published as `room.call.updated`.
 `room.call.join` answers `{ call, started }`: `started` when this join began the
 room's call (none was known), so the app tells the room with a durable
-`room.send` that a call started (members' phones get it even asleep).
+`room.send` that a call started (members' phones get it even asleep). Joining
+again with a new ticket while in the call replaces the old one for everyone,
+in the same place in line; the same ticket again changes nothing.
 Room control is event-driven (idfon-home #128): a member announces its join
 and leave at once, re-announces 10, 30 and 60 s after joining (everyone
 answers, so a join lost at the start heals there), then refreshes every 2 min.
+These times run on a clock that nobody sets and that counts sleep. Sessions
+started at once settle on the smallest call id; one member can move the call
+that way at most 3 times in 5 min.
 A connection that carried a room control stays open 2.5 min (other messages:
 30 s), so each refresh rides it instead of a fresh handshake.
 A member unheard for 5 min is dropped with one info line, `room call member

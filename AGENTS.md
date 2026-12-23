@@ -356,6 +356,14 @@ reach, design the authorization first and add a negative test.
   its call's roster at once, and this device leaves the call of a room it
   leaves; before, the person removed kept hearing the call. Test:
   `out_of_the_group_is_out_of_its_call`.
+- **No member can keep cutting a group call.** Two sessions that meet move to
+  the smaller `call_id`, which cuts the sound and has everyone announce
+  again, so a member naming ever smaller ids did that for ever: one sender
+  gets `MAX_MOVES` per 5 min and is then ignored without an answer. The calls'
+  time is `CallClock` (room_calls.rs), never the wall clock, which someone
+  can set: that expired every member at once, or stopped this side's
+  refreshes. Tests: `a_member_cannot_keep_moving_the_call`,
+  `setting_the_clock_neither_expires_a_call_nor_stops_its_refreshes`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that
