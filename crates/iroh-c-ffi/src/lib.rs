@@ -1,6 +1,7 @@
 pub mod abr;
 mod audio_rendition;
 mod av;
+mod call_quality;
 mod camera;
 #[cfg(unix)]
 pub mod client;

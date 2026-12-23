@@ -51,6 +51,7 @@ char *  media_live_start_with_profile(uint64_t call, uint8_t audio, uint8_t vide
                                       uint32_t sample_rate, uint32_t channels);
 void    media_live_stop(uint64_t call);
 uint8_t media_live_state(uint64_t call);
+uint8_t media_call_quality(uint64_t call);
 char *  media_live_last_error(uint64_t call);
 char *  media_live_endpoint_addr(uint64_t call);
 uint8_t media_live_subscribe_with_addrs(uint64_t call, char const *ticket, char const *addrs);
@@ -94,6 +95,10 @@ char *  media_video_settled_start(uint64_t call);
   rung (`slide_down.rs`). Our rate starts a fifth under the kept one, but
   between 450 kbps and 1 Mbps (`video_rate.rs`, `start_from`).
 
+- `media_call_quality` is what a 1:1 call's screen says about it: 0 nothing,
+  1 "Poor connection", 2 "Video improving…". Poll it with `media_live_state`,
+  whose troubles come first (`idfon-adapt/src/call_quality.rs`,
+  `docs/media-adaptation.md` item 35).
 - `media_live_subscribe_with_addrs` is the 1:1 entry: its leg replaces this
   call's legs. Other calls keep theirs.
 - `media_live_preconnect` is the ringing callee's warm-up: it dials the
@@ -105,7 +110,8 @@ char *  media_video_settled_start(uint64_t call);
 - `media_live_unsubscribe` stops this call's legs and clears its audio
   preference. Set the preference again before a new subscribe.
 - For a stale handle: a returned string is empty, a returned `uint8_t` is 1
-  (`media_live_state` is 0, idle; `media_live_member_levels` is `{}`), and
+  (`media_live_state` is 0, idle; `media_call_quality` is 0, nothing to say;
+  `media_live_member_levels` is `{}`), and
   `media_live_last_error` / `media_video_last_error` say "unknown media call
   handle".
 
