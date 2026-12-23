@@ -22210,6 +22210,125 @@ mod tests {
         }
     }
 
+    /// A member as a group's invite names them (`IDFON-GROUP/1`), from the
+    /// inviter's record of them, and `peer.add`'s params for that entry: what
+    /// the apps send (idfon-ios Groups.swift).
+    fn as_a_group_member(record: &idfon_protocol::Peer, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": record.id, "name": name, "identity": "default",
+            "endpoint_id": record.endpoint_id, "endpoint_addr": record.endpoint_addr,
+            "device_set": record.device_set})
+    }
+
+    /// Two people in Ann's group who don't know each other meet through her
+    /// invite: each phone runs its own endpoint key, so the entry must carry
+    /// the member's signed device set. Without it `peer.add` refused every
+    /// member who wasn't a contact already, and each of them had a group of
+    /// two with Ann (2026-12-18 to 2026-12-23).
+    #[test]
+    fn members_who_are_not_contacts_meet_through_the_groups_invite() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let ann = IntroNode::new("group-ann");
+        let bob = IntroNode::new("group-bob");
+        let cy = IntroNode::new("group-cy");
+        ann.know(&bob, "Bob");
+        ann.know(&cy, "Cy");
+        for node in [&ann, &bob, &cy] {
+            assert_ne!(node.peer_id, node.endpoint, "identity and endpoint keys are two");
+        }
+        // Your own entry comes from your card, which carries your set.
+        let card = ann.rpc("contact.ticket", serde_json::json!({}));
+        assert!(card["device_set"].as_str().is_some_and(|set| set.starts_with("d1.")));
+
+        let room = random_room_id();
+        for (phone, met, name) in [(&bob, &cy, "Cy"), (&cy, &bob, "Bob")] {
+            let entry = as_a_group_member(&ann.peer(&met.peer_id), name);
+            let mut bare = entry.clone();
+            bare["device_set"] = serde_json::Value::Null;
+            assert!(phone.error("peer.add", bare).contains("did not sign"));
+            // The inviter's word is not enough: another device's endpoint.
+            let mut forged = entry.clone();
+            forged["endpoint_id"] = ann.endpoint.clone().into();
+            forged["endpoint_addr"] = serde_json::Value::Null;
+            phone.error("peer.add", forged);
+            phone.rpc("peer.add", entry);
+            for capability in ["message.send", "message.receive"] {
+                phone.rpc(
+                    "access.grant",
+                    serde_json::json!({"identity": "default", "subject": met.peer_id,
+                        "capability": capability, "conversation": room}),
+                );
+            }
+            phone.rpc(
+                "room.join",
+                serde_json::json!({"room": room, "kind": "group", "members": [met.peer_id]}),
+            );
+        }
+        for (from, to) in [(&bob, &cy), (&cy, &bob)] {
+            from.rpc(
+                "room.send",
+                serde_json::json!({"room": room, "text": "hello", "idempotency_key": "k", "durable": true}),
+            );
+            let mut sent = Vec::new();
+            wait_until(&runtime, "the message leaves", || {
+                sent.extend(from.fake.take_sent_to());
+                !sent.is_empty()
+            });
+            let (target, envelope) = sent.remove(0);
+            assert_eq!(target, to.endpoint, "to the other's device");
+            let mut params = serde_json::to_value(&envelope).unwrap();
+            params["identity"] = "default".into();
+            params[REMOTE_ID_PARAM] = from.endpoint.clone().into();
+            assert_eq!(to.rpc("message.receive", params)["status"], "delivered");
+        }
+    }
+
+    /// A group of 32, each with a device set of the most devices one holds,
+    /// and the largest photo the apps take, still fits a message.
+    #[test]
+    fn a_large_groups_invite_with_sets_and_a_photo_fits() {
+        let dir = temp_dir("group-invite-size");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let ann = idfon_core::IdentityKey::generate();
+        store
+            .lock()
+            .unwrap()
+            .peers
+            .push(test_peer(&ann.peer_id(), DEFAULT_IDENTITY, "Ann"));
+        store
+            .lock()
+            .unwrap()
+            .grants
+            .push(test_grant(&ann.peer_id(), "message.receive"));
+        let members: Vec<serde_json::Value> = (0..32)
+            .map(|index| {
+                let key = idfon_core::IdentityKey::generate();
+                let devices: Vec<String> = (0..8).map(|_| idfon_core::IdentityKey::generate().peer_id()).collect();
+                serde_json::json!({
+                    "id": key.peer_id(), "name": format!("Member number {index}"),
+                    "endpointId": devices[0], "endpointAddr": "a".repeat(2048),
+                    "deviceSet": device_set(&key, &devices)})
+            })
+            .collect();
+        let photo = "p".repeat(100_000 * 4 / 3);
+        let payload = serde_json::json!({
+            "id": random_room_id(), "name": "Everyone", "kind": "group", "members": members, "photo": photo});
+        // As long as its base64, which is what goes on the wire.
+        let text = format!(
+            "IDFON-GROUP/1\npayload={}",
+            "A".repeat(payload.to_string().len().div_ceil(3) * 4)
+        );
+        let size = text.len();
+        let taken = dispatch(signed_text(&ann, "msg-1", &text, "k1", None), &store);
+        assert!(taken.ok, "{size} bytes: {taken:?}");
+        assert!(
+            size < MAX_RECEIVED_TEXT_JSON_BYTES / 2,
+            "{size} bytes: room for a larger group"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// `contact.introduce`, `contact.inspect`, `peer.add { intro }`,
     /// `peer.update { share }` and `identity.update { share }` (docs/protocol.md
     /// "Introductions").
