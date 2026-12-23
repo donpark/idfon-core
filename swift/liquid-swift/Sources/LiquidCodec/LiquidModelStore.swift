@@ -182,7 +182,8 @@ public enum LiquidModelStore {
         if fm.fileExists(atPath: directory.path) { try fm.moveItem(at: directory, to: retired) }
         try fm.moveItem(at: staging, to: directory)
         excludeFromBackup(directory)
-        try? fm.removeItem(at: retired)
+        // `retired`, and what an interrupted download of an earlier version or an earlier swap left behind.
+        try? removeLeftovers(beside: directory)
     }
 
     /// Whether `needed` more bytes leave at least `reserve` free. An unknown capacity does not stop a download.
@@ -222,6 +223,12 @@ public enum LiquidModelStore {
     /// interrupted download, a retired `.old-*` tree). Nothing there is not an error. Call it only when no install
     /// is running into `directory` (`LiquidCodecService.remove` stops its own first).
     public static func remove(at directory: URL = defaultDirectory) throws {
+        try removeLeftovers(beside: directory)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: directory.path) { try fm.removeItem(at: directory) }
+    }
+
+    private static func removeLeftovers(beside directory: URL) throws {
         let fm = FileManager.default
         let parent = directory.deletingLastPathComponent()
         let name = directory.lastPathComponent
@@ -229,7 +236,6 @@ public enum LiquidModelStore {
         for sibling in siblings where sibling.hasPrefix("\(name).partial-") || sibling.hasPrefix("\(name).old-") {
             try fm.removeItem(at: parent.appendingPathComponent(sibling, isDirectory: true))
         }
-        if fm.fileExists(atPath: directory.path) { try fm.removeItem(at: directory) }
     }
 
     public static func installedManifest(at directory: URL = defaultDirectory) -> Manifest? {

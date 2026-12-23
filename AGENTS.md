@@ -497,6 +497,7 @@ reach, design the authorization first and add a negative test.
   group they turn up in. Tests:
   `a_blocked_stranger_makes_no_request`,
   `a_blocked_person_added_to_a_group_stays_blocked`,
+  `adding_someone_ends_their_block`,
   `a_blocked_contact_is_not_heard_and_not_written_to`,
   `a_blocked_member_is_not_in_the_group_call`,
   `a_block_during_a_call_takes_them_off_the_roster_at_once`.

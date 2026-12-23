@@ -785,6 +785,34 @@ fn either_unblock_ends_every_block() {
     }
 }
 
+/// Adding someone you blocked makes them a contact like any other: heard,
+/// written to, and off the list. A group's member stays blocked.
+#[test]
+fn adding_someone_ends_their_block() {
+    let ann = Box::new("group-add-blocked");
+    let bob = ann.contact("Bob");
+    let add = |group_only: bool| {
+        ann.rpc(
+            "peer.add",
+            serde_json::json!({"id": bob.peer_id(), "name": "Bob", "group_only": group_only,
+                "endpoint_id": endpoint_of(&bob).to_string()}),
+        )
+    };
+    ann.rpc("peer.remove", serde_json::json!({"ref": bob.peer_id()}));
+    ann.rpc("peer.block", serde_json::json!({"peer_id": bob.peer_id()}));
+    add(true);
+    assert_eq!(ann.peer(&bob.peer_id()).unwrap()["blocked"], true);
+    add(false);
+    assert_eq!(
+        ann.rpc("peer.blocked", serde_json::json!({}))["blocked"],
+        serde_json::json!([])
+    );
+    assert!(
+        !events_of(&ann.store, "peer.unblocked").is_empty(),
+        "the app hears of it"
+    );
+}
+
 /// For someone offline only the newest state of a group waits, and one too
 /// large to send fails the change before anything is saved.
 #[test]

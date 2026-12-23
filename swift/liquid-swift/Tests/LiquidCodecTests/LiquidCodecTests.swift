@@ -294,8 +294,12 @@ final class LiquidDownloadGuardTests: XCTestCase {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        // An earlier version's download that was cut off.
+        let cutOff = root.appendingPathComponent("LiquidCodec.partial-0", isDirectory: true)
+        try FileManager.default.createDirectory(at: cutOff, withIntermediateDirectories: true)
         try await LiquidModelStore.install(from: PackStub.base, to: dir, session: stubSession(), minimumFree: 0)
         XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["LiquidCodec"])
         let values = try dir.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(values.isExcludedFromBackup, true)
     }
