@@ -670,6 +670,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// WARNING: Regression Zone. A group call's roster is the room's members
+    /// who joined, and nothing asks whether this identity blocked one of
+    /// them: the app is handed their broadcast to play and they are handed
+    /// this side's. (The apps' own block lists are not asked either.)
+    /// Expected to fail until a block is known here and holds in a group's
+    /// call (fix/group-membership, DESIGN.md).
+    #[test]
+    #[ignore = "expected to fail: a blocked member is in the group call's roster"]
+    fn a_blocked_member_is_not_in_the_group_call() {
+        let dir = std::env::temp_dir().join(format!("idfond-room-blocked-{}", wall_ms()));
+        let mut state = Store::load(&dir).unwrap();
+        let identity = crate::DEFAULT_IDENTITY;
+        let mut group = room("r-1", true);
+        group.members = vec!["bob".into(), "cy".into()];
+        state.rooms.push(group.clone());
+        state.blocked_senders.push(crate::BlockedSender {
+            identity: identity.into(),
+            peer_id: "bob".into(),
+            blocked_at: "0".into(),
+        });
+        let me = LocalJoin {
+            ticket: "t".into(),
+            addr: None,
+            audio_codec: None,
+        };
+        call_for(&mut state, identity, &group).join(me, wall_ms(), || "call-1".into());
+        for member in ["bob", "cy"] {
+            let mut control = RoomCallControl::bare(RoomCallAction::Join, "r-1", "call-1", 1);
+            control.ticket = Some(format!("ticket-{member}"));
+            on_received(&mut state, identity, member, Some("r-1"), &control.encode());
+        }
+        let call = &state.room_calls.calls[&key(identity, "r-1")];
+        let heard: Vec<&String> = call.members.keys().collect();
+        assert_eq!(heard, ["cy"], "the app plays only whom this identity has not blocked");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Calls nothing keeps are dropped on the clock: an idle one, and any
     /// whose room is gone (left or deleted), even mid-session. A call in
     /// progress stays, and its room setting is read again on every use.

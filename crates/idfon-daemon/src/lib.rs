@@ -16420,6 +16420,126 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// WARNING: Regression Zone. Taken out of a group, a member keeps what the
+    /// group gave them here: the grants scoped to it, and so their messages in
+    /// it are still taken. `room.update` changes the list and nothing else.
+    /// Expected to fail until a group's members are what lets a message into
+    /// it (fix/group-membership, DESIGN.md).
+    #[test]
+    #[ignore = "expected to fail: a member taken out of a group keeps their rights in it"]
+    fn out_of_a_group_is_out_of_its_chat() {
+        let dir = temp_dir("group-out-rights");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (bob, cy) = (idfon_core::IdentityKey::generate(), idfon_core::IdentityKey::generate());
+        let room = random_room_id();
+        met_in_a_group(&store, &bob, "Bob", &room);
+        met_in_a_group(&store, &cy, "Cy", &room);
+        rpc_ok(
+            &store,
+            "room.create",
+            serde_json::json!({"id": room, "name": "Crew", "members": [bob.peer_id(), cy.peer_id()]}),
+        );
+        let said = |key: &str| dispatch(signed_text(&bob, key, "hello", key, Some(&room)), &store);
+        assert_eq!(result_of(&said("k1"))["status"], "delivered", "a member's message");
+
+        rpc_ok(
+            &store,
+            "room.update",
+            serde_json::json!({"room": room, "members": [cy.peer_id()]}),
+        );
+        let after = said("k2");
+        let state = store.lock().unwrap();
+        for capability in [
+            idfon_protocol::Capability::MessageSend,
+            idfon_protocol::Capability::MessageReceive,
+        ] {
+            assert!(
+                !has_grant_for_conversation(&state, "default", &bob.peer_id(), &capability, Some(&room)),
+                "the group's {capability:?} grant is taken back"
+            );
+            assert!(
+                has_grant_for_conversation(&state, "default", &cy.peer_id(), &capability, Some(&room)),
+                "a member who stays keeps theirs"
+            );
+        }
+        drop(state);
+        assert!(!after.ok, "their message in the group is refused: {after:?}");
+        assert_eq!(events_of(&store, "message.received").len(), 1, "and never shown");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WARNING: Regression Zone. A contact may write to you anywhere, so one
+    /// who is in none of your groups can still put a message into any of them
+    /// by naming it: nothing asks whether the sender is in the group. The
+    /// apps show it there. Expected to fail until a group's members are what
+    /// lets a message into it (fix/group-membership, DESIGN.md).
+    #[test]
+    #[ignore = "expected to fail: a message in a group is taken from someone who is not in it"]
+    fn only_a_member_writes_in_a_group() {
+        let dir = temp_dir("group-members-only");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let (ann, bob) = (idfon_core::IdentityKey::generate(), idfon_core::IdentityKey::generate());
+        for (who, name) in [(&ann, "Ann"), (&bob, "Bob")] {
+            rpc_ok(
+                &store,
+                "peer.add",
+                serde_json::json!({"id": who.peer_id(), "name": name, "endpoint_id": endpoint_of(who).to_string()}),
+            );
+            chat_grant(&store, &who.peer_id());
+        }
+        let room = random_room_id();
+        rpc_ok(
+            &store,
+            "room.create",
+            serde_json::json!({"id": room, "name": "Crew", "members": [bob.peer_id()]}),
+        );
+        let inside = dispatch(signed_text(&bob, "k1", "hello", "k1", Some(&room)), &store);
+        assert_eq!(result_of(&inside)["status"], "delivered");
+        let outside = dispatch(signed_text(&ann, "k2", "hello", "k2", Some(&room)), &store);
+        assert!(!outside.ok, "not in the group: {outside:?}");
+        // One to one she is a contact as before.
+        let direct = dispatch(signed_text(&ann, "k3", "hello", "k3", None), &store);
+        assert_eq!(result_of(&direct)["status"], "delivered");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WARNING: Regression Zone. A change to a group goes out as the whole
+    /// group, and each device keeps whichever came last. This test plays the
+    /// apps' part: two members rename at once, then each applies the other's
+    /// group as it arrives (`room.update`). They end up with each other's
+    /// name. Nothing in a room says which change is newer. Expected to fail
+    /// until changes carry an order every device agrees on
+    /// (fix/group-membership, DESIGN.md), which replaces this exchange.
+    #[test]
+    #[ignore = "expected to fail: two changes to a group at once leave its members with different groups"]
+    fn two_renames_at_once_end_the_same_everywhere() {
+        let room = random_room_id();
+        let device = |name: &str| {
+            let dir = temp_dir(name);
+            let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+            rpc_ok(
+                &store,
+                "room.create",
+                serde_json::json!({"id": room, "name": "Crew", "members": []}),
+            );
+            (dir, store)
+        };
+        let (ann_dir, ann) = device("group-rename-ann");
+        let (bob_dir, bob) = device("group-rename-bob");
+        let rename = |store: &Arc<Mutex<Store>>, name: &str| {
+            rpc_ok(store, "room.update", serde_json::json!({"room": room, "name": name}))["room"]["name"].clone()
+        };
+        // Each renames before hearing of the other's.
+        let (from_ann, from_bob) = (rename(&ann, "Sailing"), rename(&bob, "Regatta"));
+        // The whole group crosses, and is applied as it comes.
+        let at_ann = rename(&ann, from_bob.as_str().unwrap());
+        let at_bob = rename(&bob, from_ann.as_str().unwrap());
+        assert_eq!(at_ann, at_bob, "one group, one name");
+        for dir in [ann_dir, bob_dir] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// `access.revoke` turned them away: no request, whether they were a
     /// contact or only a group's, and a group they are let into later doesn't
     /// undo it. Someone never granted anything is refused as before.
