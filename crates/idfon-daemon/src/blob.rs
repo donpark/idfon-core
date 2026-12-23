@@ -315,14 +315,14 @@ pub async fn serve(root: PathBuf, transport: Arc<IrohTransport>) -> anyhow::Resu
     Ok(())
 }
 
-/// The blob behind `ticket`, when the ticket names an endpoint this process
-/// serves blobs on: our own blob. `Ok(None)` means it is someone else's (dial
-/// them). An endpoint can't dial itself, so our own tickets are read from the
+/// The store that holds `ticket`'s blob, when the ticket names an endpoint this
+/// process serves blobs on: our own blob. `Ok(None)` means it is someone else's
+/// (dial them). An endpoint can't dial itself, so our own tickets are read from the
 /// store: no throwaway endpoint, no network. A throwaway endpoint in the same
 /// process once never connected to ours (`idfon get` hung on our own blob);
 /// with the relay off it now connects in 0.2 s (2026-12-20), but the store
 /// read is still the cheaper path.
-async fn read_own(ticket: &BlobTicket) -> anyhow::Result<Option<Vec<u8>>> {
+async fn own_store(ticket: &BlobTicket) -> anyhow::Result<Option<FsStore>> {
     let Some(providers) = PROVIDERS.get() else {
         return Ok(None);
     };
@@ -340,16 +340,31 @@ async fn read_own(ticket: &BlobTicket) -> anyhow::Result<Option<Vec<u8>>> {
     if !provider.store.blobs().has(ticket.hash()).await? {
         anyhow::bail!("this blob is no longer in your store");
     }
-    Ok(Some(provider.store.blobs().get_bytes(ticket.hash()).await?.to_vec()))
+    Ok(Some(provider.store.clone()))
 }
 
-/// Adds `data` to the store and returns a ticket that names `transport`'s
+/// What a put adds to the store.
+pub enum Source {
+    Bytes(Vec<u8>),
+    /// A file, copied into the store piece by piece: never whole in memory,
+    /// which on an iPhone is the app's own (a 400 MB video read whole got the
+    /// app killed).
+    File(PathBuf),
+}
+
+impl From<Vec<u8>> for Source {
+    fn from(data: Vec<u8>) -> Self {
+        Self::Bytes(data)
+    }
+}
+
+/// Adds `source` to the store and returns a ticket that names `transport`'s
 /// endpoint (the identity endpoint), or a fallback endpoint without one.
 pub async fn put(
     root: PathBuf,
-    data: Vec<u8>,
+    source: impl Into<Source>,
     transport: Option<Arc<IrohTransport>>,
-) -> anyhow::Result<(BlobTicket, usize)> {
+) -> anyhow::Result<BlobTicket> {
     let mut providers = providers_with(&root).await?;
     let provider = providers.get_mut(&root).expect("provider just set");
     let endpoint = match &transport {
@@ -369,13 +384,20 @@ pub async fn put(
             }
         },
     };
+    let blobs = provider.store.blobs();
+    let added = match source.into() {
+        Source::Bytes(data) => blobs.add_bytes(data).temp_tag().await?,
+        // The store takes absolute paths only.
+        Source::File(path) => blobs.add_path(std::path::absolute(path)?).temp_tag().await?,
+    };
     // Served only on the endpoint the ticket names (`blob_serve`).
-    let content = provider
+    let content = added.hash_and_format();
+    provider
         .store
-        .blobs()
-        .add_slice(&data)
-        .with_named_tag(served_tag(endpoint.id(), iroh_blobs::Hash::new(&data)))
+        .tags()
+        .set(served_tag(endpoint.id(), content.hash), content)
         .await?;
+    drop(added);
     // The ticket carries the address, so it must be minted after the endpoint
     // knows one (same wait as the other bind sites). A ticket built mid-connect
     // has no route and forces the receiver into the retry loop in `fetch`.
@@ -384,8 +406,7 @@ pub async fn put(
         idfon_core::relay::dialable(&endpoint),
     )
     .await;
-    let ticket = BlobTicket::new(endpoint.addr(), content.hash, content.format);
-    Ok((ticket, data.len()))
+    Ok(BlobTicket::new(endpoint.addr(), content.hash, content.format))
 }
 
 /// A fetch stopped because the blob is bigger than the caller allowed
@@ -429,15 +450,15 @@ pub async fn fetch(
     if cache_matches(&output, ticket.hash()) {
         return Ok(output);
     }
-    if let Some(bytes) = read_own(&ticket).await? {
-        write_cache(&root, &ticket, &bytes, &output).await?;
+    if let Some(store) = own_store(&ticket).await? {
+        write_cache(&store, &root, &ticket, &output).await?;
         return Ok(output);
     }
     // The ticket carries the provider's own addresses (direct and relay), and
     // `connect` dials them as given, so the fetch does not depend on pkarr
     // having propagated. Retries cover a provider that is still coming online.
     // ponytail: 6 attempts x 1s.
-    // Our own endpoint can't dial itself; `read_own` covered our own blobs, so
+    // Our own endpoint can't dial itself; `own_store` covered our own blobs, so
     // a ticket naming us here is a blob this process doesn't serve (yet):
     // dial from a throwaway endpoint, as for any provider.
     let endpoint = endpoint.filter(|endpoint| endpoint.id() != ticket.addr().id);
@@ -481,21 +502,25 @@ pub async fn fetch(
     Err(last.expect("at least one attempt"))
 }
 
-/// Writes `bytes` as the cache file for `ticket` (temp file, fsync, rename), so
-/// a reader never sees a half-written one.
-async fn write_cache(root: &Path, ticket: &BlobTicket, bytes: &[u8], output: &Path) -> std::io::Result<()> {
+/// Copies `ticket`'s blob out of `store` as its cache file: not with `export`,
+/// but to a temp file of its own, fsync, then rename. A reader therefore never
+/// sees a half-written cache file, and concurrent fetches cannot interleave.
+async fn write_cache(store: &FsStore, root: &Path, ticket: &BlobTicket, output: &Path) -> std::io::Result<()> {
     // carried-state: scope=process, ends=process exit; only makes temp names unique
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     tokio::fs::create_dir_all(root).await?;
     let tmp = root.join(format!(
-        "{}.blob.tmp.own.{}.{}",
+        "{}.blob.tmp.{}.{}",
         ticket.hash(),
         std::process::id(),
         NEXT_TMP.fetch_add(1, Ordering::Relaxed)
     ));
     let write = async {
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::File::open(&tmp).await?.sync_all().await?;
+        let mut reader = store.blobs().reader(ticket.hash());
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        tokio::io::copy(&mut reader, &mut file).await?;
+        file.sync_all().await?;
+        drop(file);
         tokio::fs::rename(&tmp, output).await
     }
     .await;
@@ -644,8 +669,6 @@ async fn fetch_with(
     max_bytes: Option<u64>,
     guard: &FetchingGuard,
 ) -> anyhow::Result<PathBuf> {
-    // carried-state: scope=process, ends=process exit; only makes temp names unique
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     if guard.is_cancelled() {
         return Err(FetchCancelled.into());
     }
@@ -690,30 +713,7 @@ async fn fetch_with(
                 None => anyhow::bail!("blob fetch ended without completing"),
             }
         }
-        // Copy the verified blob out ourselves instead of `export`: write to a
-        // unique temp file, fsync, then rename. A reader therefore never sees a
-        // half-written cache file, and concurrent fetches cannot interleave.
-        let tmp = root.join(format!(
-            "{}.blob.tmp.{}.{}",
-            ticket.hash(),
-            std::process::id(),
-            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let write = async {
-            let mut reader = store.blobs().reader(ticket.hash());
-            let mut file = tokio::fs::File::create(&tmp).await?;
-            tokio::io::copy(&mut reader, &mut file).await?;
-            file.sync_all().await?;
-            drop(file);
-            tokio::fs::rename(&tmp, output).await?;
-            Ok::<_, std::io::Error>(())
-        }
-        .await;
-        if let Err(error) = write {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(error.into());
-        }
-        record_written(output);
+        write_cache(&store, root, ticket, output).await?;
         drop(conn);
         Ok::<PathBuf, anyhow::Error>(output.to_path_buf())
     }
@@ -744,10 +744,11 @@ pub fn run_serve(root: PathBuf, transport: Arc<IrohTransport>) -> anyhow::Result
 
 pub fn run_put(
     root: PathBuf,
-    data: Vec<u8>,
+    source: impl Into<Source>,
     transport: Option<Arc<IrohTransport>>,
-) -> anyhow::Result<(BlobTicket, usize)> {
-    std::thread::spawn(move || runtime().block_on(put(root, data, transport)))
+) -> anyhow::Result<BlobTicket> {
+    let source = source.into();
+    std::thread::spawn(move || runtime().block_on(put(root, source, transport)))
         .join()
         .map_err(|_| anyhow::anyhow!("blob worker panicked"))?
 }
@@ -773,7 +774,7 @@ mod tests {
     fn own_ticket_reads_from_the_store() {
         no_relay();
         let dir = std::env::temp_dir().join(format!("idfon-blob-own-{}", std::process::id()));
-        let (ticket, _) = run_put(dir.join("blobs"), b"own bytes".to_vec(), None).unwrap();
+        let ticket = run_put(dir.join("blobs"), b"own bytes".to_vec(), None).unwrap();
         let root = dir.join("fetched");
         let path = run_fetch(ticket.to_string(), root.clone(), None, None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"own bytes");
@@ -796,7 +797,7 @@ mod tests {
     fn fetch_progress_follows_a_fetch() {
         no_relay();
         let dir = std::env::temp_dir().join(format!("idfon-blob-progress-{}", std::process::id()));
-        let (ticket, _) = run_put(dir.join("blobs"), b"progress bytes".to_vec(), None).unwrap();
+        let ticket = run_put(dir.join("blobs"), b"progress bytes".to_vec(), None).unwrap();
         let root = dir.join("fetched");
         let text = ticket.to_string();
         assert_eq!(fetch_progress(&text, &root).unwrap(), FetchProgress::Idle);
@@ -1168,7 +1169,7 @@ mod tests {
             serve(receiver.clone());
 
             let data = vec![9u8; 256 * 1024];
-            let (ticket, _) = put(base.join("blobs"), data.clone(), Some(provider.clone()))
+            let ticket = put(base.join("blobs"), data.clone(), Some(provider.clone()))
                 .await
                 .unwrap();
             assert_eq!(ticket.addr().id, provider.endpoint().id());
@@ -1210,7 +1211,7 @@ mod tests {
             let root = base.join("blobs");
             serve(root.clone(), named.clone()).await.unwrap();
             let data = vec![5u8; 64 * 1024];
-            let (ticket, _) = put(root.clone(), data.clone(), Some(anonymous.clone())).await.unwrap();
+            let ticket = put(root.clone(), data.clone(), Some(anonymous.clone())).await.unwrap();
 
             let fetcher = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let fetch_from = |addr: iroh::EndpointAddr, name: &'static str| {
@@ -1269,7 +1270,11 @@ mod tests {
         let id = iroh::SecretKey::generate().public();
         let ticket = BlobTicket::new(iroh::EndpointAddr::new(id), hash, BlobFormat::Raw);
         let path = root.join(format!("{hash}.blob"));
-        runtime().block_on(write_cache(&root, &ticket, &data, &path)).unwrap();
+        runtime().block_on(async {
+            let store = FsStore::load(root.join("store")).await.unwrap();
+            store.blobs().add_slice(&data).await.unwrap();
+            write_cache(&store, &root, &ticket, &path).await.unwrap();
+        });
         let hashed = || HASHED.with(std::cell::Cell::get);
         let before = hashed();
         for _ in 0..50 {

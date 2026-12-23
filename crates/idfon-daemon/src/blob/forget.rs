@@ -309,7 +309,7 @@ mod tests {
         let base = temp_dir("fetched");
         let root = base.join("fetched");
         let tickets: Vec<BlobTicket> = (1u8..=2)
-            .map(|byte| run_put(base.join("blobs"), vec![byte; 100_000], None).unwrap().0)
+            .map(|byte| run_put(base.join("blobs"), vec![byte; 100_000], None).unwrap())
             .collect();
         let hashes: Vec<Hash> = tickets.iter().map(BlobTicket::hash).collect();
         // From another endpoint than the one that serves them, as a phone
@@ -368,12 +368,11 @@ mod tests {
             let named = Arc::new(IrohTransport::builder().bind().await.unwrap());
             let anonymous = Arc::new(IrohTransport::builder().bind().await.unwrap());
             let data = vec![7u8; 100_000];
-            let (first, _) = put(root.clone(), data.clone(), Some(named.clone())).await.unwrap();
-            let (second, _) = put(root.clone(), data, Some(anonymous.clone())).await.unwrap();
+            let first = put(root.clone(), data.clone(), Some(named.clone())).await.unwrap();
+            let second = put(root.clone(), data, Some(anonymous.clone())).await.unwrap();
             let other = put(root.clone(), vec![8u8; 100_000], Some(named.clone()))
                 .await
-                .unwrap()
-                .0;
+                .unwrap();
             let store = {
                 let providers = PROVIDERS.get().unwrap().lock().await;
                 providers.get(&root).unwrap().store.clone()
