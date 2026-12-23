@@ -258,9 +258,13 @@ pub(crate) async fn build_endpoint(relay: bool) -> anyhow::Result<Endpoint> {
         let builder =
             idfon_core::relay::apply(idfon_core::tls::builder(), &idfon_core::relay::RelayConfig::disabled())?
                 .secret_key(key.clone());
-        match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(key.public()) {
-            Ok(mdns) => builder.address_lookup(mdns),
-            Err(error) => {
+        // mDNS listens on every interface, which tests must not.
+        let mdns = (!idfon_core::relay::on_loopback())
+            .then(|| iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(key.public()));
+        match mdns {
+            None => builder,
+            Some(Ok(mdns)) => builder.address_lookup(mdns),
+            Some(Err(error)) => {
                 eprintln!("[idfon-media] no mDNS ({error}): a bare live ticket resolves only with a relay");
                 builder
             }
