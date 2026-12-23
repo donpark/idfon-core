@@ -43,7 +43,7 @@
 //! under that, the link pushed it down. Without the rate, neither rule fires.
 //!
 //! Lateness is measured as in `SlideUp`: each frame's receive time minus its
-//! timestamp, less the smallest such difference seen.
+//! timestamp, less the smallest such difference seen on this path.
 //!
 //! Calls use it for 1:1 video since 2026-12-04 (group calls keep SlideUp:
 //! with several viewers every rung keeps its configured rate). In the lab
@@ -125,6 +125,8 @@ pub struct SlideDown {
     unclean_at: Option<Instant>,
     anchor: Instant,
     baseline_us: Option<i64>,
+    /// The path the baseline was measured on ([`SlideDown::set_path`]).
+    path_generation: Option<u64>,
     last_frame: Option<(Instant, u64)>,
     skips: VecDeque<Instant>,
     dry: VecDeque<Instant>,
@@ -152,6 +154,7 @@ impl SlideDown {
             unclean_at: None,
             anchor: now,
             baseline_us: None,
+            path_generation: None,
             last_frame: None,
             skips: VecDeque::new(),
             dry: VecDeque::new(),
@@ -198,6 +201,23 @@ impl SlideDown {
         }
         if self.playing == Some(self.target) && self.landed_at.is_none() {
             self.landed_at = Some(now);
+        }
+    }
+
+    /// The path the frames ride, as a value that changes with it.
+    ///
+    /// WARNING: Regression Zone. Lateness counts from the fastest frame on
+    /// this path, so a new path starts it over, as in `SlideUp`. Until
+    /// 2026-12-23 it did not: a call that moved from Wi-Fi to a path 200 ms
+    /// slower read every later frame as late, and one that had dropped to the
+    /// lowest rung stayed there until hang-up, whatever rate the publisher
+    /// reached. Check: `a_slower_path_does_not_hold_the_lowest_rung`.
+    pub fn set_path(&mut self, generation: u64, now: Instant) {
+        let known = self.path_generation.replace(generation);
+        if known.is_some_and(|known| known != generation) {
+            self.baseline_us = None;
+            // What played cleanly has to show it on this path too.
+            self.unclean_at = Some(now);
         }
     }
 
@@ -488,6 +508,44 @@ mod tests {
             "{:?}",
             again.duration_since(at)
         );
+    }
+
+    /// Every frame of a slower path is late against the old path's fastest:
+    /// known as a new path, they are clean, and the call gets its picture
+    /// back once the hold has passed there.
+    #[test]
+    fn a_slower_path_does_not_hold_the_lowest_rung() {
+        // `play` with every frame `MS * 300` later, on path `generation`; the
+        // first one follows the old path's last after that much silence.
+        let slower = |abr: &mut SlideDown, from: Instant, generation: u64| {
+            for ms in (330..60_000).step_by(33) {
+                let now = from + MS * ms;
+                let name = abr.target_name().to_owned();
+                abr.set_playing(Some(&name), now);
+                let pts = (now - MS * 300).duration_since(abr.anchor).as_micros() as u64;
+                assert_eq!(abr.frame(now, pts), None);
+                if ms % 99 == 0 {
+                    abr.set_path(generation, now);
+                    if let Some(step) = abr.tick(now, Some(600_000)) {
+                        return Some((now, step));
+                    }
+                }
+            }
+            None
+        };
+        let dropped = || {
+            let (mut abr, at) = on_the_lowest_rung(Instant::now());
+            abr.set_path(1, at);
+            assert_eq!(play(&mut abr, at, 5, Some(150_000)), None);
+            (abr, at + MS * 5_000)
+        };
+        let (mut abr, at) = dropped();
+        assert_eq!(slower(&mut abr, at, 1), None, "late on the same path is not clean");
+        let (mut abr, at) = dropped();
+        let (climbed, step) = slower(&mut abr, at, 2).expect("the climb");
+        assert_eq!((step.to, step.reason), (2, "room"));
+        let after = climbed.duration_since(at);
+        assert!(after >= BASE_HOLD && after < BASE_HOLD + MS * 700, "{after:?}");
     }
 
     #[test]

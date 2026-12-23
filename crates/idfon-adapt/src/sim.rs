@@ -414,7 +414,12 @@ impl Abr {
     fn tick(&mut self, now: Instant, link: Option<&LinkSample>, sending: Option<u64>) -> Option<Step> {
         match self {
             Abr::Up(abr) => abr.tick(now, link),
-            Abr::Down(abr) => abr.tick(now, sending),
+            Abr::Down(abr) => {
+                if let Some(link) = link {
+                    abr.set_path(link.path_generation, now);
+                }
+                abr.tick(now, sending)
+            }
         }
     }
 }
