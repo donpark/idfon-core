@@ -3,8 +3,8 @@
 //! Each listen leg paces its member's audio through its own jitter buffer
 //! (`seam::PacedPlayback`) and pushes the result here instead of to the shell.
 //! One thread sums the members every 10 ms and hands the shell a single
-//! stream, so the shell's playback callback keeps seeing one producer at one
-//! channel count, however many members talk.
+//! stream, so the shell's playback callback keeps seeing one producer, however
+//! many members talk. It is stereo while any member's audio is.
 //!
 //! With one member there is nothing to mix: its audio passes straight to the
 //! shell on the leg's own pacing thread, so a 1:1 call pays none of the mix's
@@ -22,7 +22,7 @@
 //! lone leg still passes straight through.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,8 @@ struct Member {
     /// Whether the member is heard: its call's focus. A member that is not
     /// is dropped from the mix, its pushes discarded.
     audible: Arc<AtomicBool>,
+    /// The channels its audio arrives with (1 or 2).
+    channels: u32,
     queue: VecDeque<f32>,
     started: bool,
     largest_chunk: usize,
@@ -63,8 +65,11 @@ struct Inner {
     /// Signaled, under `members`, when there may be something to mix, and at
     /// the stop.
     wake: Condvar,
-    /// Output channels, fixed by the first member (1 or 2).
-    channels: Mutex<Option<u32>>,
+    /// Output channels (1 or 2): the most any member has now, so a member who
+    /// turns stereo on mid-call is heard in stereo. Fixed by the first member
+    /// until 2026-12-22, which folded such a member to mono for the rest of
+    /// the call. Written under `members`, which holds queues of this width.
+    channels: AtomicU32,
     stop: AtomicBool,
     next_id: AtomicU64,
     sink: Sink,
@@ -90,7 +95,7 @@ impl Mixer {
         let inner = Arc::new(Inner {
             members: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
-            channels: Mutex::new(None),
+            channels: AtomicU32::new(1),
             stop: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             sink,
@@ -117,28 +122,23 @@ impl Mixer {
         channels: u32,
         audible: Arc<AtomicBool>,
     ) -> MemberInput {
-        self.inner
-            .channels
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get_or_insert(channels.clamp(1, 2));
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .members
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(
-                id,
-                Member {
-                    group,
-                    label: label.into(),
-                    audible,
-                    queue: VecDeque::new(),
-                    started: false,
-                    largest_chunk: 0,
-                    level: 0.0,
-                },
-            );
+        let mut members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
+        members.insert(
+            id,
+            Member {
+                group,
+                label: label.into(),
+                audible,
+                channels: channels.clamp(1, 2),
+                queue: VecDeque::new(),
+                started: false,
+                largest_chunk: 0,
+                level: 0.0,
+            },
+        );
+        self.inner.fit_channels(&mut members);
+        drop(members);
         MemberInput {
             id,
             inner: self.inner.clone(),
@@ -180,6 +180,22 @@ impl Drop for Mixer {
     }
 }
 
+impl Inner {
+    /// Make the output as wide as the widest member. What is queued has the old
+    /// width, so a change starts every member's prebuffer over.
+    fn fit_channels(&self, members: &mut HashMap<u64, Member>) {
+        let Some(widest) = members.values().map(|member| member.channels).max() else {
+            return;
+        };
+        if self.channels.swap(widest, Ordering::Relaxed) != widest {
+            for member in members.values_mut() {
+                member.queue.clear();
+                member.started = false;
+            }
+        }
+    }
+}
+
 impl Member {
     fn audible(&self) -> bool {
         self.audible.load(Ordering::Relaxed)
@@ -190,13 +206,8 @@ impl MemberInput {
     /// Queue interleaved f32 `pcm` with `channels` channels, converting to the
     /// mix's channel count. Discarded while the member is not audible.
     pub(crate) fn push(&self, pcm: &[f32], channels: u32) {
-        let out = self
-            .inner
-            .channels
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .unwrap_or(1);
         let mut members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
+        let out = self.inner.channels.load(Ordering::Relaxed);
         let heard = members.values().filter(|member| member.audible()).count();
         let Some(member) = members.get_mut(&self.id) else {
             return;
@@ -266,11 +277,9 @@ impl MemberInput {
 
 impl Drop for MemberInput {
     fn drop(&mut self) {
-        self.inner
-            .members
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&self.id);
+        let mut members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
+        members.remove(&self.id);
+        self.inner.fit_channels(&mut members);
     }
 }
 
@@ -314,15 +323,14 @@ fn run(inner: Arc<Inner>) {
         if Instant::now() > next + TICK * 5 {
             next = Instant::now() + TICK;
         }
-        let Some(channels) = *inner.channels.lock().unwrap_or_else(|poison| poison.into_inner()) else {
-            continue;
-        };
-        let width = channels as usize;
-        mix.clear();
-        mix.resize(TICK_FRAMES * width, 0.0);
         let mut any = false;
+        let channels;
         {
             let mut members = inner.members.lock().unwrap_or_else(|poison| poison.into_inner());
+            channels = inner.channels.load(Ordering::Relaxed);
+            let width = channels as usize;
+            mix.clear();
+            mix.resize(TICK_FRAMES * width, 0.0);
             // One left since the tick began: it passes through now.
             if members.values().filter(|member| member.audible()).count() < 2 {
                 continue;
@@ -411,19 +419,27 @@ mod tests {
         assert!((after - 0.25).abs() < 1e-3, "one member left, level {after}");
     }
 
+    /// A mono and a stereo member heard together: the mix is stereo, the mono one in the middle.
     #[test]
-    fn stereo_member_folds_into_a_mono_mix() {
+    fn mono_and_stereo_members_mix_in_stereo() {
         let (sink, out) = collect();
         let mixer = Mixer::start(sink);
         let mono = add(&mixer, "m", 1);
         let stereo = add(&mixer, "s", 2);
         let frame: Vec<f32> = [0.2f32, 0.4].repeat(960);
-        // The mix's channel count stays the first member's after it leaves.
-        drop(mono);
-        stereo.push(&frame, 2);
-        assert_eq!(out.lock().unwrap().len(), 960, "folded to mono");
-        let peak = out.lock().unwrap().iter().cloned().fold(0.0f32, f32::max);
-        assert!((peak - 0.3).abs() < 1e-3, "averaged to {peak}");
+        for _ in 0..5 {
+            mono.push(&[0.1; 960], 1);
+            stereo.push(&frame, 2);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let heard = out.lock().unwrap();
+        let (left, right) = heard.as_chunks::<2>().0.iter().fold((0.0f32, 0.0f32), |peak, side| {
+            (peak.0.max(side[0]), peak.1.max(side[1]))
+        });
+        assert!(
+            (left - 0.3).abs() < 1e-3 && (right - 0.5).abs() < 1e-3,
+            "left {left}, right {right}"
+        );
     }
 
     #[test]
@@ -553,5 +569,30 @@ mod tests {
         let peak = out.lock().unwrap().iter().cloned().fold(0.0f32, f32::max);
         assert!((peak - 0.5).abs() < 1e-3, "both mixed again: {peak}");
         assert_eq!(mixer.member_count(), 2, "the held member never left");
+    }
+
+    /// The output is as wide as the widest member now, not the first one: a member who turns stereo on mid-call
+    /// was folded to mono for the rest of it (2026-12-22). Mono again when they turn it off or leave.
+    #[test]
+    fn the_output_follows_the_widest_member() {
+        let widths = Arc::new(Mutex::new(Vec::new()));
+        let seen = widths.clone();
+        let mixer = Mixer::start(Box::new(move |pcm: &[f32], channels: u32| {
+            seen.lock().unwrap().push((channels, pcm.to_vec()));
+        }));
+        let last = || widths.lock().unwrap().last().cloned().expect("heard");
+        let voice = add(&mixer, "voice", 1);
+        voice.push(&[0.1; 4], 1);
+        assert_eq!(last(), (1, vec![0.1; 4]));
+        drop(voice);
+        let music = add(&mixer, "music", 2);
+        music.push(&[0.1, 0.5], 2);
+        assert_eq!(last(), (2, vec![0.1, 0.5]), "left and right stay apart");
+        // A mono member beside them hears nothing change; both come out in stereo.
+        let voice = add(&mixer, "voice", 1);
+        assert_eq!(mixer.inner.channels.load(Ordering::Relaxed), 2);
+        drop(music);
+        voice.push(&[0.2; 2], 1);
+        assert_eq!(last(), (1, vec![0.2; 2]), "mono again");
     }
 }

@@ -811,6 +811,18 @@ Measure first — everything below needs the same instrumentation to prove out.
    `media_audio_set_bitrate`) made that choice, so ABR stands down outside
    the band. The FEC-flip track rebuild re-attaches the same control
    (`media_audio_set_fec`).
+   **Codec and channels change in place (2026-12-22).** `media_live_switch_audio`
+   replaces what a live call's mic sends (LiquidCodec, Opus mono, Opus stereo
+   for music) on the same broadcast: video, ticket, audience and mute stay, and
+   nobody is invited again. The loss-protection mode goes with it, so a switch
+   costs one gap, not two. A listener treats the replaced offer as a routine
+   refresh (no "Reconnecting…", no backoff) and from then on follows the
+   publisher's order, not the invite's codec. `media_live_set_audio_alternate`
+   says whether a second codec rides along: on by default, off for music and
+   for one voice quality throughout. The playback mixer's output is as wide as
+   its widest member; it used to keep the first member's channel count, which
+   folded stereo music to mono. Test `a_live_call_switches_its_audio_in_place`:
+   the longest silence at the listener was 80-172 ms per switch.
 6. **Loss/jitter/transition test harness** (test). Repeatable netem/link-
    conditioner profiles (clean, 1 % loss, bursty Wi-Fi, 300 kbps uplink,
    1 s blackhole = handover) run against the headless `ListenStats` path so
