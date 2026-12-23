@@ -386,6 +386,173 @@ final class LiquidDownloadGuardTests: XCTestCase {
         XCTAssertFalse(LiquidModelStore.isInstalled(at: dir))
     }
 
+    // MARK: - Nothing downloads during a call
+
+    /// Waits for `condition`, 10 s at most: a download that never moves again fails the test instead of hanging it.
+    private func until(_ what: String, line: UInt = #line, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("never: \(what)", line: line)
+                throw LiquidModelStore.Failure(message: "never: \(what)")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// An install under way, and how it ended once it has.
+    private final class Install: @unchecked Sendable {
+        let task: Task<Void, Error>
+        private let lock = NSLock()
+        private var ended: Result<Void, Error>?
+        var result: Result<Void, Error>? { lock.withLock { ended } }
+
+        init(_ dir: URL, _ session: URLSession, _ fetch: LiquidPackFetch) {
+            task = Task {
+                try await LiquidModelStore.install(
+                    from: PackStub.base, to: dir, session: session, files: fetch, minimumFree: 0)
+            }
+            Task { [self] in
+                let result = await task.result
+                lock.withLock { ended = result }
+            }
+        }
+    }
+
+    private func every(_ fetch: LiquidPackFetch, is state: URLSessionTask.State) -> Bool {
+        fetch.states == Array(repeating: state, count: LiquidModelStore.files.count)
+    }
+
+    /// A call is on already: only the manifest is asked for, and the files come once it is over.
+    func testADownloadAskedForDuringACallWaitsForItsEnd() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let fetch = stubFetch(root: root)
+        PackStub.forgetRequests()
+        fetch.hold(true)
+        let install = Install(dir, stubSession(), fetch)
+        try await until("every file waits") { every(fetch, is: .suspended) }
+        XCTAssertEqual(PackStub.requests, 1, "the manifest only")
+        XCTAssertNil(install.result)
+        fetch.hold(false)
+        try await until("the install ends") { install.result != nil }
+        try install.result?.get()
+        XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+    }
+
+    /// A call starts mid-download: it stops, and one release lets it go on however often the hold was said. (The
+    /// system counts suspends: two need two resumes, and until then the task says it runs and never moves.)
+    func testARunningDownloadPausesAndOneReleaseLetsItGoOn() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let fetch = stubFetch(root: root)
+        PackStub.stall(true)
+        defer { PackStub.stall(false) }
+        let install = Install(dir, stubSession(), fetch)
+        try await until("every file is asked for") {
+            every(fetch, is: .running) && PackStub.stalledCount == LiquidModelStore.files.count
+        }
+        fetch.hold(true)
+        fetch.hold(true)
+        fetch.hold(true)
+        try await until("every file pauses") { every(fetch, is: .suspended) }
+        fetch.hold(false)
+        try await until("every file goes on") { every(fetch, is: .running) }
+        PackStub.answerStalled()
+        try await until("the install ends") { install.result != nil }
+        try install.result?.get()
+        XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+    }
+
+    /// Turned off during a call: the paused downloads end, and nothing waits for them.
+    func testAPausedDownloadCanBeCancelled() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let fetch = stubFetch(root: root)
+        fetch.hold(true)
+        let install = Install(dir, stubSession(), fetch)
+        try await until("every file waits") { every(fetch, is: .suspended) }
+        install.task.cancel()
+        try await until("the install ends") { install.result != nil }
+        XCTAssertThrowsError(try install.result?.get()) { error in
+            XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled, "\(error)")
+        }
+        try await until("no file is left waiting") { every(fetch, is: .completed) }
+        XCTAssertFalse(LiquidModelStore.isInstalled(at: dir))
+    }
+
+    /// The app was ended during a call: the next launch finds the downloads paused, and running ones if it was ended
+    /// otherwise. It goes on with those, not from the start.
+    func testDownloadsAnEarlierLaunchLeftGoOn() async throws {
+        for paused in [true, false] {
+            let root = try tempRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+            let fetch = stubFetch(root: root)
+            PackStub.stall(true)
+            defer { PackStub.stall(false) }
+            PackStub.forgetRequests()
+            let left = PackStub.files.map { name, url in
+                let task = fetch.session().downloadTask(with: url)
+                task.taskDescription = "LiquidCodec.partial-1/\(name)"
+                task.resume()
+                return task
+            }
+            try await until("the earlier launch asks") { PackStub.stalledCount == left.count }
+            if paused { left.forEach { $0.suspend() } }
+
+            let install = Install(dir, stubSession(), fetch)
+            try await until("the install takes them up") { every(fetch, is: .running) }
+            PackStub.answerStalled()
+            try await until("the install ends") { install.result != nil }
+            try install.result?.get()
+            XCTAssertTrue(LiquidModelStore.isInstalled(at: dir))
+            XCTAssertEqual(PackStub.requests, left.count + 1, "each file once, and the manifest (paused: \(paused))")
+        }
+    }
+
+    /// The service's own downloads wait too: the first one, and the refresh of an installed pack.
+    func testTheServiceHoldsItsDownloads() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("LiquidCodec", isDirectory: true)
+        let service = { [self] (fetch: LiquidPackFetch) in
+            LiquidCodecService(
+                base: PackStub.base, directory: dir, session: stubSession(), fetch: fetch, onReady: { _ in })
+        }
+        let first = stubFetch(root: root)
+        let installs = service(first)
+        XCTAssertFalse(installs.isHeld, "a launch starts with it off")
+        installs.hold(true)
+        XCTAssertTrue(installs.isHeld)
+        PackStub.forgetRequests()
+        await installs.prepare()
+        try await until("the download waits") { every(first, is: .suspended) }
+        XCTAssertEqual(PackStub.requests, 1, "the manifest only")
+        installs.hold(false)
+        try await until("the pack is in") { LiquidModelStore.isInstalled(at: dir) }
+
+        // An older pack than the one served.
+        let old = LiquidModelStore.Manifest(built: 0, files: try XCTUnwrap(LiquidModelStore.installedManifest(at: dir)).files)
+        try JSONEncoder().encode(old).write(to: dir.appendingPathComponent("pack.json"))
+        let second = stubFetch(root: root)
+        let refreshes = service(second)
+        refreshes.hold(true)
+        await refreshes.prepare()
+        try await until("the refresh waits") { every(second, is: .suspended) }
+        XCTAssertEqual(LiquidModelStore.installedManifest(at: dir)?.built, 0)
+        refreshes.hold(false)
+        try await until("the new pack is in") { LiquidModelStore.installedManifest(at: dir)?.built == 1 }
+    }
+
+    func testAnAppWithoutItsOwnFetchKeepsTheRulesToo() {
+        XCTAssertFalse(LiquidPackFetch.foreground.allowsExpensiveNetworkAccess)
+        XCTAssertFalse(LiquidPackFetch.foreground.allowsConstrainedNetworkAccess)
+    }
+
     /// Soon at first, then hourly for as long as it takes: nobody has to notice and tap anything.
     func testAFailedDownloadIsTriedAgainLessAndLessOften() {
         let delays = (1...6).map(LiquidCodecService.retryDelay(afterFailures:))
@@ -426,8 +593,15 @@ final class PackStub: URLProtocol {
     nonisolated(unsafe) private static var asked = 0
     /// Answer 404 for `name` (nil: for none).
     static func refuse(_ name: String?) { lock.withLock { refused = name } }
-    /// Never answer for a file.
-    static func stall(_ on: Bool) { lock.withLock { stalled = on } }
+    nonisolated(unsafe) private static var waiting: [PackStub] = []
+    /// Don't answer for a file, until `answerStalled` if ever.
+    static func stall(_ on: Bool) { lock.withLock { stalled = on; waiting = [] } }
+    static func answerStalled() {
+        lock.withLock { defer { waiting = [] }; return waiting }.forEach { $0.answer($0.file) }
+    }
+    static var stalledCount: Int { lock.withLock { waiting.count } }
+    /// Each file's name and where it is served.
+    static var files: [(String, URL)] { blobs.map { ($0, base.appendingPathComponent("sha256/\(sha($1))")) } }
     static func forgetRequests() { lock.withLock { asked = 0 } }
     static var requests: Int { lock.withLock { asked } }
 
@@ -440,13 +614,16 @@ final class PackStub: URLProtocol {
             Self.asked += 1
             return (Self.refused, Self.stalled)
         }
-        let body: Data?
-        if url.lastPathComponent == "pack.json" {
-            body = Self.manifest
-        } else {
-            if stalled { return }
-            body = Self.blobs.first { $0.key != refused && Self.sha($0.value) == url.lastPathComponent }?.value
-        }
+        if url.lastPathComponent == "pack.json" { return answer(Self.manifest) }
+        if stalled { return Self.lock.withLock { Self.waiting.append(self) } }
+        answer(refused.map { Self.blobs[$0] == file } == true ? nil : file)
+    }
+
+    /// The file asked for.
+    private var file: Data? { Self.blobs.values.first { Self.sha($0) == request.url!.lastPathComponent } }
+
+    private func answer(_ body: Data?) {
+        let url = request.url!
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: body ?? Data())

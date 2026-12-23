@@ -112,6 +112,8 @@ use patchbay::{Device, IpSupport, Lab, LinkCondition, LinkDirection, RouterPrese
 const RELAY_PORT: u16 = 3340;
 /// The relay's HTTPS port with `--tls` (QUIC address discovery is on 7842).
 const RELAY_TLS_PORT: u16 = 3443;
+/// Where `--download` fetches from, on the relay's host.
+const DOWNLOAD_PORT: u16 = 3480;
 
 struct Args {
     pair: PathBuf,
@@ -155,6 +157,10 @@ struct Args {
     gaps: Option<String>,
     /// `a`'s uplink waits this many ms (min, max) for a send slot when idle.
     grant: Option<(u32, u32)>,
+    /// `b`'s downlink: Mbit/s, and the ms of packets its queue holds.
+    downlink: Option<(u32, u32)>,
+    /// `b` downloads over TCP, as fast as it goes, from the first to the second second.
+    download: Option<(u64, u64)>,
     /// Both sides' kept start, as video_pair `--start` JSON.
     start: Option<String>,
     /// Both sides on one router, as two phones on one home network.
@@ -200,6 +206,8 @@ fn args() -> Result<Args> {
         still: None,
         gaps: None,
         grant: None,
+        downlink: None,
+        download: None,
         start: None,
         same_lan: false,
         v6_addrs: 0,
@@ -269,6 +277,18 @@ fn args() -> Result<Args> {
                         anyhow::ensure!(0 < max && min <= max, "--grant MIN:MAX needs 0 < MAX and MIN <= MAX");
                         args.grant = Some((min, max));
                     }
+                    "--downlink" => {
+                        let (mbit, ms) = value.split_once(':').context("--downlink MBIT:BUFFER_MS")?;
+                        let (mbit, ms): (u32, u32) = (mbit.parse()?, ms.parse()?);
+                        anyhow::ensure!(mbit > 0 && ms > 0, "--downlink MBIT:BUFFER_MS needs both over 0");
+                        args.downlink = Some((mbit, ms));
+                    }
+                    "--download" => {
+                        let (from, to) = value.split_once(':').context("--download FROM:TO")?;
+                        let (from, to): (u64, u64) = (from.parse()?, to.parse()?);
+                        anyhow::ensure!(from < to, "--download FROM:TO needs FROM before TO");
+                        args.download = Some((from, to));
+                    }
                     "--relay-cap" => {
                         let (rate, burst) = match value.split_once(':') {
                             Some((rate, burst)) => (rate.parse()?, Some(burst.parse()?)),
@@ -301,6 +321,10 @@ fn args() -> Result<Args> {
     // shared router carries `b`'s packets too, and a cell call has its own.
     if args.grant.is_some() && (args.cell.is_some() || args.switch_at.is_some() || args.same_lan) {
         bail!("--grant takes none of --cell, --switch-at, --same-lan");
+    }
+    // The queue sits on `b`'s own router, which a shared one is not.
+    if args.downlink.is_some() && (args.cell.is_some() || args.same_lan) {
+        bail!("--downlink takes neither --cell nor --same-lan");
     }
     Ok(args)
 }
@@ -502,6 +526,22 @@ async fn run(args: Args) -> Result<()> {
         let status = net_a.spawn_command(cmd).context("spawn grant")?.wait().await?;
         anyhow::ensure!(status.success(), "the grant slot on net-a failed: {status}");
     }
+    if let Some((mbit, ms)) = args.downlink {
+        let net_b = net_b.as_ref().context("--downlink needs b on its own router")?;
+        let b_ip = b.ip().context("b has no IPv4")?;
+        // One queue for everything `b` receives, as a home router's: the call and a download wait in it together.
+        let script = format!(
+            "set -e; dev=$(ip -o route get {b_ip} | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p'); \
+             tc qdisc replace dev $dev root tbf rate {mbit}mbit burst 32kb latency {ms}ms; tc qdisc show dev $dev"
+        );
+        let mut cmd = tokio::process::Command::new("/bin/bash");
+        cmd.args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(out.join("downlink-b.out"))?))
+            .stderr(Stdio::from(File::create(out.join("downlink-b.log"))?));
+        let status = net_b.spawn_command(cmd).context("spawn downlink")?.wait().await?;
+        anyhow::ensure!(status.success(), "shaping b's downlink failed: {status}");
+    }
     if args.v6_addrs > 0 {
         anyhow::ensure!(args.dual_stack, "--v6-addrs needs --dual-stack");
         for (side, dev) in [(1, &a), (2, &b)] {
@@ -574,6 +614,8 @@ async fn run(args: Args) -> Result<()> {
             "still_a": args.still,
             "gaps_a": args.gaps,
             "grant_a_ms": args.grant.map(|(min, max)| [min, max]),
+            "downlink_b": args.downlink.map(|(mbit, ms)| [mbit, ms]),
+            "download_b_s": args.download.map(|(from, to)| [from, to]),
             "start": args.start,
             "shaping": "egress of both a and b, one-way latency each",
         })
@@ -727,6 +769,30 @@ async fn run(args: Args) -> Result<()> {
         None => None,
     };
 
+    if let Some((from, to)) = args.download {
+        let port = DOWNLOAD_PORT.to_string();
+        queues.push(spawn(
+            &relay,
+            Path::new("/usr/bin/python3"),
+            &["-I", "-c", DOWNLOAD_SERVER, &port],
+            &[],
+            &out,
+            "download-server",
+        )?);
+        wait_tcp(&b, relay_ip, DOWNLOAD_PORT)
+            .await
+            .context("download server not reachable")?;
+        let (ip, from, to) = (relay_ip.to_string(), from.to_string(), to.to_string());
+        queues.push(spawn(
+            &b,
+            Path::new("/usr/bin/python3"),
+            &["-I", "-c", DOWNLOAD_CLIENT, &ip, &port, &from, &to],
+            &[],
+            &out,
+            "download-b",
+        )?);
+    }
+
     let seconds = args.seconds.to_string();
     let camera_never = (args.seconds + 60).to_string();
     let mut sides = Vec::new();
@@ -808,6 +874,20 @@ async fn run(args: Args) -> Result<()> {
     for queue in &mut queues {
         let _ = queue.kill().await;
     }
+    if let Some((from, to)) = args.download {
+        // Without it the call was a clean one, and would read as a pass.
+        let rows = std::fs::read_to_string(out.join("download-b.out"))?;
+        let ran = rows
+            .lines()
+            .filter_map(|row| row.split(' ').nth(2)?.parse::<u64>().ok())
+            .filter(|kbps| *kbps >= 1_000)
+            .count() as u64;
+        let wanted = (to.min(args.seconds) - from.min(args.seconds)) * 8 / 10;
+        anyhow::ensure!(
+            ran >= wanted,
+            "the download ran for {ran} s of {wanted} or more: see download-b.log"
+        );
+    }
     let _ = relay_proc.kill().await;
     // What crossed the relay, both ways: a direct call's media should not.
     spawn(
@@ -859,6 +939,31 @@ const WANDER_LOOP: &str = "while :; do if [ $((RANDOM % 10)) -eq 0 ]; then w=0; 
     else w=$((16 + RANDOM % 11)); ms=$((300 + RANDOM % 1201)); fi; \
     tc qdisc change dev eth0 root handle 1: netem delay $(({base} + w))ms{extra} rate 1000mbit; \
     echo \"wander $(date +%s%3N) $w\"; sleep $((ms / 1000)).$(printf %03d $((ms % 1000))); done";
+
+/// `--download`: sends zeros to whoever connects, until they close.
+const DOWNLOAD_SERVER: &str = "
+import socket, sys, threading
+def send(c):
+    try:
+        while True: c.sendall(bytes(1 << 16))
+    except OSError: c.close()
+s = socket.create_server(('0.0.0.0', int(sys.argv[1])))
+while True: threading.Thread(target=send, args=(s.accept()[0],), daemon=True).start()
+";
+
+/// `b`'s end: from the first to the second second after the call's processes
+/// start, read as fast as it comes. Prints `download <wall ms> <kbit/s>` once a second.
+const DOWNLOAD_CLIENT: &str = "
+import socket, sys, time
+ip, port, start, end = sys.argv[1], *map(int, sys.argv[2:])
+t0 = time.time(); time.sleep(start)
+c = socket.create_connection((ip, port)); got = 0; mark = time.time()
+while time.time() - t0 < end:
+    got += len(c.recv(1 << 18)); now = time.time()
+    if now - mark >= 1:
+        print('download', int(now * 1000), int(got * 8 / (now - mark) / 1000), flush=True); got = 0; mark = now
+c.close()
+";
 
 /// The relay's certificate and key, and the CA the endpoints trust (`--tls`).
 struct LabCerts {
