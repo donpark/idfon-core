@@ -19,6 +19,7 @@ ed25519-dalek = { version = "3", features = ["rand_core"] }
 # delegations) that has not been published yet. Bump deliberately, not by a
 # lockfile refresh: the token format is an auth wire contract.
 rcan = { git = "https://github.com/n0-computer/rcan", rev = "302152f3d3bb2d22a2975951c24fb52c81f4f414" }
+base64 = "0.23"
 blake3 = "1"
 hex = "0.4"
 iroh = "1.7"
