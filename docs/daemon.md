@@ -28,7 +28,7 @@ Two properties the code enforces:
 
 - **Store-only functions take no transport** — `peers`, `identities`,
   `room.list`, `events*`, `operation.*`, `message.receive`, `access.*`,
-  `media.session.*`, `policy.*`, `identity.*`, … They serve the moment the
+  `media.session.*`, `identity.*`, … They serve the moment the
   store opens, so no client's display data ever waits for endpoint binding.
 - **Transport-dependent functions accept `Option<&…>`** — `message.send`,
   `room.*`, `events.sync`, `contact.ticket`, `mcp.listen`,

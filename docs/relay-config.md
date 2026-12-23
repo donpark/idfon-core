@@ -11,7 +11,7 @@ wins):
 
    | Surface | Form |
    | --- | --- |
-   | `idfond` | `--relay-urls <urls> --relay-token <token> --relay-only` |
+   | `idfond` | `--relay-urls <urls> --relay-only`; the token only from `IDFON_RELAY_TOKEN` or the config file, since `ps` shows arguments to every local user |
    | `idfon` CLI | same flags (global; forwarded to an auto-started daemon) |
    | iOS / mac app | launch args `-relayurls <urls> [-relaytoken <token>] [-relayonly]` — a per-run override, never persisted |
    | C-FFI | `idfon_relay_settings_set(urls, token, only)` — what the apps call for their in-process endpoints |

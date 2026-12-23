@@ -584,8 +584,6 @@ struct Store {
     #[serde(default)]
     rooms: Vec<idfon_protocol::Room>,
     #[serde(default)]
-    policies: Vec<idfon_protocol::LocalPolicy>,
-    #[serde(default)]
     revoked_tickets: Vec<String>,
     /// Held messages from senders who aren't peers (docs/protocol.md
     /// "Contact requests"), oldest first.
@@ -1129,7 +1127,6 @@ impl Store {
                     group_peers: Vec::new(),
                     group_tickets: Vec::new(),
                     rooms: Vec::new(),
-                    policies: Vec::new(),
                     revoked_tickets: Vec::new(),
                     contact_requests: Vec::new(),
                     blocked_senders: Vec::new(),
@@ -1424,11 +1421,6 @@ impl Store {
                     operation.identity = "default".into();
                 }
             }
-            for policy in &mut self.policies {
-                if &policy.identity == id {
-                    policy.identity = "default".into();
-                }
-            }
             for session in &mut self.sessions {
                 if &session.identity == id {
                     session.identity = "default".into();
@@ -1548,11 +1540,6 @@ impl Store {
         for mut grant in self.grants.iter_mut() {
             heal(&mut grant.active_at, never);
             if let Some(expires_at) = grant.expires_at.as_mut() {
-                heal(expires_at, "0");
-            }
-        }
-        for policy in self.policies.iter_mut() {
-            if let Some(expires_at) = policy.expires_at.as_mut() {
                 heal(expires_at, "0");
             }
         }
@@ -2424,7 +2411,6 @@ fn acting_ref_params(method: &str) -> &'static [&'static str] {
     match method {
         "contact.introduce" => &["to", "ref"],
         "peer.doorbell" | "session.start" | "blob.put" | "blob.get" => &["peer"],
-        "policy.set" | "policy.dry_run" => &["subject"],
         "room.create" | "room.update" | "room.add" => &["members"],
         "room.expect" => &["from"],
         "request.unblock" => &["peer_id"],
@@ -2656,7 +2642,6 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> R
                     .map(|peer| &peer.identity),
             )
         }),
-        "policy.set" | "policy.dry_run" => peer("subject"),
         _ => idfon_protocol::rpc::peer_param_key(method).and_then(peer),
     }
 }
@@ -5842,8 +5827,6 @@ fn dispatch_with_transport(
         "live.stop" => live::live_stop(&request, store),
         "live.subscribe" => live::live_subscribe(&request),
         "live.list" => live::live_publishers(&request, store),
-        "policy.set" => policy_set(&request, store),
-        "policy.dry_run" => policy_dry_run(&request, store),
         // Two identities, fixed (2026-12-09): the named one and the
         // anonymous one. Other selves are tags (docs/identity.md).
         "identity.create" => error_response(
@@ -10232,156 +10215,6 @@ fn media_sessions(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .filter(|session| identity.as_deref().is_none_or(|value| session.identity == value))
         .collect();
     success(request, serde_json::json!({"sessions": sessions}))
-}
-
-fn policy_set(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let required = ["id", "subject", "mode", "delivery"];
-    if required
-        .iter()
-        .any(|field| request.params.get(*field).and_then(serde_json::Value::as_str).is_none())
-    {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "id, subject, mode, and delivery are required".into(),
-            false,
-        );
-    }
-    let start = request
-        .params
-        .get("schedule_start")
-        .and_then(serde_json::Value::as_u64)
-        .map(|value| value as u8);
-    let end = request
-        .params
-        .get("schedule_end")
-        .and_then(serde_json::Value::as_u64)
-        .map(|value| value as u8);
-    if start.is_some_and(|value| value > 23)
-        || end.is_some_and(|value| value > 24)
-        || start.is_some() != end.is_some()
-        || start.zip(end).is_some_and(|(start, end)| start >= end)
-    {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::InvalidRequest,
-            "schedule must be a valid start/end hour window".into(),
-            false,
-        );
-    }
-    let expires_at = match stored_expiry(&request.params) {
-        Ok(expires_at) => expires_at,
-        Err(message) => {
-            return error_response(
-                request.id.clone(),
-                &request.method,
-                ErrorCode::InvalidRequest,
-                message,
-                false,
-            )
-        }
-    };
-    let mut state = store.lock().expect("store mutex poisoned");
-    let id = request.params["id"].as_str().unwrap();
-    let revision = state
-        .policies
-        .iter()
-        .filter(|policy| policy.id == id)
-        .map(|policy| policy.revision)
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let policy = idfon_protocol::LocalPolicy {
-        id: id.into(),
-        identity: request_identity(request),
-        subject: request.params["subject"].as_str().unwrap().into(),
-        mode: request.params["mode"].as_str().unwrap().into(),
-        delivery: request.params["delivery"].as_str().unwrap().into(),
-        notify: request
-            .params
-            .get("notify")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true),
-        auto_accept: request
-            .params
-            .get("auto_accept")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        interrupt: request
-            .params
-            .get("interrupt")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        record: request
-            .params
-            .get("record")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        expires_at,
-        schedule_start: start,
-        schedule_end: end,
-        revision,
-    };
-    state.policies.retain(|existing| existing.id != policy.id);
-    state.policies.push(policy.clone());
-    let data_dir = state.data_dir.clone();
-    if let Err(error) = state.save(&data_dir) {
-        return error_response(
-            request.id.clone(),
-            &request.method,
-            ErrorCode::Internal,
-            error.to_string(),
-            true,
-        );
-    }
-    success(request, serde_json::json!({"policy": policy}))
-}
-
-fn policy_dry_run(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
-    let peer = request
-        .params
-        .get("peer")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let mode = request
-        .params
-        .get("mode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("text");
-    let state = store.lock().expect("store mutex poisoned");
-    let policy = state
-        .policies
-        .iter()
-        .find(|policy| policy.subject == peer && policy.mode == mode);
-    let hour = request
-        .params
-        .get("hour")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u8;
-    let decision = policy
-        .filter(|policy| !expired(policy.expires_at.as_deref()))
-        .filter(|policy| {
-            policy
-                .schedule_start
-                .zip(policy.schedule_end)
-                .is_none_or(|(start, end)| hour >= start && hour < end)
-        })
-        .map(|policy| {
-            if policy.auto_accept {
-                "accept"
-            } else if policy.notify {
-                "notify"
-            } else {
-                "queue"
-            }
-        })
-        .unwrap_or("reject");
-    success(
-        request,
-        serde_json::json!({"decision": decision, "peer": peer, "mode": mode}),
-    )
 }
 
 /// D20 management: rename an identity's display name. The id — and with it

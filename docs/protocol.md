@@ -930,12 +930,6 @@ URL is also the integrity check.
 |---|---|---|
 | `markdown.render` | `{ text, base, appearance? }` (`base` = the page's absolute URL; text up to 5 MB; `appearance` = `light` or `dark`) | `{ html, title, description, prev, next }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; with `appearance`, images whose URL ends in the other one's `#gh-light-mode-only` / `#gh-dark-mode-only` are left out; `title` from front matter, else the first `#` heading, else the URL's last path part; `prev`/`next` = front-matter `urlPrev`/`urlNext`, absolute, http/https only, and only on a public host or the page's own, since the apps fetch them ahead (idfon-home `docs/markdown-web.md` §5.4–§5.6, §6) |
 
-### Policy
-
-| method | params | result |
-|---|---|---|
-| `policy.set` / `policy.dry_run` | policy document | capability-policy evaluation |
-
 ## Versioning discipline
 
 1. Adding an optional param or result field: no version bump; shells must

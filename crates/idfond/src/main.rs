@@ -35,9 +35,6 @@ struct Args {
     /// Relay URLs for this run (beats config and IDFON_RELAY_URLS)
     #[arg(long = "relay-urls")]
     relay_urls: Option<String>,
-    /// Relay bearer token for this run
-    #[arg(long = "relay-token")]
-    relay_token: Option<String>,
     /// Relay only for this run (no direct IP paths)
     #[arg(long = "relay-only")]
     relay_only: bool,
@@ -63,12 +60,13 @@ fn main() {
     let data_z = cstring(&data_dir, "--data-dir");
     let transport_z = args.transport.as_deref().map(|value| cstring(value, "--transport"));
     let relay_urls_z = args.relay_urls.as_deref().map(|value| cstring(value, "--relay-urls"));
-    let relay_token_z = args.relay_token.as_deref().map(|value| cstring(value, "--relay-token"));
-    if relay_urls_z.is_some() || relay_token_z.is_some() || args.relay_only {
+    if relay_urls_z.is_some() || args.relay_only {
         let empty = cstring("", "--relay");
         let as_ptr = |value: &Option<CString>| value.as_ref().map_or(empty.as_ptr(), |value| value.as_ptr());
         unsafe {
-            idfon_relay_settings_set(as_ptr(&relay_urls_z), as_ptr(&relay_token_z), args.relay_only);
+            // The token comes from IDFON_RELAY_TOKEN or the config file: `ps`
+            // shows a command's arguments to every local user.
+            idfon_relay_settings_set(as_ptr(&relay_urls_z), empty.as_ptr(), args.relay_only);
         }
     }
     if args.relay_bulk.is_some() || args.relay_media.is_some() {
