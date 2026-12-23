@@ -15285,7 +15285,7 @@ mod tests {
             .iter()
             .filter_map(|operation| operation.target.clone())
             .collect();
-        assert_eq!(to, [agent.clone()]);
+        assert_eq!(to, std::slice::from_ref(&agent));
 
         assert_eq!(
             don.rpc("peer.show", serde_json::json!({"ref": agent}))["peer"]["id"],

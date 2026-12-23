@@ -291,6 +291,16 @@ reach, design the authorization first and add a negative test.
   `a_card_with_another_endpoints_address_is_refused`,
   `an_id_names_its_own_contact_whatever_others_claim`,
   `an_id_known_to_another_identity_is_not_a_claimants`.
+- **A grant is asked of every contact its endpoint belongs to.** Two contacts
+  may hold one device; the first match's grants answered for both, so who was
+  added first decided access (`endpoint_holds_grant`). Test:
+  `a_grant_counts_for_any_contact_the_endpoint_belongs_to`.
+- **A stranger's first message is held only as text.** An envelope anywhere in
+  it refuses it (`has_envelope`), or "hi" with a card below waits as a request
+  and opens as the card once accepted. Only the trailers our senders add below
+  a first line pass (`REQUEST_TRAILERS`: name, mentions, link preview), and
+  they excuse nothing after them. Test:
+  `a_first_message_is_held_with_its_name_mentions_and_link_preview`.
 - **A card never changes your own devices without your key.** `peer.add`
   refuses someone else's card that points at this device (it was paired as
   one of your identities and replaced the record of your linked devices) and
