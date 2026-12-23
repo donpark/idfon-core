@@ -8,7 +8,7 @@
 //! the FFI wrapper in `crates/iroh-c-ffi/src/client.rs` (used by the apps)
 //! and the `idfon` CLI.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -132,7 +132,16 @@ fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
 
 fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, ClientError> {
     let mut header = [0u8; 4];
-    stream.read_exact(&mut header).map_err(ClientError::Read)?;
+    stream.read_exact(&mut header).map_err(|error| {
+        // "failed to fill whole buffer" told nobody what happened.
+        ClientError::Read(match error.kind() {
+            ErrorKind::UnexpectedEof => std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "the daemon closed the connection (it stopped or restarted)",
+            ),
+            _ => error,
+        })
+    })?;
     let length = u32::from_be_bytes(header) as usize;
     if length > MAX_FRAME_BYTES {
         return Err(ClientError::FrameTooLarge);
@@ -365,6 +374,16 @@ mod tests {
         let result = client.round_trip(&sample_request());
         assert!(matches!(result, Err(ClientError::Read(_))));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_stops_is_named_as_the_reason() {
+        let (path, listener) = temp_socket("stopped");
+        let server = thread::spawn(move || drop(listener.accept().unwrap()));
+        let mut client = Client::connect(&path).unwrap();
+        server.join().unwrap();
+        let error = client.next_response().unwrap_err().to_string();
+        assert!(error.contains("the daemon closed the connection"), "{error}");
     }
 
     #[test]

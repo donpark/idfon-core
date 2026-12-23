@@ -2695,6 +2695,16 @@ async fn handle_request(
         let response = at_each_event(store, deadline, || {
             let response = dispatch_with_transport(request.clone(), store, transport);
             let found = matches!(&response.body, ResponseBody::Success { result, .. } if result.get("events").and_then(serde_json::Value::as_array).is_some_and(|events| !events.is_empty()));
+            // Nothing up to here: look on from here. From the reader's own
+            // cursor, enough events of other types pushed it out of the
+            // history, and the wait ended in a refusal.
+            if let ResponseBody::Success { result, .. } = &response.body {
+                if let (false, Some(cursor), Some(params)) =
+                    (found, result.get("cursor"), request.params.as_object_mut())
+                {
+                    params.insert("after".into(), cursor.clone());
+                }
+            }
             // A refusal (a cursor from another store) is the answer now: it
             // waited out the timeout first, and the reader's reset with it.
             (found || !response.ok, response)
@@ -6702,7 +6712,7 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let before = state.rooms.len();
     state
         .rooms
-        .retain(|room| !(room.identity == identity_id && room_matches(room, &room_ref)));
+        .retain(|room| !(room.identity == identity_id && Some(&room.id) == topic_room_id.as_ref()));
     let removed = before != state.rooms.len();
     // Answered as done, a group left while the disk was full came back at the
     // next start.
@@ -9907,6 +9917,16 @@ fn media_resource_fetch(
         // `max_bytes`: an automatic download allows little more than the
         // envelope's size; a larger blob stops the transfer, not retried.
         let max_bytes = request.params.get("max_bytes").and_then(serde_json::Value::as_u64);
+        // Not "try again later": it will never download.
+        if let Err(error) = ticket.parse::<iroh_blobs::ticket::BlobTicket>() {
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                format!("blob_ticket is not a blob ticket: {error}"),
+                false,
+            );
+        }
         match blob::run_fetch(ticket.into(), data_dir.join("blobs-fetched"), endpoint, max_bytes) {
             Ok(path) => path,
             Err(error) if error.is::<blob::BlobTooLarge>() => {
@@ -19104,6 +19124,40 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Someone who waits for one kind of event gets it however many others
+    /// went by, more than the history keeps too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wait_outlasts_the_events_it_did_not_ask_for() {
+        let dir = temp_dir("events-wait-busy");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let add = |kind: &str, count: usize| {
+            let mut state = store.lock().unwrap();
+            for _ in 0..count {
+                record_state_event(&mut state, DEFAULT_IDENTITY, kind, serde_json::json!({}));
+            }
+            state.events.last().unwrap().cursor.clone()
+        };
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: "wait".into(),
+            method: "event.wait".into(),
+            params: serde_json::json!({"after": add("other", 1), "type": "wanted", "timeout_ms": 20_000}),
+        };
+        let waiter = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { handle_request(request, &store, None).await.unwrap() }
+        });
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            add("other", EVENT_RETENTION / 2);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        add("wanted", 1);
+        let response: Response = serde_json::from_slice(&waiter.await.unwrap()).unwrap();
+        assert_eq!(result_of(&response)["events"][0]["type"], "wanted");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// An event added after the look and before the wait still ends the wait.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_event_added_between_the_look_and_the_wait_is_not_missed() {
@@ -19556,6 +19610,16 @@ mod tests {
                 ..
             }
         ));
+        // One that is no ticket won't download later either: not "offline".
+        let broken = rpc_call(
+            &store,
+            "blob.get",
+            serde_json::json!({"resource_id": "res-2", "blob_ticket": "blobnonsense"}),
+        );
+        let ResponseBody::Failure { error, .. } = broken.body else {
+            panic!("a broken ticket was fetched");
+        };
+        assert_eq!((error.code, error.retryable), (ErrorCode::InvalidRequest, false));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -20976,6 +21040,15 @@ mod tests {
         assert_eq!(result(first)["operation_ids"], result(second)["operation_ids"]);
         drop(runtime);
 
+        // Leaving a group is not leaving another one of the same name.
+        assert!(
+            rpc_call(
+                &store,
+                "room.create",
+                serde_json::json!({"id": "r_twin", "name": "design"})
+            )
+            .ok
+        );
         let leave = dispatch(
             Request {
                 version: PROTOCOL_VERSION,
@@ -20986,7 +21059,13 @@ mod tests {
             &store,
         );
         assert_eq!(result(leave)["removed"], true);
-        assert!(Store::load(&dir).unwrap().rooms.is_empty());
+        let left: Vec<_> = Store::load(&dir)
+            .unwrap()
+            .rooms
+            .into_iter()
+            .map(|room| room.id)
+            .collect();
+        assert_eq!(left, ["r_twin"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
