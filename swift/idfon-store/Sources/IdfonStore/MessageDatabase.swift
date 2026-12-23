@@ -43,17 +43,47 @@ public final class MessageDatabase {
         }
     }
 
-    /// Bumped when the schema changes; a database of another version is
-    /// dropped and rebuilt (no users yet, so no migrations).
-    /// WARNING: Regression Zone. Once idfon has users, a bump wipes every
-    /// user's message history: write a migration instead (check: open a
-    /// database written by the previous version and see its rows).
-    private static let schemaVersion = 3
+    /// Bumped when the schema changes, together with a step in `steps` that
+    /// brings the version before it here.
+    /// WARNING: Regression Zone. A bump used to drop the tables: every
+    /// message on the phone, gone with an app update. Nothing here may drop
+    /// a table. A version this build can't read is set aside whole
+    /// (`setAside`) and put back by a build that can (`putBack`). Check:
+    /// `testEveryOlderShapeKeepsItsMessages` opens databases written with
+    /// the older schemas; add the shape you are leaving to it.
+    static let schemaVersion = 3
+
+    /// What changes a database of the version it is keyed by into the next.
+    /// The current tables, indexes and triggers are made after the last one
+    /// (`schema`) and the search index is filled again, so a step only
+    /// changes what `messages` itself holds.
+    static let steps: [Int: String] = [
+        // 1 (never numbered in the file) had no search text.
+        1: "ALTER TABLE messages ADD COLUMN text TEXT;",
+        // 2 didn't say which events a row holds, nor which rows still wait.
+        2: """
+            ALTER TABLE messages ADD COLUMN merged TEXT;
+            ALTER TABLE messages ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;
+            """,
+    ]
+
+    /// Whether this build can read a database of `version`, as it is or
+    /// through `steps`.
+    static func reads(version: Int) -> Bool {
+        version <= schemaVersion && (version..<schemaVersion).allSatisfy { steps[$0] != nil }
+    }
 
     private var db: OpaquePointer?
     private var upsert: OpaquePointer?
     private var delete: OpaquePointer?
     public let url: URL
+    /// SQLite found the file damaged (corrupt, or not a database) while
+    /// reading or writing it. Its owner then calls `replaceDamaged`.
+    public private(set) var isDamaged = false
+    /// The file before this one was damaged, and some or all of its messages
+    /// couldn't be read: they are missing here, and the person should hear
+    /// it once.
+    public private(set) var lostMessages = false
     private static let log = Logger(subsystem: "app.idfon", category: "MessageDatabase")
 
     /// Where an identity's log lives.
@@ -64,7 +94,14 @@ public final class MessageDatabase {
             .appendingPathComponent("messages.sqlite")
     }
 
-    /// Opens (creating if needed) the database at `url`; nil if SQLite can't.
+    /// Opens (creating if needed) the database at `url`; nil if SQLite
+    /// can't right now (locked files before the first unlock, a full disk, a
+    /// lock another connection holds), which leaves the file as it is.
+    ///
+    /// Two files it doesn't open as they are: one of a schema version this
+    /// build doesn't know is set aside, to be put back by a build that does,
+    /// and a damaged one is set aside with what can still be read of it
+    /// copied into the new one (`lostMessages` if that isn't all).
     public init?(url: URL) {
         self.url = url
         do {
@@ -72,59 +109,52 @@ public final class MessageDatabase {
         } catch {
             Self.log.error("idfon messages db: no directory for \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            Self.log.error("idfon messages db: open failed at \(url.path, privacy: .public): \(Self.message(self.db), privacy: .public)")
-            sqlite3_close(db)
-            return nil
+        var opened = open()
+        if case .unknownVersion(let version) = opened {
+            guard let aside = setAside(as: "v\(version)") else { return nil }
+            Self.log.error("idfon messages db: version \(version) is not one this build reads; set aside as \(aside.lastPathComponent, privacy: .public)")
+            opened = open()
         }
-        guard exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") else { close(); return nil }
-        // A version we can't read is not an old schema: refuse to open
-        // (the app retries later) rather than drop the history.
-        guard let found = version else {
-            Self.log.error("idfon messages db: can't read the schema version at \(url.path, privacy: .public): \(Self.message(self.db), privacy: .public)")
+        switch opened {
+        case .open:
+            rescue()
+            putBack()
+        case .damaged: guard replaceDamaged() else { return nil }
+        case .refused, .unknownVersion: return nil
+        }
+    }
+
+    private enum Opened { case open, refused, damaged, unknownVersion(Int) }
+
+    /// Opens `url`, brings an older schema here step by step, and makes what
+    /// a new file lacks. Anything but `.open` leaves it closed.
+    private func open() -> Opened {
+        isDamaged = false
+        func failed(_ what: String) -> Opened {
+            noteDamage()
+            Self.log.error("idfon messages db: \(what, privacy: .public) at \(self.url.path, privacy: .public): \(Self.message(self.db), privacy: .public)")
+            let damaged = isDamaged
             close()
-            return nil
+            return damaged ? .damaged : .refused
         }
-        if found != Self.schemaVersion {
-            exec("""
-                DROP TRIGGER IF EXISTS messages_ai; DROP TRIGGER IF EXISTS messages_ad; DROP TRIGGER IF EXISTS messages_au;
-                DROP TABLE IF EXISTS messages_fts; DROP TABLE IF EXISTS messages;
-                """)
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            return failed("open failed")
         }
-        // `text` is indexed for search by trigram FTS5: any substring, in any
-        // script, ignoring case and accents, like the in-memory search was.
-        // Triggers keep the index in step with the table.
-        let schema = """
-            CREATE TABLE IF NOT EXISTS messages (
-                id   TEXT PRIMARY KEY,
-                chat TEXT NOT NULL,
-                ts   REAL NOT NULL,
-                seq  INTEGER NOT NULL,
-                body BLOB NOT NULL,
-                text TEXT,
-                merged TEXT,
-                pending INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS messages_seq ON messages(seq);
-            CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat, ts);
-            CREATE INDEX IF NOT EXISTS messages_chat_seq ON messages(chat, seq);
-            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
-                INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
-            END;
-            PRAGMA user_version = \(Self.schemaVersion);
-            """
-        // Accent folding for trigram needs SQLite 3.45; older systems (iOS 18)
-        // get plain trigram rather than no database.
-        let fts = "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, content='messages', content_rowid='rowid', tokenize="
-        guard exec(fts + "'trigram remove_diacritics 1');", quiet: true) || exec(fts + "'trigram');"),
-              exec(schema) else { close(); return nil }
+        guard exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") else { return failed("no journal") }
+        guard let found = version else { return failed("can't read the schema version") }
+        guard Self.reads(version: found) else {
+            // Everything into the one file that is about to be moved.
+            exec("PRAGMA wal_checkpoint(TRUNCATE)")
+            close()
+            return .unknownVersion(found)
+        }
+        // One transaction: a kill or a full disk halfway leaves the file as
+        // it was, at its old version.
+        let steps = (found..<Self.schemaVersion).compactMap { Self.steps[$0] }.joined(separator: "\n")
+        guard exec("BEGIN IMMEDIATE"), steps.isEmpty || exec(steps), makeSearchIndex(), exec(Self.schema),
+              steps.isEmpty || exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')"),
+              exec("COMMIT") else { return failed("couldn't make the schema") }
+        if !steps.isEmpty { Self.log.log("idfon messages db: moved from version \(found) to \(Self.schemaVersion)") }
         // A new row takes the next seq; an existing one keeps its own.
         upsert = prepare("""
             INSERT INTO messages (id, chat, ts, seq, body, text, merged, pending)
@@ -133,7 +163,239 @@ public final class MessageDatabase {
                 text = excluded.text, merged = excluded.merged, pending = excluded.pending
             """)
         delete = prepare("DELETE FROM messages WHERE id = ?1")
-        guard upsert != nil, delete != nil else { close(); return nil }
+        guard upsert != nil, delete != nil else { return failed("can't write") }
+        return .open
+    }
+
+    /// `text` is indexed for search by trigram FTS5: any substring, in any
+    /// script, ignoring case and accents, like the in-memory search was.
+    /// Accent folding for trigram needs SQLite 3.45; older systems (iOS 18)
+    /// get plain trigram rather than no database.
+    private func makeSearchIndex() -> Bool {
+        let fts = "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, content='messages', content_rowid='rowid', tokenize="
+        return exec(fts + "'trigram remove_diacritics 1');", quiet: true) || exec(fts + "'trigram');")
+    }
+
+    /// The current schema; triggers keep the search index in step with the
+    /// table.
+    private static let schema = """
+        CREATE TABLE IF NOT EXISTS messages (
+            id   TEXT PRIMARY KEY,
+            chat TEXT NOT NULL,
+            ts   REAL NOT NULL,
+            seq  INTEGER NOT NULL,
+            body BLOB NOT NULL,
+            text TEXT,
+            merged TEXT,
+            pending INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS messages_seq ON messages(seq);
+        CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat, ts);
+        CREATE INDEX IF NOT EXISTS messages_chat_seq ON messages(chat, seq);
+        CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+            INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
+        END;
+        PRAGMA user_version = \(schemaVersion);
+        """
+
+    // MARK: - Files set aside
+
+    /// `messages.<tag>.sqlite` beside `url`, then `messages.<tag>-2.sqlite`, …
+    private func asideURL(_ tag: String, _ number: Int) -> URL {
+        let base = url.deletingPathExtension().lastPathComponent
+        return url.deletingLastPathComponent()
+            .appendingPathComponent("\(base).\(tag)\(number == 1 ? "" : "-\(number)").\(url.pathExtension)")
+    }
+
+    /// The files set aside under `tag`, the last one written first.
+    private func aside(_ tag: String) -> [URL] {
+        func written(_ file: URL) -> Date {
+            (try? FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate]) as? Date ?? .distantPast
+        }
+        return (1...99).map { asideURL(tag, $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+            .sorted { written($0) > written($1) }
+    }
+
+    /// A damaged file: `rescue` until what can be read of it is in the new
+    /// one, `damaged` from then on.
+    private static let rescueTag = "rescue"
+    private static let damagedTag = "damaged"
+    /// How many damaged files stay: a disk that keeps damaging them must not
+    /// fill up with them.
+    private static let damagedKept = 2
+
+    /// Whether a file named `name` beside a database is a damaged one set
+    /// aside. SQLite can't copy it, so a transfer to another phone, which
+    /// fails on a database it can't copy, has to leave it.
+    public static func isDamagedCopy(_ name: String) -> Bool {
+        [rescueTag, damagedTag].contains { name.contains(".\($0).") || name.contains(".\($0)-") }
+    }
+
+    /// Moves the closed file, whole, to a free name with `tag`; nil if it
+    /// couldn't, with the file still where it was.
+    private func setAside(as tag: String) -> URL? {
+        let fm = FileManager.default
+        guard let number = (1...99).first(where: { !fm.fileExists(atPath: asideURL(tag, $0).path) }) else { return nil }
+        let target = asideURL(tag, number)
+        // What SQLite keeps beside the file goes first: a kill in between
+        // must not leave another database's log next to a new file.
+        for side in ["-wal", "-shm"] where fm.fileExists(atPath: url.path + side) {
+            try? fm.removeItem(atPath: target.path + side)
+            guard (try? fm.moveItem(atPath: url.path + side, toPath: target.path + side)) != nil else { return nil }
+        }
+        do {
+            try fm.moveItem(at: url, to: target)
+        } catch {
+            for side in ["-wal", "-shm"] { try? fm.moveItem(atPath: target.path + side, toPath: url.path + side) }
+            Self.log.error("idfon messages db: couldn't set the file aside: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+        return target
+    }
+
+    private static func remove(_ file: URL) {
+        for side in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: file.path + side) }
+    }
+
+    /// Databases an earlier build set aside because it didn't know their
+    /// version, and this one does: their messages come back, before the ones
+    /// written since. A row in both (the daemon replays recent messages into
+    /// a new log) keeps its old place and its newer content. Safe to run
+    /// again after a kill: the file goes only once its rows are saved.
+    private func putBack() {
+        for version in stride(from: Self.schemaVersion, through: 1, by: -1) where Self.reads(version: version) {
+            for file in aside("v\(version)") {
+                // Opened as itself first, for the steps it may need.
+                guard let old = MessageDatabase(url: file) else { continue }
+                if old.lostMessages { lostMessages = true }
+                let count = old.count
+                old.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+                old.close()
+                guard copyIn(file) else { continue }
+                Self.remove(file)
+                Self.log.log("idfon messages db: put back \(count) message(s) of \(file.lastPathComponent, privacy: .public)")
+            }
+        }
+    }
+
+    /// Every row of the current-version database `file`, in front of ours.
+    private func copyIn(_ file: URL) -> Bool {
+        guard let attach = prepare("ATTACH DATABASE ?1 AS old") else { return false }
+        sqlite3_bind_text(attach, 1, file.path, -1, Self.transient)
+        let attached = step(attach) == SQLITE_DONE
+        sqlite3_finalize(attach)
+        guard attached else { return false }
+        defer { exec("DETACH DATABASE old") }
+        guard exec("BEGIN IMMEDIATE") else { return false }
+        if exec("""
+            UPDATE messages SET seq = seq + (SELECT COALESCE(MAX(seq), 0) FROM old.messages);
+            INSERT INTO messages (id, chat, ts, seq, body, text, merged, pending)
+                SELECT id, chat, ts, seq, body, text, merged, pending FROM old.messages WHERE true ORDER BY seq
+                ON CONFLICT(id) DO UPDATE SET seq = excluded.seq;
+            COMMIT;
+            """) { return true }
+        exec("ROLLBACK")
+        return false
+    }
+
+    /// SQLite says the file is damaged (`isDamaged`): sets it aside and
+    /// starts a new one with what can still be read of it. False if the file couldn't be moved or a new one
+    /// not made; this database is closed then, and the next `init` goes on
+    /// from there.
+    ///
+    /// Only for damage SQLite names (`noteDamage`): files that can't be read
+    /// for any other reason are fine and must stay where they are.
+    public func replaceDamaged() -> Bool {
+        close()
+        guard setAside(as: Self.rescueTag) != nil, case .open = open() else { return false }
+        rescue()
+        return true
+    }
+
+    /// Finishes with damaged files set aside: now, or at the next open after
+    /// a kill or a full disk.
+    private func rescue() {
+        for file in aside(Self.rescueTag) {
+            guard let saved = salvage(file) else { continue }
+            // The search index alone can be damaged: every message is here.
+            if !saved.whole { lostMessages = true }
+            // Named for good last: until then, the next open does it again.
+            let kept = aside(Self.damagedTag)
+            kept.dropFirst(Self.damagedKept - 1).forEach(Self.remove)
+            guard let number = (1...99).first(where: { !FileManager.default.fileExists(atPath: asideURL(Self.damagedTag, $0).path) })
+            else { continue }
+            let target = asideURL(Self.damagedTag, number)
+            for side in ["-wal", "-shm", ""] { try? FileManager.default.moveItem(atPath: file.path + side, toPath: target.path + side) }
+            Self.log.error("idfon messages db: damaged; set aside as \(target.lastPathComponent, privacy: .public), \(saved.count) message(s) read from it, whole=\(saved.whole)")
+        }
+    }
+
+    /// Copies the rows that can still be read from the damaged `file`: from
+    /// the oldest up to the damage, then from the newest down to it.
+    /// How many are here now, and whether that is all of them; nil if they
+    /// couldn't be saved.
+    private func salvage(_ file: URL) -> (count: Int, whole: Bool)? {
+        var old: OpaquePointer?
+        defer { sqlite3_close(old) }
+        guard sqlite3_open_v2(file.path, &old, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let insert = prepare("""
+                INSERT OR IGNORE INTO messages (id, chat, ts, seq, body, text, merged, pending)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                """) else { return nil }
+        defer { sqlite3_finalize(insert) }
+        guard exec("BEGIN IMMEDIATE") else { return nil }
+        // Ours, if any were written meanwhile, come after them.
+        var whole = false
+        var ok = count == 0 || exec("UPDATE messages SET seq = seq + 1000000000")
+        for order in ["ASC", "DESC"] where ok {
+            var read: OpaquePointer?
+            defer { sqlite3_finalize(read) }
+            // The current columns only: a damaged file of an older shape
+            // isn't worth steps of its own.
+            guard sqlite3_prepare_v2(old, "SELECT id, chat, ts, seq, body, text, merged, pending FROM messages ORDER BY rowid \(order)",
+                                     -1, &read, nil) == SQLITE_OK else { break }
+            var result = sqlite3_step(read)
+            while ok, result == SQLITE_ROW {
+                sqlite3_reset(insert)
+                for column in 0..<Int32(8) { sqlite3_bind_value(insert, column + 1, sqlite3_column_value(read, column)) }
+                if sqlite3_column_type(read, 0) == SQLITE_TEXT, sqlite3_column_type(read, 1) == SQLITE_TEXT {
+                    ok = step(insert) == SQLITE_DONE
+                }
+                result = sqlite3_step(read)
+            }
+            // Read to its end: nothing left for the other direction.
+            if result == SQLITE_DONE {
+                whole = order == "ASC"
+                break
+            }
+        }
+        sqlite3_reset(insert)
+        if ok, exec("COMMIT") { return (count, whole) }
+        exec("ROLLBACK")
+        return nil
+    }
+
+    /// Marks the database damaged if that is what the last call failed with:
+    /// SQLITE_CORRUPT or SQLITE_NOTADB, and nothing else. Busy, locked, IO,
+    /// permission and full-disk errors pass, and the messages are all there.
+    private func noteDamage() {
+        let code = sqlite3_errcode(db) & 0xff
+        if code == SQLITE_CORRUPT || code == SQLITE_NOTADB { isDamaged = true }
+    }
+
+    /// `sqlite3_step`, noting damage.
+    private func step(_ statement: OpaquePointer?) -> Int32 {
+        let result = sqlite3_step(statement)
+        if result != SQLITE_ROW, result != SQLITE_DONE { noteDamage() }
+        return result
     }
 
     deinit { close() }
@@ -173,12 +435,12 @@ public final class MessageDatabase {
                 sqlite3_bind_text(upsert, 6, row.merged.joined(separator: "\n"), -1, Self.transient)
             }
             sqlite3_bind_int(upsert, 7, row.pending ? 1 : 0)
-            ok = sqlite3_step(upsert) == SQLITE_DONE
+            ok = step(upsert) == SQLITE_DONE
         }
         for id in deletes where ok {
             sqlite3_reset(delete)
             sqlite3_bind_text(delete, 1, id, -1, Self.transient)
-            ok = sqlite3_step(delete) == SQLITE_DONE
+            ok = step(delete) == SQLITE_DONE
         }
         if ok, exec("COMMIT") { return true }
         Self.log.error("idfon messages db: write failed: \(Self.message(self.db), privacy: .public)")
@@ -212,8 +474,8 @@ public final class MessageDatabase {
             """) else { return [:] }
         defer { sqlite3_finalize(statement) }
         var floors: [String: Int64] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
-            floors[String(cString: sqlite3_column_text(statement, 0))] = sqlite3_column_int64(statement, 1)
+        while step(statement) == SQLITE_ROW {
+            floors[Self.text(statement, 0)] = sqlite3_column_int64(statement, 1)
         }
         return floors
     }
@@ -261,7 +523,7 @@ public final class MessageDatabase {
         guard let statement = prepare(sql) else { return nil }
         defer { sqlite3_finalize(statement) }
         bind(statement, [id] + (chat.map { [$0] } ?? []))
-        return sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : nil
+        return step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : nil
     }
 
     /// The newest row of `chat` below `seq` that `match` accepts, read
@@ -273,7 +535,7 @@ public final class MessageDatabase {
         ) else { return nil }
         defer { sqlite3_finalize(statement) }
         bind(statement, [chat, seq])
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while step(statement) == SQLITE_ROW {
             let row = Self.row(statement)
             if match(row) { return row }
         }
@@ -286,7 +548,7 @@ public final class MessageDatabase {
         guard let statement = prepare("DELETE FROM messages WHERE chat = ?1") else { return false }
         defer { sqlite3_finalize(statement) }
         bind(statement, [chat])
-        return sqlite3_step(statement) == SQLITE_DONE
+        return step(statement) == SQLITE_DONE
     }
 
     /// Every row's key and the event ids folded into it, without bodies.
@@ -294,8 +556,8 @@ public final class MessageDatabase {
         guard let statement = prepare("SELECT id, merged FROM messages") else { return [] }
         defer { sqlite3_finalize(statement) }
         var keys: [(String, [String])] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(statement, 0))
+        while step(statement) == SQLITE_ROW {
+            let id = Self.text(statement, 0)
             let merged = sqlite3_column_text(statement, 1).map { String(cString: $0).components(separatedBy: "\n") } ?? []
             keys.append((id, merged))
         }
@@ -331,7 +593,7 @@ public final class MessageDatabase {
         defer { sqlite3_finalize(statement) }
         bind(statement, [match.pattern])
         var chats = Set<String>()
-        while sqlite3_step(statement) == SQLITE_ROW { chats.insert(String(cString: sqlite3_column_text(statement, 0))) }
+        while step(statement) == SQLITE_ROW { chats.insert(Self.text(statement, 0)) }
         return chats
     }
 
@@ -359,6 +621,7 @@ public final class MessageDatabase {
     @discardableResult
     private func exec(_ sql: String, quiet: Bool = false) -> Bool {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            noteDamage()
             if quiet { return false }
             Self.log.error("idfon messages db: \(String(sql.prefix(40)), privacy: .public)… failed: \(Self.message(self.db), privacy: .public)")
             return false
@@ -369,17 +632,33 @@ public final class MessageDatabase {
     private func prepare(_ sql: String) -> OpaquePointer? {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            noteDamage()
             Self.log.error("idfon messages db: prepare failed: \(Self.message(self.db), privacy: .public)")
             return nil
         }
         return statement
     }
 
-    /// The schema version (0 for a new file); nil if it can't be read.
+    /// The schema version; nil if it can't be read. A file without a number
+    /// is a new one, at the current version (nothing to change); one whose
+    /// making was cut short (builds before 2026-12-23 numbered it last); or
+    /// the first shape, never numbered. Its columns tell.
     private var version: Int? {
-        guard let statement = prepare("PRAGMA user_version") else { return nil }
+        guard let number = number("PRAGMA user_version") else { return nil }
+        guard number == 0 else { return Int(number) }
+        guard let columns = self.number("SELECT COUNT(*) FROM pragma_table_info('messages')") else { return nil }
+        switch columns {
+        case 5: return 1
+        case 6: return 2
+        default: return Self.schemaVersion
+        }
+    }
+
+    /// The first column of `sql`'s first row; nil if it can't be read.
+    private func number(_ sql: String) -> Int64? {
+        guard let statement = prepare(sql) else { return nil }
         defer { sqlite3_finalize(statement) }
-        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : nil
+        return step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : nil
     }
 
     /// Binds `values` to ?1, ?2, … in order: Strings as text, Int64s as
@@ -399,14 +678,19 @@ public final class MessageDatabase {
         guard let statement = prepare(sql) else { return 0 }
         defer { sqlite3_finalize(statement) }
         bind(statement, values)
-        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+        return step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+    }
+
+    /// A text column; empty for NULL, which only a damaged file holds.
+    private static func text(_ statement: OpaquePointer?, _ column: Int32) -> String {
+        sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
     }
 
     /// The row at the statement's current step: columns id, chat, ts, body,
     /// text.
     private static func row(_ statement: OpaquePointer?) -> Row {
-        let id = String(cString: sqlite3_column_text(statement, 0))
-        let chat = String(cString: sqlite3_column_text(statement, 1))
+        let id = Self.text(statement, 0)
+        let chat = Self.text(statement, 1)
         let ts = sqlite3_column_double(statement, 2)
         let count = Int(sqlite3_column_bytes(statement, 3))
         let body = sqlite3_column_blob(statement, 3).map { Data(bytes: $0, count: count) } ?? Data()
@@ -419,7 +703,7 @@ public final class MessageDatabase {
         defer { sqlite3_finalize(statement) }
         bind(statement, values)
         var result: [Row] = []
-        while sqlite3_step(statement) == SQLITE_ROW { result.append(Self.row(statement)) }
+        while step(statement) == SQLITE_ROW { result.append(Self.row(statement)) }
         return result
     }
 
@@ -429,7 +713,7 @@ public final class MessageDatabase {
         defer { sqlite3_finalize(statement) }
         bind(statement, values)
         var result: [(seq: Int64, row: Row)] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while step(statement) == SQLITE_ROW {
             result.append((sqlite3_column_int64(statement, 5), Self.row(statement)))
         }
         return result
