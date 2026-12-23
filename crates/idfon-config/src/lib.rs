@@ -173,13 +173,33 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let temp = path.with_extension("toml.tmp");
-    std::fs::write(&temp, text)?;
+    // A new file, private from the start: never readable for a moment, and
+    // never written through what stands at the name.
+    let _ = std::fs::remove_file(&temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(&temp)?, text.as_bytes())?;
     std::fs::rename(&temp, path)
+}
+
+/// Whether a command idfon runs for someone else (the MCP server a peer's
+/// session is spliced to) may see this environment variable. What a shell
+/// command needs passes, and idfon's own settings that hold no credential;
+/// anything else, an API key above all, stays in the daemon. A command that
+/// needs more sets it on its own command line.
+pub fn passes_to_commands(name: &str) -> bool {
+    const PLAIN: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "LANG", "TERM", "RUST_LOG",
+    ];
+    if name.starts_with("IDFON_") {
+        let credential = ["TOKEN", "TICKET", "KEY", "SECRET", "PASSWORD"]
+            .iter()
+            .any(|word| name.split('_').any(|part| part == *word));
+        return name == "IDFON_TLS_KEY_EXCHANGE" || !(credential || find(name).is_some_and(|setting| setting.secret));
+    }
+    PLAIN.contains(&name) || name.starts_with("LC_") || name.starts_with("XDG_")
 }
 
 fn resolve(name: &str, env: impl Fn(&str) -> Option<String>, file: &toml::Table) -> (Option<String>, Source) {
@@ -262,6 +282,33 @@ mod tests {
 
     fn table(text: &str) -> toml::Table {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_served_command_gets_settings_but_no_credentials() {
+        for plain in [
+            "PATH",
+            "HOME",
+            "LC_ALL",
+            "IDFON_HOME",
+            "IDFON_PROFILE",
+            "IDFON_EDGE_URL",
+            "IDFON_TLS_KEY_EXCHANGE",
+        ] {
+            assert!(passes_to_commands(plain), "{plain}");
+        }
+        for setting in SETTINGS.iter().filter(|setting| setting.secret) {
+            assert!(!passes_to_commands(setting.env), "{}", setting.env);
+        }
+        for held in [
+            "AI_GATEWAY_API_KEY",
+            "DEEPGRAM_API_KEY",
+            "IDFON_MCP_KEY",
+            "IDFON_NEW_TOKEN",
+            "AWS_PROFILE",
+        ] {
+            assert!(!passes_to_commands(held), "{held}");
+        }
     }
 
     #[test]

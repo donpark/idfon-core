@@ -16,9 +16,11 @@ Status: as-built (2026-11-19). Code: `crates/idfon-config`.
   the app now open the same identity whichever starts the daemon first.
   Before this, a CLI-started daemon kept its identity in `/tmp/idfon`, which
   macOS clears.
-- `idfond` migrates a pre-move `/tmp/idfon[-p]` profile once, when the new
-  data dir has no state yet (identity keys, state, blobs; not the socket,
-  lock or log).
+- Nothing is taken over from `/tmp`: the one-time move of a pre-move profile
+  is gone (2026-12-23), since any user of the machine could plant one there.
+- The socket's directory is this user's alone (0700). One in `/tmp` that
+  another user made, or a link, is refused with an error naming `--socket`;
+  clients refuse a socket another user owns. The data dir is 0700 too.
 - A custom `--socket` keeps its data next to it, as before (tests and
   fixtures rely on this).
 - `idfon config path` prints all four for the active profile.

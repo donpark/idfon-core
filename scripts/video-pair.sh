@@ -79,7 +79,7 @@ for name in "ab":
     result = json.load(open(f"{out}/{name}.out"))
     fps = [round(x, 1) for x in result["fps_5s"]]
     record = next((l for l in open(f"{out}/{name}.log") if "per-call record" in l), None)
-    audio = json.loads(record[record.index("{"):])["audio"] if record else {}
+    audio = json.JSONDecoder().raw_decode(record, record.index("{"))[0]["audio"] if record else {}
     print(f"{name}: audio starved={audio.get('starvations')}x/{audio.get('starved_ms')}ms "
           f"(longest {audio.get('longest_starved_ms')}ms) late_emits={audio.get('late_emits')} "
           f"gaps>100ms={audio.get('stalls_over_100ms')} longest={audio.get('max_gap_ms')}ms "

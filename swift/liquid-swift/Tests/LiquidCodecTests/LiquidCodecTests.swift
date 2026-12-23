@@ -91,6 +91,27 @@ final class LiquidCodecTests: XCTestCase {
 
     /// The C callback set, driven the way crates/iroh-c-ffi/src/liquid.rs drives it: three packets in a row lost and
     /// rebuilt from the copies the next one carries decode as if none were lost. Needs the models:
+    /// A pack's manifest is unsigned: it must not name a file outside the pack, nor crash the app.
+    func testAManifestCannotReachOutsideThePack() throws {
+        typealias File = LiquidModelStore.Manifest.File
+        let hash = String(repeating: "a", count: 64)
+        func passes(_ files: [File]) -> Bool {
+            (try? LiquidModelStore.Manifest(built: 1, files: files).check()) != nil
+        }
+        XCTAssertTrue(passes([
+            File(path: "LiquidEncoder-W8.mlmodelc/weights/weight.bin", size: 10, sha256: hash),
+            File(path: "synth_head.f32.bin", size: 0, sha256: hash.uppercased()),
+        ]))
+        for path in ["../x", "a/../../x", "/etc/x", "a//b", "a/", "", ".", "a/./b", "pack.json", "Pack.JSON", "a\\b",
+                     "a\u{0}b", "a b", "\u{202E}a", String(repeating: "a", count: 600)] {
+            XCTAssertFalse(passes([File(path: path, size: 1, sha256: hash)]), path)
+        }
+        XCTAssertFalse(passes([File(path: "a", size: 1, sha256: hash), File(path: "A", size: 1, sha256: hash)]))
+        XCTAssertFalse(passes([File(path: "a", size: -1, sha256: hash)]))
+        XCTAssertFalse(passes([File(path: "a", size: 1, sha256: "../" + hash.dropFirst(3))]))
+        XCTAssertFalse(passes([File(path: "a", size: .max, sha256: hash), File(path: "b", size: .max, sha256: hash)]))
+    }
+
     /// LIQUID_MODELS=<dir with the .mlmodelc files> swift test
     func testCallbacksRoundTripAndRecover() throws {
         guard let dir = ProcessInfo.processInfo.environment["LIQUID_MODELS"] else {

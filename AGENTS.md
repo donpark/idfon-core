@@ -274,14 +274,55 @@ reach, design the authorization first and add a negative test.
   `a_ticket_extends_only_the_grant_a_ticket_made`,
   `revoking_a_ticket_takes_back_what_it_granted`,
   `a_ticket_for_one_path_makes_no_resource_grant`.
+- **A ticket that names its holder works only from their device.** `/fs`
+  (`ticket_authorizes`) takes the caller's QUIC remote id: a ticket with a
+  subject reads only from that contact's endpoint, one for a conversation
+  reads nothing, a revoked one is refused, and a path scope holds after links
+  are resolved (`within_scope`). `access.revoke` of `message.receive` beats
+  every ticket its subject holds (`revoked_here`). Tests:
+  `a_ticket_that_names_its_holder_reads_only_from_their_device`,
+  `a_link_does_not_lead_out_of_a_tickets_folder`,
+  `revoking_a_ticket_takes_back_what_it_granted`.
+- **A saved token goes only to the configured edge.** `file.publish` takes a
+  `url`; the saved upload tokens are attached only when it has the configured
+  edge's scheme, host and port, and nothing is uploaded over plain http
+  except to this machine. Tests:
+  `the_saved_upload_token_is_for_the_configured_edge`.
+- **A peer's MCP session is bounded and sees no credentials.** The command
+  gets an allow-listed environment (`idfon_config::passes_to_commands`), 4
+  sessions a peer and 16 in all, 10 s to open its stream, and ends within 2 s
+  of its grant. Tests: `a_peer_holds_only_so_many_sessions`,
+  `a_served_command_sees_no_credentials`,
+  `a_served_command_gets_settings_but_no_credentials`.
+- **Nothing in a shared directory is trusted by its name.** Anyone can make
+  `/tmp/idfon` first. The daemon refuses a socket directory in a
+  world-writable place that isn't its user's own (`own_socket_dir`), clients
+  refuse a socket another user owns (`check_socket_owner`), the data
+  directory is 0700, voice commands' files go in a new private directory, and
+  nothing is ever imported from `/tmp`. Tests:
+  `a_socket_dir_in_a_shared_place_is_ours_alone`,
+  `a_socket_another_user_owns_is_not_ours`,
+  `a_data_dir_keeps_everyone_else_out`,
+  `a_commands_files_are_private_and_go_away`.
+- **A model pack's manifest is untrusted.** `pack.json` is unsigned: every
+  path must be a plain relative name, every hash 64 hex digits, sizes bounded
+  (`LiquidModelStore.Manifest.check`). Test:
+  `testAManifestCannotReachOutsideThePack`.
 - **Room gossip carries only messages signed for that room.** A message's
   signature names its sender but not its recipient. Over a direct connection
   the sender's endpoint is checked (`devices::vouches`); gossip has no such
   connection, so `gossip_receive_request` drops a message whose signed
   `conversation` isn't the topic's room. Without this a member passes on what
   a contact sent them 1:1, a call invite included, as if that contact had
-  sent it to everyone. Test:
-  `room_gossip_takes_only_messages_signed_for_the_room`.
+  sent it to everyone. A group call's controls are refused over gossip as
+  well: anyone on the topic could replay an old one ("left", "joined") under
+  its real signature. Tests:
+  `room_gossip_takes_only_messages_signed_for_the_room`,
+  `chat_messages_and_call_controls_go_to_each_member`.
+- **Out of the group is out of its call.** A member taken out of a room leaves
+  its call's roster at once, and this device leaves the call of a room it
+  leaves; before, the person removed kept hearing the call. Test:
+  `out_of_the_group_is_out_of_its_call`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

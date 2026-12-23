@@ -927,7 +927,7 @@ fn write_rows<T: Clone + serde::Serialize>(
 
 impl Store {
     fn db(data_dir: &Path) -> io::Result<rusqlite::Connection> {
-        std::fs::create_dir_all(data_dir)?;
+        idfon_config::paths::private_data_dir(data_dir)?;
         let connection = rusqlite::Connection::open(data_dir.join("state.db")).map_err(io::Error::other)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
@@ -1378,7 +1378,7 @@ impl Store {
     }
 
     fn ensure_identity_keys(&mut self, data_dir: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(data_dir)?;
+        idfon_config::paths::private_data_dir(data_dir)?;
         let mut generated = false;
         let mut keys = Vec::with_capacity(self.identities.len());
         for identity in &mut self.identities {
@@ -2081,10 +2081,12 @@ const SOCKET_REQUIRED: bool = !cfg!(all(target_os = "ios", not(target_abi = "sim
 /// and is not `required`.
 fn listen(socket: &Path, required: bool) -> io::Result<Option<UnixListener>> {
     let bound = (|| {
-        prepare_socket(socket)?;
+        // The directory first: what answers in somebody else's is not
+        // another daemon of ours.
         if let Some(parent) = socket.parent() {
-            std::fs::create_dir_all(parent)?;
+            idfon_config::paths::own_socket_dir(parent)?;
         }
+        prepare_socket(socket)?;
         let listener = UnixListener::bind(socket)?;
         #[cfg(unix)]
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
@@ -2871,9 +2873,18 @@ fn rejection(error: &io::Error) -> Option<&idfon_protocol::ApiError> {
     }
 }
 
-/// Refused for good: resending the same message gets the same answer.
+/// Refused for good: resending the same message gets the same answer. One
+/// too long to send at all is; held for another try, it kept every later
+/// message to that contact waiting behind it.
 fn refused(error: &io::Error) -> bool {
-    rejection(error).is_some_and(|error| !error.retryable)
+    too_large(error) || rejection(error).is_some_and(|error| !error.retryable)
+}
+
+fn too_large(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<idfon_core::transport::TransportError>())
+        .is_some_and(|error| matches!(error, idfon_core::transport::TransportError::MessageTooLarge))
 }
 
 /// Startup: an identity whose own devices changed since its contacts were
@@ -4724,10 +4735,14 @@ async fn publish_file(request: &Request) -> Result<serde_json::Value, String> {
         .filter(|seconds| *seconds > 0);
     let (configured, _) = edge_config();
     let base = request_text(&request.params, "url")
-        .or(configured)
+        .or_else(|| configured.clone())
         .ok_or("no edge configured (pass url or set IDFON_EDGE_URL)")?
         .trim_end_matches('/')
         .to_owned();
+    upload_url_allowed(&base)?;
+    // The saved tokens are for the configured edge. Sent to any `url` a
+    // caller names, they would be theirs (security review M6).
+    let ours = configured.is_some_and(|configured| same_origin(&configured, &base));
     // Permanent pins are an operations privilege: they need the ops token.
     let permanent = request
         .params
@@ -4736,6 +4751,7 @@ async fn publish_file(request: &Request) -> Result<serde_json::Value, String> {
         .unwrap_or(false);
     let token = match request_text(&request.params, "token") {
         Some(token) => token,
+        None if !ours => return Err(format!("{base} is not the configured edge: pass a token for it")),
         None if permanent => {
             env_value("IDFON_FILES_OPS_TOKEN").ok_or("no operations token (set IDFON_FILES_OPS_TOKEN)")?
         }
@@ -4782,6 +4798,32 @@ async fn publish_file(request: &Request) -> Result<serde_json::Value, String> {
         "expires_in": expires_in,
         "permanent": permanent,
     }))
+}
+
+/// An upload carries a bearer token and the file: https, or this machine.
+fn upload_url_allowed(base: &str) -> Result<(), String> {
+    let url = url::Url::parse(base).map_err(|error| format!("invalid edge url {base}: {error}"))?;
+    let local = match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if local => Ok(()),
+        _ => Err(format!("{base}: an upload needs https")),
+    }
+}
+
+/// Whether two base URLs name the same server: scheme, host and port.
+fn same_origin(one: &str, other: &str) -> bool {
+    let origin = |raw: &str| {
+        let url = url::Url::parse(raw).ok()?;
+        let host = url.host_str()?.to_owned();
+        Some((url.scheme().to_owned(), host, url.port_or_known_default()))
+    };
+    origin(one).is_some_and(|one| Some(one) == origin(other))
 }
 
 /// The content URL sits under the name's directory, so a bundle published by
@@ -4926,7 +4968,8 @@ struct ProviderState {
 /// Authorizes the caller. A caller-presented `x-idfon-ticket` is a resource
 /// ticket issued by this peer (bearer) or by a contact this peer granted
 /// `resource.read` (a delegate, e.g. the edge) (P3); otherwise fall back to the
-/// QUIC peer + `resource.read` grant (P0/P1).
+/// QUIC peer + `resource.read` grant (P0/P1). `Ok` holds the folder the
+/// caller is limited to (a ticket's path scope), if any.
 #[allow(
     clippy::result_large_err,
     reason = "the Err is the HTTP response the handler returns as is"
@@ -4936,12 +4979,11 @@ fn authorize_resource_read(
     remote: &str,
     path: &str,
     ticket: Option<&str>,
-) -> Result<(), AxumResponse> {
+) -> Result<Option<String>, AxumResponse> {
     if let Some(raw) = ticket {
-        return if ticket_authorizes(state, raw, path) {
-            Ok(())
-        } else {
-            Err((StatusCode::FORBIDDEN, "resource ticket not authorized").into_response())
+        return match ticket_authorizes(state, remote, raw, path) {
+            Some(ticket) => Ok(ticket.path_scope().map(str::to_owned)),
+            None => Err((StatusCode::FORBIDDEN, "resource ticket not authorized").into_response()),
         };
     }
     let store = state.store.lock().expect("store mutex poisoned");
@@ -4960,23 +5002,47 @@ fn authorize_resource_read(
     ) {
         return Err((StatusCode::FORBIDDEN, "resource.read not granted").into_response());
     }
-    Ok(())
+    Ok(None)
 }
 
-/// True when `raw` is a valid, unexpired `resource.read` ticket whose path
-/// prefix covers `path`, issued either by this peer (bearer) or by a contact
-/// this peer granted `resource.read` (a delegate, e.g. the edge).
-fn ticket_authorizes(state: &ProviderState, raw: &str, path: &str) -> bool {
+/// The ticket in `raw`, when it is a valid, unexpired and unrevoked
+/// `resource.read` ticket whose path prefix covers `path`, issued either by
+/// this peer or by a contact this peer granted `resource.read` (a delegate,
+/// e.g. the edge). One that names nobody is a bearer ticket; one that names
+/// its holder works only from the holder's own device (`remote`), so not
+/// through an edge.
+fn ticket_authorizes(
+    state: &ProviderState,
+    remote: &str,
+    raw: &str,
+    path: &str,
+) -> Option<idfon_core::CapabilityTicket> {
     // Decoding verifies the issuer's signature.
-    let Ok(ticket) = idfon_core::CapabilityTicket::decode(raw.trim()) else {
-        return false;
-    };
+    let ticket = idfon_core::CapabilityTicket::decode(raw.trim()).ok()?;
     let issuer = ticket.issuer();
-    if Some(issuer.as_str()) != state.peer_id.as_deref() {
-        // Not a self-issued bearer ticket: the issuer must be a contact and
-        // hold the matching grant. The peer, not the forwarding transport,
-        // stays the authority.
-        let store = state.store.lock().expect("store mutex poisoned");
+    let store = state.store.lock().expect("store mutex poisoned");
+    if let Some(holder) = ticket.subject() {
+        let from_holder = store
+            .peers
+            .iter()
+            .any(|peer| peer.identity == state.identity && peer.id == holder && peer.knows_endpoint(remote));
+        if !from_holder && holder != remote {
+            return None;
+        }
+    }
+    // For one conversation, and a file is in none.
+    if ticket.conversation().is_some() {
+        return None;
+    }
+    if Some(issuer.as_str()) == state.peer_id.as_deref() {
+        // The list holds ids of tickets issued here.
+        if store.revoked_tickets.iter().any(|id| id == ticket.ticket_id()) {
+            return None;
+        }
+    } else {
+        // Not a self-issued ticket: the issuer must be a contact and hold
+        // the matching grant. The peer, not the forwarding transport, stays
+        // the authority.
         let is_contact = store
             .peers
             .iter()
@@ -4989,24 +5055,16 @@ fn ticket_authorizes(state: &ProviderState, raw: &str, path: &str) -> bool {
                 &idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ),
             )
         {
-            return false;
+            return None;
         }
     }
-    if !ticket
+    let reads = ticket
         .capabilities()
-        .contains(&idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ))
-    {
-        return false;
-    }
-    if ticket.is_expired(now().parse::<u64>().unwrap_or(0)) {
-        return false;
-    }
-    if let Some(scope) = ticket.path_scope() {
-        if !idfon_core::path_in_scope(path, scope) {
-            return false;
-        }
-    }
-    true
+        .contains(&idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ));
+    let in_scope = ticket
+        .path_scope()
+        .is_none_or(|scope| idfon_core::path_in_scope(path, scope));
+    (reads && in_scope && !ticket.is_expired(now_secs())).then_some(ticket)
 }
 
 /// `<data_dir>/staging/<identity>/<id>` for a validated relative `id`. This is
@@ -5046,7 +5104,9 @@ fn prune_staging(root: &Path) {
 /// `GET /fs/<path>` — reads a file from the identity's live shared root for a
 /// granted caller. The root is served in place: no copy, no registry, so a
 /// rename or delete on disk shows up on the next request. The path is validated
-/// lexically and re-checked after canonicalization so a symlink cannot escape.
+/// lexically and re-checked after canonicalization so a symlink cannot escape
+/// the root, nor the folder a ticket is limited to. The file is streamed: one
+/// request for a film must not hold it in memory.
 async fn provider_resource_get(
     State(state): State<ProviderState>,
     RemoteId(remote): RemoteId,
@@ -5055,9 +5115,10 @@ async fn provider_resource_get(
 ) -> AxumResponse {
     let ticket = headers.get("x-idfon-ticket").and_then(|value| value.to_str().ok());
     let request_path = format!("/fs/{path}");
-    if let Err(response) = authorize_resource_read(&state, &remote.to_string(), &request_path, ticket) {
-        return response;
-    }
+    let scope = match authorize_resource_read(&state, &remote.to_string(), &request_path, ticket) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
     let Some(rel) = idfon_core::path::safe_relative_path(&path) else {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     };
@@ -5070,11 +5131,40 @@ async fn provider_resource_get(
     if !target.starts_with(&root) {
         return (StatusCode::FORBIDDEN, "path escapes the shared root").into_response();
     }
-    let Ok(bytes) = std::fs::read(&target) else {
-        return (StatusCode::NOT_FOUND, "no such file").into_response();
+    if scope.is_some_and(|scope| !within_scope(&root, &scope, &target)) {
+        return (StatusCode::FORBIDDEN, "path escapes the ticket's folder").into_response();
+    }
+    let file = match tokio::fs::File::open(&target).await {
+        Ok(file) if file.metadata().await.is_ok_and(|found| found.is_file()) => file,
+        _ => return (StatusCode::NOT_FOUND, "no such file").into_response(),
     };
     let mime = idfon_core::path::mime_for(&target);
-    ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
+    ([(axum::http::header::CONTENT_TYPE, mime)], file_body(file)).into_response()
+}
+
+/// Whether `target` is in the folder (or is the file) a ticket's path scope
+/// (`/fs/<path>`) names, both with their links resolved.
+fn within_scope(root: &Path, scope: &str, target: &Path) -> bool {
+    let folder = scope.trim_matches('/');
+    let folder = folder.strip_prefix("fs").unwrap_or(folder).trim_matches('/');
+    if folder.is_empty() {
+        return true;
+    }
+    idfon_core::path::safe_relative_path(folder)
+        .and_then(|folder| std::fs::canonicalize(root.join(folder)).ok())
+        .is_some_and(|folder| target.starts_with(folder))
+}
+
+/// A file as a response body, read a piece at a time as it is sent.
+fn file_body(file: tokio::fs::File) -> axum::body::Body {
+    axum::body::Body::from_stream(futures_util::stream::unfold(file, |mut file| async move {
+        let mut piece = Vec::with_capacity(64 * 1024);
+        match (&mut file).take(64 * 1024).read_to_end(&mut piece).await {
+            Ok(0) => None,
+            Ok(_) => Some((Ok::<_, io::Error>(piece), file)),
+            Err(error) => Some((Err(error), file)),
+        }
+    }))
 }
 
 fn provider_router(state: ProviderState) -> AxumRouter {
@@ -5715,6 +5805,18 @@ fn gossip_receive_request(content: &[u8], identity: &str, room_id: &str) -> Opti
         tracing::warn!(target: "idfon.daemon", room = %room_id, "room gossip dropped: a message not signed for this room");
         return None;
     }
+    // Its signature doesn't say when it was sent, and here any member may be
+    // passing it on: an old `leave` would take its signer out of today's
+    // call. Members send call controls to each other directly.
+    if object
+        .get("content")
+        .and_then(|content| content.get("text"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_time_bound)
+    {
+        tracing::warn!(target: "idfon.daemon", room = %room_id, "room gossip dropped: a call control");
+        return None;
+    }
     for param in [REMOTE_ADDR_PARAM, REMOTE_ID_PARAM] {
         object.remove(param);
         object.remove(&format!("{param}_bytes"));
@@ -5926,13 +6028,24 @@ fn rejoin_gossip_room_later(
     });
 }
 
+/// Whether a room message may go out as one broadcast on the room's topic,
+/// which nobody has to receive: neither a chat message nor a call control.
+fn may_broadcast(request: &Request, text: &str) -> bool {
+    let durable = request.params.get("durable").and_then(serde_json::Value::as_bool);
+    durable != Some(true) && !is_time_bound(text)
+}
+
 fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) -> Option<Response> {
     let identity_ref = request_identity(request);
     let room_ref = request_text(&request.params, "room")?;
     let text = request_text(&request.params, "text")?;
     let key = request_text(&request.params, "idempotency_key")?;
-    let time_bound = is_time_bound(&text);
-    if tokio::runtime::Handle::try_current().is_err() {
+    // A broadcast succeeds with nobody listening, and names no one it
+    // reached. A chat message (`durable`) must wait for each member who is
+    // away and say who has it; a call control lost this way leaves a member
+    // out of the call, and one off the topic proves nothing about when it was
+    // sent (`gossip_receive_request`). Both go to each member directly.
+    if !may_broadcast(request, &text) || tokio::runtime::Handle::try_current().is_err() {
         return None;
     }
     let (identity_id, room_id) = {
@@ -5980,14 +6093,9 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             return None;
         }
         let fingerprint = serde_json::to_string(&serde_json::json!({"room": room.id, "text": text})).ok()?;
-        let existing = if time_bound {
-            None
-        } else {
-            state.operations.iter().find(|operation| {
-                operation.target.as_deref() == Some(room.id.as_str())
-                    && operation.idempotency_key.as_deref() == Some(&key)
-            })
-        };
+        let existing = state.operations.iter().find(|operation| {
+            operation.target.as_deref() == Some(room.id.as_str()) && operation.idempotency_key.as_deref() == Some(&key)
+        });
         if let Some(existing) = existing {
             return Some(success(
                 request,
@@ -6006,14 +6114,10 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             capability_ticket,
         )
         .ok()?;
-        // A room call control joins no flow worth tracing: no trace id.
-        if !time_bound {
-            // Members learn this identity's devices from its room messages
-            // too; a call control's refreshes are left lean.
-            envelope.device_set = identity.device_set.clone();
-            envelope.trace = Some(idfon_core::new_traceparent());
-            envelope.telemetry = Some(idfon_telemetry::mode().to_string());
-        }
+        // Members learn this identity's devices from its room messages too.
+        envelope.device_set = identity.device_set.clone();
+        envelope.trace = Some(idfon_core::new_traceparent());
+        envelope.telemetry = Some(idfon_telemetry::mode().to_string());
         let timestamp = now();
         let operation = idfon_protocol::Operation {
             identity: identity.id,
@@ -6033,11 +6137,9 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             next_attempt_at: None,
             failure: None,
         };
-        if !time_bound {
-            state.operations.push(operation.clone());
-            state.trim_history();
-            state.save_or_warn();
-        }
+        state.operations.push(operation.clone());
+        state.trim_history();
+        state.save_or_warn();
         (operation, envelope, room.members)
     };
     let operation_id = operation.operation_id.clone();
@@ -6069,11 +6171,8 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             .await;
             fan_out_status(&results)
         };
-        if !time_bound {
-            let _ =
-                tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
-                    .await;
-        }
+        let _ = tokio::task::spawn_blocking(move || update_operation(&worker_store, &operation_id, &identity, status))
+            .await;
     });
     Some(success(
         request,
@@ -6333,9 +6432,13 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
         "room.updated",
         serde_json::json!({"room": room}),
     );
+    if members_changed {
+        room_calls::members_changed(&mut state, &room);
+    }
     state.save_or_warn();
     drop(state);
     if members_changed {
+        room_calls::flush_live(store);
         let key = format!("{}:{}", room.identity, room.id);
         // Dropped: its reader stops.
         let left = store.lock().expect("store mutex poisoned").run.gossip.remove(&key);
@@ -6363,6 +6466,15 @@ fn room_leave(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         .iter()
         .find(|room| room.identity == identity_id && room_matches(room, &room_ref))
         .map(|room| room.id.clone());
+    // Out of the group is out of its call; said while the room can still
+    // carry it.
+    if let Some(room_id) = topic_room_id.as_deref() {
+        if room_calls::leave_room(&mut state, &identity_id, room_id) {
+            drop(state);
+            room_calls::flush_live(store);
+            state = store.lock().expect("store mutex poisoned");
+        }
+    }
     let before = state.rooms.len();
     state
         .rooms
@@ -6599,6 +6711,16 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     let to = to.unwrap();
     let text = text.unwrap();
     let key = key.unwrap();
+    // What every receiver refuses (`receive_message`).
+    if text_exceeds_an_event(&text) {
+        return error_response(
+            request.id.clone(),
+            &request.method,
+            ErrorCode::InvalidRequest,
+            "message text is too long; send it as a file".into(),
+            false,
+        );
+    }
     let time_bound = is_time_bound(&text);
     let fingerprint =
         serde_json::to_string(&serde_json::json!({"to": to, "text": text, "conversation": conversation})).unwrap();
@@ -7339,7 +7461,16 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     // subject-bound, contains message.receive) is the sender's standing
     // authorization: it satisfies the gate even when the grant has not been
     // materialized yet — always the case on a fresh cross-daemon pairing.
-    let allowed = envelope.capability_ticket.is_some()
+    // `access.revoke` is newer than any ticket they hold, and ends it; only
+    // `access.grant` undoes that.
+    let ticket_counts = envelope.capability_ticket.is_some()
+        && !revoked_here(
+            &state,
+            &receiving_identity,
+            &envelope.sender.peer_id,
+            &idfon_protocol::Capability::MessageReceive,
+        );
+    let allowed = ticket_counts
         || has_grant_for_conversation(
             &state,
             &receiving_identity,
@@ -8569,6 +8700,20 @@ fn has_grant(state: &Store, identity: &str, subject: &str, capability: &idfon_pr
     has_grant_for_conversation(state, identity, subject, capability, None)
 }
 
+/// Whether `access.revoke` took `capability` from `subject` and nothing gave
+/// it back.
+fn revoked_here(state: &Store, identity: &str, subject: &str, capability: &idfon_protocol::Capability) -> bool {
+    let theirs = |grant: &&idfon_protocol::CapabilityGrant| {
+        grant.identity == identity && grant.subject == subject && &grant.capability == capability
+    };
+    state
+        .grants
+        .iter()
+        .filter(theirs)
+        .any(|grant| grant.revoked_at.is_some())
+        && !state.grants.iter().filter(theirs).any(in_force)
+}
+
 fn has_grant_for_conversation(
     state: &Store,
     identity: &str,
@@ -8588,6 +8733,12 @@ fn has_grant_for_conversation(
     })
 }
 
+/// An id no other ticket has: revoking one goes by it, and two issued in one
+/// second shared a clock-made one.
+fn new_ticket_id() -> String {
+    getrandom::u64().map_or_else(|_| format!("ticket-{}", now()), |id| format!("ticket-{id:016x}"))
+}
+
 fn capability_ticket_issue(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let identity = request_identity(request);
     let subject = request_text(&request.params, "subject");
@@ -8603,7 +8754,7 @@ fn capability_ticket_issue(request: &Request, store: &Arc<Mutex<Store>>) -> Resp
                 .collect()
         })
         .unwrap_or_else(|| vec![idfon_protocol::Capability::MessageReceive]);
-    let ticket_id = request_text(&request.params, "ticket_id").unwrap_or_else(|| format!("ticket-{}", now()));
+    let ticket_id = request_text(&request.params, "ticket_id").unwrap_or_else(new_ticket_id);
     let expires_at = request_text(&request.params, "expires_at");
     let state = store.lock().expect("store mutex poisoned");
     // Minted under the named identity's own key, or refused: never another
@@ -9144,9 +9295,11 @@ fn media_resource_put(
     {
         return media_resource_append(request, &resource_path, &identity, id, &data);
     }
-    let state = store.lock().expect("store mutex poisoned");
-    prune_staging(&state.data_dir.join("staging"));
-    let Some(path) = staging_file(&state.data_dir, &identity, id) else {
+    // Not under the store lock: publishing waits seconds for a relay when
+    // there is no network, and everything else waited with it.
+    let data_dir = store.lock().expect("store mutex poisoned").data_dir.clone();
+    prune_staging(&data_dir.join("staging"));
+    let Some(path) = staging_file(&data_dir, &identity, id) else {
         return error_response(
             request.id.clone(),
             &request.method,
@@ -9175,9 +9328,21 @@ fn media_resource_put(
             true,
         );
     }
+    // `more`: the first chunk of several. Only the whole file is a blob.
+    if request
+        .params
+        .get("more")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return success(
+            request,
+            serde_json::json!({"identity": identity, "resource_id": id, "size_bytes": data.len()}),
+        );
+    }
     // Served on the identity's own endpoint (relay-admitted), not a blob one.
     let identity_transport = transport.and_then(|transport| transport.current_transport(&identity));
-    let blob_ticket = match blob::run_put(state.data_dir.join("blobs"), data.clone(), identity_transport) {
+    let blob_ticket = match blob::run_put(data_dir.join("blobs"), data.clone(), identity_transport) {
         Ok((ticket, _)) => ticket.to_string(),
         Err(error) => {
             return error_response(
@@ -9849,6 +10014,7 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
         // folds FN into it), so cards name themselves.
         .or_else(|| device_ticket.as_ref().and_then(|ticket| ticket.label.clone()))
         .unwrap_or_else(|| id.clone());
+    let given = |param: &str| request.params.get(param).is_some_and(|value| !value.is_null());
     let ring_score = match requested_ring_score(request) {
         Ok(score) => score.flatten(),
         Err(response) => return response,
@@ -9972,7 +10138,27 @@ fn peer_add(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc
             .filter(|share| share == idfon_protocol::intro::SHARE_ASK),
         None => existing.as_ref().and_then(|existing| existing.share.clone()),
     };
-    peer.introduced_by = existing.and_then(|existing| existing.introduced_by);
+    // And everything you set for them, unless this request sets it: adding
+    // their new card is not starting over with them. A photo hidden from
+    // them showed again, and they fell out of Favorites.
+    if let Some(existing) = existing {
+        peer.introduced_by = existing.introduced_by;
+        peer.call_mode = existing.call_mode;
+        peer.pinned = existing.pinned;
+        peer.instant_call = existing.instant_call;
+        peer.visibility = existing.visibility;
+        peer.doorbell_key = existing.doorbell_key;
+        peer.doorbell_key_issued_at = existing.doorbell_key_issued_at;
+        if !given("ring_score") {
+            peer.ring_score = existing.ring_score;
+        }
+        if !given("tags") {
+            peer.tags = existing.tags;
+        }
+        if !given("aliases") {
+            peer.aliases = existing.aliases;
+        }
+    }
     let me = introductions::own_peer_id(&state, &peer.identity).unwrap_or_default();
     if let Some(intro) = intro.filter(|intro| introductions::is_valid_for(intro, &peer.id, &me)) {
         peer.introduced_by = Some(idfon_protocol::IntroducedBy::from(&intro));
@@ -11731,7 +11917,7 @@ struct DataLock(std::fs::File);
 
 impl DataLock {
     fn acquire(data_dir: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
+        idfon_config::paths::private_data_dir(data_dir)?;
         let path = data_dir.join("state.lock");
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -12904,6 +13090,11 @@ mod tests {
         );
     }
 
+    /// A ticket in some stranger's hands.
+    fn ticket_reads(state: &ProviderState, raw: &str, path: &str) -> bool {
+        ticket_authorizes(state, "a-stranger", raw, path).is_some()
+    }
+
     #[test]
     fn resource_ticket_authorizes_issuer_capability_and_path() {
         let dir = temp_dir("resource-ticket");
@@ -12930,8 +13121,10 @@ mod tests {
         .issue(&owner_key)
         .unwrap();
         let raw = scoped.token();
-        assert!(ticket_authorizes(&state, &raw, "/fs/public/x"));
-        assert!(!ticket_authorizes(&state, &raw, "/fs/private/x"));
+        assert!(ticket_reads(&state, &raw, "/fs/public/x"));
+        assert!(!ticket_reads(&state, &raw, "/fs/private/x"));
+        state.store.lock().unwrap().revoked_tickets.push("t-scoped".into());
+        assert!(!ticket_reads(&state, &raw, "/fs/public/x"), "revoked");
 
         // A ticket from a peer with no grant is refused...
         let delegate_key = idfon_core::IdentityKey::generate();
@@ -12946,7 +13139,7 @@ mod tests {
         .issue(&delegate_key)
         .unwrap();
         let delegated_raw = delegated.token();
-        assert!(!ticket_authorizes(&state, &delegated_raw, "/fs/x"));
+        assert!(!ticket_reads(&state, &delegated_raw, "/fs/x"));
 
         // ...but granting the issuer, a contact, `resource.read` authorizes it,
         // and revoking the grant removes that (the peer, not the forwarding
@@ -12968,7 +13161,7 @@ mod tests {
                 ticket_id: None,
             });
         assert!(
-            !ticket_authorizes(&state, &delegated_raw, "/fs/x"),
+            !ticket_reads(&state, &delegated_raw, "/fs/x"),
             "granted, but not a contact"
         );
         state
@@ -12977,13 +13170,13 @@ mod tests {
             .unwrap()
             .peers
             .push(test_peer(&delegate_id, "default", "edge"));
-        assert!(ticket_authorizes(&state, &delegated_raw, "/fs/x"));
+        assert!(ticket_reads(&state, &delegated_raw, "/fs/x"));
         for mut grant in state.store.lock().unwrap().grants.iter_mut() {
             if grant.subject == delegate_id {
                 grant.revoked_at = Some(now());
             }
         }
-        assert!(!ticket_authorizes(&state, &delegated_raw, "/fs/x"));
+        assert!(!ticket_reads(&state, &delegated_raw, "/fs/x"));
 
         // Missing capability and expiry both fail.
         let wrong = idfon_core::TicketSpec {
@@ -12995,7 +13188,7 @@ mod tests {
         }
         .issue(&owner_key)
         .unwrap();
-        assert!(!ticket_authorizes(&state, &wrong.token(), "/fs/x"));
+        assert!(!ticket_reads(&state, &wrong.token(), "/fs/x"));
 
         let expired = idfon_core::TicketSpec {
             subject: None,
@@ -13006,7 +13199,115 @@ mod tests {
         }
         .issue(&owner_key)
         .unwrap();
-        assert!(!ticket_authorizes(&state, &expired.token(), "/fs/x"));
+        assert!(!ticket_reads(&state, &expired.token(), "/fs/x"));
+    }
+
+    /// Security review 2026-11-26 H4: `/fs` never looked at who a ticket was
+    /// for, so one made out to Alice worked for whoever had a copy.
+    #[test]
+    fn a_ticket_that_names_its_holder_reads_only_from_their_device() {
+        let dir = temp_dir("resource-ticket-holder");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let owner = idfon_core::IdentityKey::generate();
+        let alice = idfon_core::IdentityKey::generate().peer_id();
+        let device = idfon_core::IdentityKey::generate().peer_id();
+        let mut peer = test_peer(&alice, "default", "Alice");
+        peer.endpoint_id = Some(device.clone());
+        store.lock().unwrap().peers.push(peer);
+        let state = ProviderState {
+            store,
+            identity: "default".into(),
+            peer_id: Some(owner.peer_id()),
+            root: dir.clone(),
+        };
+        let ticket = |subject: Option<&str>, conversation: Option<&str>| {
+            idfon_core::TicketSpec {
+                subject: subject.map(str::to_owned),
+                conversation: conversation.map(str::to_owned),
+                capabilities: vec![idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ)],
+                ticket_id: "t".into(),
+                ..Default::default()
+            }
+            .issue(&owner)
+            .unwrap()
+            .token()
+        };
+        let reads = |remote: &str, raw: &str| ticket_authorizes(&state, remote, raw, "/fs/x").is_some();
+        let hers = ticket(Some(&alice), None);
+        assert!(reads(&device, &hers));
+        assert!(!reads("someone-else", &hers), "a copy of it");
+        assert!(
+            reads("someone-else", &ticket(None, None)),
+            "a bearer ticket names nobody"
+        );
+        assert!(
+            !reads(&device, &ticket(Some(&alice), Some("room-1"))),
+            "for a conversation"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Security review 2026-11-26 L5: a link in the shared folder led out of
+    /// the folder a ticket was limited to.
+    #[test]
+    fn a_link_does_not_lead_out_of_a_tickets_folder() {
+        let dir = temp_dir("resource-scope");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        for folder in ["public/deep", "private"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        std::fs::write(dir.join("private/x"), "x").unwrap();
+        std::fs::write(dir.join("public/deep/y"), "y").unwrap();
+        std::os::unix::fs::symlink(dir.join("private"), dir.join("public/out")).unwrap();
+        let within =
+            |scope: &str, path: &str| within_scope(&dir, scope, &std::fs::canonicalize(dir.join(path)).unwrap());
+        assert!(within("/fs/public", "public/deep/y"));
+        assert!(within("/fs/public/", "public/deep/y"));
+        assert!(within("/fs/public/deep/y", "public/deep/y"), "one file");
+        assert!(within("/", "private/x") && within("/fs", "private/x"), "everything");
+        assert!(!within("/fs/public", "public/out/x"));
+        assert!(!within("/fs/gone", "private/x"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Security review 2026-11-26 M6: the saved upload token went to
+    /// whatever `url` the caller named.
+    #[test]
+    fn the_saved_upload_token_is_for_the_configured_edge() {
+        assert!(same_origin("https://idfon.net", "https://idfon.net/sub/"));
+        assert!(same_origin("https://idfon.net", "https://IDFON.net:443"));
+        assert!(!same_origin("https://idfon.net", "https://idfon.net.example.com"));
+        assert!(!same_origin(
+            "https://idfon.net",
+            "https://example.com/https://idfon.net"
+        ));
+        assert!(!same_origin("https://idfon.net", "https://idfon.net@example.com"));
+        assert!(!same_origin("https://idfon.net", "http://idfon.net"));
+        assert!(!same_origin("https://idfon.net", "https://idfon.net:8443"));
+        assert!(!same_origin("", ""));
+        for allowed in [
+            "https://example.com",
+            "http://127.0.0.1:8080",
+            "http://localhost:1",
+            "http://[::1]:1",
+        ] {
+            assert!(upload_url_allowed(allowed).is_ok(), "{allowed}");
+        }
+        for refused in [
+            "http://example.com",
+            "http://localhost.example.com",
+            "ftp://127.0.0.1",
+            "idfon.net",
+        ] {
+            assert!(upload_url_allowed(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn tickets_issued_together_have_their_own_ids() {
+        let ids: HashSet<String> = (0..64).map(|_| new_ticket_id()).collect();
+        assert_eq!(ids.len(), 64);
     }
 
     /// Direct on loopback: tests never use a public relay. The relay
@@ -15566,6 +15867,22 @@ mod tests {
         let reloaded = Store::load(&alice.dir).unwrap();
         assert!(reloaded.grants.iter().all(|grant| grant.ticket_id.is_none()));
 
+        // Taking the permission itself back ends every ticket they hold,
+        // until it is granted again.
+        let who = serde_json::json!({"identity": "default", "subject": alice.id, "capability": "message.receive"});
+        assert!(alice.sends("m3a", None, Some(alice.ticket("tk-a", &both, None))));
+        assert!(rpc_call(&alice.store, "access.revoke", who.clone()).ok);
+        assert!(!alice.sends("m3b", None, Some(alice.ticket("tk-a", &both, None))));
+        assert!(!alice.sends("m3c", None, Some(alice.ticket("tk-b", &both, Some(3600)))));
+        assert!(rpc_call(&alice.store, "access.grant", who).ok);
+        assert!(alice.sends("m3d", None, None));
+        alice
+            .store
+            .lock()
+            .unwrap()
+            .grants
+            .retain(|grant| grant.subject != alice.id);
+
         // Only that ticket: one issued to them later works.
         assert!(alice.sends("m4", None, Some(alice.ticket("tk-new", &both, Some(3600)))));
         assert!(alice.allowed("live.audio.subscribe"));
@@ -15595,12 +15912,10 @@ mod tests {
             .grant(idfon_protocol::Capability::new(CAPABILITY_RESOURCE_READ))
             .issue(&alice.key)
             .unwrap();
-        assert!(!ticket_authorizes(&provider, &minted.token(), "/fs/private/x"));
-        assert!(
-            ticket_authorizes(&provider, &raw, "/fs/public/x"),
-            "the ticket itself still reads its folder"
-        );
-        assert!(!ticket_authorizes(&provider, &raw, "/fs/private/x"));
+        assert!(!ticket_reads(&provider, &minted.token(), "/fs/private/x"));
+        let alice_reads = |path: &str| ticket_authorizes(&provider, &alice.id, &raw, path).is_some();
+        assert!(alice_reads("/fs/public/x"), "the ticket itself still reads its folder");
+        assert!(!alice_reads("/fs/private/x"));
         std::fs::remove_dir_all(&alice.dir).unwrap();
     }
 
@@ -15631,6 +15946,16 @@ mod tests {
                 .map(|request| receive_message(&request, &alice.store).ok)
         };
         assert_eq!(gossip("to the room", "g1", Some("room-1"), None), Some(true));
+        // An old `leave` of hers, published again by any member, took her out
+        // of the call the room is in now.
+        let control = idfon_protocol::room_call::RoomCallControl::bare(
+            idfon_protocol::room_call::RoomCallAction::Leave,
+            "room-1",
+            "call-1",
+            1,
+        );
+        assert!(is_time_bound(&control.encode()));
+        assert_eq!(gossip(&control.encode(), "g1b", Some("room-1"), None), None);
         assert_eq!(gossip("just to Mallory", "g2", None, None), None);
         assert_eq!(gossip("IDFON-LIVE/1\naction=start", "g3", None, None), None);
         assert_eq!(gossip("to another room", "g4", Some("room-2"), None), None);
@@ -15949,19 +16274,19 @@ mod tests {
         .issue(&alice_key)
         .unwrap()
         .token();
-        assert!(ticket_authorizes(&provider, &ticket, "/fs/x"));
+        assert!(ticket_reads(&provider, &ticket, "/fs/x"));
 
         result_of(&rpc_call(&store, "peer.remove", serde_json::json!({"ref": "Alice"})));
         assert!(grants_of(&store, &alice).is_empty(), "{:?}", grants_of(&store, &alice));
         assert_eq!(grants_of(&store, &bob).len(), 2, "another contact keeps its own");
-        assert!(!ticket_authorizes(&provider, &ticket, "/fs/x"));
+        assert!(!ticket_reads(&provider, &ticket, "/fs/x"));
 
         result_of(&rpc_call(
             &store,
             "peer.add",
             serde_json::json!({"id": alice, "name": "Alice"}),
         ));
-        assert!(!ticket_authorizes(&provider, &ticket, "/fs/x"), "added again");
+        assert!(!ticket_reads(&provider, &ticket, "/fs/x"), "added again");
         drop(provider);
         drop(store);
         let saved = Store::load(&dir).unwrap();
@@ -17517,15 +17842,19 @@ mod tests {
         };
         let payload: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
         for (index, chunk) in payload.chunks(400).enumerate() {
-            call(
+            let put = call(
                 "put",
                 "blob.put",
                 serde_json::json!({
                     "resource_id": "res-b64",
                     "bytes_b64": STANDARD.encode(chunk),
                     "append": index > 0,
+                    "more": index == 0,
                 }),
             );
+            // The first piece of a file was published, and kept, as a file
+            // of its own.
+            assert!(put.get("blob_ticket").is_none(), "{put}");
         }
         let finished = call(
             "finish",
@@ -20005,6 +20334,106 @@ mod tests {
         );
         assert!(refused(rejected(false).as_ref().unwrap_err()));
         assert!(!refused(unreachable.as_ref().unwrap_err()));
+        // Too long to send at all: it went back to the head of the queue and
+        // held up the chat for as long as the outbox keeps a message.
+        let too_long = io::Error::other(idfon_core::transport::TransportError::MessageTooLarge);
+        assert!(refused(&too_long));
+        assert_eq!(
+            final_send_status(&Err(too_long), true),
+            idfon_protocol::OperationStatus::Failed
+        );
+    }
+
+    #[test]
+    fn a_message_too_long_to_receive_is_not_sent() {
+        let dir = temp_dir("send-too-long");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        {
+            let mut state = store.lock().unwrap();
+            state.peers.push(test_peer("bob", "default", "Bob"));
+            state.grants.push(test_grant("bob", "message.send"));
+        }
+        let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let send = |text: String, key: &str| {
+            let params = serde_json::json!({"to": "bob", "text": text, "idempotency_key": key, "durable": true});
+            send_message(&rpc("message.send", params), &store, Some(&transport))
+        };
+        let refused = send("x".repeat(idfon_protocol::MAX_FRAME_BYTES), "k1");
+        assert!(
+            matches!(&refused.body, ResponseBody::Failure { error, .. } if error.message.contains("too long")),
+            "{refused:?}"
+        );
+        assert!(store.lock().unwrap().operations.is_empty(), "nothing waits");
+        let sent = send("x".repeat(100_000), "k2");
+        assert!(sent.ok, "{sent:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a group of six or more, a chat message went out as one broadcast:
+    /// a member whose phone slept never got it, and the sender's app, told
+    /// of no member's delivery, showed "Not delivered".
+    #[test]
+    fn chat_messages_and_call_controls_go_to_each_member() {
+        let send = |params: serde_json::Value| {
+            let text = params["text"].as_str().unwrap().to_owned();
+            may_broadcast(&rpc("room.send", params), &text)
+        };
+        assert!(!send(serde_json::json!({"room": "r", "text": "hi", "durable": true})));
+        assert!(send(serde_json::json!({"room": "r", "text": "hi"})));
+        let control = idfon_protocol::room_call::RoomCallControl::bare(
+            idfon_protocol::room_call::RoomCallAction::Leave,
+            "r",
+            "call-1",
+            1,
+        );
+        assert!(!send(serde_json::json!({"room": "r", "text": control.encode()})));
+    }
+
+    /// Adding a contact's new card is not starting over with them.
+    #[test]
+    fn adding_a_contact_again_keeps_what_you_set_for_them() {
+        let dir = temp_dir("re-add");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let id = idfon_core::IdentityKey::generate().peer_id();
+        let mut ann = test_peer(&id, "default", "Ann");
+        ann.endpoint_id = Some(id.clone());
+        ann.pinned = true;
+        ann.instant_call = true;
+        ann.ring_score = Some(20);
+        ann.tags = vec!["family".into()];
+        ann.aliases = vec!["annie".into()];
+        ann.doorbell_key = Some("key".into());
+        ann.visibility = Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        store.lock().unwrap().peers.push(ann.clone());
+        let again = |extra: serde_json::Value| {
+            let mut params = serde_json::json!({"id": id, "name": "Ann B", "endpoint_id": id});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let answer = rpc_call(&store, "peer.add", params);
+            assert!(answer.ok, "{answer:?}");
+            store
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .find(|peer| peer.id == id)
+                .unwrap()
+                .clone()
+        };
+        let kept = again(serde_json::json!({}));
+        assert_eq!(kept.name, "Ann B");
+        assert!(kept.pinned && kept.instant_call);
+        assert_eq!((kept.ring_score, &kept.tags), (Some(20), &ann.tags));
+        assert!(kept.aliases.contains(&"annie".to_owned()));
+        assert_eq!((kept.doorbell_key, kept.visibility), (ann.doorbell_key, ann.visibility));
+        let set = again(serde_json::json!({"pinned": false, "ring_score": 50, "tags": ["work"]}));
+        assert!(!set.pinned);
+        assert_eq!((set.ring_score, set.tags), (Some(50), vec!["work".to_owned()]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// §5.4: a screen capture leaves only for a peer holding `screen.read`

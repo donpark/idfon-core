@@ -2321,7 +2321,9 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
     );
     let capture = &call.capture;
     capture.push_channels.store(channels, Ordering::Relaxed);
-    capture.audio_enabled.store(true, Ordering::Relaxed);
+    // `audio_enabled` stays as it is: a call starts unmuted (`Capture::new`),
+    // and republishing it (Music & Stereo, a device switch) while muted sent
+    // the microphone with the app still showing it muted.
     capture.queue_rate.store(sample_rate as usize, Ordering::Relaxed);
     capture.underruns.store(0, Ordering::Relaxed);
     capture.overflows.store(0, Ordering::Relaxed);
@@ -3567,9 +3569,13 @@ async fn subscribe_decode_once(
                 ips = addr.ip_addrs().count(),
                 "subscribe dial"
             );
-            let dialed = tokio::time::timeout(std::time::Duration::from_secs(8), session.node.connect(addr))
-                .await
-                .map_err(|_| anyhow::anyhow!("dial timed out"))??;
+            // A stop ends the wait: whoever takes this leg out joins its
+            // thread, and in a group everyone added after waited too.
+            let dial = tokio::time::timeout(std::time::Duration::from_secs(8), session.node.connect(addr));
+            let dialed = tokio::select! {
+                dialed = dial => dialed.map_err(|_| anyhow::anyhow!("dial timed out"))??,
+                _ = wait_for_stop(stop) => return Ok(true),
+            };
             used_session = Some(dialed);
         }
         let setup_deadline = tokio::time::Instant::now() + SETUP_WINDOW;
@@ -3745,8 +3751,11 @@ async fn subscribe_decode_once(
         let consumer = tokio::time::timeout_at(
             setup_deadline,
             moq_audio::decode::Consumer::new(&broadcast, &config, name, decode.clone()),
-        )
-        .await;
+        );
+        let consumer = tokio::select! {
+            consumer = consumer => consumer,
+            _ = wait_for_stop(stop) => return Ok(true),
+        };
         let Ok(consumer) = consumer else {
             redial = setup_stalled(attempt, &mut leg.stalls_in_row, used_session.as_ref(), "audio track");
             call.set_sub_state(SUB_RECONNECTING);
@@ -6608,8 +6617,13 @@ mod tests {
         let so_far = crate::health::media_health_last_report().to_str().to_string();
         assert_eq!(frames(&so_far), 1);
         assert_eq!(crate::health::sampling_call(), Some(a.handle), "the sampler runs on");
+        // Muted, and Music & Stereo turned on: the republish unmuted.
+        assert_eq!(super::media_live_set_audio_enabled(a.handle, 0), 0);
         assert!(crate::health::attached(), "an open call keeps what it attached");
         let _ticket = a.publish(AudioCodec::Opus, 48_000, 2);
+        assert!(!a.call.capture.sending_audio(), "still muted");
+        assert_eq!(super::media_live_set_audio_enabled(a.handle, 1), 0);
+        assert!(a.call.capture.sending_audio());
         assert_eq!(crate::health::sampling_call(), Some(a.handle));
         crate::health::note_frame(a.handle, 40_000, 20_000);
         assert!(attach(&a), "its legs attach again");
@@ -7866,6 +7880,40 @@ mod tests {
         assert!(attempts >= 2, "the close should end the first attempt");
         let recovered = recovered.expect("audio came back after the session closed");
         assert!(recovered < 6_000, "recovery took {recovered} ms");
+    }
+
+    /// A member whose phone died spends most of their leg dialing. Taking
+    /// them out waited for the dial, and everyone who joined after them was
+    /// silent for as long.
+    #[test]
+    fn taking_out_a_member_does_not_wait_for_their_dial() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let call = TestCall::open();
+        assert_eq!(super::media_call_set_room(call.handle, 1), 0);
+        let ticket = call.publish(AudioCodec::Opus, 48_000, 1);
+        // Someone else's ticket, at an address nothing answers (TEST-NET-1).
+        let gone = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let mine: super::BroadcastTicket = ticket.parse().expect("ticket");
+        let theirs = super::BroadcastTicket::at(gone, mine.path().clone()).to_string();
+        let addr = iroh::EndpointAddr::new(gone).with_ip_addr("192.0.2.1:9".parse().unwrap());
+        let theirs = std::ffi::CString::new(theirs).unwrap();
+        let addr = std::ffi::CString::new(serde_json::to_string(&addr).unwrap()).unwrap();
+        assert_eq!(
+            super::media_live_add_member(call.handle, theirs.as_c_str().into(), addr.as_c_str().into()),
+            0
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let asked = std::time::Instant::now();
+        assert_eq!(
+            super::media_live_remove_member(call.handle, theirs.as_c_str().into()),
+            0
+        );
+        let took = asked.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+        assert_eq!(call.members(), 0);
+        super::media_live_stop(call.handle);
     }
 
     /// A subscribe that is never answered (the broadcast is gone, or the session died unseen)

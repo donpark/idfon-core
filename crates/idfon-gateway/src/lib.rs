@@ -1202,27 +1202,40 @@ impl IrohBackend {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        // Stream with a running cap: a peer must not make the edge buffer an
-        // unbounded body before the size check.
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk = chunk.map_err(|error| GatewayError::Backend(error.to_string()))?;
-            if body.len() + chunk.len() > MAX_RESOURCE_BYTES {
-                return Err(GatewayError::Backend("resource too large".to_owned()));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = capped_body(response.bytes_stream()).await?;
         Ok(Resource { content_type, body })
     }
 }
+
+/// Reads a body with a running cap: whoever answers must not make us buffer
+/// an unbounded body before its size is checked.
+async fn capped_body<B, E>(stream: impl futures_util::Stream<Item = Result<B, E>>) -> Result<Vec<u8>, GatewayError>
+where
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut stream = std::pin::pin!(stream);
+    let mut body = Vec::new();
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|error| GatewayError::Backend(error.to_string()))?;
+        let chunk = chunk.as_ref();
+        if body.len() + chunk.len() > MAX_RESOURCE_BYTES {
+            return Err(GatewayError::Backend("resource too large".to_owned()));
+        }
+        body.extend_from_slice(chunk);
+    }
+    Ok(body)
+}
+
+/// Answers [`ResolveCache`] holds at once.
+const MAX_RESOLVED: usize = 10_000;
 
 /// Caches a resolver's `EndpointAddr` answers for a short TTL so the peer store
 /// is not re-read on every request. A miss re-resolves; `None` is not cached.
 struct ResolveCache {
     ttl: Duration,
     // carried-state: scope=cache, ends=resolve() re-resolves an entry older than its ttl (RESOLVE_TTL, 30 s);
-    // never removed
+    // past MAX_RESOLVED the lapsed ones go, and if none lapsed, all
     entries: Mutex<HashMap<String, (EndpointAddr, Instant)>>,
 }
 
@@ -1245,6 +1258,13 @@ impl ResolveCache {
         }
         let addr = resolver.resolve(account)?;
         if let Ok(mut entries) = self.entries.lock() {
+            // On an open edge every ref anyone asks for is an account.
+            if entries.len() >= MAX_RESOLVED && !entries.contains_key(account) {
+                entries.retain(|_, (_, at)| now.duration_since(*at) < self.ttl);
+                if entries.len() >= MAX_RESOLVED {
+                    entries.clear();
+                }
+            }
             entries.insert(account.to_owned(), (addr.clone(), now));
         }
         Some(addr)
@@ -1289,7 +1309,11 @@ pub struct EdgeBackend {
 
 impl EdgeBackend {
     pub fn new(base: impl Into<String>, headers: Vec<(String, String)>) -> Result<Self, GatewayError> {
+        // A read timeout, not one for the whole answer: a slow link may take
+        // its time, an edge that went silent may not hold the page.
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|error| GatewayError::Backend(error.to_string()))?;
         Ok(Self::with_client(base, headers, client))
@@ -1333,17 +1357,8 @@ impl Backend for EdgeBackend {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| GatewayError::Backend(error.to_string()))?;
-        if body.len() > MAX_RESOURCE_BYTES {
-            return Err(GatewayError::Backend("resource too large".to_owned()));
-        }
-        Ok(Resource {
-            content_type,
-            body: body.to_vec(),
-        })
+        let body = capped_body(response.bytes_stream()).await?;
+        Ok(Resource { content_type, body })
     }
 }
 
@@ -1952,6 +1967,24 @@ mod tests {
         assert!(cache.resolve("nope", &resolver).is_none());
         assert!(cache.resolve("nope", &resolver).is_none());
         assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    /// The cache kept an address for every ref ever asked for, and on an open
+    /// edge anyone can ask for any number of made-up ones.
+    #[test]
+    fn resolve_cache_is_bounded() {
+        struct Everyone(EndpointAddr);
+        impl AccountResolver for Everyone {
+            fn resolve(&self, _account: &str) -> Option<EndpointAddr> {
+                Some(self.0.clone())
+            }
+        }
+        let resolver = Everyone(EndpointAddr::new(iroh::SecretKey::from_bytes(&[7u8; 32]).public()));
+        let cache = ResolveCache::new(Duration::from_secs(60));
+        for n in 0..MAX_RESOLVED * 2 + 5 {
+            assert!(cache.resolve(&format!("ref-{n}"), &resolver).is_some());
+        }
+        assert!(cache.entries.lock().unwrap().len() <= MAX_RESOLVED);
     }
 
     struct FailBackend;

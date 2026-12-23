@@ -512,6 +512,18 @@ impl RoomCall {
         (now_ms.saturating_sub(self.last_refresh_ms) >= REFRESH_MS).then_some(true)
     }
 
+    /// The room's members changed: drop whoever `stays` refuses, and stop
+    /// probing them.
+    pub fn keep_only(&mut self, stays: impl Fn(&str) -> bool) -> Vec<Effect> {
+        self.lost.retain(|peer, _| stays(peer));
+        let gone: Vec<String> = self.members.keys().filter(|peer| !stays(peer)).cloned().collect();
+        let mut effects: Vec<Effect> = gone.iter().flat_map(|peer| self.remove(peer)).collect();
+        if !gone.is_empty() {
+            effects.extend(self.end_if_empty());
+        }
+        effects
+    }
+
     fn remove(&mut self, peer: &str) -> Vec<Effect> {
         if self.members.remove(peer).is_some() && self.joined.is_some() {
             vec![Effect::Unsubscribe(peer.to_string())]

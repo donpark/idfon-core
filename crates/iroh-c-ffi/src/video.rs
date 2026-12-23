@@ -889,6 +889,8 @@ const NO_SESSION_FOR: Duration = Duration::from_secs(10);
 /// frames resets it (docs/group-video-tiles.md §7.3).
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// The same for a 1:1 call's video: one watch, and the only picture there is.
+const RETRY_MAX_ONE_TO_ONE: Duration = Duration::from_secs(5);
 
 /// How often a member watch reads its path for the relay rule.
 const PATH_CHECK: Duration = Duration::from_millis(500);
@@ -900,28 +902,40 @@ async fn video_loop(
     stop: Arc<AtomicBool>,
     member: Option<Arc<MemberWatch>>,
 ) {
-    let Some(watch) = member else {
-        watch_run(&call, &ticket, &render, &stop, Target::OneToOne(&call.video)).await;
-        return;
+    // A watch keeps trying while the app holds it: the audio leg treats a
+    // lost track or session as passing, and so does the picture. A 1:1 watch
+    // used to run once, so after an outage long enough to close the session
+    // the sound came back and the video didn't until the next call.
+    let retry_max = if member.is_some() {
+        RETRY_MAX
+    } else {
+        RETRY_MAX_ONE_TO_ONE
     };
-    // A member watch keeps trying while the app holds it: its member's audio
-    // leg treats a lost track or session as passing, and so does the tile.
     let mut wait = RETRY_FIRST;
     loop {
-        let shown = lock(&watch.info).last_frame_at;
-        watch_run(&call, &ticket, &render, &stop, Target::Member(&watch)).await;
+        let target = match &member {
+            Some(watch) => Target::Member(watch),
+            None => Target::OneToOne(&call.video),
+        };
+        let shown = lock(target.info()).last_frame_at;
+        watch_run(&call, &ticket, &render, &stop, target).await;
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        if lock(&watch.info).last_frame_at != shown {
+        let (now_shown, error) = match &member {
+            Some(watch) => (lock(&watch.info).last_frame_at, lock(&watch.error).clone()),
+            None => (lock(&call.video.info).last_frame_at, lock(&call.video.error).clone()),
+        };
+        if now_shown != shown {
             wait = RETRY_FIRST;
         }
         tracing::info!(
             target: "quality",
             call = call.id,
             retry_ms = wait.as_millis() as u64,
-            error = %lock(&watch.error),
-            "tile watch ended: retrying"
+            tile = member.is_some(),
+            error = %error,
+            "video watch ended: retrying"
         );
         let until = Instant::now() + wait;
         while Instant::now() < until {
@@ -930,9 +944,14 @@ async fn video_loop(
             }
             tokio::time::sleep(STOP_POLL).await;
         }
-        wait = (wait * 2).min(RETRY_MAX);
+        wait = (wait * 2).min(retry_max);
     }
 }
+
+/// Watches started, first runs and retries.
+// carried-state: scope=process, ends=process exit; test builds only, read as a difference
+#[cfg(test)]
+static WATCH_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// One watch, from the subscribe until it ends.
 async fn watch_run(
@@ -942,6 +961,8 @@ async fn watch_run(
     stop: &Arc<AtomicBool>,
     target: Target<'_>,
 ) {
+    #[cfg(test)]
+    WATCH_RUNS.fetch_add(1, Ordering::Relaxed);
     let member = target.member();
     // The shared media plane's node: the audio leg's subscription already
     // holds a session to this peer, so the video subscription rides it. The
@@ -1707,6 +1728,37 @@ mod tests {
 
     fn last_error(call: u64) -> String {
         media_video_last_error(call).to_str().to_owned()
+    }
+
+    /// A 1:1 watch ran once: when the session closed under it, after an
+    /// outage the audio leg came back from, the picture stayed gone for the
+    /// rest of the call.
+    #[test]
+    fn a_one_to_one_watch_that_ended_starts_again_until_stopped() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+        let call = crate::media::media_call_open(c"video".into());
+        assert_eq!(media_video_set_render_cb(call, std::ptr::null(), ignore_frame), 0);
+        // Nobody to reach: each run ends by itself.
+        let gone = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let ticket = std::ffi::CString::new(BroadcastTicket::at(gone, "gone".try_into().unwrap()).to_string()).unwrap();
+        let runs = || WATCH_RUNS.load(Ordering::Relaxed);
+        let before = runs();
+        assert_eq!(media_video_start(call, ticket.as_c_str().into()).to_str(), "ok");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runs() < before + 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(runs() >= before + 2, "it starts again: {}", last_error(call));
+        media_video_stop(call);
+        std::thread::sleep(2 * STOP_POLL);
+        let stopped = runs();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(runs(), stopped, "and not after the stop");
+        media_video_clear_render_cb(call);
+        crate::media::media_call_close(call);
     }
 
     /// No renderer, no watch: the empty string says it did not start and the
