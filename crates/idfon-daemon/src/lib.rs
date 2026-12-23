@@ -7845,12 +7845,21 @@ const MAX_REQUEST_ENVELOPE_BYTES: usize = 16 * 1024;
 /// The dial address kept with a request (JSON text); a longer one is not kept.
 const MAX_REQUEST_ADDR_BYTES: usize = 4 * 1024;
 
+/// What the apps and the CLI write after the text of a first message: the
+/// sender's name, who it mentions, its link's preview. They only describe the
+/// text (docs/chat-envelopes.md), so it is held with them.
+const REQUEST_TRAILERS: [&str; 3] = ["IDFON-FROM/1", "IDFON-MENTION/1", "IDFON-LINK/1"];
+
 /// Text with an `IDFON-*/N` envelope (a file, call, receipt, card…) in it.
 /// The apps start one wherever a line ends in a header, so a check of the
 /// first line alone let "hi", then a card, wait as a request and open as the
-/// card later. Never held as a contact request.
+/// card later. Never held as a contact request. [`REQUEST_TRAILERS`] below the
+/// first line are not counted, but don't excuse what follows them.
 fn has_envelope(text: &str) -> bool {
-    text.lines().any(ends_in_envelope_header)
+    text.lines().enumerate().any(|(index, line)| {
+        let trailer = index > 0 && REQUEST_TRAILERS.contains(&line.trim_end());
+        !trailer && ends_in_envelope_header(line)
+    })
 }
 
 fn ends_in_envelope_header(line: &str) -> bool {
@@ -15197,6 +15206,55 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The name, mentions and link preview that come after a first message's
+    /// text are held with it: refusing them turned away everyone who wrote
+    /// from your card. They excuse nothing else: not themselves as the whole
+    /// message, and not another envelope after them.
+    #[test]
+    fn a_first_message_is_held_with_its_name_mentions_and_link_preview() {
+        let name = "IDFON-FROM/1\nname=TWF5YQ==";
+        let mention = "IDFON-MENTION/1\npayload=W10=";
+        let link = "IDFON-LINK/1\nurl=https://example.com/a\ntitle=QQ==";
+        let file = "IDFON-FILE/1\nname=photo.png\nticket=t";
+        let held = |text: &str| {
+            let dir = temp_dir("request-trailers");
+            let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+            let sender = idfon_core::IdentityKey::generate();
+            let ok = dispatch(signed_text(&sender, "msg", text, "key", None), &store).ok;
+            let texts: Vec<String> =
+                store
+                    .lock()
+                    .unwrap()
+                    .contact_requests
+                    .iter()
+                    .fold(Vec::new(), |mut all, request| {
+                        all.extend(request.messages.iter().map(|message| message.text.clone()));
+                        all
+                    });
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(
+                texts,
+                if ok { vec![text.to_owned()] } else { Vec::new() },
+                "held whole or not at all"
+            );
+            ok
+        };
+        for trailer in [name, mention, link] {
+            assert!(held(&format!("hi\n{trailer}")), "{trailer}");
+            assert!(!held(trailer), "nothing but {trailer}");
+            assert!(!held(&format!("hi {trailer}")), "on the first line: {trailer}");
+            assert!(!held(&format!("hi\n{trailer}\n{file}")), "a file after {trailer}");
+        }
+        assert!(
+            held(&format!("hi\n{mention}\n{link}\n{name}")),
+            "as the iPhone app writes them"
+        );
+        assert!(
+            !held(&format!("hi\n{}", name.replace("FROM/1", "FROM/2"))),
+            "only the ones known here"
+        );
+    }
+
     #[test]
     fn contact_request_bounds_hold() {
         let dir = temp_dir("request-caps");
@@ -21541,7 +21599,7 @@ mod tests {
         add_and_greet(&mallory, "Mallory", &qr, "m1");
         let (carried, response) = deliver(&mallory, "default", false);
         assert_eq!(carried.as_deref(), Some(token.as_str()));
-        assert!(response.ok);
+        assert!(response.ok, "{response:?}");
         assert!(don
             .store
             .lock()

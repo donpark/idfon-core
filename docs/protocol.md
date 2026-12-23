@@ -529,11 +529,14 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
 
 - The sender gets an ordinary success acknowledgment (`status: "held"` in the
   `message.receive` result), so their outbox marks the message delivered.
-- Only **plain text** is held. A message that is an `IDFON-*/N` envelope (a
+- Only **plain text** is held. A message with an `IDFON-*/N` envelope in it (a
   file, call, receipt, card, typing…) is refused as before (`unauthorized`,
-  "sender is not a persisted peer"). Only the first line decides: text with
-  envelopes after it (the sender's name `IDFON-FROM/1`, a mention, a link
-  preview; `chat-envelopes.md`) is held whole, and the app splits them off.
+  "sender is not a persisted peer"), on whichever line the header ends: the
+  apps would open it once you accept. Three envelopes after the text only
+  describe it and are held with it, for the app to split off: the sender's
+  name `IDFON-FROM/1`, a mention `IDFON-MENTION/1` and a link preview
+  `IDFON-LINK/1` (`chat-envelopes.md`). On the first line they are refused
+  too, and so is anything else after them.
 - One request per sender per receiving identity, persisted with the rest of
   the state. Later messages append to it.
 - Bounds: at most 20 messages per sender, 8 KiB of text per message and
