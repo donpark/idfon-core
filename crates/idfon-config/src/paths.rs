@@ -168,7 +168,8 @@ pub fn private_data_dir(dir: &Path) -> io::Result<()> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         let found = std::fs::metadata(dir)?;
         if found.uid() == user_id() && found.mode() & 0o077 != 0 && found.mode() & 0o1000 == 0 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            // A volume without permissions is no reason to refuse to start.
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
         Ok(())
     }
