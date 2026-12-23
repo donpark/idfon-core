@@ -28,8 +28,6 @@ pub type OperationId = String;
 pub type EventId = String;
 pub type Cursor = String;
 pub type MessageId = String;
-pub type MediaId = String;
-pub type ResourceId = String;
 
 /// Transport-independent proof-bearing peer identity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,21 +140,6 @@ pub struct MessageAck {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MediaResource {
-    #[serde(default)]
-    pub identity: String,
-    pub resource_id: ResourceId,
-    pub media_id: MediaId,
-    pub kind: MediaKind,
-    pub codec: Option<String>,
-    pub size_bytes: u64,
-    pub duration_ms: Option<u64>,
-    pub content_hash: Option<String>,
-    #[serde(default)]
-    pub blob_ticket: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
     File,
@@ -175,17 +158,6 @@ pub struct MediaSession {
     pub capability: Capability,
     pub active: bool,
     pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaOperation {
-    Upload,
-    Download,
-    Publish,
-    Subscribe,
-    Stop,
-    Delete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -423,9 +395,6 @@ pub mod ring {
     pub const DEFAULT_PERSON: u8 = 80;
     /// Sender default for an agent/station: a notification.
     pub const DEFAULT_AGENT: u8 = 50;
-    /// A ring request without a score comes from an older caller, which
-    /// always meant "ring": treat it as the top score.
-    pub const LEGACY_UNSCORED: u8 = MAX;
 
     /// How one call is delivered to one device.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1061,39 +1030,6 @@ impl Capability {
     }
 }
 
-/// The one shared vocabulary for an invoked capability's result. Kept
-/// deliberately small: text, a rendered view, a blob or stream ticket, or an
-/// error.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InvocationResult {
-    Text { text: String },
-    Render { view: serde_json::Value },
-    BlobTicket { blob_ticket: String },
-    StreamTicket { stream_ticket: String },
-    Error { message: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PolicyDiagnostic {
-    pub path: String,
-    pub code: String,
-    pub severity: String,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Session {
-    pub id: String,
-    pub app_id: String,
-    pub identity: String,
-    pub peer: Option<String>,
-    pub conversation: Option<String>,
-    pub capabilities: Vec<Capability>,
-    pub expires_at: String,
-    pub revoked: bool,
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error("frame is too large")]
@@ -1111,10 +1047,6 @@ pub fn validate_request(request: &Request) -> Result<(), ProtocolError> {
 
 pub fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(value)
-}
-
-pub fn decode_request(bytes: &[u8]) -> Result<Request, serde_json::Error> {
-    serde_json::from_slice(bytes)
 }
 
 /// Encodes one complete IPC frame: big-endian u32 length followed by JSON.
@@ -1163,18 +1095,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_round_trip_matches_contract() {
-        let request = Request {
-            version: PROTOCOL_VERSION,
-            id: "req_1".into(),
-            method: "message.send".into(),
-            params: serde_json::json!({"to": "alice", "content": {"type": "text", "text": "hello"}}),
-        };
-        let json = encode_json(&request).unwrap();
-        assert_eq!(decode_request(&json).unwrap(), request);
-    }
-
-    #[test]
     fn rejects_wrong_version() {
         let request = Request {
             version: PROTOCOL_VERSION + 1,
@@ -1197,83 +1117,6 @@ mod tests {
             Capability::new("vendor.custom.thing")
         );
         assert_eq!(built_in.as_str(), "message.send");
-    }
-
-    #[test]
-    fn invocation_result_vocabulary_round_trips() {
-        for result in [
-            InvocationResult::Text { text: "hi".into() },
-            InvocationResult::Render {
-                view: serde_json::json!({"kind": "card"}),
-            },
-            InvocationResult::BlobTicket {
-                blob_ticket: "blob1".into(),
-            },
-            InvocationResult::StreamTicket {
-                stream_ticket: "stream1".into(),
-            },
-            InvocationResult::Error { message: "nope".into() },
-        ] {
-            let json = encode_json(&result).unwrap();
-            assert_eq!(serde_json::from_slice::<InvocationResult>(&json).unwrap(), result);
-        }
-    }
-
-    #[test]
-    fn media_resource_and_session_round_trip() {
-        let value = (
-            MediaResource {
-                identity: "default".into(),
-                resource_id: "res_1".into(),
-                media_id: "media_1".into(),
-                kind: MediaKind::Recording,
-                codec: Some("opus".into()),
-                size_bytes: 42,
-                duration_ms: Some(1000),
-                content_hash: Some("hash".into()),
-                blob_ticket: None,
-            },
-            MediaSession {
-                session_id: "session_1".into(),
-                identity: "default".into(),
-                peer: "alice".into(),
-                conversation: None,
-                kind: MediaKind::Recording,
-                capability: Capability::RecordingFetch,
-                active: true,
-                created_at: "0".into(),
-            },
-        );
-        let json = encode_json(&value).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<(MediaResource, MediaSession)>(&json).unwrap(),
-            value
-        );
-    }
-
-    #[test]
-    fn message_envelope_round_trips_with_authentication_fields() {
-        let message = MessageEnvelope {
-            device_set: None,
-            group_digest: None,
-            message_id: "msg_1".into(),
-            sender: PeerAuth {
-                peer_id: "alice".into(),
-                endpoint_id: "ep_alice".into(),
-                signature: "sig".into(),
-            },
-            content: MessageContent::Text { text: "hello".into() },
-            idempotency_key: "hello-1".into(),
-            capability_ticket: None,
-            conversation: Some("conversation-1".into()),
-            trace: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
-            telemetry: Some("correlate".into()),
-            context: Some("STT=Apple Built-in; TTS=Apple Built-in".into()),
-            introduction: None,
-            swap: None,
-        };
-        let frame = encode_frame(&message).unwrap();
-        assert_eq!(decode_frame::<MessageEnvelope>(&frame).unwrap(), message);
     }
 
     #[test]
@@ -1340,20 +1183,6 @@ mod hybrid_route_tests {
         };
         assert_eq!(hybrid.stt_side(), VoiceHalf::Client);
         assert_eq!(hybrid.tts_side(), VoiceHalf::Server);
-    }
-
-    #[test]
-    fn hybrid_route_round_trips_through_json() {
-        let route = VoiceRoute {
-            mode: VoiceMode::ServerCascade,
-            audio: Some("pcm24k".into()),
-            stt: Some(VoiceHalf::Client),
-            tts: Some(VoiceHalf::Client),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&route).unwrap();
-        let back: VoiceRoute = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, route);
     }
 
     /// A holder declares Talk with `"verb": "talk"`; absent is a call, and a

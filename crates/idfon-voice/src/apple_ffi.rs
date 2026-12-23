@@ -86,7 +86,7 @@ impl VoiceEngine for AppleVoiceEngine {
     }
 
     fn endpointer(&self, format: AudioFormat) -> Result<Box<dyn Endpointer>> {
-        Ok(Box::new(crate::stub::EnergyEndpointer::new(format)))
+        Ok(Box::new(crate::endpointer::EnergyEndpointer::new(format)))
     }
 }
 

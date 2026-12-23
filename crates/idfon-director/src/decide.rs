@@ -16,12 +16,6 @@ pub fn remote(base_url: &str, model: &str) -> DecisionModel {
     DecisionModel::from_backend(yoagent::decision::SystemOneBackend::new(base_url), model)
 }
 
-/// On-device backend: any OpenAI-compatible server that returns logprobs
-/// (llama.cpp, vLLM, SGLang, LM Studio).
-pub fn on_device(base_url: &str, model: &str) -> DecisionModel {
-    DecisionModel::logprobs(base_url, model)
-}
-
 /// A neutral backend for tests (every answer 0.5).
 pub fn mock() -> DecisionModel {
     DecisionModel::from_backend(yoagent::decision::MockBackend::neutral(), "mock")

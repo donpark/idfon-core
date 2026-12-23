@@ -59,7 +59,6 @@ use idfon_gateway::{
     EdgeBackend, FallbackBackend, GatewayError, GatewayHandle, IrohBackend, Resource, StaticToken,
 };
 use idfon_h3::{serve_router, H3Server, RemoteId};
-use idfon_media::service::MediaService;
 use idfon_protocol::{
     encode_json, validate_request, ApiError, ErrorCode, Identity, Request, Response, ResponseBody, PROTOCOL_VERSION,
 };
@@ -137,7 +136,6 @@ impl Drop for AbortOnDrop {
 struct RunScoped {
     /// A `run` owns the store: background work may start more of its own.
     active: bool,
-    media: MediaService,
     /// Joined room topics, by `identity:room`.
     gossip: HashMap<String, GossipTopicHandle>,
     /// Group states waiting to be sent, and what was answered lately.
@@ -9554,13 +9552,6 @@ fn media_session_start(request: &Request, store: &Arc<Mutex<Store>>) -> Response
         active: true,
         created_at: now(),
     };
-    state.run.media.start(
-        session.session_id.clone(),
-        session.identity.clone(),
-        session.peer.clone(),
-        session.kind.clone(),
-        session.capability.clone(),
-    );
     tracing::info!(
         target: "idfon.daemon",
         session_id = %session.session_id,
@@ -9597,8 +9588,7 @@ const MAX_SESSIONS: usize = 32;
 fn keep_sessions(state: &mut Store) {
     while state.sessions.len() > MAX_SESSIONS {
         let oldest = state.sessions.iter().position(|session| !session.active).unwrap_or(0);
-        let dropped = state.sessions.remove(oldest);
-        state.run.media.remove(&dropped.session_id);
+        state.sessions.remove(oldest);
     }
 }
 
@@ -9636,7 +9626,6 @@ fn media_session_stop(request: &Request, store: &Arc<Mutex<Store>>) -> Response 
     );
     session.active = false;
     let session_identity = session.identity.clone();
-    let _ = state.run.media.stop(id);
     tracing::info!(
         target: "idfon.daemon",
         identity = %session_identity,

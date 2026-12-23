@@ -1,15 +1,11 @@
 //! Text-layer echo suppression (P5): drop STT finals that fuzzy-match what the
 //! service is currently speaking, so residual echo neither barge-ins nor
 //! becomes a user turn.
-//!
-//! Pending-approval keywords are **exempt** (N12): the caller's real "yes" must
-//! never be mistaken for echo, even if it matches spoken text.
 
 /// Fuzzy echo check over the text currently being spoken.
 #[derive(Default)]
 pub struct EchoSuppressor {
     spoken: String,
-    approval_keywords: Vec<String>,
     /// Minimum token-overlap ratio to call a final an echo.
     threshold: f64,
 }
@@ -31,21 +27,8 @@ impl EchoSuppressor {
         self.spoken.clear();
     }
 
-    /// Keywords that exempt a final from suppression while an approval is
-    /// pending.
-    pub fn set_pending_approval_keywords(&mut self, keywords: Vec<String>) {
-        self.approval_keywords = keywords;
-    }
-
     /// True when `final_text` looks like our own speech and should be dropped.
     pub fn is_echo(&self, final_text: &str) -> bool {
-        if self
-            .approval_keywords
-            .iter()
-            .any(|keyword| contains_word(final_text, keyword))
-        {
-            return false;
-        }
         let spoken = normalize(&self.spoken);
         let heard = normalize(final_text);
         if spoken.is_empty() || heard.is_empty() {
@@ -97,11 +80,6 @@ fn normalize(text: &str) -> String {
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn contains_word(text: &str, word: &str) -> bool {
-    let word = normalize(word);
-    !word.is_empty() && normalize(text).split(' ').any(|token| token == word)
 }
 
 /// Length of the longest contiguous run of tokens shared by `a` and `b`.
@@ -170,18 +148,6 @@ mod tests {
         assert!(!suppressor.is_echo("What time is it?"));
         suppressor.clear_spoken();
         assert!(!suppressor.is_echo("two plus two is four"));
-    }
-
-    #[test]
-    fn pending_approval_keywords_are_exempt() {
-        let mut suppressor = EchoSuppressor::new();
-        suppressor.set_spoken("Please confirm you approve the transfer.");
-        suppressor.set_pending_approval_keywords(vec!["approve".into()]);
-        // Matches the spoken text, but the caller's real approval must survive.
-        assert!(!suppressor.is_echo("I approve"));
-        // Without the pending approval, the same final is suppressed as echo.
-        suppressor.set_pending_approval_keywords(Vec::new());
-        assert!(suppressor.is_echo("I approve the transfer"));
     }
 
     #[test]

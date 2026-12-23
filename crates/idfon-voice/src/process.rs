@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
-use crate::stub::EnergyEndpointer;
+use crate::endpointer::EnergyEndpointer;
 use crate::wav::pcm_wav_bytes;
 use crate::{AudioFormat, Endpointer, PcmChunk, SttSession, TranscriptEvent, TtsSession, VoiceEngine};
 

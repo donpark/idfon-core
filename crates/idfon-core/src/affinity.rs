@@ -19,7 +19,7 @@ use iroh::{
 };
 use noq_proto::StreamAffinity;
 
-use crate::relay::{BulkPolicy, MediaPolicy};
+use crate::relay::BulkPolicy;
 
 /// Reset code for a stream that had no allowed path in time.
 pub const NO_ALLOWED_PATH: VarInt = VarInt::from_u32(0x1d_f0);
@@ -48,14 +48,6 @@ impl Paths {
             BulkPolicy::Auto => Self::direct_or_private_relay(),
             BulkPolicy::DirectOnly => Self::Direct,
             BulkPolicy::Any => Self::Any,
-        }
-    }
-
-    /// The paths call-media data may use under `policy`.
-    pub fn for_media(policy: MediaPolicy) -> Self {
-        match policy {
-            MediaPolicy::Any => Self::Any,
-            MediaPolicy::DirectOnly => Self::Direct,
         }
     }
 

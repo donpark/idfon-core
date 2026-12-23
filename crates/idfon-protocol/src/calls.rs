@@ -80,10 +80,6 @@ impl CallTranscript {
     }
 }
 
-pub fn is_call_transcript(text: &str) -> bool {
-    text.starts_with(CALL_PREFIX)
-}
-
 pub fn encode_call_transcript(transcript: &CallTranscript) -> Result<String, serde_json::Error> {
     let body = serde_json::to_string(transcript)?;
     Ok(format!("{CALL_PREFIX}{body}"))
@@ -97,20 +93,6 @@ pub fn decode_call_transcript(text: &str) -> Option<CallTranscript> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn round_trips_a_call_transcript() {
-        let transcript = CallTranscript::agent("call-1", "call-1-2", "Hello there.", false);
-        let encoded = encode_call_transcript(&transcript).expect("encode");
-        assert!(is_call_transcript(&encoded));
-        assert_eq!(decode_call_transcript(&encoded), Some(transcript));
-    }
-
-    #[test]
-    fn rejects_non_call_text() {
-        assert!(!is_call_transcript("IDFON-ARTIFACT/1\n{}"));
-        assert_eq!(decode_call_transcript("plain text"), None);
-    }
 
     #[test]
     fn played_and_kind_are_optional_for_old_senders() {

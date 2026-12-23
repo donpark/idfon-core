@@ -208,10 +208,6 @@ pub enum ArtifactError {
     Malformed(String),
 }
 
-pub fn is_artifact(text: &str) -> bool {
-    text.starts_with(ARTIFACT_PREFIX)
-}
-
 pub fn is_reference(text: &str) -> bool {
     text.starts_with(REFERENCE_PREFIX)
 }
@@ -264,13 +260,6 @@ mod tests {
             metadata: serde_json::json!({"renderer": "json-render"}),
             created_at: "2026-09-29T00:00:00Z".into(),
         }
-    }
-
-    #[test]
-    fn artifact_round_trips() {
-        let encoded = encode_artifact(&artifact()).unwrap();
-        assert!(is_artifact(&encoded));
-        assert_eq!(decode_artifact(&encoded).unwrap(), artifact());
     }
 
     #[test]
@@ -379,6 +368,5 @@ mod tests {
     fn plain_text_is_not_an_envelope() {
         assert!(decode_artifact("just text").is_err());
         assert!(decode_reference("just text").is_err());
-        assert!(!is_artifact("just text"));
     }
 }

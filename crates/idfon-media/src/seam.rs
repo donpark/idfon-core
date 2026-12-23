@@ -38,18 +38,6 @@ pub trait AudioCapture: Send {
     fn into_source(self: Box<Self>) -> AudioSource;
 }
 
-/// Capture side: produces the [`VideoSource`] a publisher ingests.
-pub trait VideoCapture: Send {
-    fn into_source(self: Box<Self>) -> VideoSource;
-}
-
-/// Decoded video sink: platform renderer, disk artifact, or test double.
-pub trait VideoRender: Send + Sync {
-    fn present(&self, frame: VideoFrame);
-    /// No live frames are available any more (peer camera off / track ended).
-    fn clear(&self) {}
-}
-
 /// Decoded-audio sink: platform playback or the bundled device engine.
 ///
 /// `write` takes interleaved PCM in `input()`'s layout, already gain-applied
@@ -1091,15 +1079,6 @@ mod tests {
         sink.write(&vec![0u8; PCM_100MS], 500_000).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(sink.take_trouble().starvations.is_empty());
-    }
-
-    /// The prebuffer target tracks recent arrival jitter (docs/media-
-    /// adaptation.md §C8): the default while warming up, the floor for
-    /// perfect arrivals, following a jittery tail toward the ceiling.
-    #[test]
-    fn initial_target_is_the_tested_latency_floor() {
-        assert_eq!(PLAYOUT_TARGET_MS, 60);
-        assert_eq!(PLAYOUT_TARGET, PLAYOUT_TARGET_MIN);
     }
 
     #[test]

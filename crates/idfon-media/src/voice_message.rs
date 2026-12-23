@@ -570,24 +570,6 @@ mod tests {
         assert_eq!(encode(&long, 8_000), Err(VoiceMessageError::TooLong));
     }
 
-    /// `cargo test -p idfon-media voice_message -- --ignored --nocapture`:
-    /// the size of a minute of the test signal. With
-    /// `IDFON_VOICE_SAMPLE=<path>` it also writes a 3 s file there, for
-    /// checking other decoders (the agents' voice tools) read it.
-    #[test]
-    #[ignore]
-    fn size_per_minute() {
-        let ogg = encode(&speechlike(16_000, 60.0), 16_000).unwrap();
-        println!(
-            "one minute: {} bytes ({:.1} kbps)",
-            ogg.len(),
-            ogg.len() as f64 * 8.0 / 60_000.0
-        );
-        if let Ok(path) = std::env::var("IDFON_VOICE_SAMPLE") {
-            std::fs::write(path, encode(&speechlike(16_000, 3.0), 16_000).unwrap()).unwrap();
-        }
-    }
-
     #[test]
     fn ogg_crc_matches_the_reference() {
         // CRC-32/OGG ("123456789") = 0x89a1897f.

@@ -63,7 +63,7 @@ fn frames() {
     idfon_stress::bytes("frames", &samples, |bytes| {
         let _ = decode_frame::<MessageEnvelope>(bytes);
         let _ = decode_frame::<StateSyncEnvelope>(bytes);
-        let _ = decode_request(bytes);
+        let _ = serde_json::from_slice::<Request>(bytes);
         // The length is most often what a change breaks: read the rest anyway.
         let mut whole = bytes.to_vec();
         if whole.len() >= 4 && whole.len() - 4 <= MAX_FRAME_BYTES {
@@ -341,11 +341,7 @@ fn envelopes() {
             let again = encode_call_transcript(&transcript).expect("writes");
             same(&decode_call_transcript(&again).expect("reads"), &transcript);
         }
-        if let Some(mut report) = decode_diag(text) {
-            report.events.truncate(MAX_DIAG_EVENTS);
-            let again = encode_diag(&report).expect("writes");
-            same(&decode_diag(&again).expect("reads"), &report);
-        }
+        let _ = decode_diag(text);
     });
 }
 

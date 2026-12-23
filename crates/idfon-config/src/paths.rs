@@ -91,11 +91,6 @@ pub fn config_file() -> PathBuf {
     home().join("config.toml")
 }
 
-/// `<home>/models`.
-pub fn models_dir() -> PathBuf {
-    home().join("models")
-}
-
 /// Makes the directory a socket goes in, if it is missing, for this user
 /// only. Anyone can make a directory in `/tmp`, so one there that another
 /// user owns, or a link, is refused: its owner could put their own socket
