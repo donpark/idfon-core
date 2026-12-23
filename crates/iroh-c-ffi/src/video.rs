@@ -413,6 +413,18 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 /// 250 ms (av.rs), about 8 frames at 30 fps; each held frame keeps a decoder
 /// buffer.
 const EARLY_MAX: usize = 16;
+/// The longest side of a picture shown from a peer. Everything our apps send
+/// is 720x1280 either way round, the shared screen included; this leaves room
+/// for 1080p upright or sideways (1088 lines as encoders pad it). A picture
+/// costs memory by its area, held up to [`EARLY_MAX`] at once and copied out
+/// as RGBA (15 MB at 1920x1920): one 8K rendition from a call member could
+/// take the app down, and everyone's sound with it.
+const MAX_SIDE: u32 = 1_920;
+
+/// Whether a picture this large is shown ([`MAX_SIDE`]).
+fn fits(width: u32, height: u32) -> bool {
+    width <= MAX_SIDE && height <= MAX_SIDE
+}
 
 /// Watch the peer video in `ticket` for the call, handing decoded frames to
 /// the renderer registered with `media_video_set_render_cb(call, ..)`. Replaces
@@ -1244,6 +1256,7 @@ async fn play(
         key.finish()
     };
     let mut path_generation = player.stats().network.map_or(0, |network| network.path_generation);
+    let mut oversized = false;
     while !stop.load(Ordering::Relaxed) {
         let next_due = early.front().map(|(_, due)| tokio::time::Instant::from_std(*due));
         let frame = tokio::select! {
@@ -1367,6 +1380,16 @@ async fn play(
                 None => break,
             }
         };
+        // The catalog's sizes are the peer's word (`ladder`): what was
+        // decoded is what counts. Not shown and not held, so a picture that
+        // was up clears as with the camera off.
+        let (width, height) = (frame.surface.width(), frame.surface.height());
+        if !fits(width, height) {
+            if !std::mem::replace(&mut oversized, true) {
+                tracing::warn!(target: "quality", call = call.id, width, height, "incoming video: picture too large; not shown");
+            }
+            continue;
+        }
         last_frame_at = Instant::now();
         cleared = false;
         let (rendition, decoder) = {
@@ -1536,13 +1559,16 @@ impl Abr {
     }
 }
 
-/// The catalog's video rungs, for the rung policy (which orders them).
+/// The catalog's video rungs, for the rung policy (which orders them), less
+/// those whose picture is too large to show ([`MAX_SIDE`]). A size the
+/// catalog leaves out is checked on the decoded frames.
 fn ladder(catalog: &Option<Arc<Catalog>>) -> Vec<Rung> {
     catalog.as_ref().map_or_else(Vec::new, |catalog| {
         catalog
             .video
             .renditions
             .iter()
+            .filter(|(_, config)| fits(config.coded_width.unwrap_or(0), config.coded_height.unwrap_or(0)))
             .map(|(name, config)| Rung {
                 name: name.clone(),
                 bitrate: config.bitrate,
@@ -1764,6 +1790,44 @@ mod tests {
         assert_eq!(runs(), stopped, "and not after the stop");
         media_video_clear_render_cb(call);
         crate::media::media_call_close(call);
+    }
+
+    /// A call member's catalog names any size it likes: a rung too large to
+    /// show is no rung, and one that says no size is checked as it decodes.
+    #[test]
+    fn a_picture_too_large_is_not_watched() {
+        // Everything our apps send, and 1080p with its padding, either way round.
+        for (width, height) in [(720, 1_280), (1_280, 720), (1_088, 1_920), (1_920, 1_088)] {
+            assert!(fits(width, height), "{width}x{height}");
+        }
+        for (width, height) in [(1_921, 16), (16, 1_921), (3_840, 2_160), (7_680, 4_320)] {
+            assert!(!fits(width, height), "{width}x{height}");
+        }
+        let rung = |width: u32, height: u32, bitrate: u64| {
+            serde_json::json!({
+                "codec": "avc1.42001f", "container": { "kind": "legacy" },
+                "codedWidth": width, "codedHeight": height, "bitrate": bitrate,
+            })
+        };
+        let names = |renditions: serde_json::Value| {
+            let catalog = serde_json::json!({ "video": { "renditions": renditions } });
+            let catalog: Catalog = serde_json::from_value(catalog).expect("a catalog");
+            let rungs = ladder(&Some(Arc::new(catalog)));
+            rungs.into_iter().map(|rung| rung.name).collect::<Vec<_>>()
+        };
+        let mut offered = serde_json::json!({
+            "low": rung(360, 640, 200_000),
+            "high": rung(1_088, 1_920, 2_000_000),
+            "huge": rung(7_680, 4_320, 100_000),
+        });
+        assert_eq!(names(offered.clone()), ["high", "low"], "not the one that is too large");
+        offered["unsaid"] = serde_json::json!({ "codec": "avc1.42001f", "container": { "kind": "legacy" } });
+        assert_eq!(names(offered), ["high", "low", "unsaid"]);
+        let only = serde_json::json!({ "huge": rung(7_680, 4_320, 100_000) });
+        assert!(
+            names(only).is_empty(),
+            "nothing to show: the watch waits, as with no camera"
+        );
     }
 
     /// No renderer, no watch: the empty string says it did not start and the

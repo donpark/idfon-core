@@ -242,6 +242,26 @@ reach, design the authorization first and add a negative test.
   beyond showing a tile. Tests: `a_peers_camera_state_is_one_of_three_words`,
   `the_reader_refuses_a_value_past_the_bound`,
   `a_members_camera_reaches_a_listener_of_the_call`.
+- **A call peer's delay report is bounded before it is unpacked.** The
+  `forward` track (`crates/iroh-c-ffi/src/forward.rs`) is compressed JSON
+  from the peer: without a limit a few kilobytes unpack to gigabytes. The
+  reader refuses a value past 16 KiB. Every reader of a peer's track sets
+  `max_size`; the library's default is none. Test:
+  `a_delay_report_past_the_bound_is_refused`.
+- **No call member's sound can silence the others.** A catalog may name
+  `pcm`, whose floats arrive as the peer wrote them, and members are summed
+  under one limiter: a NaN or a huge sample took its gain, and everyone's
+  voice, with it. Every sample passes `mixer::playable` first (0 for one
+  that is not finite, at most 2.0). Never add a member's audio up before it.
+  Test: `a_members_bad_samples_do_not_silence_the_others`.
+- **A call peer's picture is shown only up to 1920 pixels a side.** Its size
+  is the peer's word: an 8K rendition costs over 100 MB a frame here, which
+  takes the app, and the call's sound, down. `video::ladder` leaves out a rung
+  whose catalog size is larger, and `play` drops a decoded frame that is.
+  Our apps send at most 720x1280 (a shared screen too). Tests:
+  `a_picture_too_large_is_not_watched`,
+  `a_watch_waiting_for_the_camera_survives_the_broadcasts_end` (a larger rung
+  is offered and not shown).
 - **Only a swap token this identity minted adds a stranger, once.** A
   message from someone who isn't a contact becomes a contact without a
   request only through `admit_by_swap` (swaps.rs): the token must be one the

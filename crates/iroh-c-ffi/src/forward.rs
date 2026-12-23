@@ -40,6 +40,10 @@ pub(crate) const TRACK: &str = "rx";
 /// Raising it alone did not bring the report back in the lab; a group per
 /// update did ([`create_track`]).
 const PRIORITY: i8 = 70;
+/// The largest value read from a peer; a call of 64 senders all measured
+/// makes about 11 KB. The read decompresses, so without a bound a few
+/// kilobytes from a peer could unpack to gigabytes here.
+const MAX_BYTES: usize = 16 * 1024;
 /// How often each end publishes what it measured.
 const PERIOD: Duration = Duration::from_millis(200);
 /// A report older than this is not used: the peer stopped measuring (no
@@ -300,14 +304,21 @@ pub(crate) fn spawn_reader(
 }
 
 /// Track [`TRACK`] of the broadcast that serves `subscription` now, read at
-/// [`PRIORITY`].
+/// [`PRIORITY`], refusing a value over [`MAX_BYTES`].
 fn open(
     subscription: &iroh_live::Subscription,
 ) -> Result<iroh_live::json::snapshot::Consumer<Value>, iroh_live::moq_net::Error> {
     let track = subscription.broadcast().track(TRACK)?;
+    Ok(iroh_live::json::snapshot::Consumer::new(track, read_config()))
+}
+
+/// The reader's settings: a value over [`MAX_BYTES`] is refused before it
+/// is parsed (the Security invariant in AGENTS.md).
+fn read_config() -> iroh_live::json::snapshot::consumer::Config {
     let mut config = iroh_live::json::snapshot::consumer::Config::default();
     config.priority = PRIORITY;
-    Ok(iroh_live::json::snapshot::Consumer::new(track, config))
+    config.max_size = Some(MAX_BYTES);
+    config
 }
 
 /// The wait before the track opens again after `failures` failed reads in a
@@ -337,6 +348,24 @@ mod tests {
 
     fn id(seed: u8) -> EndpointId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    #[test]
+    fn a_delay_report_past_the_bound_is_refused() {
+        assert_eq!(read_config().max_size, Some(MAX_BYTES));
+        let worst = Wire {
+            queue_us: 99_000_000,
+            p50_us: 99_000_000,
+            max_us: 99_000_000,
+            frames: 99_999,
+            settling: true,
+        };
+        let value = Value {
+            peers: (1..=64).map(|n| (id(n).to_string(), worst)).collect(),
+            sending_bps: Some(99_000_000),
+        };
+        let size = serde_json::to_string(&value).expect("encodes").len();
+        assert!(size < MAX_BYTES * 3 / 4, "a large call's value fits: {size}");
     }
 
     #[test]
