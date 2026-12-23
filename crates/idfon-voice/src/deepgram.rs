@@ -80,7 +80,7 @@ impl DeepgramEngine {
                 .or_else(|| value.get("stt_stream"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
         })
     }
 
@@ -180,8 +180,13 @@ enum StreamControl {
     Close,
 }
 
+/// How long the stream may take to connect.
+const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Streaming Deepgram STT: a background WS task forwards caller PCM and feeds
-/// partial/final transcripts back. `flush` finalizes the current utterance and
+/// partial/final transcripts back. The task ends with its connection; `push`
+/// and `flush` say so from then on, so the caller opens a new session (the
+/// agent stayed on the call and heard nothing more). `flush` finalizes the current utterance and
 /// returns every final accumulated since the last flush; the connection stays
 /// open across turns.
 pub struct StreamingDeepgramStt {
@@ -195,9 +200,17 @@ pub struct StreamingDeepgramStt {
     pending: String,
 }
 
+impl StreamingDeepgramStt {
+    fn tell(&self, control: StreamControl) -> Result<()> {
+        self.control
+            .send(control)
+            .map_err(|_| anyhow!("the deepgram stream is closed"))
+    }
+}
+
 impl SttSession for StreamingDeepgramStt {
     fn push(&mut self, pcm: &[i16]) -> Result<Vec<TranscriptEvent>> {
-        let _ = self.control.send(StreamControl::Audio(pcm.to_vec()));
+        self.tell(StreamControl::Audio(pcm.to_vec()))?;
         let mut out = Vec::new();
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -209,7 +222,7 @@ impl SttSession for StreamingDeepgramStt {
     }
 
     fn flush(&mut self) -> Result<Option<String>> {
-        let _ = self.control.send(StreamControl::Finalize);
+        let told = self.tell(StreamControl::Finalize);
         let events = &mut self.events;
         // Wait for the `from_finalize` final, bounded so a silent tail cannot
         // stall the turn; whatever already accumulated is returned regardless.
@@ -235,6 +248,10 @@ impl SttSession for StreamingDeepgramStt {
             }
         }
         let text = std::mem::take(&mut self.pending).trim().to_string();
+        if text.is_empty() {
+            // What was heard before the stream closed still counts.
+            told?;
+        }
         Ok((!text.is_empty()).then_some(text))
     }
 
@@ -242,7 +259,9 @@ impl SttSession for StreamingDeepgramStt {
         let _ = self.control.send(StreamControl::Close);
         let task = &mut self.task;
         block_on(async move {
-            let _ = task.await;
+            if tokio::time::timeout(Duration::from_secs(2), &mut *task).await.is_err() {
+                task.abort();
+            }
         });
         Ok(None)
     }
@@ -271,10 +290,14 @@ async fn run_deepgram_stream(
             return;
         }
     };
-    let (mut ws, _) = match builder.connect().await {
-        Ok(pair) => pair,
-        Err(error) => {
+    let (mut ws, _) = match tokio::time::timeout(STREAM_CONNECT_TIMEOUT, builder.connect()).await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) => {
             tracing::warn!(target: "idfon.voice", error = %error, "deepgram stream connect");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(target: "idfon.voice", "deepgram stream connect timed out");
             return;
         }
     };
@@ -430,6 +453,27 @@ impl TtsSession for DeepgramTts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stream ended (never connected, or dropped mid-call): the session
+    /// says so instead of taking audio nobody hears, and keeps what it had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_stream_is_an_error_not_silence() {
+        let (control, gone) = mpsc::unbounded_channel();
+        let (heard, events) = mpsc::unbounded_channel();
+        drop(gone);
+        heard.send(TranscriptEvent::Final("almost done".into())).unwrap();
+        drop(heard);
+        let mut session = StreamingDeepgramStt {
+            control,
+            events,
+            task: tokio::spawn(async {}),
+            pending: String::new(),
+        };
+        assert!(session.push(&[0; 480]).is_err());
+        assert_eq!(session.flush().unwrap().as_deref(), Some("almost done"));
+        assert!(session.flush().is_err());
+        assert!(session.finish().is_ok());
+    }
 
     /// Network smoke test: stream a 24 kHz s16 mono PCM file through the
     /// Deepgram WebSocket and print the transcript.

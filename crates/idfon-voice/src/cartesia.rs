@@ -73,7 +73,7 @@ impl CartesiaTtsEngine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("en")
                 .to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
         })
     }
 

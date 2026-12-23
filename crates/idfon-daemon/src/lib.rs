@@ -2172,22 +2172,20 @@ async fn serve(
             let mut follow_request = request;
             loop {
                 let response = dispatch_with_transport(follow_request.clone(), &store, Some(&transport));
-                if let ResponseBody::Success { result, .. } = &response.body {
-                    if let Some(last) = result
-                        .get("events")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|events| events.last())
-                        .and_then(|event| event.get("cursor"))
-                        .cloned()
-                    {
-                        if let Some(params) = follow_request.params.as_object_mut() {
-                            params.insert("after".into(), last);
-                        }
-                    }
-                }
                 write_frame(&mut stream, &encode_json(&response).map_err(io::Error::other)?).await?;
+                let ResponseBody::Success { result, .. } = &response.body else {
+                    // The same request gets the same refusal (a cursor too
+                    // old): the reader is told once, not four times a second.
+                    break;
+                };
+                // Past the events that did not match too: a follower of a
+                // rare type fell behind the retained history without them.
+                if let (Some(cursor), Some(params)) = (result.get("cursor"), follow_request.params.as_object_mut()) {
+                    params.insert("after".into(), cursor.clone());
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
+            continue;
         }
         if request.method == "daemon.shutdown" {
             let response = success(&request, serde_json::json!({"shutdown": true}));
@@ -7847,12 +7845,18 @@ const MAX_REQUEST_ENVELOPE_BYTES: usize = 16 * 1024;
 /// The dial address kept with a request (JSON text); a longer one is not kept.
 const MAX_REQUEST_ADDR_BYTES: usize = 4 * 1024;
 
-/// An `IDFON-*/N` envelope (a file, call, receipt, card…): the first line
-/// names it. Never held as a contact request.
-fn is_envelope(text: &str) -> bool {
-    let first = text.lines().next().unwrap_or_default().trim_end();
-    first
-        .strip_prefix("IDFON-")
+/// Text with an `IDFON-*/N` envelope (a file, call, receipt, card…) in it.
+/// The apps start one wherever a line ends in a header, so a check of the
+/// first line alone let "hi", then a card, wait as a request and open as the
+/// card later. Never held as a contact request.
+fn has_envelope(text: &str) -> bool {
+    text.lines().any(ends_in_envelope_header)
+}
+
+fn ends_in_envelope_header(line: &str) -> bool {
+    let line = line.trim_end();
+    line.rfind("IDFON-")
+        .and_then(|start| line[start..].strip_prefix("IDFON-"))
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(name, version)| {
             !name.is_empty()
@@ -8062,7 +8066,7 @@ fn hold_contact_request(
     {
         return refuse_unknown_sender(request, identity, envelope, "blocked");
     }
-    if is_envelope(text) {
+    if has_envelope(text) {
         return refuse_unknown_sender(request, identity, envelope, "not text");
     }
     let refuse = |message: &str| {
@@ -11616,7 +11620,8 @@ fn events(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
 /// cursor; without, the newest ones (a caller with no cursor wants where
 /// things stand: the latest cursor, recent history). `more: true` says
 /// matching events were left out: read on with `after` = the last cursor
-/// (`after: ""` reads from the oldest retained).
+/// (`after: ""` reads from the oldest retained). `cursor` is how far the
+/// page read, events that did not match included: `after` for the next one.
 fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize>) -> Response {
     let after = request.params.get("after").and_then(serde_json::Value::as_str);
     let kind = request.params.get("type").and_then(serde_json::Value::as_str);
@@ -11683,7 +11688,15 @@ fn events_page(request: &Request, store: &Arc<Mutex<Store>>, limit: Option<usize
     if !forward {
         events.reverse();
     }
+    let read_to = if more {
+        events.last().map(|event| event.cursor.clone())
+    } else {
+        state.events.last().map(|event| event.cursor.clone())
+    };
     let mut result = serde_json::json!({"events": events});
+    if let Some(cursor) = read_to {
+        result["cursor"] = cursor.into();
+    }
     if more {
         result["more"] = true.into();
     }
@@ -15175,8 +15188,12 @@ mod tests {
             );
         }
         assert!(store.lock().unwrap().contact_requests.is_empty());
-        assert!(!is_envelope("IDFON is great"));
-        assert!(!is_envelope("IDFON-FILE/one"));
+        assert!(!has_envelope("IDFON is great"));
+        assert!(!has_envelope("IDFON-FILE/one"));
+        assert!(has_envelope("hi\nIDFON-FILE/1\nticket=x"));
+        assert!(has_envelope("hi\r\n IDFON-CARD/1 \r\n"));
+        assert!(has_envelope("hi IDFON-FILE/1\nticket=x"));
+        assert!(!has_envelope("we use IDFON-FILE/1 for files"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -17094,6 +17111,51 @@ mod tests {
                 ..
             }
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A page says how far it read, past events of other types too, so a
+    /// follower of a rare type doesn't fall behind the retained history.
+    #[test]
+    fn a_filtered_page_says_how_far_it_read() {
+        let dir = temp_dir("events-read-to");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let event = |number: u64, kind: &str| idfon_protocol::Event {
+            event_id: format!("evt-{number}"),
+            cursor: format!("cur_{number:020}"),
+            r#type: kind.into(),
+            timestamp: now(),
+            identity: "default".into(),
+            data: serde_json::json!({}),
+        };
+        let read = |params: serde_json::Value| match dispatch(
+            Request {
+                version: PROTOCOL_VERSION,
+                id: "read".into(),
+                method: "event.list".into(),
+                params,
+            },
+            &store,
+        )
+        .body
+        {
+            ResponseBody::Success { result, .. } => result,
+            other => panic!("{other:?}"),
+        };
+        store.lock().unwrap().events = Vec::new().into();
+        assert!(read(serde_json::json!({})).get("cursor").is_none(), "nothing read yet");
+        store.lock().unwrap().events = vec![
+            event(1, "message.received"),
+            event(2, "peer.updated"),
+            event(3, "peer.updated"),
+        ]
+        .into();
+        let page = read(serde_json::json!({"type": "message.received"}));
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["cursor"], "cur_00000000000000000003");
+        let page = read(serde_json::json!({"type": "message.received", "after": page["cursor"]}));
+        assert!(page["events"].as_array().unwrap().is_empty());
+        assert_eq!(page["cursor"], "cur_00000000000000000003");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

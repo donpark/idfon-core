@@ -58,7 +58,7 @@ impl ElevenLabsTtsEngine {
                 .unwrap_or(&default_model())
                 .to_string(),
             voice: voice.to_string(),
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
         })
     }
 

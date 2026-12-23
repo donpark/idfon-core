@@ -125,7 +125,7 @@ impl OpenAiCompatEngine {
     pub fn new(profile: Profile) -> Self {
         Self {
             profile,
-            client: reqwest::Client::new(),
+            client: crate::http::client(),
         }
     }
 
