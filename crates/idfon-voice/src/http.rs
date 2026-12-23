@@ -35,16 +35,23 @@ fn limited(connect: std::time::Duration, quiet: std::time::Duration) -> reqwest:
 /// Cap an error body so a giant HTML error page cannot flood the logs.
 pub(crate) fn truncate(text: &str) -> String {
     const MAX: usize = 200;
-    if text.len() <= MAX {
-        return text.to_string();
+    match text.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
     }
-    format!("{}…", &text[..MAX])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_error_page_in_any_language_is_cut_and_not_a_panic() {
+        assert_eq!(truncate("short"), "short");
+        let page = "エラー".repeat(500);
+        assert_eq!(truncate(&page).chars().count(), 201);
+    }
 
     /// A provider that accepts the request and never answers fails the
     /// request instead of holding the call.
