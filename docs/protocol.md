@@ -570,7 +570,7 @@ payload=<base64 of the JSON below>
  "details": {"n": 1, "by": "<account id>", "v": {"kind": "group", "icon": "⛵", "repo": "…"}},
  "photo":   {"n": 0, "by": "", "v": ""},
  "people":  {"<account id>": {"n": 2, "by": "<account id>", "in": true,
-             "card": {"name": "Ann", "endpoint_id": "…", "endpoint_addr": "…", "device_set": "d1.…"}}}}
+             "card": {"n": 1, "name": "Ann", "endpoint_id": "…", "endpoint_addr": "…", "device_set": "d1.…"}}}}
 ```
 
 - One fact each for the name (`v` null: none), the details (`kind` is
@@ -709,6 +709,76 @@ who are not contacts are there, `group_only`); `me` is "You".
   agree after one exchange. Photos and the apps' lists of who was taken out
   are not carried: set the photo again; someone taken out before the update
   whom any device still lists is back in.
+
+#### Additions
+
+These add to, and where they differ replace, what is above.
+
+**Cards.** A card has its own order, apart from the in/out fact:
+`"card": {"n": 1, "name": …, "endpoint_id": …, "endpoint_addr": …, "device_set": …}`.
+`n` is absent (0) for what whoever added the person knew, and counts up each
+time the person restates their own card; only they do. Between two cards the
+greater `n` wins, then one with an address or devices over one without, then
+the bytes. The in/out fact's order is `n`, out before in, `by`: a card never
+restamps it, so a refreshed card cannot bring back someone removed.
+
+**Names.** A card's `name` is only ever what the person calls themselves: a
+device writes a name into its own card and into nobody else's. `Peer.name`
+(what this device's owner calls someone) never enters a state, at
+`room.create`, `room.add` or when an old room is seeded. A member shows by
+short id until their own device has joined and restated its card, which it
+does on joining and with its next change after the update. A state never
+renames a contact; a `group_only` peer takes the name its card says.
+
+**Addresses.** A member's new address or devices reach the others on that
+member's own messages (the envelope's signed `device_set`, as for contacts),
+not through the group's state.
+
+**Tickets.** `room.create` and `room.add` take
+`tickets?: { "<account id>": "<token>" }`. The daemon puts each on the
+group's states to the peer who issued it, and otherwise the newest good
+ticket it has for them. A ticket is never in a state, an event or an error.
+
+**Healing.** Digests are compared on `IDFON-GROUP/2` too: after merging, a
+device whose state differs from the one received sends its own. So a device
+that holds nothing gets the state by sending one with only the `id`, if it
+is in, in the receiver's copy. Per sender and group a device remembers the
+last pair of digests (its own, theirs) it answered and does not answer the
+same pair again; at most one answer a minute.
+
+**Joining.** A device that takes in a group for the first time sends its
+state (with its own card) to every member.
+
+**Methods.**
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `peer.add` | plus `group_only?: true` | makes a `group_only` peer; changes nothing for a contact. Without it, `request.accept` without `conversation`, and a swap make a `group_only` peer a contact |
+| `peer.remove` | as before | someone still in a group this identity holds stays as `group_only` with that group's grants only (`peer.updated`); otherwise as before |
+| `peer.mark_group_only` | `{ peer_ids: [..] }`, each `<account id>` or `<account id>@<identity>` | `{ marked: [..] }`, as sent: every id that is a peer of that identity, in a group or not. Their grants outside groups this identity holds end. Never deletes; `peer.add` makes a contact again |
+| `peer.block`, `peer.unblock` | `peer_id`: an account id (64 hex), never a name | as above; refused otherwise. Both emit `room.call.updated` for each running group call the person is in |
+| `room.leave` | `{ room }` | a group: `{ removed, operation_ids: [..] }`, the sends that tell the others |
+| `room.expect` | as above | also lets this identity's 1:1 messages out to `from` until the expectation ends (used, expired, pushed out). Nothing more of theirs comes in |
+| `message.send` | 1:1 to someone blocked | `capability_denied` |
+
+All `group_only` changes act on one identity's record of the person.
+
+**Events.** `room.created`, `room.updated` and `room.left` always carry `me`
+(an open room too) and `"names": { "<account id>": "<Peer.name>" }` for the
+ids in `by` and `member` this identity has a record of, read before anyone is
+dropped. `names` stays on the device: it is not in what syncs to this
+identity's other devices. One event carries at most 64 changes; a larger
+merge makes several events. `peer.*` events and `peer.list` carry
+`group_only` and `blocked` when true.
+
+**Blocked in a call.** Someone blocked is off the roster of every group call
+here at once and their controls are ignored; the app, no longer listening to
+them, drops them from its audience, so they stop hearing this side.
+Unblocked, they are back at their next refresh.
+
+**Dropped peers.** A `group_only` peer who is in none of this identity's
+groups any more is dropped once the state that tells them has left; it is
+looked for at each group change and at start.
 
 ### Contact requests
 

@@ -310,6 +310,10 @@ and it is never shown as a message. Durable (outbox).
 
 ### Group invite — `IDFON-GROUP/1`
 
+> Replaced by `IDFON-GROUP/2`, which the daemon owns (docs/protocol.md
+> "Groups"). The daemon neither reads nor sends `/1`; what follows is how
+> apps before that worked.
+
 ```
 IDFON-GROUP/1
 payload=<base64 of JSON>

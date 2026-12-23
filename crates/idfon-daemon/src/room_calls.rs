@@ -47,6 +47,11 @@ pub(super) struct RoomCalls {
 }
 
 impl RoomCalls {
+    /// The transport the identities run on, once one is online.
+    pub(super) fn live(&self) -> Option<Arc<TransportMode>> {
+        self.live.clone()
+    }
+
     /// The state machines' time, in ms (join order, refresh, expiry).
     fn now_ms(&mut self) -> u64 {
         self.clock.read(!self.calls.is_empty(), wall_ms(), steady_ms())
@@ -96,7 +101,7 @@ fn key(identity: &str, room_id: &str) -> String {
     format!("{identity}:{room_id}")
 }
 
-fn unique_key(prefix: &str) -> String {
+pub(super) fn unique_key(prefix: &str) -> String {
     // carried-state: scope=process, ends=process exit; only makes keys unique, steers nothing
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -141,7 +146,7 @@ fn steady_ms() -> u64 {
 
 /// This identity's peer id as other members see it (the sender id on its
 /// messages): the cap's tie-break.
-fn self_peer(state: &Store, identity: &str) -> String {
+pub(super) fn self_peer(state: &Store, identity: &str) -> String {
     state
         .identities
         .iter()
@@ -201,13 +206,37 @@ fn apply(state: &mut Store, identity: &str, call: &RoomCall, effects: Vec<Effect
 /// used to stay, heard and hearing, until they expired minutes later.
 /// Call [`flush_live`] after, outside the store lock.
 pub(super) fn members_changed(state: &mut Store, room: &idfon_protocol::Room) {
+    let blocked: Vec<&String> = room
+        .members
+        .iter()
+        .filter(|member| crate::groups::is_blocked(state, &room.identity, member))
+        .collect();
     let Some(call) = state.room_calls.calls.get_mut(&key(&room.identity, &room.id)) else {
         return;
     };
     let before = call_json(call, false);
-    let effects = call.keep_only(|peer| room.members.iter().any(|member| member == peer));
+    let effects = call.keep_only(|peer| {
+        room.members.iter().any(|member| member == peer) && !blocked.iter().any(|member| *member == peer)
+    });
     let call = call.clone();
     apply(state, &room.identity, &call, effects, Some(before));
+}
+
+/// The block list changed: whoever is blocked now is out of every running
+/// call's roster here at once (`room.call.updated`), so the app stops
+/// playing them and, no longer listening to them, drops them from its
+/// audience: they stop hearing this side too. Someone unblocked is back at
+/// their next refresh. Call [`flush_live`] after, outside the store lock.
+pub(super) fn blocks_changed(state: &mut Store) {
+    let rooms: Vec<idfon_protocol::Room> = state
+        .rooms
+        .iter()
+        .filter(|room| state.room_calls.calls.contains_key(&key(&room.identity, &room.id)))
+        .cloned()
+        .collect();
+    for room in rooms {
+        members_changed(state, &room);
+    }
 }
 
 /// This identity leaves the room: it leaves its call too. Returns whether
@@ -309,6 +338,11 @@ pub(super) fn on_received(
     // The control must travel on its own room's channel, from one of its members.
     if conversation != Some(room.id.as_str()) || !room.members.iter().any(|member| member == sender) {
         tracing::warn!(target: "idfon.daemon", room = %room.id, sender = %sender, "room call control from outside the room; ignored");
+        return true;
+    }
+    // Blocked: not in the call here, heard or hearing. Taken without a
+    // word, like their messages.
+    if crate::groups::is_blocked(state, identity, sender) {
         return true;
     }
     let now = state.room_calls.now_ms();
@@ -677,7 +711,6 @@ mod tests {
     /// Expected to fail until a block is known here and holds in a group's
     /// call (fix/group-membership, DESIGN.md).
     #[test]
-    #[ignore = "expected to fail: a blocked member is in the group call's roster"]
     fn a_blocked_member_is_not_in_the_group_call() {
         let dir = std::env::temp_dir().join(format!("idfond-room-blocked-{}", wall_ms()));
         let mut state = Store::load(&dir).unwrap();
@@ -689,6 +722,7 @@ mod tests {
             identity: identity.into(),
             peer_id: "bob".into(),
             blocked_at: "0".into(),
+            name: None,
         });
         let me = LocalJoin {
             ticket: "t".into(),
@@ -704,6 +738,65 @@ mod tests {
         let call = &state.room_calls.calls[&key(identity, "r-1")];
         let heard: Vec<&String> = call.members.keys().collect();
         assert_eq!(heard, ["cy"], "the app plays only whom this identity has not blocked");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Blocking someone mid-call takes them off the roster at once, with a
+    /// `room.call.updated` for the app (which then stops listening to them,
+    /// and so drops them from its audience); unblocked, their next refresh
+    /// brings them back without rejoining.
+    #[test]
+    fn a_block_during_a_call_takes_them_off_the_roster_at_once() {
+        let dir = std::env::temp_dir().join(format!("idfond-room-block-live-{}", wall_ms()));
+        let mut state = Store::load(&dir).unwrap();
+        let identity = crate::DEFAULT_IDENTITY;
+        let mut group = room("r-1", true);
+        group.members = vec!["bob".into(), "cy".into()];
+        state.rooms.push(group.clone());
+        let me = LocalJoin {
+            ticket: "t".into(),
+            addr: None,
+            audio_codec: None,
+        };
+        call_for(&mut state, identity, &group).join(me, wall_ms(), || "call-1".into());
+        let hear = |state: &mut Store, member: &str, at: u64| {
+            let mut control = RoomCallControl::bare(RoomCallAction::Join, "r-1", "call-1", at);
+            control.ticket = Some(format!("ticket-{member}"));
+            on_received(state, identity, member, Some("r-1"), &control.encode());
+        };
+        hear(&mut state, "bob", 1);
+        hear(&mut state, "cy", 1);
+        let roster = |state: &Store| -> Vec<String> {
+            state.room_calls.calls[&key(identity, "r-1")]
+                .members
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let updates = |state: &Store| {
+            state
+                .events
+                .iter()
+                .filter(|event| event.r#type == "room.call.updated")
+                .count()
+        };
+        assert_eq!(roster(&state), ["bob", "cy"]);
+        let before = updates(&state);
+        state.blocked_senders.push(crate::BlockedSender {
+            identity: "*".into(),
+            peer_id: "bob".into(),
+            blocked_at: "0".into(),
+            name: None,
+        });
+        blocks_changed(&mut state);
+        assert_eq!(roster(&state), ["cy"]);
+        assert_eq!(updates(&state), before + 1, "the app hears of it");
+        hear(&mut state, "bob", 2);
+        assert_eq!(roster(&state), ["cy"], "and his controls change nothing");
+        state.blocked_senders.clear();
+        blocks_changed(&mut state);
+        hear(&mut state, "bob", 3);
+        assert_eq!(roster(&state), ["bob", "cy"], "unblocked: back at his next control");
         let _ = std::fs::remove_dir_all(dir);
     }
 

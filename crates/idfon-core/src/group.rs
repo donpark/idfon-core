@@ -70,9 +70,15 @@ pub struct Details {
     pub repo: Option<String>,
 }
 
-/// How to reach a member who isn't a contact: what their own card says.
+/// How to reach a member who isn't a contact: what their own card says. The
+/// greater card wins, by `n`, then by its bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Card {
+    /// How often the person themself restated it; 0: what whoever added
+    /// them knew (never a name: only the person says what they are called). Its own order, apart from in or out: a new address or name
+    /// never puts back someone taken out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub n: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,13 +157,33 @@ impl<T: Serialize + Default + PartialEq> Fact<T> {
     }
 }
 
-impl Person {
-    /// The order's last word is the value's bytes, so two facts with one
-    /// stamp and different values still end as the same one everywhere.
-    pub fn beats(&self, other: &Self) -> bool {
-        (self.stamp.n, !self.is_in, &self.stamp.by, bytes(&self.card))
-            > (other.stamp.n, !other.is_in, &other.stamp.by, bytes(&other.card))
+impl Card {
+    /// Whether it says how to reach them.
+    fn reaches(&self) -> bool {
+        self.endpoint_id.is_some() || self.device_set.is_some()
     }
+
+    /// By `n`; then one that says how to reach them before one that
+    /// doesn't (a device that never knew the address must not wipe it for
+    /// everyone); then the bytes.
+    fn beats(&self, other: &Self) -> bool {
+        (self.n, self.reaches(), bytes(self)) > (other.n, other.reaches(), bytes(other))
+    }
+}
+
+impl Person {
+    /// In or out: the count, out before in, then the author.
+    pub fn beats(&self, other: &Self) -> bool {
+        (self.stamp.n, !self.is_in, &self.stamp.by) > (other.stamp.n, !other.is_in, &other.stamp.by)
+    }
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl GroupState {
@@ -281,16 +307,37 @@ impl GroupState {
         if self.people.len() >= MAX_PEOPLE && !self.people.contains_key(member) {
             return Err(Refused::Full);
         }
+        // What they said of themselves outlasts what an adder knows.
+        let said = self
+            .people
+            .get(member)
+            .map(|was| was.card.clone())
+            .filter(|was| was.n > 0);
         let person = Person {
             stamp: self.next(by),
             is_in: true,
-            card,
+            card: said.unwrap_or(card),
         };
         self.people.insert(member.into(), person);
         Ok(vec![Change::Added {
             member: member.into(),
             by: by.into(),
         }])
+    }
+
+    /// `member` restates their own card (a new name, address or devices):
+    /// one above the card they had. False when nothing differs.
+    pub fn restate_card(&mut self, member: &str, mut card: Card) -> bool {
+        let Some(person) = self.people.get_mut(member) else {
+            return false;
+        };
+        card.n = person.card.n;
+        if person.card == card || bytes(&card).len() > MAX_CARD_BYTES {
+            return false;
+        }
+        card.n = person.card.n.saturating_add(1);
+        person.card = card;
+        true
     }
 
     /// `by` takes `member` out, or leaves (`by == member`).
@@ -373,14 +420,25 @@ impl GroupState {
             self.photo = theirs.photo.clone();
         }
         for (id, person) in &theirs.people {
-            if person.stamp.n > ceiling {
+            let Some(mine) = self.people.get_mut(id) else {
+                if person.stamp.n <= ceiling && person.card.n <= ceiling {
+                    if person.is_in {
+                        changes.push(Change::Added {
+                            member: id.clone(),
+                            by: person.stamp.by.clone(),
+                        });
+                    }
+                    self.people.insert(id.clone(), person.clone());
+                }
+                continue;
+            };
+            if person.card.n <= ceiling && person.card.beats(&mine.card) {
+                mine.card = person.card.clone();
+            }
+            if person.stamp.n > ceiling || !person.beats(mine) {
                 continue;
             }
-            let mine = self.people.get(id);
-            if mine.is_some_and(|mine| !person.beats(mine)) {
-                continue;
-            }
-            match (mine.is_some_and(|mine| mine.is_in), person.is_in) {
+            match (mine.is_in, person.is_in) {
                 (false, true) => changes.push(Change::Added {
                     member: id.clone(),
                     by: person.stamp.by.clone(),
@@ -388,7 +446,8 @@ impl GroupState {
                 (true, false) => changes.push(gone(id, &person.stamp.by)),
                 _ => {}
             }
-            self.people.insert(id.clone(), person.clone());
+            mine.stamp = person.stamp.clone();
+            mine.is_in = person.is_in;
         }
         let dropped = self.trim();
         changes.retain(|change| match change {
@@ -591,7 +650,7 @@ mod tests {
                 if let Some(copy) = devices[at].copy.as_mut() {
                     let other = ids[rng.below(count)].clone();
                     let before = copy.clone();
-                    match rng.below(7) {
+                    match rng.below(8) {
                         0 => drop(copy.set_name(&me, Some(format!("name-{}", rng.below(5))))),
                         1 => drop(copy.set_photo(&me, format!("photo-{}", rng.below(3)))),
                         2 => {
@@ -604,6 +663,7 @@ mod tests {
                         }
                         3 | 4 => drop(copy.put_in(&me, &other, card(&other))),
                         5 => drop(copy.take_out(&me, &other)),
+                        6 => drop(copy.restate_card(&me, card(&format!("{me}-{}", rng.below(4))))),
                         _ => drop(copy.take_out(&me, &me)),
                     }
                     let mut state = copy.clone();
@@ -778,11 +838,22 @@ mod tests {
         };
         for index in 0..4 {
             if rng.chance(70) {
-                let person = Person {
+                let mut person = Person {
                     stamp: stamp(rng),
                     is_in: rng.chance(60),
                     card: card(&format!("c{}", rng.below(2))),
                 };
+                person.card.n = rng.below(2) as u64;
+                match rng.below(4) {
+                    0 => {
+                        person.card = Card {
+                            n: person.card.n,
+                            ..Card::default()
+                        }
+                    }
+                    1 => person.card.endpoint_id = Some(format!("e{}", rng.below(2))),
+                    _ => {}
+                }
                 state.people.insert(format!("p{index}"), person);
             }
         }
@@ -906,6 +977,24 @@ mod tests {
         ann.set_name("ann", Some("Regatta".into())).unwrap();
         bob.merge(&ann, CEILING);
         assert_eq!(bob.name.v.as_deref(), Some("Regatta"));
+    }
+
+    /// Two devices seed the same room and only one knows a member's
+    /// address: it is kept, whichever way they merge.
+    #[test]
+    fn a_seed_without_an_address_does_not_wipe_one() {
+        let knows = Card {
+            endpoint_id: Some("e-cy".into()),
+            endpoint_addr: Some("addr".into()),
+            ..Card::default()
+        };
+        let seeded = |card: Card| GroupState::seeded("r", None, Details::default(), [("cy".to_string(), card)]);
+        let (mut ann, mut bob) = (seeded(knows.clone()), seeded(Card::default()));
+        let theirs = bob.clone();
+        bob.merge(&ann, CEILING);
+        ann.merge(&theirs, CEILING);
+        assert_eq!(ann, bob);
+        assert_eq!(ann.people["cy"].card, knows);
     }
 
     /// A state goes over the wire whole and comes back the same; one past a

@@ -453,6 +453,37 @@ reach, design the authorization first and add a negative test.
   its calls (`next_client`). Tests:
   `an_identity_that_did_not_start_is_tried_again`,
   `running_out_of_descriptors_does_not_end_the_daemon`.
+- **A group's members are what its state says, on every device.** A group
+  (`r_` + 32 hex) has one state (`idfon_core::group`, daemon `groups.rs`)
+  that every member merges the same way, so two changes at once end the same
+  everywhere. The daemon asks it who may write: someone out is refused for
+  good, someone not named yet is told to try again, and a state is believed
+  only from a member (or, for a device that holds nothing, from a contact or
+  an expected inviter that lists it). Turning out and losing the group's
+  grants and queued chat are one save, and a restart puts them in step. Open
+  rooms get none of this. Tests: `copies_end_equal_whatever_the_order_repeats_and_losses`,
+  `out_of_a_group_is_out_of_its_chat`, `only_a_member_writes_in_a_group`,
+  `two_renames_at_once_end_the_same_everywhere`,
+  `someone_just_added_is_asked_to_try_again_and_one_taken_out_is_refused_for_good`,
+  `after_a_restart_the_facts_the_grants_and_the_sends_agree`,
+  `an_open_room_gets_no_membership_gate`.
+- **A private nickname never leaves the device.** `Peer.name` is not written
+  into a group's state (create, add, seeding), and the `names` of room events
+  are not synced to other devices. Tests:
+  `a_private_nickname_never_enters_a_group_state`,
+  `a_large_merge_makes_bounded_events_and_names_stay_on_the_device`.
+- **A block holds in the daemon.** One list for every identity: a blocked
+  contact's messages are taken and dropped, nothing 1:1 goes to them, and in
+  a group call they are off the roster at once. Tests:
+  `a_blocked_contact_is_not_heard_and_not_written_to`,
+  `a_blocked_member_is_not_in_the_group_call`,
+  `a_block_during_a_call_takes_them_off_the_roster_at_once`.
+- **Nothing a group sends can loop or grow without end.** Healing answers
+  are limited per sender and group (once a minute, never the same pair of
+  digests twice), a ticket goes only to its issuer, and only the newest state
+  waits for someone offline. Tests: `copies_that_cannot_agree_go_quiet`,
+  `a_ticket_goes_only_on_the_envelope_to_its_issuer`,
+  `only_the_newest_state_waits_and_one_too_large_changes_nothing`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that
