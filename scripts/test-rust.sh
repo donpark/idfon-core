@@ -13,11 +13,9 @@ cargo clippy -p idfon-voice --features gateway --all-targets -- -D warnings
 # so it must exist before the workspace build.
 cargo build --release -p iroh-c-ffi
 
-# Workspace crates (protocol, daemon, CLI, media, client).
+# Every workspace crate, the C-FFI (iroh-c-ffi) included: its media tests run
+# one at a time in real time, about four minutes.
 cargo test --workspace "$@"
-
-# The C-FFI cdylib's own lib tests: IPC client FFI.
-cargo test -p iroh-c-ffi --lib "$@"
 
 # The adaptation model simulator (feature-gated, so the workspace run skips it).
 cargo test -p idfon-adapt --features sim "$@"
