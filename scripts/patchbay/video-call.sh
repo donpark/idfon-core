@@ -33,7 +33,10 @@
 # every EVERY seconds, as a camera flip rebuilds the capture session);
 # --grant MIN:MAX (a's uplink waits MIN-MAX ms for a send slot
 # whenever it was idle, as a phone asks its cell for airtime: 18:24 LTE,
-# 5:11 5G; adds to --cond); --start RUNG:BPS (both sides start from a kept
+# 5:11 5G; adds to --cond); --downlink MBIT:BUFFER_MS (one queue for all b
+# receives, as a home router's); --download FROM:TO (b downloads over TCP as
+# fast as it goes from FROM to TO seconds in: with --downlink, what another
+# transfer on the phone does to the call); --start RUNG:BPS (both sides start from a kept
 # earlier call, e.g. low:125000); --cell CARRIER/SCENARIO [--cell-start MS] (side a
 # on a recorded 5G phone link, e.g. tmobile/driving, from MS into the trace;
 # needs cell-setup; use --cond wifi --jitter-ms 0 --loss-pct 0, so the trace

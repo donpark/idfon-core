@@ -7,6 +7,7 @@ import Foundation
 /// failure (download, verification, Core ML load) falls back. A download that failed is tried again by itself, less
 /// and less often (`retryDelay`), until the pack is in. Once loaded, `onReady` hands the codec to the app,
 /// which registers its callbacks with the media stack. `remove()` deletes the pack when the user turns it off.
+/// `hold` keeps every download, a refresh too, off the network while a call is on.
 public actor LiquidCodecService {
     public enum State: Sendable, Equatable {
         case absent
@@ -29,23 +30,28 @@ public actor LiquidCodecService {
     private var failures = 0
     private let base: URL
     private let directory: URL
-    private let fetch: LiquidPackFetch?
+    private let session: URLSession
+    private let fetch: LiquidPackFetch
     private let onReady: @Sendable (LiquidCallCodec) async -> Void
     private let onState: @Sendable (State) -> Void
 
     /// - Parameters:
-    ///   - fetch: how the pack's files download, for one that goes on while the app is suspended (iOS).
+    ///   - session: what asks for the pack's manifest.
+    ///   - fetch: how the pack's files download, for one that goes on while the app is suspended (iOS); by default
+    ///     only while the app runs.
     ///   - onReady: called once per successful load (register the callbacks here; keep `codec` alive).
     ///   - onState: every state change, for UI; may be called from any task.
     public init(
         base: URL = LiquidModelStore.defaultPackURL, directory: URL = LiquidModelStore.defaultDirectory,
-        fetch: LiquidPackFetch? = nil,
+        session: URLSession = LiquidModelStore.session, fetch: LiquidPackFetch? = nil,
         onReady: @escaping @Sendable (LiquidCallCodec) async -> Void,
         onState: @escaping @Sendable (State) -> Void = { _ in }
     ) {
         self.base = base
         self.directory = directory
+        self.session = session
         self.fetch = fetch
+            ?? LiquidPackFetch(root: directory.deletingLastPathComponent(), configuration: LiquidPackFetch.foreground)
         self.onReady = onReady
         self.onState = onState
         self.state = .absent
@@ -70,16 +76,20 @@ public actor LiquidCodecService {
 
     public var isReady: Bool { codec != nil }
 
+    /// Whether downloads wait (`LiquidPackFetch.hold`): on for as long as any call is on.
+    public nonisolated func hold(_ on: Bool) { fetch.hold(on) }
+    public nonisolated var isHeld: Bool { fetch.isHeld }
+
     private func start() -> Task<LiquidCallCodec, Error> {
         if let task { return task }
         retry?.cancel()
         retry = nil
-        let base = base, directory = directory, fetch = fetch
+        let base = base, directory = directory, session = session, fetch = fetch
         let task = Task<LiquidCallCodec, Error> {
             do {
                 if !LiquidModelStore.isInstalled(at: directory) {
                     set(.downloading(0))
-                    try await LiquidModelStore.install(from: base, to: directory, files: fetch) { fraction in
+                    try await LiquidModelStore.install(from: base, to: directory, session: session, files: fetch) { fraction in
                         Task { await self.set(.downloading(fraction)) }
                     }
                     failures = 0
@@ -139,8 +149,17 @@ public actor LiquidCodecService {
     }
 
     private func startRefresh() {
-        let base = base, directory = directory
-        refresh = Task.detached(priority: .background) { try? await LiquidModelStore.install(from: base, to: directory) }
+        // One at a time: a second would wait for the same files (a load that failed and is tried again).
+        guard refresh == nil else { return }
+        let base = base, directory = directory, session = session, fetch = fetch
+        refresh = Task.detached(priority: .background) {
+            try? await LiquidModelStore.install(from: base, to: directory, session: session, files: fetch)
+            await self.refreshed()
+        }
+    }
+
+    private func refreshed() {
+        if removal == nil { refresh = nil }
     }
 
     /// Stop any download or refresh, delete the pack (and anything staged), and go back to `.absent`. The next

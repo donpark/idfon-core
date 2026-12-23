@@ -2178,6 +2178,78 @@ Measure first — everything below needs the same instrumentation to prove out.
       in the hundreds of ms say the old pump cut her audio; few late
       wake-ups with her audio still choppy say the cause is elsewhere.
 
+34. **A download beside a call: ours waits (2026-12-22).** A 4:52 test call
+    on Wi-Fi: one side's picture was poor from the start and took about three
+    minutes to get good. The LiquidCodec pack (150 MB) came in on the
+    viewer's phone during the first half minute, at some 30 Mbit/s. The round
+    trip went from 10 to 260-450 ms, both videos fell to 100 kbps, and the
+    audio ran dry about a dozen times, once in the 30 s after it.
+    - The download is an HTTPS connection of its own, so no priority inside
+      the call's QUIC connection reaches it. The two meet in the router's
+      queue, before the phone, and a TCP download fills whatever is there.
+    - Lab (patchbay, Wi-Fi, 30 Mbit/s into b, a download from 0 to 40 s;
+      `--downlink 30:300 --download 0:40`; the 300 ms rows with a download
+      are six calls, the others one each):
+
+      | Router's queue | Download | Round trip | a's video | b's audio dry |
+      |---|---|---|---|---|
+      | 300 ms | none | 8 ms | 2 Mbps at 23 s | 0 |
+      | 300 ms | 0-40 s | 241-287 ms | 100 kbps from 6 s on | 3-6 times |
+      | 30 ms | 0-40 s | 38 ms | 2 Mbps at 27 s | 0 |
+
+      So the download does it, and only where the router queues deeply. A
+      phone can't tell which kind it is behind.
+    - **Ours waits.** `LiquidPackFetch.hold` pauses the pack's files while any
+      call is on (idfon-home `docs/liquidcodec.md`).
+    - **Others' can't be held** (a system update, another person's download
+      on the same Wi-Fi). After one the climb from 100 kbps to 2 Mbps takes
+      45 s in the lab: 3 s until the path reads clear, then 8% a second.
+    - **Tried and left out: a quick climb back** (40% a second to where the
+      call started, or to what the path had just carried). Every version had
+      to guess whose queue it had been, and guessed wrong somewhere:
+      - after any deep drop, to 85% of what the path carried for the 10 s
+        before it: the simulator's audio starved 11% more behind a 500 kbps
+        limit and 32% more behind a bursty one, which lets a burst of any
+        rate through;
+      - after a queue that stood 3 s with the video on its floor: 2 Mbps was
+        back in 30 s, not 45, but at 150 kbps, where our own queue takes that
+        long to drain, it fired in every simulated call and audio starved
+        9-14% more;
+      - only if the queue also stood 12 s and then went at once: no misfire
+        in 640 simulated calls on ten links of 120-300 kbps, and none of
+        three lab calls with the download fired either. The viewer's delay is
+        read against its least in the last 30 s, so a download that long
+        becomes the baseline, and its end reads as a small step.
+      The climb is slow because it feels its way: it never measures how much
+      room there is. A measured probe would serve every call's start as well
+      (23 s to 2 Mbps on a clear link), and needs no guess about the queue.
+    - **How others do it** (read 2026-12-22):
+      - Zoom, Meet and Teams each took more than 25 s to recover their
+        uplink after 30 s at 250 kbps, in a [2021 study](https://arxiv.org/pdf/2105.13478).
+        Its authors suspect Zoom probes with redundant (FEC) packets.
+      - WebRTC [probes](https://webrtchacks.com/probing-webrtc-bandwidth-probing-why-and-how-in-gcc/)
+        at 3 and 6 times the start rate, then doubles while the measured rate
+        keeps up. Its probe after a large drop is mostly an experiment. A
+        Jitsi fork that probes at twice the estimate, and only while nothing
+        reads congested, [reports](https://github.com/enna-systems/jitsi-videobridge/pull/2)
+        9 s instead of 33 s after 30 s at 300 kbps.
+      - [FBRA](https://arxiv.org/pdf/1310.1582) probes with FEC, so a probe
+        that overshoots helps repair what it broke.
+      - [SQP](https://arxiv.org/pdf/2207.11857) (Google's AR streaming) needs
+        no extra bytes: it sends each video frame as a short paced burst and
+        reads the room from how far apart its packets arrive. A rate limiter
+        that lets bursts through still fools it, until the delay rises.
+      - [Vidaptive](https://arxiv.org/pdf/2309.16869) found WebRTC's occasional
+        padding made no difference, and pads all the time instead.
+      - Its WebRTC baseline took 18 s from 500 kbps to 2 Mbps. Ours takes
+        about as long from 450 kbps, so half of our 45 s is the way up from
+        100 kbps: how far the rate falls matters as much as how fast it climbs.
+      - Routers that mark packets as a queue forms (ECN, L4S) keep it short:
+        35.5% less delay at the 95th percentile in [one lab study](https://arxiv.org/html/2607.23767v1),
+        for 42% less throughput. A mark says the queue is over a threshold,
+        [not how much room is left](https://arxiv.org/html/2612.09183), and the
+        slow router has to do the marking.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.
