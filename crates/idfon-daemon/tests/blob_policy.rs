@@ -7,13 +7,24 @@ use std::time::Duration;
 
 use idfon_core::affinity::Paths;
 use idfon_daemon::blob_serve::{PolicedBlobs, SMALL_BLOB_BYTES};
-use iroh::{endpoint::presets, protocol::Router, tls::CaTlsConfig, Endpoint, RelayMap, RelayMode, RelayUrl};
+use iroh::{
+    endpoint::{presets, Builder},
+    protocol::Router,
+    tls::CaTlsConfig,
+    Endpoint, RelayMap, RelayMode, RelayUrl,
+};
 use iroh_blobs::{store::mem::MemStore, Hash, ALPN as BLOBS_ALPN};
 
 const HOLD: Duration = Duration::from_millis(500);
 
+/// Plain iroh, not idfon's builder: on this Mac only, as every test.
+#[expect(clippy::disallowed_methods, reason = "plain iroh is what this tests")]
+fn plain() -> Builder {
+    idfon_core::relay::loopback_only(Endpoint::builder(presets::Minimal))
+}
+
 async fn relay_only(map: &RelayMap) -> Endpoint {
-    Endpoint::builder(presets::Minimal)
+    plain()
         .relay_mode(RelayMode::Custom(map.clone()))
         .ca_tls_config(CaTlsConfig::insecure_skip_verify())
         .clear_ip_transports()

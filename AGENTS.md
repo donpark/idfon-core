@@ -585,6 +585,11 @@ same way.
   diagnostics are markers to a user-configured monitor, and control surfaces
   are tier-approved over iroh. If a change would add a new party to the table,
   update that table first.
+- Tests listen on 127.0.0.1 only: `.cargo/config.toml` sets
+  `IDFON_TEST_LOOPBACK` for everything cargo runs (idfon-sdk and idfon-edge
+  too), and `tls::builder()` obeys it. Otherwise macOS asks about every new
+  test binary. Clippy refuses `iroh::Endpoint::builder`; a test that needs
+  plain iroh wraps it in `relay::loopback_only`.
 - Rust: `cargo test -p <crate>`, `cargo check --workspace --all-targets`, and
   `pnpm lint` (`pnpm fmt --check`, then `cargo clippy --workspace --all-targets
   -- -D warnings`; `pnpm test` runs it first). Fix a clippy warning rather than

@@ -1454,7 +1454,7 @@ mod tests {
 
     /// Direct on loopback: tests never use a public relay.
     fn no_relay() {
-        crate::relay::test_on_loopback();
+        crate::relay::test_without_relay();
     }
 
     #[test]

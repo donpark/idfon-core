@@ -147,10 +147,15 @@ pub fn builder() -> Builder {
 
 /// [`builder`] with `key_exchange` instead of the configured one.
 pub fn builder_with(key_exchange: KeyExchange) -> Builder {
-    Endpoint::builder(presets::Empty)
+    #[expect(clippy::disallowed_methods, reason = "the one every other endpoint starts from")]
+    let builder = Endpoint::builder(presets::Empty)
         .crypto_provider(crypto_provider(key_exchange))
         .min_relay_protocol_version(RelayProtocolVersion::V3)
-        .relay_map_only(true)
+        .relay_map_only(true);
+    if crate::relay::on_loopback() {
+        return crate::relay::loopback_only(builder);
+    }
+    builder
 }
 
 /// The key exchange group `conn`'s handshake settled on; `None` before the

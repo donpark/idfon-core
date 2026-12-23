@@ -214,7 +214,7 @@ mod tests {
     use idfon_core::transport::IrohTransport;
 
     fn no_relay() {
-        idfon_core::relay::test_on_loopback();
+        idfon_core::relay::test_without_relay();
     }
 
     fn temp_dir(name: &str) -> PathBuf {

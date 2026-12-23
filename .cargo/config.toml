@@ -10,3 +10,6 @@ rustflags = ["-A", "unexpected_cfgs"]
 # a build without this env leaves stale objects that make ld warn
 # "built for newer macOS version than being linked".
 MACOSX_DEPLOYMENT_TARGET = "15.0"
+# Tests listen on 127.0.0.1 only, so the macOS firewall has nothing to ask
+# about each new test binary (idfon-core `relay::on_loopback`).
+IDFON_TEST_LOOPBACK = "1"

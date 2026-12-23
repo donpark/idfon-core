@@ -12,7 +12,7 @@ use std::{sync::Arc, time::Duration};
 use idfon_core::affinity::{self, Paths};
 use idfon_core::direct_gate::DirectGate;
 use iroh::{
-    endpoint::{presets, Connection},
+    endpoint::{presets, Builder, Connection},
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, RelayMap, RelayMode,
 };
@@ -21,8 +21,14 @@ const ALPN: &[u8] = b"idfon-test/direct-gate/0";
 const OBSERVE: Duration = Duration::from_secs(3);
 const UPGRADE: Duration = Duration::from_secs(15);
 
+/// Plain iroh, not idfon's builder: on this Mac only, as every test.
+#[expect(clippy::disallowed_methods, reason = "plain iroh is what this tests")]
+fn plain() -> Builder {
+    idfon_core::relay::loopback_only(Endpoint::builder(presets::Minimal))
+}
+
 async fn endpoint(map: &RelayMap, gate: Option<&Arc<DirectGate>>) -> Endpoint {
-    let mut builder = Endpoint::builder(presets::Minimal)
+    let mut builder = plain()
         .relay_mode(RelayMode::Custom(map.clone()))
         .ca_tls_config(CaTlsConfig::insecure_skip_verify())
         .alpns(vec![ALPN.to_vec()]);

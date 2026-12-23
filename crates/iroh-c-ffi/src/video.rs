@@ -1782,7 +1782,7 @@ mod tests {
         let _guard = crate::util::MEDIA_TEST_GUARD
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        idfon_core::relay::test_on_loopback();
+        idfon_core::relay::test_without_relay();
         let call = crate::media::media_call_open(c"video".into());
         assert_eq!(media_video_set_render_cb(call, std::ptr::null(), ignore_frame), 0);
         // Nobody to reach: each run ends by itself.

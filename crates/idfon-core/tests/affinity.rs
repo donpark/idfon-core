@@ -5,17 +5,23 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use idfon_core::affinity::{self, NoPath, Paths, Pin, NO_ALLOWED_PATH};
 use iroh::{
-    endpoint::{presets, Connection},
+    endpoint::{presets, Builder, Connection},
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl,
 };
 
 const ALPN: &[u8] = b"idfon-test/affinity/0";
 
+/// Plain iroh, not idfon's builder: on this Mac only, as every test.
+#[expect(clippy::disallowed_methods, reason = "plain iroh is what this tests")]
+fn plain() -> Builder {
+    idfon_core::relay::loopback_only(Endpoint::builder(presets::Minimal))
+}
+
 /// Connects two endpoints over loopback with no relay: only direct paths.
 async fn direct_pair() -> (Endpoint, Endpoint, Connection, Connection) {
     let bind = || {
-        Endpoint::builder(presets::Minimal)
+        plain()
             .relay_mode(RelayMode::Disabled)
             .alpns(vec![ALPN.to_vec()])
             .bind()
@@ -29,7 +35,7 @@ async fn direct_pair() -> (Endpoint, Endpoint, Connection, Connection) {
 /// Connects two relay-only endpoints through the local relay: only a relay path.
 async fn relay_pair(map: &RelayMap) -> (Endpoint, Endpoint, Connection, Connection) {
     let bind = || {
-        Endpoint::builder(presets::Minimal)
+        plain()
             .relay_mode(RelayMode::Custom(map.clone()))
             .ca_tls_config(CaTlsConfig::insecure_skip_verify())
             .clear_ip_transports()

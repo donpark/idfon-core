@@ -1,0 +1,4 @@
+disallowed-methods = [
+  { path = "iroh::Endpoint::builder", reason = "use idfon_core::relay::endpoint_builder(); a test that needs plain iroh binds 127.0.0.1 itself, or the macOS firewall asks about it" },
+  { path = "iroh::Endpoint::bind", reason = "use idfon_core::relay::endpoint_builder()" },
+]
