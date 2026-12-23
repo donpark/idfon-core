@@ -371,6 +371,14 @@ reach, design the authorization first and add a negative test.
   first, or is in `ANSWERED_WITHOUT_SAVING`; time-bound call signals never
   wait for a save. Test:
   `a_retry_is_not_answered_as_done_while_the_state_is_unsaved`.
+- **The relay enrollment revokes only entries it made.** `relay_admitted`
+  (relay_auth.rs) holds what this daemon created at the relay, never an entry
+  it found there: an agent's, made by hand for years, went away with the
+  contact. Without the relay's list a pass changes nothing. A change to the
+  known remotes wakes it, so no path that adds an endpoint needs its own
+  call. Tests: `only_entries_this_daemon_made_are_revoked`,
+  `nothing_changes_at_the_relay_without_its_list`,
+  `people_and_devices_that_come_in_a_message_wake_the_enrollment`.
 - **Every remote-reachable handler checks who is asking.** A new ALPN, side
   channel, envelope or RPC reachable from a peer states its attacker (stranger,
   contact, ticket holder) and its authorization next to the code, keys that

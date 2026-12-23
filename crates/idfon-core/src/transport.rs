@@ -135,9 +135,13 @@ impl InboundLimits {
 pub struct KnownRemotes(RwLock<HashSet<EndpointId>>);
 
 impl KnownRemotes {
-    /// Replaces the list.
-    pub fn set(&self, remotes: impl IntoIterator<Item = EndpointId>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = remotes.into_iter().collect();
+    /// Replaces the list; whether that changed it.
+    pub fn set(&self, remotes: impl IntoIterator<Item = EndpointId>) -> bool {
+        let remotes: HashSet<EndpointId> = remotes.into_iter().collect();
+        let mut known = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let changed = *known != remotes;
+        *known = remotes;
+        changed
     }
 
     pub fn contains(&self, remote: &EndpointId) -> bool {

@@ -29,6 +29,10 @@ const DEFAULT_LEASE_DAYS: u64 = 30;
 /// Maintenance cadence. Only needs to beat the lease half-life; mutations
 /// poke the loop for immediacy.
 const TICK: Duration = Duration::from_secs(6 * 60 * 60);
+/// The first wait after a pass that failed; each further one doubles it, up to
+/// [`RETRY_MAX`]. A new contact is off the relay until a pass works.
+const RETRY_FIRST: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reuse a minted token until this long before its server-side expiry
 /// (re-minting for every call would grow the server's token table forever).
@@ -45,6 +49,14 @@ fn notify() -> Arc<Notify> {
 /// code and from tests with no runtime; wakes coalesce.
 pub fn poke() {
     notify().notify_one();
+}
+
+/// Whether a wake is waiting, taken with the question.
+#[cfg(test)]
+pub fn take_poke() -> bool {
+    let notify = notify();
+    let waiting = std::pin::pin!(notify.notified());
+    waiting.enable()
 }
 
 /// Opt-in: `IDFON_RELAY_ENROLL_URL` is the relay-auth owner API base, e.g.
@@ -113,8 +125,8 @@ fn desired_endpoints(identities: &[Identity], peers: &[Peer]) -> BTreeMap<String
 
 /// What stops being admitted: tracked endpoints that fell out of the desired
 /// set (peer removed, device removed, identity deleted — including removals
-/// that arrived via state sync). Only ids this daemon tracked are touched;
-/// entries created by ops or other owners are never revoked from here.
+/// that arrived via state sync). Only ids this daemon tracked are touched:
+/// the entries it made. Those of ops or other owners are never revoked here.
 fn stale_endpoints(admitted: &BTreeSet<String>, desired: &BTreeMap<String, String>) -> Vec<String> {
     admitted
         .iter()
@@ -139,6 +151,32 @@ struct Signer {
     /// The identity's transport endpoint id (what connects to the relay).
     endpoint: String,
     key: IdentityKey,
+}
+
+/// The relay understood and said no: asking again soon gets the same answer.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// An answer other than success as an error, a [`Refused`] when it is final.
+fn unsuccessful(what: &str, status: reqwest::StatusCode, value: &serde_json::Value) -> anyhow::Error {
+    let message = format!("{what}: {status} {value}");
+    if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+        Refused(message).into()
+    } else {
+        anyhow!(message)
+    }
+}
+
+fn is_refused(error: &anyhow::Error) -> bool {
+    error.is::<Refused>()
 }
 
 struct Client {
@@ -204,7 +242,7 @@ impl Client {
             .call(reqwest::Method::POST, "/owner/challenge", Some(&challenge), None)
             .await?;
         if !status.is_success() {
-            return Err(anyhow!("owner challenge refused: {status} {value}"));
+            return Err(unsuccessful("owner challenge", status, &value));
         }
         let nonce = value
             .get("nonce")
@@ -226,7 +264,7 @@ impl Client {
             .call(reqwest::Method::POST, "/owner/enroll", Some(&enroll), None)
             .await?;
         if !status.is_success() {
-            return Err(anyhow!("owner enroll refused: {status} {value}"));
+            return Err(unsuccessful("owner enroll", status, &value));
         }
         let token = value
             .get("token")
@@ -272,7 +310,7 @@ impl Client {
                 self.token.lock().await.take();
                 continue;
             }
-            return Err(anyhow!("admit {endpoint}: {status} {value}"));
+            return Err(unsuccessful(&format!("admit {endpoint}"), status, &value));
         }
     }
 
@@ -307,7 +345,7 @@ impl Client {
             {
                 return Ok(false);
             }
-            return Err(anyhow!("revoke {endpoint}: {status} {value}"));
+            return Err(unsuccessful(&format!("revoke {endpoint}"), status, &value));
         }
     }
 
@@ -338,7 +376,7 @@ impl Client {
                 self.token.lock().await.take();
                 continue;
             }
-            return Err(anyhow!("list entries: {status} {value}"));
+            return Err(unsuccessful("list entries", status, &value));
         }
     }
 }
@@ -387,15 +425,29 @@ fn snapshot(store: &Arc<Mutex<Store>>) -> Snapshot {
     }
 }
 
-fn persist_admitted(store: &Arc<Mutex<Store>>, admitted: &BTreeSet<String>) -> Result<()> {
-    let mut state = store.lock().expect("store mutex poisoned");
-    state.relay_admitted = admitted.iter().cloned().collect();
-    let data_dir = state.data_dir.clone();
-    state
-        .save(&data_dir)
-        .map_err(|error| anyhow!("save relay_admitted: {error}"))
+/// Records that `endpoint`'s entry is ours to revoke. Saved at once: an entry
+/// not on record is never revoked, and lapses only with its lease.
+fn track(store: &Arc<Mutex<Store>>, admitted: &mut BTreeSet<String>, endpoint: &str) {
+    if admitted.insert(endpoint.to_owned()) {
+        persist_admitted(store, admitted);
+    }
 }
 
+fn untrack(store: &Arc<Mutex<Store>>, admitted: &mut BTreeSet<String>, endpoint: &str) {
+    if admitted.remove(endpoint) {
+        persist_admitted(store, admitted);
+    }
+}
+
+fn persist_admitted(store: &Arc<Mutex<Store>>, admitted: &BTreeSet<String>) {
+    let mut state = store.lock().expect("store mutex poisoned");
+    state.relay_admitted = admitted.iter().cloned().collect();
+    state.save_or_warn();
+}
+
+/// One pass: admit what is wanted and lapses, revoke what we admitted and is
+/// no longer wanted. An error is one worth another pass soon; what the relay
+/// refuses is logged and left to the next tick.
 async fn reconcile(client: &Client, store: &Arc<Mutex<Store>>, owner: &mut Option<Signer>) -> Result<()> {
     let snapshot = snapshot(store);
     if snapshot.signers.is_empty() {
@@ -403,6 +455,7 @@ async fn reconcile(client: &Client, store: &Arc<Mutex<Store>>, owner: &mut Optio
     }
     // Owner authority: the first identity whose key the relay trusts as an
     // issuer. Remembered across ticks (the token cache lives in the client).
+    let mut unreachable = None;
     if owner.is_none() {
         for signer in &snapshot.signers {
             match client.owner_token(signer).await {
@@ -410,13 +463,18 @@ async fn reconcile(client: &Client, store: &Arc<Mutex<Store>>, owner: &mut Optio
                     *owner = Some(signer.clone());
                     break;
                 }
-                Err(error) => {
+                Err(error) if is_refused(&error) => {
                     tracing::debug!(target: "idfon.daemon", identity = %signer.identity, error = %error, "not a relay issuer");
                 }
+                // Offline, or the relay is down: it may be one.
+                Err(error) => unreachable = Some(error),
             }
         }
     }
     let Some(signer) = owner.clone() else {
+        if let Some(error) = unreachable {
+            return Err(error);
+        }
         tracing::info!(target: "idfon.daemon", "relay enrollment skipped: no local identity key is listed in IDFON_RELAY_ISSUERS");
         return Ok(());
     };
@@ -424,26 +482,38 @@ async fn reconcile(client: &Client, store: &Arc<Mutex<Store>>, owner: &mut Optio
     // Top-up rule: skip an upsert while the server-side lease is still long.
     // Keeps hand-made multi-year entries (infra agents) from collapsing to our
     // lease, and turns the loop into "extend before it lapses".
-    let leases = client.leases(&signer).await.unwrap_or_default();
-    let top_up_below = now_ms() + client.lease_days * 24 * 60 * 60 * 1000 / 2;
+    // Without the list this pass can tell neither what lapses nor whose an
+    // entry is, so it does nothing.
+    let leases = client.leases(&signer).await.inspect_err(|error| {
+        if is_refused(error) {
+            // No longer an issuer: look for one again.
+            *owner = None;
+        }
+    })?;
+    let now = now_ms();
+    let top_up_below = now + client.lease_days * 24 * 60 * 60 * 1000 / 2;
 
-    let mut admitted = snapshot.admitted.clone();
+    let mut admitted = snapshot.admitted;
+    let mut failed = 0;
     for (endpoint, label) in &snapshot.desired {
         // /owner/enroll already keeps the bootstrapping endpoint alive with an
         // owner-role entry; upserting it here would downgrade it to caller.
         if *endpoint == signer.endpoint {
-            admitted.insert(endpoint.clone());
+            track(store, &mut admitted, endpoint);
             continue;
         }
-        if leases.get(endpoint).is_some_and(|expires| *expires > top_up_below) {
-            admitted.insert(endpoint.clone());
+        let lease = leases.get(endpoint).copied().filter(|expires| *expires > now);
+        if lease.is_some_and(|expires| expires > top_up_below) {
             continue;
         }
         match client.admit(&signer, endpoint, label).await {
-            Ok(()) => {
-                admitted.insert(endpoint.clone());
-            }
+            // An entry that was there without us (an ops entry for an agent
+            // that is a contact too) is kept from lapsing, not taken over:
+            // removing the contact must not cut the agent off the relay.
+            Ok(()) if lease.is_some() => {}
+            Ok(()) => track(store, &mut admitted, endpoint),
             Err(error) => {
+                failed += u32::from(!is_refused(&error));
                 tracing::warn!(target: "idfon.daemon", endpoint = %endpoint, error = %error, "relay admission upsert failed");
             }
         }
@@ -451,23 +521,33 @@ async fn reconcile(client: &Client, store: &Arc<Mutex<Store>>, owner: &mut Optio
 
     for endpoint in stale_endpoints(&admitted, &snapshot.desired) {
         match client.revoke(&signer, &endpoint).await {
-            Ok(true) => {
-                admitted.remove(&endpoint);
-            }
+            Ok(true) => untrack(store, &mut admitted, &endpoint),
             Ok(false) => {
                 tracing::info!(target: "idfon.daemon", endpoint = %endpoint, "relay entry owned by another identity; leaving it");
-                admitted.remove(&endpoint);
+                untrack(store, &mut admitted, &endpoint);
             }
             Err(error) => {
+                failed += u32::from(!is_refused(&error));
                 tracing::warn!(target: "idfon.daemon", endpoint = %endpoint, error = %error, "relay revocation failed; will retry");
             }
         }
     }
 
-    if admitted != snapshot.admitted {
-        persist_admitted(store, &admitted)?;
+    if failed > 0 {
+        return Err(anyhow!("{failed} relay entries not updated"));
     }
     Ok(())
+}
+
+/// How long until the next pass, unless a change wakes the loop first.
+/// `failures` counts the failed passes in a row.
+fn next_pass(failures: u32) -> Duration {
+    match failures {
+        0 => TICK,
+        _ => RETRY_FIRST
+            .saturating_mul(1u32.checked_shl(failures - 1).unwrap_or(u32::MAX))
+            .min(RETRY_MAX),
+    }
 }
 
 /// Spawn the maintenance loop. No-op unless `IDFON_RELAY_ENROLL_URL` is set.
@@ -484,14 +564,18 @@ pub fn spawn(store: Arc<Mutex<Store>>) {
             }
         };
         let notify = notify();
-        let mut interval = tokio::time::interval(TICK);
         let mut owner: Option<Signer> = None;
+        let mut failures = 0;
         loop {
-            if let Err(error) = reconcile(&client, &store, &mut owner).await {
-                tracing::warn!(target: "idfon.daemon", error = %error, "relay enrollment reconcile failed");
+            match reconcile(&client, &store, &mut owner).await {
+                Ok(()) => failures = 0,
+                Err(error) => {
+                    failures += 1;
+                    tracing::warn!(target: "idfon.daemon", error = %error, failures, "relay enrollment failed; will retry");
+                }
             }
             tokio::select! {
-                _ = interval.tick() => {}
+                _ = tokio::time::sleep(next_pass(failures)) => {}
                 _ = notify.notified() => {}
             }
         }
@@ -686,6 +770,147 @@ mod tests {
             }
         });
         (base, captured)
+    }
+
+    /// `serve` with the answers in the order they are given.
+    fn serve_in_order(mut script: Vec<(u16, String)>) -> (String, Captured) {
+        script.reverse();
+        serve(script)
+    }
+
+    /// What a sign-in as the owner is answered with.
+    fn signed_in() -> Vec<(u16, String)> {
+        let far = now_ms() + 60 * 60 * 1000;
+        vec![
+            (200, r#"{"nonce":"0011","expires":0}"#.to_owned()),
+            (200, format!(r#"{{"token":"tok","expires":{far}}}"#)),
+        ]
+    }
+
+    /// The relay's list: each endpoint with the days its lease has left.
+    fn entries(list: &[(&str, u64)]) -> (u16, String) {
+        let entries: Vec<serde_json::Value> = list
+            .iter()
+            .map(|(id, days)| {
+                serde_json::json!({"endpoint_id": id, "lease_expires": now_ms() + days * 24 * 60 * 60 * 1000})
+            })
+            .collect();
+        (200, serde_json::json!({ "entries": entries }).to_string())
+    }
+
+    fn ok() -> (u16, String) {
+        (200, "{}".to_owned())
+    }
+
+    /// The method and the path of what the relay was asked past the sign-in.
+    fn asked(captured: &Captured) -> Vec<String> {
+        captured
+            .lock()
+            .expect("captured")
+            .iter()
+            .skip(2)
+            .map(|(method, path, body)| {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                match body["endpoint_id"].as_str() {
+                    Some(endpoint) => format!("{method} {endpoint}"),
+                    None => format!("{method} {path}"),
+                }
+            })
+            .collect()
+    }
+
+    /// A store whose identity has an endpoint, with these contacts.
+    fn store_with(name: &str, contacts: &[&str]) -> (Arc<Mutex<Store>>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("idfond-relay-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = Store::load(&dir).expect("store");
+        state.identities[0].endpoint_id = Some("11".repeat(32));
+        for contact in contacts {
+            state.peers.push(peer(contact, contact, contact, Vec::new()));
+        }
+        (Arc::new(Mutex::new(state)), dir)
+    }
+
+    /// An entry that was there without us stays when the contact goes: it may
+    /// be an agent's, made by hand for years. Only ours is revoked.
+    #[tokio::test]
+    async fn only_entries_this_daemon_made_are_revoked() {
+        let (made, long, short) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        let (store, dir) = store_with("ours", &[&made, &long, &short]);
+        let mut script = signed_in();
+        script.push(entries(&[(&long, 3650), (&short, 2)]));
+        script.extend([ok(), ok()]);
+        script.push(entries(&[(&made, 30), (&long, 3650), (&short, 30)]));
+        script.push(ok());
+        let (base, captured) = serve_in_order(script);
+        let client = Client::new(base, 30).expect("client");
+        let mut owner = None;
+        reconcile(&client, &store, &mut owner).await.expect("first pass");
+        assert_eq!(
+            asked(&captured),
+            [
+                "GET /owner/entries".to_owned(),
+                format!("POST {made}"),
+                format!("POST {short}"),
+            ],
+            "the short lease is kept from lapsing, the long one left alone"
+        );
+        let saved = Store::load(&dir).expect("saved").relay_admitted;
+        assert_eq!(saved, ["11".repeat(32), made.clone()], "on record as ours");
+
+        store.lock().expect("store").peers.clear();
+        reconcile(&client, &store, &mut owner).await.expect("second pass");
+        assert_eq!(asked(&captured)[4..], [format!("DELETE /owner/entries/{made}")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Without the relay's list nothing is known about whose an entry is, so
+    /// nothing is touched, and the pass is one to try again.
+    #[tokio::test]
+    async fn nothing_changes_at_the_relay_without_its_list() {
+        let (kept, gone) = ("aa".repeat(32), "bb".repeat(32));
+        let (store, dir) = store_with("no-list", &[&kept]);
+        store.lock().expect("store").relay_admitted = vec![gone];
+        let mut script = signed_in();
+        script.push((502, "{}".to_owned()));
+        let (base, captured) = serve_in_order(script);
+        let client = Client::new(base, 30).expect("client");
+        assert!(reconcile(&client, &store, &mut None).await.is_err());
+        assert_eq!(asked(&captured), ["GET /owner/entries"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Until a pass works a new contact is off the relay: a failed one is an
+    /// error, tried again within minutes, not at the next tick six hours on.
+    /// What the relay refuses is final and waits for the tick.
+    #[tokio::test]
+    async fn a_failed_pass_is_tried_again_soon() {
+        let contact = "aa".repeat(32);
+        let (store, dir) = store_with("retry", &[&contact]);
+        let pass = async |script: Vec<(u16, String)>| {
+            let (base, _) = serve_in_order(script);
+            let client = Client::new(base, 30).expect("client");
+            reconcile(&client, &store, &mut None).await
+        };
+        assert!(
+            pass(vec![(503, "{}".to_owned())]).await.is_err(),
+            "the relay is restarting"
+        );
+        let refusal = |error: &str| (403, serde_json::json!({ "error": error }).to_string());
+        assert!(pass(vec![refusal("not an issuer")]).await.is_ok());
+        let mut admit_fails = signed_in();
+        admit_fails.extend([entries(&[]), (500, "{}".to_owned())]);
+        assert!(pass(admit_fails).await.is_err());
+        let mut admit_refused = signed_in();
+        admit_refused.extend([entries(&[]), refusal("entry belongs to another identity")]);
+        assert!(pass(admit_refused).await.is_ok());
+        assert_eq!(store.lock().expect("store").relay_admitted, ["11".repeat(32)]);
+
+        let minutes = |failures| next_pass(failures).as_secs() / 60;
+        assert_eq!(next_pass(0), TICK);
+        assert_eq!([1, 2, 3, 4].map(minutes), [1, 2, 4, 8]);
+        assert_eq!([7, 33, u32::MAX].map(minutes), [60, 60, 60]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn signer() -> Signer {

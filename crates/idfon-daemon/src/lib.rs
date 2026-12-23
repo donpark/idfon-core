@@ -1664,15 +1664,21 @@ impl Store {
     }
 
     /// The same peers' messages take the known lane: a stranger's streams
-    /// can't hold them up.
+    /// can't hold them up. The relay must let the same endpoints in, so a
+    /// change here also wakes the enrollment, however it came: an RPC, a
+    /// synced event, a swap, or a contact's new device in their message.
     fn refresh_known_remotes(&self) {
         let Some(KnownRemoteLists(manager)) = &self.known_remotes else {
             return;
         };
+        let mut changed = false;
         for identity in &self.identities {
-            manager
+            changed |= manager
                 .known_remotes(&identity.id)
                 .set(self.peer_endpoints(&identity.id));
+        }
+        if changed {
+            relay_auth::poke();
         }
     }
 
@@ -2845,11 +2851,6 @@ fn merge_state_events(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state event"))?;
     let data_dir = state.data_dir.clone();
     state.save(&data_dir)?;
-    if added > 0 {
-        // Synced peer/identity changes can add or drop endpoints to admit
-        // (idfon-edge/docs/relay-auth.md §6).
-        relay_auth::poke();
-    }
     Ok(added)
 }
 
@@ -5273,19 +5274,6 @@ fn not_saved(request: &Request, error: &io::Error) -> Response {
     )
 }
 
-/// Mutations that change which endpoints the relay should admit
-/// (`relay_auth`, idfon-edge/docs/relay-auth.md §6); they poke the enrollment loop.
-const RELAY_ENROLL_MUTATIONS: &[&str] = &[
-    "peer.add",
-    "request.accept",
-    "peer.update",
-    "peer.device.add",
-    "peer.device.update",
-    "peer.device.remove",
-    "peer.remove",
-    "event.merge",
-];
-
 fn dispatch(request: Request, store: &Arc<Mutex<Store>>) -> Response {
     let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
     dispatch_with_transport(request, store, Some(&transport))
@@ -5348,7 +5336,7 @@ fn dispatch_with_transport(
         }
     }
 
-    let response = match request.method.as_str() {
+    match request.method.as_str() {
         "message.receive" => receive_message(&request, store),
         "message.send" => send_message(&request, store, transport),
         "room.create" => room_create(&request, store, transport),
@@ -5581,15 +5569,7 @@ fn dispatch_with_transport(
             format!("unknown method '{}'", request.method),
             false,
         ),
-    };
-    // Relay auto-enrollment: re-sync admission after mutations. Wakes coalesce
-    // in the maintenance task, so this stays cheap on hot paths.
-    if matches!(&response.body, ResponseBody::Success { .. })
-        && RELAY_ENROLL_MUTATIONS.contains(&request.method.as_str())
-    {
-        relay_auth::poke();
     }
-    response
 }
 
 /// The request's `identity` param, `default` when absent.
@@ -19454,6 +19434,44 @@ mod tests {
         assert!(gate.is_allowed(&own_ipad));
     }
 
+    /// The relay lets in only endpoints it was told of. A person a swap adds
+    /// and a contact's new device both come in a message, not an RPC of ours,
+    /// and were off the relay until the enrollment's next tick, hours later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn people_and_devices_that_come_in_a_message_wake_the_enrollment() {
+        no_relay();
+        let don = IntroNode::new("wake-enrollment");
+        let manager = Arc::new(idfon_core::transport::TransportManager::bind(None, None).await.unwrap());
+        don.store.lock().unwrap().known_remotes = Some(KnownRemoteLists(Arc::clone(&manager)));
+        let endpoint = || iroh::SecretKey::generate().public().to_string();
+        let jane = idfon_core::IdentityKey::generate();
+        let (phone, ipad) = (endpoint(), endpoint());
+        let sign = |version: u64, endpoints: &[String]| {
+            idfon_core::devices::DeviceSet::sign(&jane, version, endpoints)
+                .unwrap()
+                .encode()
+        };
+        let first = sign(100, std::slice::from_ref(&phone));
+
+        let shown = don.rpc("contact.export", serde_json::json!({"swap": true}));
+        let link = idfon_protocol::vcf::add_link_from_str(shown["link"].as_str().unwrap()).unwrap();
+        let mut greeting = from_device(&jane, &phone, &phone, Some(&first), "m1");
+        greeting.params["swap"] = link.swap.into();
+        greeting.params[REMOTE_ADDR_PARAM] =
+            serde_json::to_string(&EndpointAddr::new(phone.parse::<iroh::EndpointId>().unwrap()))
+                .unwrap()
+                .into();
+        relay_auth::take_poke();
+        assert!(dispatch(greeting, &don.store).ok);
+        assert_eq!(don.peer(&jane.peer_id()).endpoint_id.as_ref(), Some(&phone));
+        assert!(relay_auth::take_poke(), "a swap added her");
+
+        let second = sign(101, &[phone.clone(), ipad.clone()]);
+        assert!(dispatch(from_device(&jane, &phone, &phone, Some(&second), "m2"), &don.store).ok);
+        assert!(don.peer(&jane.peer_id()).knows_endpoint(&ipad));
+        assert!(relay_auth::take_poke(), "her iPad is new");
+    }
+
     /// A save puts the identity's contacts (every device) and own devices,
     /// and nobody else, in its known lane: their messages can't be held up
     /// behind strangers' streams.
@@ -19493,6 +19511,8 @@ mod tests {
         store.save(&dir).unwrap();
         assert!(!known.contains(&phone) && !known.contains(&mac));
         assert!(known.contains(&own_ipad));
+        // Only a change wakes the relay enrollment, not every save.
+        assert!(!known.set([own_ipad]) && known.set([own_ipad, phone]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
