@@ -79,6 +79,9 @@ strip = "symbols"
 #   blind, and every path is Backup, which noq sends on all at once, the relay's
 #   included. WARNING: Regression Zone. A 2026-12-11 call froze a phone's stats this
 #   way; check with iroh's `accepted_connection_selects_the_dialers_path`.
+#   On Android a network change redials a lost relay connection at once instead of
+#   after the backoff that grew while there was no network, up to 16 s
+#   (`REDIAL_ON_NETWORK_CHANGE`; the other platforms take it with their next release).
 # - netwatch (donpark/net-tools, branch idfon-0.20 on netwatch 0.20.3): a handover's new
 #   interface state is read 100 ms into the burst of network messages instead of 250 ms
 #   after it stops (docs/media-adaptation.md item 20). WARNING: Regression Zone. Stock
@@ -89,10 +92,10 @@ strip = "symbols"
 # Keep idfon-sdk's and idfon-edge's [patch] on the same revs: they build these
 # crates by path.
 [patch.crates-io]
-iroh = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
-iroh-base = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
-iroh-dns = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
-iroh-relay = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
+iroh = { git = "https://github.com/donpark/iroh", rev = "f65e7274fb86e1f7fd1b409ab393f15a96f33a5b" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "f65e7274fb86e1f7fd1b409ab393f15a96f33a5b" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "f65e7274fb86e1f7fd1b409ab393f15a96f33a5b" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "f65e7274fb86e1f7fd1b409ab393f15a96f33a5b" }
 noq = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
 noq-proto = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
 noq-udp = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }

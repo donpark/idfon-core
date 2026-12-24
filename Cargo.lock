@@ -2567,7 +2567,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/donpark/iroh?rev=15412467f5023c80a00b870a7b3847df693877e6#15412467f5023c80a00b870a7b3847df693877e6"
+source = "git+https://github.com/donpark/iroh?rev=f65e7274fb86e1f7fd1b409ab393f15a96f33a5b#f65e7274fb86e1f7fd1b409ab393f15a96f33a5b"
 dependencies = [
  "axum",
  "backon",
@@ -2618,7 +2618,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/donpark/iroh?rev=15412467f5023c80a00b870a7b3847df693877e6#15412467f5023c80a00b870a7b3847df693877e6"
+source = "git+https://github.com/donpark/iroh?rev=f65e7274fb86e1f7fd1b409ab393f15a96f33a5b#f65e7274fb86e1f7fd1b409ab393f15a96f33a5b"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2715,7 +2715,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/donpark/iroh?rev=15412467f5023c80a00b870a7b3847df693877e6#15412467f5023c80a00b870a7b3847df693877e6"
+source = "git+https://github.com/donpark/iroh?rev=f65e7274fb86e1f7fd1b409ab393f15a96f33a5b#f65e7274fb86e1f7fd1b409ab393f15a96f33a5b"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -2937,7 +2937,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/donpark/iroh?rev=15412467f5023c80a00b870a7b3847df693877e6#15412467f5023c80a00b870a7b3847df693877e6"
+source = "git+https://github.com/donpark/iroh?rev=f65e7274fb86e1f7fd1b409ab393f15a96f33a5b#f65e7274fb86e1f7fd1b409ab393f15a96f33a5b"
 dependencies = [
  "blake3",
  "bytes",

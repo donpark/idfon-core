@@ -1642,24 +1642,32 @@ fn close_unused_sessions(plane: &MediaPlane, identity: &str, peers: &BTreeSet<En
 /// never the path selection. Whoever else used it has no audio over it
 /// either. `call` is for the log.
 fn drop_dead_session(plane: &MediaPlane, peer: EndpointId, call: u64) {
+    close_sessions(plane, peer, call, "no open path", link_dead);
+}
+
+/// Closes the open sessions with `peer` whose connection is `unfit`, so the
+/// next dial makes a new one. `call` and `why` are for the log.
+fn close_sessions(
+    plane: &MediaPlane,
+    peer: EndpointId,
+    call: u64,
+    why: &'static str,
+    unfit: impl Fn(&iroh::endpoint::Connection) -> bool,
+) {
     use iroh::Watcher;
-    let dead: Vec<iroh_live::Session> = plane
-        .node
-        .sessions()
-        .get()
-        .into_iter()
-        .filter(|session| session.peer() == peer)
-        .filter(|session| session.connection().close_reason().is_none() && link_dead(session.connection()))
-        .collect();
-    for session in dead {
+    let sessions = plane.node.sessions().get().into_iter();
+    for session in sessions.filter(|session| session.peer() == peer) {
+        if session.connection().close_reason().is_some() || !unfit(session.connection()) {
+            continue;
+        }
         tracing::info!(
             target: "idfon.media",
             call,
             peer = %peer.fmt_short(),
-            "a session to the peer has no open path; closing it so the dial makes a new one"
+            "closing a session to the peer so the dial makes a new one: {why}"
         );
         session.close(moq_net::SessionError::Cancel.into());
-        session.connection().close(0u32.into(), b"no open path");
+        session.connection().close(0u32.into(), why.as_bytes());
     }
 }
 
@@ -2991,6 +2999,9 @@ pub(crate) struct LegRetry {
     /// show. The next attempt keeps reading as playing; only a failure of its
     /// own says reconnecting.
     pub(crate) refresh: bool,
+    /// The last attempt ended without a network ([`offline`]): the next one
+    /// leaves the session it had, also when the network is back by then.
+    pub(crate) cut_off: bool,
     /// The publisher replaced its audio during this leg ([`offer_replaced`]):
     /// the codec the call's invite named is out of date, and the publisher's
     /// own order (its chosen codec first) says what to play.
@@ -3601,6 +3612,17 @@ fn start_listen_leg(
                 if attempt > 1 && !std::mem::take(&mut leg.refresh) {
                     call.set_sub_state(SUB_RECONNECTING);
                 }
+                // The session from before an outage goes too: the far side
+                // may have closed it meanwhile, a close that never got here,
+                // and a setup over it waits out 8 s. Our dial also answers
+                // the one the far side may have waiting.
+                if std::mem::take(&mut leg.cut_off) || (attempt > 1 && offline(&session.endpoint)) {
+                    wait_for_network(&session.endpoint, &thread_stop).await;
+                    if thread_stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    close_sessions(&session, ticket.peer(), call.id, "from before the outage", |_| true);
+                }
                 let res = subscribe_decode_once(
                     &call,
                     session.clone(),
@@ -3706,6 +3728,44 @@ fn stop_subscriber(mut subscriber: Subscriber) {
 async fn wait_for_stop(stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether `addr` holds an address another device could answer to. Without a
+/// network an endpoint has none, or only loopback.
+fn has_network(addr: &EndpointAddr) -> bool {
+    addr.ip_addrs().any(|addr| !addr.ip().is_loopback())
+}
+
+/// Whether this device has no network, so a dial could only be lost: QUIC then
+/// waits up to 2 s before it sends again, and every later dial of the peer
+/// joins the one that waits. A relay-only endpoint never lists an address, so
+/// it can't tell. Android only for now: the other platforms take it with their
+/// next release.
+fn offline(endpoint: &Endpoint) -> bool {
+    cfg!(target_os = "android") && !has_network(&endpoint.addr()) && !idfon_core::relay::resolve().only
+}
+
+/// Waits until this device has a network, or for `stop`. The endpoint lists a
+/// new address once its sockets are on the new network, so a dial from then on
+/// gets out.
+async fn wait_for_network(endpoint: &Endpoint, stop: &AtomicBool) {
+    use iroh::Watcher;
+    let mut addrs = endpoint.watch_addr();
+    if has_network(&addrs.get()) {
+        return;
+    }
+    tracing::info!(target: "idfon.media", "no network: the redial waits for one");
+    let back = async {
+        while !has_network(&addrs.get()) {
+            if addrs.updated().await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = back => tracing::info!(target: "idfon.media", "the network is back"),
+        _ = wait_for_stop(stop) => {}
     }
 }
 
@@ -4525,7 +4585,10 @@ async fn subscribe_decode_once(
     };
     // Its LiquidCodec decodes run inline here: they belong to this call's record.
     let result = crate::health::in_call(call.id, res).await;
-    if result.is_err() && redial {
+    // Without a network the session stays until there is one: closed now, a
+    // video watch would dial at once, into nothing.
+    leg.cut_off = result.is_err() && offline(&session.endpoint);
+    if result.is_err() && redial && !leg.cut_off {
         if let Some(peer_session) = used_session.take() {
             tracing::info!(
                 target: "idfon.media",
@@ -5716,6 +5779,32 @@ mod tests {
         }
         leg.refresh = false;
         assert_eq!(leg.retry_backoff(), ms(200), "and counts for nothing");
+    }
+
+    /// Offline an endpoint lists nothing but loopback: that is no network to
+    /// dial from, and a hang-up ends the wait for one.
+    #[tokio::test]
+    async fn a_redial_waits_for_a_network_until_the_call_ends() {
+        let id = iroh::SecretKey::generate().public();
+        let at = |addr: &str| iroh::EndpointAddr::new(id).with_ip_addr(addr.parse().unwrap());
+        assert!(!super::has_network(&iroh::EndpointAddr::new(id)));
+        assert!(!super::has_network(&at("127.0.0.1:1")) && !super::has_network(&at("[::1]:1")));
+        assert!(super::has_network(&at("192.168.0.7:1")) && super::has_network(&at("[2001:db8::7]:1")));
+
+        #[allow(clippy::disallowed_methods, reason = "bound to loopback")]
+        let endpoint = idfon_core::relay::loopback_only(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal))
+            .bind()
+            .await
+            .unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let wait = super::wait_for_network(&endpoint, &stop);
+        tokio::pin!(wait);
+        let held = tokio::time::timeout(std::time::Duration::from_millis(200), &mut wait).await;
+        assert!(held.is_err(), "dialed without a network");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("the hang-up ends the wait");
     }
 
     /// A long pause never redials while the link is up (it cut the silent
