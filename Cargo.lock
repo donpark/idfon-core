@@ -4255,7 +4255,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "git+https://github.com/donpark/net-tools?rev=759bc5c5bd966e7c3d8eeb5ac428e07ca8be3a65#759bc5c5bd966e7c3d8eeb5ac428e07ca8be3a65"
+source = "git+https://github.com/donpark/net-tools?rev=45d7c2e7da20f6ca219f04a67fad657e98009601#45d7c2e7da20f6ca219f04a67fad657e98009601"
 dependencies = [
  "atomic-waker",
  "bytes",

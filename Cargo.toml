@@ -83,6 +83,9 @@ strip = "symbols"
 #   interface state is read 100 ms into the burst of network messages instead of 250 ms
 #   after it stops (docs/media-adaptation.md item 20). WARNING: Regression Zone. Stock
 #   netwatch delays every network change; check with the same handover calls.
+#   On Android the default interface is the one that holds the address the system sends
+#   from: an app may not ask for the routes, and without a default route iroh waits 5 s
+#   after a network change before it moves its connections.
 # Keep idfon-sdk's and idfon-edge's [patch] on the same revs: they build these
 # crates by path.
 [patch.crates-io]
@@ -93,7 +96,7 @@ iroh-relay = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a
 noq = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
 noq-proto = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
 noq-udp = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
-netwatch = { git = "https://github.com/donpark/net-tools", rev = "759bc5c5bd966e7c3d8eeb5ac428e07ca8be3a65" }
+netwatch = { git = "https://github.com/donpark/net-tools", rev = "45d7c2e7da20f6ca219f04a67fad657e98009601" }
 
 [patch."https://github.com/moq-dev/moq"]
 hang = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
