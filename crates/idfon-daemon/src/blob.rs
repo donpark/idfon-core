@@ -516,11 +516,15 @@ async fn write_cache(store: &FsStore, root: &Path, ticket: &BlobTicket, output: 
         NEXT_TMP.fetch_add(1, Ordering::Relaxed)
     ));
     let write = async {
-        let mut reader = store.blobs().reader(ticket.hash());
-        let mut file = tokio::fs::File::create(&tmp).await?;
-        tokio::io::copy(&mut reader, &mut file).await?;
-        file.sync_all().await?;
-        drop(file);
+        // The store copies (or clones) the file itself. Read out through its
+        // reader, 8 KB at a time, 200 MB took a phone 30 s.
+        let target = std::path::absolute(&tmp)?;
+        store
+            .blobs()
+            .export(ticket.hash(), target)
+            .await
+            .map_err(std::io::Error::other)?;
+        tokio::fs::File::open(&tmp).await?.sync_all().await?;
         tokio::fs::rename(&tmp, output).await
     }
     .await;
