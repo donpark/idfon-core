@@ -102,15 +102,15 @@ noq-udp = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344
 netwatch = { git = "https://github.com/donpark/net-tools", rev = "45d7c2e7da20f6ca219f04a67fad657e98009601" }
 
 [patch."https://github.com/moq-dev/moq"]
-hang = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-kio = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-kio-macros = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-moq-audio = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-moq-json = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-moq-msf = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-moq-mux = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-moq-net = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
-moq-video = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+hang = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+kio = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+kio-macros = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+moq-audio = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+moq-json = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+moq-msf = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+moq-mux = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+moq-net = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
+moq-video = { git = "https://github.com/donpark/moq", rev = "51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
 iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "7a07ebdb4b3213e55a27c1fc31a0780f12b65e42" }

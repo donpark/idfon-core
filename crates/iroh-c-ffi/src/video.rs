@@ -305,7 +305,7 @@ pub(crate) fn health_view(video: &CallVideo) -> (Option<String>, Option<u64>) {
         .map_or((None, None), |watch| read(&watch.info))
 }
 
-fn present(video: &CallVideo, render: &CallbackRender, target: &Target<'_>, frame: &VideoFrame, turns: u32) {
+fn present(video: &CallVideo, render: &CallbackRender, target: &Target<'_>, frame: &Arc<VideoFrame>, turns: u32) {
     render.present(frame, turns);
     record_presented_frame(video, target, (frame.surface.width(), frame.surface.height()));
 }
@@ -769,7 +769,11 @@ impl CallbackRender {
     /// Hands the shell `frame` turned `turns` quarter turns clockwise, so
     /// every surface (call screen, floating tile, Picture in Picture) shows
     /// it upright without knowing about turns.
-    fn present(&self, frame: &VideoFrame, turns: u32) {
+    fn present(&self, frame: &Arc<VideoFrame>, turns: u32) {
+        #[cfg(target_os = "android")]
+        if buffers::present(self.ctx, frame, turns) {
+            return;
+        }
         let Ok(rgba) = frame.surface.to_rgba(&moq_video::convert::Config::default()) else {
             return;
         };
@@ -796,6 +800,102 @@ impl CallbackRender {
     /// No live frames are available any more (peer camera off / track ended).
     fn clear(&self) {
         unsafe { (self.cb)(self.ctx as *const c_void, std::ptr::null(), 0, 0, 0, 0) };
+    }
+}
+
+/// Android: a decoded picture stays in graphics memory, an `AHardwareBuffer`,
+/// and reading it back as RGBA cost a third of a video call's CPU on a 2020
+/// tablet. A shell that draws with the GPU takes the buffer itself.
+#[cfg(target_os = "android")]
+pub mod buffers {
+    use std::{
+        ffi::c_void,
+        sync::{Arc, OnceLock},
+    };
+
+    use moq_video::{
+        color::{Matrix, Range},
+        Color, Frame, Surface,
+    };
+    use safer_ffi::prelude::*;
+
+    /// A picture in the decoder's own buffer, and how to draw it.
+    #[derive_ReprC]
+    #[repr(C)]
+    pub struct VideoBuffer {
+        /// The `AHardwareBuffer *`, 4:2:0.
+        buffer: *mut c_void,
+        /// The picture within the buffer, in pixels.
+        left: u32,
+        top: u32,
+        width: u32,
+        height: u32,
+        /// Clockwise quarter turns that stand it upright, 0 to 3.
+        turns: u32,
+        /// 0 for BT.601, 1 for BT.709, 2 for BT.2020.
+        matrix: u32,
+        /// 1 when the samples use all 256 values, 0 for video's 16 to 235.
+        full_range: u32,
+    }
+
+    type BufferFn = unsafe extern "C" fn(*const c_void, *const VideoBuffer, *mut c_void) -> u8;
+
+    // carried-state: scope=process, ends=never: the shell's one function, set at its start-up
+    static DRAW: OnceLock<BufferFn> = OnceLock::new();
+
+    /// Hand every watch's pictures to `cb` as the decoder's buffers, instead of
+    /// RGBA to the call's renderer. Set once, before the first watch; a second
+    /// call does nothing. "No live frame" still goes to the renderer.
+    ///
+    /// `cb` gets the renderer's `ctx`, the picture (valid during the call) and
+    /// a hold on it. It returns 1 to keep the hold, to be given back with
+    /// `media_video_buffer_release` once the GPU has read the picture, or 0 to
+    /// decline: that picture goes to the renderer as RGBA. The decoder has a
+    /// few buffers and waits for the ones held.
+    #[ffi_export]
+    pub fn media_video_set_buffer_cb(cb: unsafe extern "C" fn(*const c_void, *const VideoBuffer, *mut c_void) -> u8) {
+        let _ = DRAW.set(cb);
+    }
+
+    /// Give back a picture the buffer callback kept. Any thread; once each.
+    ///
+    /// # Safety
+    ///
+    /// `hold` came from the callback, which returned 1 for it, and is not used
+    /// again.
+    #[ffi_export]
+    pub unsafe fn media_video_buffer_release(hold: *mut c_void) {
+        if !hold.is_null() {
+            drop(unsafe { Box::from_raw(hold.cast::<Arc<Frame>>()) });
+        }
+    }
+
+    /// Whether the shell took `frame`'s buffer.
+    pub(super) fn present(ctx: usize, frame: &Arc<Frame>, turns: u32) -> bool {
+        let (Some(draw), Surface::HardwareBuffer(picture)) = (DRAW.get(), &frame.surface) else {
+            return false;
+        };
+        let color = frame.surface.color().unwrap_or_else(|| Color::infer(frame.size()));
+        let buffer = VideoBuffer {
+            buffer: picture.buffer().as_ptr(),
+            left: picture.left(),
+            top: picture.top(),
+            width: picture.width(),
+            height: picture.height(),
+            turns: turns % 4,
+            matrix: match color.matrix {
+                Matrix::Bt709 => 1,
+                Matrix::Bt2020 => 2,
+                _ => 0,
+            },
+            full_range: u32::from(color.range == Range::Full),
+        };
+        let hold = Box::into_raw(Box::new(frame.clone())).cast::<c_void>();
+        let taken = unsafe { draw(ctx as *const c_void, &buffer, hold) } != 0;
+        if !taken {
+            unsafe { media_video_buffer_release(hold) };
+        }
+        taken
     }
 }
 
