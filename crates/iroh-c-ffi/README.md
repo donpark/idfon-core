@@ -1,12 +1,25 @@
 # iroh `C` FFI
 
-The C ABI over the idfon core that the Apple apps link
-(`libiroh_c_ffi.dylib` / `.a`): daemon, IPC client, media and voice.
+The C ABI over the idfon core that the apps link (`libiroh_c_ffi.dylib` /
+`.a` on Apple, `.so` on Android): daemon, IPC client, media and voice.
 
 ## Headers
 
 There is no generated header. Each app declares the functions it calls in its
 own C header, so a changed or removed export must change there too.
+
+## Android (`src/android.rs`)
+
+```c
+int32_t idfon_android_init(void *vm, void *context); // 0, or 1: refused
+```
+
+Call it once, before anything else, with the `JavaVM *` and the application
+`Context`: DNS servers and TLS trust come from the system through JNI. The app
+must contain the class `org.rustls.platformverifier.CertificateVerifier`. Set
+`HOME` (or `IDFON_HOME`) and `TMPDIR` to the app's own directories first; the
+process has no usable defaults. [`docs/build.md`](../../docs/build.md) has the
+build command.
 
 ## Calls (`src/media.rs`, `src/video.rs`)
 
@@ -116,7 +129,8 @@ char *  media_video_settled_start(uint64_t call);
   handle".
 
 **Process-wide** (no handle): `media_audio_push_samples`,
-`media_audio_push_frames` and `media_video_push_frame` (the devices: they fan
+`media_audio_push_frames`, `media_video_push_frame` (BGRA) and
+`media_video_push_yuv` (4:2:0 planes, for Android's cameras; the devices: they fan
 out to every focused call whose send switch is on and, for audio, whose
 publisher's channel count matches), `media_audio_set_playback_cb` (one shell
 output; every call's legs mix into it), `media_audio_set_volume`,

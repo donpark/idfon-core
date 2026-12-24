@@ -13,8 +13,8 @@ say which subprojects must be rebuilt.**
 `cargo build`/`cargo test` at the repo root. idfon-sdk and idfon-edge build into
 it too (their `.cargo/config.toml`).
 
-`crates/iroh-c-ffi` produces `libiroh_c_ffi.{dylib,so}` (macOS/Linux) or
-`.a` (iOS).
+`crates/iroh-c-ffi` produces `libiroh_c_ffi.{dylib,so}` (macOS/Linux/Android)
+or `.a` (iOS).
 
 **Hard ordering:** the c-ffi artifact for a target must exist *before*
 `idfond` for that target — `crates/idfond/build.rs` links it. Every consumer
@@ -27,6 +27,18 @@ value set in a script overrides that config and is a different cargo
 fingerprint — a full ~550-crate recompile. One exception:
 `ios/build-deps.sh` sets it (byte-identically on both its cargo lines) for
 the iOS link args.
+
+## Android
+
+`cargo build --release -p iroh-c-ffi --no-default-features --target
+aarch64-linux-android` makes `libiroh_c_ffi.so` (NDK 28 or newer: 16 KB pages
+by default). Cargo and the C dependencies (aws-lc, Opus) need the NDK's tools
+in the environment: `ANDROID_NDK_HOME`, and for the target
+`CC_aarch64_linux_android`, `CXX_aarch64_linux_android`,
+`AR_aarch64_linux_android` and `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`
+(the `aarch64-linux-android<api>-clang` wrappers in
+`toolchains/llvm/prebuilt/<host>/bin`). An app starts it with
+`idfon_android_init` (`crates/iroh-c-ffi/README.md`).
 
 ## Change → rebuild
 

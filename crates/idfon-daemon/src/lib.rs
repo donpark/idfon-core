@@ -2174,13 +2174,16 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
     }
 }
 
-/// Whether the daemon is of no use without its socket. Not on an iPhone:
-/// the app hosts the daemon and calls it in-process (`request_json`), and
-/// nothing else can reach the socket in its sandbox, so a socket that cannot
-/// be set up must not take the app's daemon down. Everywhere else (and in
+/// Whether the daemon is of no use without its socket. Not on an iPhone or
+/// an Android phone: the app hosts the daemon and calls it in-process
+/// (`request_json`), and nothing else can reach the socket in its sandbox, so
+/// a socket that cannot be set up must not take the app's daemon down. Everywhere else (and in
 /// the simulator, where the CLI drives the app's daemon through it) the
 /// socket is how clients reach the daemon.
-const SOCKET_REQUIRED: bool = !cfg!(all(target_os = "ios", not(target_abi = "sim")));
+const SOCKET_REQUIRED: bool = !cfg!(any(
+    target_os = "android",
+    all(target_os = "ios", not(target_abi = "sim"))
+));
 
 /// Binds the RPC socket (owner-only). `Ok(None)` when it cannot be set up
 /// and is not `required`.

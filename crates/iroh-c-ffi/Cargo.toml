@@ -8,7 +8,7 @@ description = "C ABI over the idfon core for the Apple apps: daemon, client, med
 [lib]
 crate-type = [
   "staticlib",  # the iOS app links the static library
-  "cdylib",     # the mac app and idfond link the dylib (macOS/Linux)
+  "cdylib",     # the mac app and idfond link the dylib (macOS/Linux); Android apps load the .so
   "lib",        # `examples/` link the Rust library
 ]
 
@@ -71,6 +71,12 @@ idfon-voice = { path = "../idfon-voice" }
 # filter functions from the macos section above.
 [target.'cfg(target_os = "ios")'.dependencies]
 idfon-voice = { path = "../idfon-voice", features = ["apple-ffi"] }
+
+# Start-up through JNI (src/android.rs): the versions iroh and rustls use, so
+# the context they are given is the one they read.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22", default-features = false }
+rustls-platform-verifier = "0.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50fafec228ebb314f502af4d5b0af850ee", default-features = false }

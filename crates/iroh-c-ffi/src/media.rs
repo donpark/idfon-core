@@ -193,8 +193,33 @@ pub(crate) fn mic_counts() -> MicCounts {
 pub(crate) fn sends_video(call: u64) -> bool {
     lookup(call).is_some_and(|call| call.capture.video_enabled.load(Ordering::Relaxed))
 }
-/// The newest pushed camera frame: (width, height, RGBA pixels, pts in µs).
-type PushedFrame = (u32, u32, Vec<u8>, u64);
+/// The newest pushed camera frame: (width, height, pixels, pts in µs).
+type PushedFrame = (u32, u32, Pixels, u64);
+
+/// A pushed camera frame's pixels, tightly packed.
+#[derive(Clone)]
+enum Pixels {
+    /// From `media_video_push_frame` (CoreVideo's BGRA, reordered).
+    Rgba(Vec<u8>),
+    /// Y, then U, then V, from `media_video_push_yuv`: what the encoder
+    /// takes, so it is not converted again. Full range, BT.601 (JFIF).
+    I420(Vec<u8>),
+}
+
+impl Pixels {
+    fn surface(self, size: Size) -> Result<Surface, moq_video::Error> {
+        match self {
+            Pixels::Rgba(pixels) => Surface::rgba(&pixels, size),
+            Pixels::I420(planes) => {
+                let jfif = moq_video::Color {
+                    range: moq_video::color::Range::Full,
+                    ..moq_video::Color::BT601
+                };
+                Ok(Surface::I420(moq_video::I420::new(size, planes)?.with_color(jfif)))
+            }
+        }
+    }
+}
 // carried-state: scope=leg, ends=taken when a listen leg ends, and by release_playback_if_idle once no call listens
 static PLAYBACK_CONTROL: Mutex<Option<moq_audio::playback::Control>> = Mutex::new(None);
 // carried-state: scope=call, ends=release_playback_if_idle (from unsubscribe) takes it once no call listens
@@ -1007,7 +1032,7 @@ impl Capture {
 
     /// Park one camera frame for the encoder, its capture pts mapped onto the
     /// call's media timeline ([`VideoPtsClock`]).
-    fn park_frame(&self, width: u32, height: u32, pixels: Vec<u8>, pts_ms: u64, source: u32, now: std::time::Instant) {
+    fn park_frame(&self, width: u32, height: u32, pixels: Pixels, pts_ms: u64, source: u32, now: std::time::Instant) {
         let pts_us = self.epoch().map_or_else(
             || pts_ms.saturating_mul(1_000),
             |epoch| lock(&self.video_pts).map(source, pts_ms, epoch, now),
@@ -2074,8 +2099,7 @@ fn video_stream(capture: Arc<Capture>) -> BoxStream<VideoFrame> {
             }
             VIDEO_FRAMES_CONSUMED.fetch_add(1, Ordering::Relaxed);
             let size = Size { width, height };
-            let (Ok(surface), Ok(timestamp)) = (Surface::rgba(&pixels, size), moq_net::Timestamp::from_micros(pts))
-            else {
+            let (Ok(surface), Ok(timestamp)) = (pixels.surface(size), moq_net::Timestamp::from_micros(pts)) else {
                 continue;
             };
             return Some((VideoFrame::new(timestamp, surface), (capture, parked)));
@@ -4829,9 +4853,18 @@ pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, he
     if data.is_null() || width == 0 || height == 0 || len < width as usize * height as usize * 4 {
         return;
     }
+    push_pixels(width, height, pts_ms, source, || {
+        let mut pixels = unsafe { std::slice::from_raw_parts(data, width as usize * height as usize * 4) }.to_vec();
+        bgra_to_rgba(&mut pixels);
+        Pixels::Rgba(pixels)
+    });
+}
+
+/// Park one camera frame for every call that sends video someone watches.
+/// `pixels` runs only when there is one: a camera on in a room nobody shows
+/// costs no copy here, and the pump would drop the frame anyway.
+fn push_pixels(width: u32, height: u32, pts_ms: u64, source: u32, pixels: impl FnOnce() -> Pixels) {
     VIDEO_FRAMES_PUSHED.fetch_add(1, Ordering::Relaxed);
-    // Only calls someone watches: a camera on in a room nobody shows costs
-    // no copy here, and the pump would drop the frame anyway.
     let targets: Vec<Arc<Capture>> = calls()
         .values()
         .filter(|call| call.capture.sending_video() && !call.capture.video_paused() && call.capture.watched())
@@ -4841,12 +4874,111 @@ pub unsafe fn media_video_push_frame(data: *const u8, len: usize, width: u32, he
         return;
     };
     let now = std::time::Instant::now();
-    let mut pixels = unsafe { std::slice::from_raw_parts(data, width as usize * height as usize * 4) }.to_vec();
-    bgra_to_rgba(&mut pixels);
+    let pixels = pixels();
     for capture in rest {
         capture.park_frame(width, height, pixels.clone(), pts_ms, source, now);
     }
     last.park_frame(width, height, pixels, pts_ms, source, now);
+}
+
+/// [`media_video_push_frame`] for a camera that delivers 4:2:0 planes, as
+/// Android's do (`YUV_420_888`, full range BT.601): no trip through RGB.
+///
+/// `y`, `u` and `v` are the planes with their readable lengths; `y_stride`
+/// and `uv_stride` are bytes from one row to the next; `uv_step` is 1 for
+/// planar chroma and 2 for interleaved (`u` and `v` then point into the same
+/// plane, a byte apart). An odd width or height loses its last column or
+/// row. A frame whose planes are too short for its size is dropped.
+///
+/// # Safety
+///
+/// `y`, `u` and `v` are NULL or valid for their lengths' reads.
+#[ffi_export]
+#[allow(clippy::too_many_arguments, reason = "a C entry: three planes and their layout")]
+pub unsafe fn media_video_push_yuv(
+    y: *const u8,
+    y_len: usize,
+    y_stride: usize,
+    u: *const u8,
+    u_len: usize,
+    v: *const u8,
+    v_len: usize,
+    uv_stride: usize,
+    uv_step: usize,
+    width: u32,
+    height: u32,
+    pts_ms: u64,
+    source: u32,
+) {
+    let (width, height) = (width & !1, height & !1);
+    if y.is_null() || u.is_null() || v.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    let planes = Planes {
+        y: unsafe { std::slice::from_raw_parts(y, y_len) },
+        y_stride,
+        u: unsafe { std::slice::from_raw_parts(u, u_len) },
+        v: unsafe { std::slice::from_raw_parts(v, v_len) },
+        uv_stride,
+        uv_step,
+    };
+    if !planes.hold(width as usize, height as usize) {
+        return;
+    }
+    push_pixels(width, height, pts_ms, source, || {
+        Pixels::I420(planes.pack(width as usize, height as usize))
+    });
+}
+
+/// A camera's 4:2:0 planes with their row padding (`media_video_push_yuv`).
+#[derive(Clone, Copy)]
+struct Planes<'a> {
+    y: &'a [u8],
+    y_stride: usize,
+    u: &'a [u8],
+    v: &'a [u8],
+    uv_stride: usize,
+    uv_step: usize,
+}
+
+impl Planes<'_> {
+    /// Whether every row of a `width` x `height` picture (both even) is there.
+    /// The last row may end at its last sample, without its padding.
+    fn hold(&self, width: usize, height: usize) -> bool {
+        let (half_w, half_h) = (width / 2, height / 2);
+        let covers = |len: usize, stride: usize, rows: usize, row: usize| {
+            stride >= row
+                && (rows - 1)
+                    .checked_mul(stride)
+                    .and_then(|start| start.checked_add(row))
+                    .is_some_and(|end| len >= end)
+        };
+        matches!(self.uv_step, 1 | 2)
+            && covers(self.y.len(), self.y_stride, height, width)
+            && [self.u.len(), self.v.len()]
+                .into_iter()
+                .all(|len| covers(len, self.uv_stride, half_h, (half_w - 1) * self.uv_step + 1))
+    }
+
+    /// The picture as packed I420. Call only when [`Self::hold`] says so.
+    fn pack(&self, width: usize, height: usize) -> Vec<u8> {
+        let (half_w, half_h) = (width / 2, height / 2);
+        let mut out = Vec::with_capacity(width * height * 3 / 2);
+        for row in 0..height {
+            out.extend_from_slice(&self.y[row * self.y_stride..][..width]);
+        }
+        for plane in [self.u, self.v] {
+            for row in 0..half_h {
+                let line = &plane[row * self.uv_stride..];
+                if self.uv_step == 1 {
+                    out.extend_from_slice(&line[..half_w]);
+                } else {
+                    out.extend(line.iter().step_by(2).take(half_w));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Nonzero samples waiting in the calls' capture queues (a capture probe).
@@ -7998,7 +8130,14 @@ mod tests {
         *super::lock(&capture.demand) = Some(demand);
         let mut frames = super::video_stream(capture.clone());
         let park = |width: u32, height: u32, len: usize| {
-            capture.park_frame(width, height, vec![0; len], 0, 0, std::time::Instant::now());
+            capture.park_frame(
+                width,
+                height,
+                super::Pixels::Rgba(vec![0; len]),
+                0,
+                0,
+                std::time::Instant::now(),
+            );
         };
         super::tokio_executor(async move {
             use n0_future::StreamExt as _;
@@ -8012,6 +8151,47 @@ mod tests {
             let frame = next(1_000).await.expect("in time").expect("the stream goes on");
             assert_eq!((frame.surface.width(), frame.surface.height()), (4, 4));
         });
+    }
+
+    /// Padded and interleaved camera planes come out packed, and planes too
+    /// short for the picture are refused instead of read past their end.
+    #[test]
+    fn camera_planes_pack_to_i420() {
+        // 4 x 2 with 6-byte rows; the last row has no padding.
+        let y = [1, 2, 3, 4, 0, 0, 5, 6, 7, 8];
+        let interleaved = [10, 20, 11, 21];
+        let packed = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 20, 21];
+        let nv12 = super::Planes {
+            y: &y,
+            y_stride: 6,
+            u: &interleaved,
+            v: &interleaved[1..],
+            uv_stride: 6,
+            uv_step: 2,
+        };
+        assert!(nv12.hold(4, 2));
+        assert_eq!(nv12.pack(4, 2), packed);
+        let planar = super::Planes {
+            u: &[10, 11],
+            v: &[20, 21],
+            uv_stride: 2,
+            uv_step: 1,
+            ..nv12
+        };
+        assert!(planar.hold(4, 2));
+        assert_eq!(planar.pack(4, 2), packed);
+        for short in [
+            super::Planes { y: &y[..9], ..planar },
+            super::Planes { v: &[20], ..planar },
+            super::Planes { uv_stride: 1, ..planar },
+            super::Planes { uv_step: 3, ..planar },
+            super::Planes {
+                y_stride: usize::MAX,
+                ..planar
+            },
+        ] {
+            assert!(!short.hold(4, 2));
+        }
     }
 
     /// The far side restarts its broadcast (an outage) before its camera was
