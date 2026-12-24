@@ -9,18 +9,19 @@ daemon (`idfond`), the C ABI the iOS and macOS apps link (`iroh-c-ffi`), and the
 
 ## The idfon repositories
 
-Clone them side by side (for example in `~/dev`):
+This repo is published from a private repository, one commit at a time. Pull
+requests can't be merged here: open an issue instead.
 
 | Repo | What it holds |
 | --- | --- |
 | [idfon-core](https://github.com/donpark/idfon-core) | protocol, identity, transport, media, the daemon (`idfond`), the C ABI the apps link, and the Swift packages both apps use |
 | [idfon-sdk](https://github.com/donpark/idfon-sdk) | the `idfon` CLI, the MCP server, the Eve integration and agents, the voice-agent runner, and the end-to-end tests |
-| idfon-ios, idfon-mac (private) | the iPhone and macOS apps |
-| idfon-edge (private) | the `idfon.net` edge server, its deployments, and the relay auth service |
-| idfon-home, idfon (private) | product docs and planning; the pre-split archive and model R&D |
 
-idfon-sdk and both apps build idfon-core from `../idfon-core`; set
-`IDFON_CORE` to use another checkout.
+The iPhone and macOS apps and the `idfon.net` edge server are private.
+
+To build, clone the two side by side (for example in `~/dev`). idfon-sdk
+builds idfon-core from `../idfon-core`; set `IDFON_CORE` to use another
+checkout.
 
 ## Privacy
 
