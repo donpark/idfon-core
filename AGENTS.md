@@ -14,20 +14,26 @@ update the index.
   both apps link. Its artifact must be built before `idfond`.
 - `swift/`: Swift packages the apps reference from `../idfon-core/swift/`.
 
-## Other repos
+## Where this lives
 
-This repo is one of several cloned side by side (see `README.md`). Changes
-here can break idfon-sdk, idfon-ios and idfon-mac, which build this checkout:
+idfon-core is developed as a directory of a private repository, beside
+idfon-sdk and the apps, and published from there to the public `idfon-core`
+repo one commit at a time. A commit that touches this directory touches
+nothing outside it, and its message is public.
+
+Changes here can break idfon-sdk, idfon-ios and idfon-mac, which build this
+directory from `../idfon-core`:
 
 - After a change to a crate the SDK uses, run the SDK's tests from
-  `../idfon-sdk` (its `cargo check` and `scripts/test-cli.sh` build this repo).
+  `../idfon-sdk` (its `cargo check` and `scripts/test-cli.sh` build this
+  directory).
 - After a change to `iroh-c-ffi`, `idfon-director` or `swift/`, rebuild the
   apps (`../idfon-mac/build.sh`, `../idfon-ios/build.sh`).
 - `docs/build.md` maps a change to what must be rebuilt.
 
 ## Security invariants
 
-Each was a real hole (security review 2026-11-26, in idfon-home
+Each was a real hole (security review 2026-11-26, in the private repo's
 `docs/security-review-2026-11-26.md`) and has a test that fails if it comes
 back. Do not weaken a guard to make a feature work; if a feature needs more
 reach, design the authorization first and add a negative test.
@@ -628,10 +634,11 @@ same way.
   `--push-apns-key-id` for `edge.apns.p8` (C26, regressed as C28). Compose
   refuses to start without the id; never reintroduce a default, and run
   `idfon-edge/docs/edge-deploy-checklist.md` §C step 4 after any edge change.
-- **No identifiers in public artifacts.** This repo is public, as is idfon-sdk;
-  the apps, idfon-edge, idfon-home, idfon-site and the archive are private. Keep
-  APNs key ids, push tokens, peer/endpoint ids, call UUIDs, droplet IPs and SSH
-  key names out of commits, PR titles/bodies, issues and docs. Use placeholders
+- **No identifiers in public artifacts.** This directory is public, commit
+  messages included, as is idfon-sdk; the apps, idfon-edge, idfon-site, the
+  product docs and the archive are private. Keep APNs key ids, push tokens,
+  peer/endpoint ids, call UUIDs, droplet IPs and SSH key names out of
+  commits, issues and docs. Use placeholders
   (`<key-id>`, `<peer>`) and local files (`~/.idfon/edge.apns.keyid`).
 - **Privacy posture lives in `README.md` ("Privacy").** Keep any new surface
   consistent with it: content end-to-end between the parties, the edge holds

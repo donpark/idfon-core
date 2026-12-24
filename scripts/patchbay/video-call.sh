@@ -136,21 +136,30 @@ case "$cmd" in
   build-arm)
     # One arm of an A/B: video_pair built from REV (a git worktree under
     # target/, with its own target dir: a shared one once took a branch's
-    # older sources as built) or from this tree as it is.
+    # older sources as built) or from this tree as it is. The worktree holds
+    # the whole repository, so the build runs in this directory's place in
+    # it (the prefix is empty where this directory is the repository root).
     name=${1:?usage: video-call.sh build-arm NAME [REV]}
     rev=${2:-}
     src=$root
     if [ -n "$rev" ]; then
-      src=$root/target/pb-arm-$name
-      git -C "$root" worktree remove --force "$src" 2>/dev/null || true
-      git -C "$root" worktree add --detach "$src" "$rev"
+      tree=$root/target/pb-arm-$name
+      prefix=$(git -C "$root" rev-parse --show-prefix)
+      git -C "$root" worktree remove --force "$tree" 2>/dev/null || true
+      git -C "$root" worktree add --detach "$tree" "$rev"
+      src=$tree/${prefix%/}
+      [ -f "$src/Cargo.toml" ] || {
+        git -C "$root" worktree remove --force "$tree"
+        echo "build-arm: $rev has no Cargo.toml at ${prefix:-its root}" >&2
+        exit 1
+      }
     fi
     vm ". ~/.cargo/env; set -e; cd '$src'
       CARGO_TARGET_DIR=\$HOME/tgt-arm-$name cargo build --release -p iroh-c-ffi --example video_pair \
         --no-default-features --features openh264
       sudo install -m 755 \$HOME/tgt-arm-$name/release/examples/video_pair /opt/pb/video_pair_$name"
     if [ -n "$rev" ]; then
-      git -C "$root" worktree remove --force "$src"
+      git -C "$root" worktree remove --force "$tree"
     fi
     ;;
   check)
