@@ -73,7 +73,7 @@ pub struct PlayoutTrouble {
     /// and how long the listener heard nothing before it resumed.
     pub starvations: Vec<(std::time::Instant, Duration)>,
     /// Chunks handed to the sink more than one chunk late: the pacing thread
-    /// woke late, so a sink that keeps one chunk ahead ran dry.
+    /// woke late, and the chunk the sink had in reserve ([`HAND_AHEAD`]) ran out.
     pub late_emits: u64,
     /// Quiet audio skipped to bring a standing queue back to the target
     /// ([`CatchUp`]).
@@ -99,7 +99,8 @@ pub type PcmSink = Box<dyn Fn(&[u8]) + Send + Sync>;
 /// `buffered` reports the queue so the caller can trim after a stall. On
 /// overflow the oldest audio drops back to the current target, and a queue
 /// that stands over the target skips quiet chunks until it is back
-/// ([`CatchUp`]), so latency cannot ratchet after a burst.
+/// ([`CatchUp`]), so latency cannot ratchet after a burst. The sink is kept
+/// one chunk ahead ([`HAND_AHEAD`]).
 pub struct PacedPlayback {
     input: AudioInput,
     shared: Arc<PacedState>,
@@ -128,6 +129,10 @@ struct PacedState {
     /// Bumped by each declared pause, so a pause that began while playout was
     /// already dry still excuses it.
     pause_epoch: std::sync::atomic::AtomicU64,
+    /// When the chunk last handed over was due, if it went early
+    /// ([`HAND_AHEAD`]): until then it counts as buffered. Written under
+    /// `queue`.
+    early_until: std::sync::Mutex<Option<std::time::Instant>>,
     /// Starvations and late emits not yet taken.
     trouble: std::sync::Mutex<PlayoutTrouble>,
     /// Bumped the moment playout runs dry outside a declared pause
@@ -149,6 +154,29 @@ const PLAYOUT_TARGET_MIN: Duration = Duration::from_millis(PLAYOUT_TARGET_MS);
 const PLAYOUT_TARGET_MAX: Duration = Duration::from_millis(200);
 /// How much audio one emit carries; the pacing granularity.
 const PLAYOUT_CHUNK: Duration = Duration::from_millis(20);
+/// How long before it is due a full chunk goes to the sink: the first two
+/// chunks after a pause go together, and one stays in reserve from then on.
+///
+/// WARNING: Regression Zone. Until 2026-12-23 each chunk went when it was due,
+/// the moment the one before it ended. A sink that plays what it is given at
+/// once (an `AVAudioPlayerNode`) then had only its device's phase to spare,
+/// and lost it at every pause: it left holes of 1-20 ms in 13-96% of words, by
+/// the device's buffer size, with nothing late and nothing counted. Only a
+/// full chunk goes early. A short queue keeps to the due time, so playout runs
+/// dry, and prebuffers again, no sooner than it did; the reserve comes out of
+/// the prebuffer, so only [`SINK_LEAD`] adds delay. Check:
+/// `a_sink_has_a_chunk_in_reserve_from_the_first_one`.
+const HAND_AHEAD: Duration = PLAYOUT_CHUNK;
+/// Silence handed over before the first chunk after a pause, so the sink runs
+/// this far behind the due times. Whether playout has run dry is known only
+/// when the next chunk is due, and by then a sink without this has played its
+/// last sample: the fade that ends a dropout ([`EDGE_FADE`]) came after it in
+/// 30-90% of words, a click and then a 5 ms blip. (Before [`HAND_AHEAD`] the
+/// holes themselves put the sink behind.) After a dropout that refills at
+/// once the sink is still behind, so only what is missing goes: a full lead
+/// each time would pile up in audio that never pauses. Check:
+/// `a_quick_refill_adds_no_second_lead`.
+const SINK_LEAD: Duration = Duration::from_millis(10);
 /// Queue ceiling: after a stall plus a burst, drop the oldest audio back to
 /// `PLAYOUT_TARGET` instead of playing it seconds late. Must stay above the
 /// target ceiling or the trim undoes the buffer a burst just earned.
@@ -336,6 +364,7 @@ impl PacedPlayback {
             floor_us: std::sync::atomic::AtomicU64::new(0),
             paused: std::sync::atomic::AtomicBool::new(false),
             pause_epoch: std::sync::atomic::AtomicU64::new(0),
+            early_until: std::sync::Mutex::new(None),
             trouble: std::sync::Mutex::new(PlayoutTrouble::default()),
             dry_counter: std::sync::OnceLock::new(),
             emit,
@@ -401,15 +430,23 @@ impl PacedPlayback {
         let mut faded = false;
         // Runs `last` out to silence, once per dry spell; the next tail mirrors
         // only audio played after this one.
+        // Returns whether it did.
         let fade_out = |last: &mut Vec<u8>, faded: &mut bool| {
-            if !std::mem::replace(faded, true) && !last.is_empty() {
+            let fades = !std::mem::replace(faded, true) && !last.is_empty();
+            if fades {
                 (shared.emit)(&fade_tail(last, frame));
             }
             last.clear();
+            fades
         };
         // Reused for every chunk.
         let mut data: Vec<u8> = Vec::with_capacity(chunk);
         let mut skipped: Vec<u8> = Vec::with_capacity(chunk);
+        // Goes before the first chunk since playout (re)started.
+        let lead = vec![0u8; SINK_LEAD.as_millis() as usize * bytes_per_ms];
+        let mut fresh = false;
+        // When the sink has played all it got before playout last ran dry.
+        let mut runs_out = next;
         loop {
             let mut queue = shared.queue.lock().unwrap();
             if !started {
@@ -429,26 +466,35 @@ impl PacedPlayback {
                 // Playout (re)starts now: the old deadline would read as a late emit.
                 next = std::time::Instant::now();
                 catch_up = CatchUp::new(next);
+                fresh = true;
             }
             if shared.done.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
             started = true;
             let now = std::time::Instant::now();
-            if now < next {
+            let ahead = if queue.len() >= chunk {
+                HAND_AHEAD
+            } else {
+                Duration::ZERO
+            };
+            if now + ahead < next {
                 // Wakes early on new data or shutdown; the deadline is re-checked.
-                let (guard, _) = shared.wake.wait_timeout(queue, next - now).unwrap();
+                let (guard, _) = shared.wake.wait_timeout(queue, next - now - ahead).unwrap();
                 queue = guard;
                 continue;
             }
             let take = queue.len().min(chunk);
             data.clear();
             data.extend(queue.drain(..take));
+            let early = now < next;
+            *shared.early_until.lock().unwrap() = early.then_some(next);
             let mut caught_up = false;
             if take == chunk {
                 let target =
                     (shared.target_us.load(std::sync::atomic::Ordering::Relaxed) as usize * bytes_per_ms) / 1000;
-                catch_up.observe(now, queue.len(), target);
+                // A chunk that went early still stands in the listener's delay.
+                catch_up.observe(now, queue.len() + if early { chunk } else { 0 }, target);
                 if catch_up.skip(quiet(&data), queue.len(), chunk) {
                     std::mem::swap(&mut data, &mut skipped);
                     data.clear();
@@ -471,7 +517,9 @@ impl PacedPlayback {
                 }
             }
             if take == 0 {
-                fade_out(&mut last, &mut faded);
+                if fade_out(&mut last, &mut faded) {
+                    runs_out = now + SINK_LEAD + EDGE_FADE;
+                }
                 // Underrun: re-prebuffer instead of burst-catching-up.
                 started = false;
                 next = std::time::Instant::now();
@@ -503,12 +551,20 @@ impl PacedPlayback {
                     *sample = (f32::from_le_bytes(*sample) * volume).to_le_bytes();
                 }
             }
+            if std::mem::take(&mut fresh) {
+                let short = SINK_LEAD.saturating_sub(runs_out.saturating_duration_since(now));
+                let len = short.as_micros() as usize * bytes_per_ms / 1_000;
+                if len >= frame {
+                    (shared.emit)(&lead[..len - len % frame]);
+                }
+            }
             (shared.emit)(&data);
             last.extend_from_slice(&data[data.len().saturating_sub(fade_len)..]);
             last.drain(..last.len().saturating_sub(fade_len));
             // Short: the queue ran dry inside this chunk, so quiet follows it.
-            if take < chunk {
-                fade_out(&mut last, &mut faded);
+            if take < chunk && fade_out(&mut last, &mut faded) {
+                let plays = Duration::from_micros((take * 1_000 / bytes_per_ms.max(1)) as u64);
+                runs_out = now + plays + SINK_LEAD + EDGE_FADE;
             }
         }
     }
@@ -587,9 +643,15 @@ impl AudioPlayback for PacedPlayback {
     }
 
     fn buffered(&self) -> Duration {
-        let queued = self.shared.queue.lock().unwrap().len();
+        let queue = self.shared.queue.lock().unwrap();
         let per_ms = Self::bytes_per_ms(self.input).max(1);
-        Duration::from_millis((queued / per_ms) as u64)
+        let queued = Duration::from_millis((queue.len() / per_ms) as u64);
+        // A chunk that went early is still to play: the video waits for it too.
+        let early = self.shared.early_until.lock().unwrap();
+        match *early {
+            Some(due) if std::time::Instant::now() < due => queued + PLAYOUT_CHUNK,
+            _ => queued,
+        }
     }
 
     fn set_volume(&mut self, volume: f32) {
@@ -805,19 +867,25 @@ mod tests {
         );
         // 200 ms of f32 mono @ 48 kHz, in one burst.
         let pcm = vec![7u8; 38_400];
+        let written = std::time::Instant::now();
         sink.write(&pcm, 0).unwrap();
-        // The burst must park as lead, not play at once.
+        // The burst must park as lead, not play at once. The second chunk goes
+        // to the sink with the first, but is still to play until it is due.
+        while emitted.lock().unwrap().len() < LEAD_MONO + 2 * 20 * 192 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let buffered = sink.buffered();
+        let due = PLAYOUT_CHUNK * (written.elapsed().as_millis() as u32 / 20 + 1);
         assert!(
-            sink.buffered() >= Duration::from_millis(150),
-            "buffered = {:?}",
-            sink.buffered()
+            buffered + due >= Duration::from_millis(200),
+            "buffered = {buffered:?}, {due:?} due"
         );
         // The adaptive prebuffer must not truncate the 200 ms burst; once it
         // runs dry, the 5 ms fade follows it.
         std::thread::sleep(Duration::from_millis(600));
         let out = emitted.lock().unwrap();
-        assert_eq!(out[..pcm.len()], pcm[..]);
-        assert_eq!(out.len(), pcm.len() + FADE_MONO);
+        assert_eq!(out[LEAD_MONO..][..pcm.len()], pcm[..]);
+        assert_eq!(out.len(), LEAD_MONO + pcm.len() + FADE_MONO);
         assert!(
             sink.buffered() <= Duration::from_millis(20),
             "buffered = {:?}",
@@ -852,8 +920,9 @@ mod tests {
             sink.write(&pcm, 0).unwrap();
             std::thread::sleep(Duration::from_millis(400));
             let out = emitted.lock().unwrap();
-            // What played, less the fade that follows it once the queue ran dry.
-            let played = &out[..out.len() - FADE_MONO * channels as usize];
+            // What played, less the silence before it and the fade that follows
+            // it once the queue ran dry.
+            let played = &out[LEAD_MONO * channels as usize..out.len() - FADE_MONO * channels as usize];
             let samples: Vec<f32> = played
                 .as_chunks::<4>()
                 .0
@@ -973,13 +1042,15 @@ mod tests {
         sink.write(&pcm, 0).unwrap();
         std::thread::sleep(Duration::from_millis(600));
         let out = emitted.lock().unwrap();
-        assert_eq!(out.len(), pcm.len() + FADE_MONO);
-        let first = f32::from_le_bytes(out[0..4].try_into().unwrap());
+        assert_eq!(out.len(), LEAD_MONO + pcm.len() + FADE_MONO);
+        let first = f32::from_le_bytes(out[LEAD_MONO..][..4].try_into().unwrap());
         assert_eq!(first, 0.5);
     }
 
     /// The 5 ms fade after the queue runs dry, in bytes of f32 mono @ 48 kHz.
     const FADE_MONO: usize = 5 * 48 * 4;
+    /// The silence before the first chunk ([`SINK_LEAD`]), in the same bytes.
+    const LEAD_MONO: usize = 10 * 48 * 4;
 
     /// A dropout fades out from the last audio, and the audio after it fades
     /// back in: neither edge steps, which clicks. Whether the queue runs dry
@@ -1011,7 +1082,11 @@ mod tests {
             );
             assert!(tail.windows(2).all(|w| w[1] <= w[0]), "{ms} ms: falls");
             assert!(*tail.last().unwrap() < 0.01, "{ms} ms: to silence");
-            let resumed = &emits[tails[0] + 1];
+            assert!(
+                emits[tails[0] + 1].iter().all(|v| *v == 0.0),
+                "{ms} ms: the sink's lead"
+            );
+            let resumed = &emits[tails[0] + 2];
             assert!(resumed[0] < 0.01, "{ms} ms: comes back from silence: {}", resumed[0]);
             assert!(resumed.windows(2).take(239).all(|w| w[1] >= w[0]), "{ms} ms: rises");
             assert!(
@@ -1019,6 +1094,103 @@ mod tests {
                 "{ms} ms: then plays as written"
             );
         }
+    }
+
+    /// A sink that plays what it is given at once never runs out inside a word,
+    /// also after a pause: every chunk is there well before the audio ahead of
+    /// it has played, and so is the fade at the word's end. No audio is lost.
+    #[test]
+    fn a_sink_has_a_chunk_in_reserve_from_the_first_one() {
+        let emits = Arc::new(std::sync::Mutex::new(Vec::<(std::time::Instant, usize)>::new()));
+        let sink_out = emits.clone();
+        let mut sink = PacedPlayback::new(
+            f32_mono(),
+            Box::new(move |data: &[u8]| {
+                let len = Duration::from_micros(data.len() as u64 / 4 * 1_000 / 48);
+                sink_out
+                    .lock()
+                    .unwrap()
+                    .push((std::time::Instant::now(), len.as_millis() as usize));
+            }),
+        );
+        let (mut chunks, mut fades) = (Vec::new(), Vec::new());
+        for word in 0..3u64 {
+            emits.lock().unwrap().clear();
+            sink.write(&pcm(300, 0.5), word * 800_000).unwrap();
+            sink.set_paused(true);
+            std::thread::sleep(Duration::from_millis(500));
+            let emits = emits.lock().unwrap();
+            let lens: Vec<usize> = emits.iter().map(|(_, ms)| *ms).collect();
+            // The lead, the word, the fade.
+            assert_eq!((lens[0], lens.last()), (10, Some(&5)), "word {word}: {lens:?}");
+            assert_eq!(lens[1..lens.len() - 1], [20; 15], "word {word}");
+            let mut plays_until = emits[0].0;
+            for (index, (at, ms)) in emits.iter().enumerate() {
+                let spare = plays_until.saturating_duration_since(*at);
+                match (index, ms) {
+                    // The first chunk goes with the lead.
+                    (0 | 1, _) => {}
+                    (_, 5) => fades.push(spare),
+                    _ => chunks.push(spare),
+                }
+                plays_until += Duration::from_millis(*ms as u64);
+            }
+            sink.set_paused(false);
+        }
+        // Medians: a busy machine wakes the thread late now and then.
+        chunks.sort();
+        fades.sort();
+        let (chunk, fade) = (chunks[chunks.len() / 2], fades[fades.len() / 2]);
+        // More than the lead alone leaves, and no more than both.
+        assert!(chunk > SINK_LEAD + Duration::from_millis(5), "{chunk:?} in reserve");
+        assert!(
+            chunk < HAND_AHEAD + SINK_LEAD + Duration::from_millis(5),
+            "{chunk:?} in reserve"
+        );
+        assert!(
+            fade > Duration::from_millis(1),
+            "the fade comes {fade:?} before it is needed"
+        );
+        assert!(sink.take_trouble().starvations.is_empty());
+    }
+
+    /// Audio that comes right after a dropout began finds the sink still
+    /// behind: a second full lead would add its length to the delay each time.
+    #[test]
+    fn a_quick_refill_adds_no_second_lead() {
+        let emits = Arc::new(std::sync::Mutex::new(Vec::<(std::time::Instant, Vec<u8>)>::new()));
+        let sink_out = emits.clone();
+        let mut sink = PacedPlayback::new(
+            f32_mono(),
+            Box::new(move |data: &[u8]| {
+                sink_out
+                    .lock()
+                    .unwrap()
+                    .push((std::time::Instant::now(), data.to_vec()))
+            }),
+        );
+        sink.write(&pcm(100, 0.5), 0).unwrap();
+        let faded =
+            |emits: &Vec<(std::time::Instant, Vec<u8>)>| emits.iter().position(|(_, pcm)| pcm.len() == FADE_MONO);
+        while faded(&emits.lock().unwrap()).is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sink.write(&pcm(200, 0.5), 100_000).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let emits = emits.lock().unwrap();
+        let fade = faded(&emits).unwrap();
+        let (at, next) = &emits[fade + 1];
+        let lead = if next.iter().all(|byte| *byte == 0) {
+            next.len()
+        } else {
+            0
+        };
+        // The sink had 15 ms left: 10 of lead, 5 of fade.
+        let missing = at.duration_since(emits[fade].0).saturating_sub(EDGE_FADE);
+        assert!(
+            lead <= (missing.as_micros() as usize + 1_000) * 192 / 1_000,
+            "{lead} bytes of lead, {missing:?} missing"
+        );
     }
 
     /// 100 ms of f32 mono @ 48 kHz.

@@ -2279,6 +2279,45 @@ Measure first — everything below needs the same instrumentation to prove out.
       `--downlink 30:300 --download 0:40`, whose log should read `Poor`,
       `Improving`, `Fine`.
 
+36. **Holes inside words: the sink had nothing in reserve (2026-12-23).** One
+    side of a clean call (no loss, no starvations) sounded wrong at first and
+    fine later. The logs could not say why, but the search found this, which
+    no counter showed. `PacedPlayback` gave the shell each 20 ms chunk when it
+    was due, the moment the one before it ended. The shells schedule it on an
+    `AVAudioPlayerNode`, which renders in pulls of 5-21 ms: whenever a pull
+    came before the chunk, the word got a hole. Each hole put the player a
+    little further behind, so most came early in a word, and every pause
+    started that over. A voice encode pauses after most sentences; music
+    never does.
+    - Measured with `PacedPlayback` itself into a real, muted
+      `AVAudioEngine` on a Mac (two runs of 29 words of 0.7 to 1.3 s; a tap on
+      what the player put out):
+
+      | Device pull | Words with a hole, before | After | End fade late, before | After |
+      |---|---|---|---|---|
+      | 5.3 ms | 56 of 58 | 0 | 0 | 0 |
+      | 10.0 ms | 37 of 58 | 0 | 1 | 0 |
+      | 10.7 ms | 56 of 58 | 0 | 1 | 3 of 58 |
+      | 21.3 ms | 56 of 58 | 0 | 0 | 16 of 58 |
+
+    - Fix: a full chunk goes 20 ms before it is due (`HAND_AHEAD`), so the
+      first two after a pause go together and one stays in reserve. That
+      comes out of the prebuffer. On its own it made the 5 ms fade that ends
+      a dropout (item 31) come after the player had run out, a click again,
+      in 18 (10.0 ms) to 51 (21.3 ms) of 58 words: the holes had been hiding
+      that. So 10 ms of silence goes first (`SINK_LEAD`), the only delay
+      added. After a dropout that refills at once only the missing part goes,
+      or music, which never pauses, would gather delay.
+    - Left: the late fades in the table. They matter only when a dropout cuts
+      a sound off; at a pause the audio is already quiet. A longer lead would
+      end them at 21 ms pulls, for that much more delay on every word.
+    - `late_emits` stays the pacing thread's own lateness. A shell that wants
+      the holes has to count them at its player; the core cannot see them.
+    - Not shown: that this is what was heard on that call, or how an iPhone's
+      own audio unit compares with the Mac's.
+    - Check: `a_sink_has_a_chunk_in_reserve_from_the_first_one`,
+      `a_quick_refill_adds_no_second_lead`, `a_dropout_fades_out_and_back_in`.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.
