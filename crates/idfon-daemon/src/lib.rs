@@ -22975,7 +22975,7 @@ mod tests {
         }
         let transport = Arc::new(TransportMode::Fake(FakeTransport::default()));
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
+        let entered = runtime.enter();
         let send = |text: String, key: &str| {
             let params = serde_json::json!({"to": "bob", "text": text, "idempotency_key": key, "durable": true});
             send_message(&rpc("message.send", params), &store, Some(&transport))
@@ -22988,6 +22988,9 @@ mod tests {
         assert!(store.lock().unwrap().operations.is_empty(), "nothing waits");
         let sent = send("x".repeat(100_000), "k2");
         assert!(sent.ok, "{sent:?}");
+        // The delivery saves as it goes; this waits for a save under way.
+        drop(entered);
+        drop(runtime);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
