@@ -305,6 +305,14 @@ impl MemberInput {
     }
 }
 
+impl std::fmt::Debug for MemberInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberInput")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for MemberInput {
     fn drop(&mut self) {
         let mut members = self.inner.members.lock().unwrap_or_else(|poison| poison.into_inner());

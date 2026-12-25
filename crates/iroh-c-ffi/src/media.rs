@@ -3019,7 +3019,17 @@ pub(crate) struct LegRetry {
     /// frame, and the last one that skipped a retry's wait.
     pub(crate) kick_answered: u64,
     pub(crate) kick_skipped: u64,
+    /// The leg's place in the mix, kept over a refresh ([`KEEPS_PLACE`]).
+    place: Option<Arc<crate::mixer::MemberInput>>,
 }
+
+/// Whether a leg that ends its subscription only to refresh it stays in the
+/// mix until the next one takes its place. It left, and the mix starts and
+/// ends with its second member, about 40 ms of silence each time
+/// (crate::mixer): with two others in a call, one silent, the one who talked
+/// was cut at every [`PAUSE_BACKSTOP`]. Only Android so far. Check:
+/// `a_silent_members_refresh_leaves_the_mix_alone`.
+const KEEPS_PLACE: bool = cfg!(any(test, target_os = "android"));
 
 /// Whether the publisher put other audio in the place of what this leg plays
 /// (`media_live_switch_audio`: music mode, or the codec loaded mid-call),
@@ -3645,6 +3655,9 @@ fn start_listen_leg(
                     }
                     Err(e) => {
                         leg_link.down();
+                        if !leg.refresh {
+                            leg.place = None;
+                        }
                         // Every failed attempt while the call is up is
                         // transient. An early track end is the publisher
                         // restarting; a dial/setup failure is the network
@@ -3683,6 +3696,7 @@ fn start_listen_leg(
             // The leg holds the plane (`session`) until here; the plane
             // shuts down once nothing else holds it.
             PLAYBACK_CONTROL.lock().unwrap().take();
+            leg.place = None;
             release_mixer_if_idle();
             result
         });
@@ -4124,14 +4138,17 @@ async fn subscribe_decode_once(
                 // Every leg feeds the mixer, which hands the shell one stream
                 // (a 1:1 call is a mix of one).
                 // A held call's legs stay in the mixer, silent (`audible` is its focus).
-                let member = mixer_member(
+                let member = Arc::new(mixer_member(
                     ctx,
                     cb,
                     call.id,
                     ticket.to_string(),
                     input.channels,
                     call.capture.focused.clone(),
-                );
+                ));
+                if KEEPS_PLACE {
+                    leg.place = Some(member.clone());
+                }
                 let channels = input.channels;
                 // Reused per 10 ms chunk; only the pacing thread takes it.
                 let scratch = Mutex::new(Vec::<f32>::new());
@@ -5695,6 +5712,59 @@ mod tests {
         super::media_live_unsubscribe(call.handle);
         super::media_live_unsubscribe(first.handle);
         clear_playback_cb();
+    }
+
+    /// A talker and a silent member: the silent one's refresh at the pause
+    /// backstop leaves the mix as it is. It took the member out and in again,
+    /// and each time the mix stopped and started, a hole in the talker's voice.
+    #[test]
+    fn a_silent_members_refresh_leaves_the_mix_alone() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let backstop = std::time::Duration::from_secs(4);
+        let _backstop = ShortBackstop::set(backstop);
+        start_group_collect();
+        let talker = tone_publisher(440.0);
+        let silent = TestCall::open();
+        let ticket: super::BroadcastTicket = silent.publish(AudioCodec::Opus, 48_000, 1).parse().expect("ticket");
+        let call = TestCall::open();
+        assert_eq!(subscribe(&call, &talker), 0);
+        assert_eq!(
+            super::start_listen_leg(
+                &call.call,
+                remote_listener(&silent),
+                ticket,
+                Some(publisher_addr(silent.handle))
+            ),
+            0,
+            "subscribe"
+        );
+        let mixed = || {
+            super::lock(&super::MIXER)
+                .as_ref()
+                .map_or(0, crate::mixer::Mixer::member_count)
+        };
+        let refreshes = || super::PAUSE_REFRESHES.load(std::sync::atomic::Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while mixed() < 2 {
+            assert!(std::time::Instant::now() < deadline, "both in the mix");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let before = refreshes();
+        let deadline = std::time::Instant::now() + backstop * 5;
+        while refreshes() < before + 2 {
+            assert!(std::time::Instant::now() < deadline, "the silent member's refreshes");
+            assert!(mixed() >= 2, "the silent member left the mix");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // One place a member: the old one goes when the next is taken.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(mixed(), 2);
+        super::media_live_unsubscribe(call.handle);
+        assert_eq!(mixed(), 0, "the mix ends with its legs");
+        clear_playback_cb();
+        shutdown_publishers(vec![talker]);
     }
 
     /// The first plane taken for a call fixes its identity: a set after a
