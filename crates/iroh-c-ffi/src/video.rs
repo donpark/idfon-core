@@ -952,6 +952,23 @@ enum Ended {
     /// The path to the member turned to our free relay: the watch waits
     /// for a direct path (decision 1, docs/group-video-tiles.md §5.6).
     Relayed,
+    /// The peer says its camera is off and nothing shows: the watch waits
+    /// for the camera ([`RESTS`]).
+    CameraOff,
+}
+
+/// Whether a 1:1 watch holds no player while the peer says its camera is off
+/// (crate::camera). A publisher lists its video from the start of the call,
+/// camera or not, and a player that gets no first picture opens again every
+/// 15 s (moq-ext-player's `SWITCH_DEADLINE`): a decoder here and, for the new
+/// subscription, an encoder there, for as long as a voice call lasts. Only
+/// Android so far. Check: `a_camera_that_is_off_is_not_watched`.
+const RESTS: bool = cfg!(any(test, target_os = "android"));
+
+/// Whether the peer of `call` that publishes `ticket` says its camera is off.
+/// One that says nothing may have it on.
+fn camera_off(call: &MediaCall, ticket: &BroadcastTicket) -> bool {
+    call.leg(&ticket.peer()).and_then(|leg| leg.camera.get()) == Some(crate::camera::Camera::Off)
 }
 
 /// Whether a group member's video may ride `conn`'s selected path: a direct
@@ -1113,11 +1130,10 @@ async fn watch_run(
         } => return,
     };
     let remote = subscription.remote_broadcast();
-    // The publisher registers its video rendition only once the first camera
-    // frame reaches the encoder, and a mic-first call may not switch the camera
-    // on for a while. The first catalog is therefore audio-only or empty; wait
-    // for a rendition (one this side shows, `ladder`) instead of failing on
-    // that snapshot.
+    // The publisher lists its video once its encoder is probed, and a sender
+    // without video never does. The first catalog is therefore audio-only or
+    // empty; wait for a rendition (one this side shows, `ladder`) instead of
+    // failing on that snapshot. A listed one may still have its camera off.
     let mut catalog = remote.catalog();
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1175,6 +1191,15 @@ async fn watch_run(
                 }
                 tokio::time::sleep(PATH_CHECK).await;
             }
+        } else if RESTS {
+            while camera_off(call, ticket) {
+                // As above: a broadcast that ended says nothing more.
+                if stop.load(Ordering::Relaxed) || remote.is_closed() {
+                    render.clear();
+                    return;
+                }
+                tokio::time::sleep(STOP_POLL).await;
+            }
         }
         match play(
             call,
@@ -1189,7 +1214,7 @@ async fn watch_run(
         )
         .await
         {
-            Ended::Relayed => {
+            Ended::Relayed | Ended::CameraOff => {
                 render.clear();
                 continue;
             }
@@ -1468,6 +1493,9 @@ async fn play(
                         if kept.as_deref() != Some(settled) {
                             *kept = Some(settled.to_owned());
                         }
+                    }
+                    if RESTS && cleared && camera_off(call, ticket) {
+                        return Ended::CameraOff;
                     }
                 }
                 continue;

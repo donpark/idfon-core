@@ -8382,6 +8382,93 @@ mod tests {
         });
     }
 
+    /// A camera that is off is not watched, and is again once it is on. A
+    /// player held for it opened a decoder here and an encoder there every
+    /// 15 s of a voice call (`crate::video`'s `RESTS`).
+    #[test]
+    #[cfg(target_os = "macos")] // Elsewhere a host may have no encoder at all.
+    fn a_camera_that_is_off_is_not_watched() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // carried-state: scope=test, ends=this test sets it to 0 first
+        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn show(_: *const std::ffi::c_void, _: *const u8, len: usize, _: u32, _: u32, _: u64) {
+            if len > 0 {
+                SHOWN.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        unsafe extern "C" fn discard(_: *const std::ffi::c_void, _: *const u8, _: usize, _: u32, _: u32, _: u64) {}
+        let within = |secs: u64, what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "not in {secs} s: {what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        SHOWN.store(0, Ordering::Relaxed);
+        assert_eq!(super::media_audio_set_playback_cb(std::ptr::null(), discard), 0);
+        let (near, far) = (TestCall::open(), TestCall::open());
+        assert_eq!(super::media_call_set_identity(far.handle, c"far".into()), 0);
+        let near_ticket = near.publish(AudioCodec::Opus, 48_000, 1);
+        let config = super::LiveConfig {
+            audio: true,
+            video: true,
+            push_audio: true,
+            file_audio: None,
+            codec: AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let far_ticket = super::start_live(&far.call, config).expect("publish");
+        assert_eq!(super::media_live_set_video_enabled(far.handle, 0), 0);
+        let _talker = Talker::start();
+        for (call, ticket, other) in [(&far, &near_ticket, &near), (&near, &far_ticket, &far)] {
+            let ticket = std::ffi::CString::new(ticket.clone()).unwrap();
+            let addr = serde_json::to_string(&publisher_addr(other.handle)).unwrap();
+            let addr = std::ffi::CString::new(addr).unwrap();
+            let listen =
+                super::media_live_subscribe_with_addrs(call.handle, ticket.as_c_str().into(), addr.as_c_str().into());
+            assert_eq!(listen, 0);
+        }
+        within(15, "the call plays", &|| {
+            super::media_live_state(near.handle) == super::SUB_PLAYING
+        });
+        crate::video::media_video_set_render_cb(near.handle, std::ptr::null(), show);
+        let ticket = std::ffi::CString::new(far_ticket.clone()).unwrap();
+        let watch = crate::video::media_video_start(near.handle, ticket.as_c_str().into());
+        assert_eq!(watch.to_str(), "ok");
+        let watched = || far.call.capture.watched();
+        // The word may come after the watch began: then it lets go again.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        within(5, "nobody watches", &|| !watched());
+        let quiet = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < quiet {
+            assert!(!watched(), "watched again");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(super::media_live_set_video_enabled(far.handle, 1), 0);
+        let frame = vec![128u8; 360 * 640 * 4];
+        let mut pts = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while SHOWN.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the camera is on, and nothing shows"
+            );
+            unsafe { super::media_video_push_frame(frame.as_ptr(), frame.len(), 360, 640, pts, 0) };
+            pts += 33;
+            std::thread::sleep(std::time::Duration::from_millis(33));
+        }
+
+        assert_eq!(super::media_live_set_video_enabled(far.handle, 0), 0);
+        within(5, "nobody watches a camera that went off", &|| !watched());
+        crate::video::media_video_stop(near.handle);
+        clear_playback_cb();
+    }
+
     /// Our video's encoders fail in the middle of a call: the camera track
     /// says `paused`, and the video comes back in the same tracks.
     #[test]
