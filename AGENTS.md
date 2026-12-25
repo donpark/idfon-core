@@ -200,7 +200,12 @@ reach, design the authorization first and add a negative test.
   serves one batch per connection, 8 connections at once. The answer is
   bounded too: the peer decides when it can be written, so the frame slot is
   given back before it goes out and it has the same 10 s (streams that took
-  no answer held every slot). A new
+  no answer held every slot). A message or file connection that opens a
+  unidirectional stream is closed (`next_bi_stream`): the handshake has
+  already granted a hundred, and unread they hold a megabyte each. The file
+  provider reads requests under the same bounds (`blob_serve::Reading`: 8 per
+  connection, 64 known, 16 strangers, 10 s, only while they are read), and
+  the health probe answers 4 at once, 10 s to ask and 10 s to take it. A new
   stream-reading handler needs the same three bounds (time, per
   connection, overall) and must not let strangers take contacts' share.
   Tests: `a_connection_is_served_a_few_message_streams_at_a_time`,
@@ -209,7 +214,10 @@ reach, design the authorization first and add a negative test.
   `saving_fills_the_known_lane_with_contacts_only`,
   `a_stalled_message_stream_closes_the_connection`,
   `a_sender_that_takes_no_answer_holds_no_frame_slot`,
-  `a_silent_sync_connection_is_closed`.
+  `a_silent_sync_connection_is_closed`,
+  `a_unidirectional_stream_closes_a_message_connection`,
+  `requests_that_never_arrive_hold_up_no_contact`,
+  `probes_that_never_ask_are_closed`.
 - **A side channel's guard ends only its own registration**
   (`SideChannelGuard`). An ALPN can be registered again before the older
   guard drops, and removing whatever was there closed every later inbound

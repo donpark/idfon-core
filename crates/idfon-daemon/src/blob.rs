@@ -264,7 +264,7 @@ fn serve_on(provider: &mut BlobProvider, transport: &Arc<IrohTransport>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
     let guard = transport.add_side_channel(BLOBS_ALPN, tx);
     // Under the `bulk` path policy, and only this endpoint's blobs.
-    let protocol = PolicedBlobs::new(provider.store.as_ref(), id);
+    let protocol = PolicedBlobs::new(provider.store.as_ref(), id, transport.known_remotes());
     runtime().spawn(async move {
         while let Some(connection) = rx.recv().await {
             let protocol = protocol.clone();
@@ -377,7 +377,10 @@ pub async fn put(
             None => {
                 let endpoint = idfon_core::relay::endpoint_builder()?.bind().await?;
                 let router = Router::builder(endpoint.clone())
-                    .accept(BLOBS_ALPN, PolicedBlobs::new(provider.store.as_ref(), endpoint.id()))
+                    .accept(
+                        BLOBS_ALPN,
+                        PolicedBlobs::new(provider.store.as_ref(), endpoint.id(), Arc::default()),
+                    )
                     .spawn();
                 provider.fallback = Some((endpoint.clone(), router));
                 endpoint
@@ -852,7 +855,7 @@ mod tests {
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
+            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id(), Arc::default());
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();
@@ -909,7 +912,7 @@ mod tests {
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
+            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id(), Arc::default());
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();
@@ -1023,7 +1026,7 @@ mod tests {
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
             let connections = Arc::new(AtomicU64::new(0));
             let protocol = CountedBlobs {
-                blobs: PolicedBlobs::new(provider_store.as_ref(), provider.id()),
+                blobs: PolicedBlobs::new(provider_store.as_ref(), provider.id(), Arc::default()),
                 connections: connections.clone(),
             };
             let router = iroh::protocol::Router::builder(provider.clone())
@@ -1074,7 +1077,7 @@ mod tests {
             no_relay();
             let provider = idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap();
             let provider_store = FsStore::load(base.join("blobs")).await.unwrap();
-            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id());
+            let protocol = PolicedBlobs::new(provider_store.as_ref(), provider.id(), Arc::default());
             let router = iroh::protocol::Router::builder(provider.clone())
                 .accept(BLOBS_ALPN, protocol)
                 .spawn();

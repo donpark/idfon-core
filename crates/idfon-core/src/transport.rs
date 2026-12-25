@@ -1000,7 +1000,7 @@ impl IrohTransport {
                     let Ok(slot) = slots.clone().acquire_owned().await else {
                         return;
                     };
-                    let Ok((send, recv)) = connection.accept_bi().await else {
+                    let Some((send, recv)) = next_bi_stream(&connection).await else {
                         return;
                     };
                     let handler = handler.clone();
@@ -1015,6 +1015,21 @@ impl IrohTransport {
                     });
                 }
             });
+        }
+    }
+}
+
+/// The remote's next stream, on a protocol without unidirectional ones:
+/// `None` once the connection ends, or at the first of those, which closes
+/// it. Setting their number to 0 takes back none of the hundred that the
+/// handshake granted, and what came on them stayed in memory, a megabyte
+/// each, for as long as the remote kept the connection.
+pub async fn next_bi_stream(connection: &Connection) -> Option<(SendStream, RecvStream)> {
+    tokio::select! {
+        stream = connection.accept_bi() => stream.ok(),
+        Ok(_) = connection.accept_uni() => {
+            connection.close(1u8.into(), b"no unidirectional streams");
+            None
         }
     }
 }
@@ -2314,6 +2329,29 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), connection.closed())
                 .await
                 .expect("the receiver closes a connection whose stream stalls");
+            task.abort();
+            client.endpoint().close().await;
+            receiver.endpoint().close().await;
+        });
+    }
+
+    /// A message connection has no unidirectional streams: one that opens
+    /// them, and so leaves megabytes nobody reads, is closed.
+    #[test]
+    fn a_unidirectional_stream_closes_a_message_connection() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+            let task = accept_all(&receiver);
+            let client = IrohTransport::builder().bind().await.unwrap();
+            let addr = receiver.endpoint().addr();
+            let connection = client.endpoint().connect(addr, MESSAGE_ALPN).await.unwrap();
+            let mut stream = connection.open_uni().await.unwrap();
+            stream.write_all(&[0; 1024]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), connection.closed())
+                .await
+                .expect("closed");
             task.abort();
             client.endpoint().close().await;
             receiver.endpoint().close().await;

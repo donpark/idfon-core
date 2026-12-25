@@ -33,7 +33,7 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
 use safer_ffi::prelude::*;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use idfon_media::health::{
     decimate, AudioArrival, CallRecord, CodecClock, Context, Leg, LiquidTiming, NetPoint, PacketCounts, PathSwitch,
@@ -1103,15 +1103,41 @@ pub(crate) struct HealthProtocol;
 
 impl ProtocolHandler for HealthProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let (mut send, mut recv) = connection.accept_bi().await.map_err(AcceptError::from_err)?;
-        let request = recv.read_to_end(4_096).await.map_err(AcceptError::from_err)?;
-        let probe: Probe = serde_json::from_slice(&request).map_err(AcceptError::from_err)?;
-        let leg = sample_leg(Duration::from_millis(probe.probe_ms.clamp(1, 60_000))).await;
-        let json = serde_json::to_vec(&leg).map_err(AcceptError::from_err)?;
-        send.write_all(&json).await.map_err(AcceptError::from_err)?;
-        send.finish().map_err(AcceptError::from_err)?;
-        Ok(())
+        static PROBES: Semaphore = Semaphore::const_new(PROBES_AT_ONCE);
+        answer_probe(connection, &PROBES, PROBE_WAIT).await
     }
+}
+
+/// Probes answered at once; more are closed. Anyone who knows the endpoint id
+/// may dial while a call runs.
+const PROBES_AT_ONCE: usize = 4;
+
+/// How long a probe may take to say what it wants, and to take its answer.
+const PROBE_WAIT: Duration = Duration::from_secs(10);
+
+async fn answer_probe(connection: Connection, turns: &Semaphore, wait: Duration) -> Result<(), AcceptError> {
+    let Ok(_turn) = turns.try_acquire() else {
+        connection.close(1u8.into(), b"health busy");
+        return Ok(());
+    };
+    let asked = tokio::time::timeout(wait, async {
+        let (send, mut recv) = connection.accept_bi().await.map_err(AcceptError::from_err)?;
+        let request = recv.read_to_end(4_096).await.map_err(AcceptError::from_err)?;
+        Ok::<_, AcceptError>((send, request))
+    });
+    let (mut send, request) = asked.await.map_err(AcceptError::from_err)??;
+    let probe: Probe = serde_json::from_slice(&request).map_err(AcceptError::from_err)?;
+    let leg = sample_leg(Duration::from_millis(probe.probe_ms.clamp(1, 60_000))).await;
+    let json = serde_json::to_vec(&leg).map_err(AcceptError::from_err)?;
+    tokio::time::timeout(wait, send.write_all(&json))
+        .await
+        .map_err(AcceptError::from_err)?
+        .map_err(AcceptError::from_err)?;
+    send.finish().map_err(AcceptError::from_err)?;
+    // Until the asker has it and hangs up: dropping the connection closes it,
+    // and takes back an answer still on its way.
+    let _ = tokio::time::timeout(wait, connection.closed()).await;
+    Ok(())
 }
 
 /// The mic gaps the send pumps sent, and the mic audio their queues trimmed,
@@ -1295,6 +1321,54 @@ pub(crate) fn attached() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A handler whose probes have `turns` and `PATIENCE` of their own.
+    #[derive(Debug)]
+    struct Probes(Semaphore);
+
+    const PATIENCE: Duration = Duration::from_secs(1);
+
+    impl ProtocolHandler for Probes {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            answer_probe(connection, &self.0, PATIENCE).await
+        }
+    }
+
+    /// Anyone who knows the endpoint id may dial the health protocol while a
+    /// call runs. One that never asked was waited on for as long as it
+    /// stayed; now it is closed, more than a few at once are refused, and the
+    /// far end's own probe is answered after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probes_that_never_ask_are_closed() {
+        idfon_core::relay::test_without_relay();
+        let bind = || async { idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap() };
+        let (phone, stranger, far) = (bind().await, bind().await, bind().await);
+        let probes = Arc::new(Probes(Semaphore::new(2)));
+        let _router = iroh::protocol::Router::builder(phone.clone())
+            .accept(HEALTH_ALPN, probes.clone())
+            .spawn();
+        let mut silent = Vec::new();
+        for _ in 0..2 {
+            silent.push(stranger.connect(phone.addr(), HEALTH_ALPN).await.unwrap());
+        }
+        while probes.0.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let soon = PATIENCE / 2;
+        let refused = stranger.connect(phone.addr(), HEALTH_ALPN).await.unwrap();
+        tokio::time::timeout(soon, refused.closed()).await.expect("refused");
+        for connection in silent {
+            tokio::time::timeout(PATIENCE * 3, connection.closed())
+                .await
+                .expect("closed");
+        }
+        for _ in 0..10 {
+            assert!(fetch_remote_leg(far.clone(), phone.addr(), 1).await.is_some());
+        }
+        for endpoint in [phone, stranger, far] {
+            endpoint.close().await;
+        }
+    }
 
     /// The counts already leave out the spurious losses ([`path_loss`]); the
     /// rate reads them over a window, starts over on a new path, and stays

@@ -16,6 +16,7 @@
 use std::{sync::Arc, time::Duration};
 
 use idfon_core::affinity::{Paths, Pin, NO_ALLOWED_PATH};
+use idfon_core::transport::{next_bi_stream, KnownRemotes};
 use iroh::{
     endpoint::{Connection, VarInt},
     protocol::{AcceptError, ProtocolHandler},
@@ -27,6 +28,7 @@ use iroh_blobs::{
     provider::{self, events::EventSender, StreamPair},
     Hash,
 };
+use tokio::{sync::Semaphore, time::error::Elapsed};
 
 /// Blobs up to this size skip the policy: holding a thumbnail for a direct
 /// path costs more than relaying it.
@@ -40,6 +42,17 @@ pub const HOLD: Duration = Duration::from_secs(15);
 /// before they reset (a Wi-Fi↔cellular switch usually finds a new direct
 /// path well within this).
 pub const GRACE: Duration = Duration::from_secs(10);
+
+/// How long a request may take to arrive, any wait for its turn included: a
+/// fetcher writes it at once.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Requests read at once: of one connection (its others wait unaccepted), of
+/// all contacts and own devices, and of everyone else. A request may take a
+/// megabyte and is judged only once it is read, and anyone may dial.
+const CONNECTION_REQUESTS: usize = 8;
+const KNOWN_REQUESTS: usize = 64;
+const STRANGER_REQUESTS: usize = 16;
 
 /// The stream reset for a blob this endpoint was not given: the same for
 /// every such hash, whether or not the store holds it.
@@ -61,17 +74,55 @@ pub struct PolicedBlobs {
     /// The endpoint it answers for: only blobs tagged for it. `None` answers
     /// the whole store (the path-policy tests only).
     endpoint: Option<EndpointId>,
+    reading: Reading,
+}
+
+/// Whose requests are being read, over all connections. Strangers have their
+/// own share, so they can't hold up a contact's.
+#[derive(Debug, Clone)]
+struct Reading {
+    remotes: Arc<KnownRemotes>,
+    known: Arc<Semaphore>,
+    strangers: Arc<Semaphore>,
+    timeout: Duration,
+}
+
+impl Reading {
+    fn new(remotes: Arc<KnownRemotes>) -> Self {
+        Self {
+            remotes,
+            known: Arc::new(Semaphore::new(KNOWN_REQUESTS)),
+            strangers: Arc::new(Semaphore::new(STRANGER_REQUESTS)),
+            timeout: REQUEST_TIMEOUT,
+        }
+    }
+
+    /// The request on `pair` (`None`: it isn't one, or was taken back), or
+    /// that it wasn't here in time.
+    async fn request(&self, pair: &mut StreamPair, remote: &EndpointId) -> Result<Option<Request>, Elapsed> {
+        let share = if self.remotes.contains(remote) {
+            &self.known
+        } else {
+            &self.strangers
+        };
+        tokio::time::timeout(self.timeout, async {
+            let _turn = share.acquire().await.ok()?;
+            pair.read_request().await.ok()
+        })
+        .await
+    }
 }
 
 impl PolicedBlobs {
     /// Serves `endpoint`'s blobs in `store` under the process's resolved
-    /// `bulk` policy.
-    pub fn new(store: &Store, endpoint: EndpointId) -> Self {
+    /// `bulk` policy. `known`: its contacts and own devices.
+    pub fn new(store: &Store, endpoint: EndpointId, known: Arc<KnownRemotes>) -> Self {
         Self {
             store: store.clone(),
             paths: None,
             hold: HOLD,
             endpoint: Some(endpoint),
+            reading: Reading::new(known),
         }
     }
 
@@ -82,6 +133,7 @@ impl PolicedBlobs {
             paths: Some(paths),
             hold,
             endpoint: None,
+            reading: Reading::new(Arc::default()),
         }
     }
 
@@ -91,7 +143,7 @@ impl PolicedBlobs {
             .paths
             .clone()
             .unwrap_or_else(|| Paths::for_bulk(idfon_core::relay::resolve().bulk()));
-        serve_connection(conn, self.store.clone(), paths, self.hold, self.endpoint).await;
+        serve_connection(conn, self.store.clone(), paths, self.hold, self.endpoint, &self.reading).await;
     }
 }
 
@@ -102,22 +154,48 @@ impl ProtocolHandler for PolicedBlobs {
     }
 }
 
-async fn serve_connection(conn: Connection, store: Store, paths: Paths, hold: Duration, endpoint: Option<EndpointId>) {
+async fn serve_connection(
+    conn: Connection,
+    store: Store,
+    paths: Paths,
+    hold: Duration,
+    endpoint: Option<EndpointId>,
+    reading: &Reading,
+) {
+    conn.set_max_concurrent_uni_streams(0u8.into());
+    let turns = Arc::new(Semaphore::new(CONNECTION_REQUESTS));
     // One pin per connection, shared by its streams: each stream task holds
     // it until its handler is done, because dropping the pin drops its clones
     // of the streams, and dropping a clone finishes the stream.
     let pin = Arc::new(Pin::new(conn.clone(), paths, GRACE));
     let connection_id = conn.stable_id() as u64;
-    let peer = conn.remote_id().fmt_short().to_string();
-    while let Ok((send, recv)) = conn.accept_bi().await {
+    let remote = conn.remote_id();
+    let peer = remote.fmt_short().to_string();
+    loop {
+        let Ok(turn) = turns.clone().acquire_owned().await else {
+            return;
+        };
+        let Some((send, recv)) = next_bi_stream(&conn).await else {
+            return;
+        };
         let peer = peer.clone();
         let pin = pin.clone();
         let store = store.clone();
+        let reading = reading.clone();
+        let conn = conn.clone();
         tokio::spawn(async move {
             let mut pair = StreamPair::new(connection_id, recv, send.clone(), EventSender::DEFAULT);
-            let Ok(request) = pair.read_request().await else {
-                return;
+            let request = match reading.request(&mut pair, &remote).await {
+                Ok(Some(request)) => request,
+                Ok(None) => return,
+                Err(_) => {
+                    tracing::debug!(target: "idfon.blob", %peer, "no blob request in time; closing");
+                    conn.close(1u8.into(), b"no request in time");
+                    return;
+                }
             };
+            // Only while it is read: an answer may take as long as its file.
+            drop(turn);
             // Before anything reads the store: a refused hash must look the
             // same whether or not it is here.
             if let Some(endpoint) = endpoint {
@@ -182,5 +260,61 @@ async fn is_bulk(request: &Request, store: &Store) -> bool {
         Request::Get(_) | Request::GetMany(_) => true,
         // Observe answers with bitfields, push receives: little to send.
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh_blobs::{store::mem::MemStore, ALPN};
+
+    use super::*;
+
+    async fn endpoint() -> iroh::Endpoint {
+        idfon_core::relay::endpoint_builder().unwrap().bind().await.unwrap()
+    }
+
+    /// Security invariant (AGENTS.md, "Inbound streams are bounded before
+    /// anyone is authorized"): the blob provider read a stranger's requests
+    /// for as long as they took to arrive, a megabyte each, a hundred at once
+    /// on each connection. Now a connection that doesn't say what it wants is
+    /// closed, and until then a contact is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_that_never_arrive_hold_up_no_contact() {
+        idfon_core::relay::test_without_relay();
+        let (provider, stranger, contact) = (endpoint().await, endpoint().await, endpoint().await);
+        let store = MemStore::new();
+        let hash = store.blobs().add_slice(b"a photo").await.unwrap().hash;
+        let mut protocol = PolicedBlobs::with_paths(&store, Paths::Any, HOLD);
+        protocol.reading.remotes.set([contact.id()]);
+        protocol.reading.strangers = Arc::new(Semaphore::new(2));
+        protocol.reading.timeout = Duration::from_secs(2);
+        let strangers = protocol.reading.strangers.clone();
+        let _router = iroh::protocol::Router::builder(provider.clone())
+            .accept(ALPN, protocol)
+            .spawn();
+
+        let silent = stranger.connect(provider.addr(), ALPN).await.unwrap();
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            let (mut send, recv) = silent.open_bi().await.unwrap();
+            send.write_all(&[0]).await.unwrap();
+            streams.push((send, recv));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(strangers.available_permits(), 0);
+
+        let fetched = MemStore::new();
+        let connection = contact.connect(provider.addr(), ALPN).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), fetched.remote().fetch(connection, hash))
+            .await
+            .expect("a contact is served at once")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), silent.closed())
+            .await
+            .expect("the silent connection is closed");
+        assert_eq!(strangers.available_permits(), 2);
+        for endpoint in [stranger, contact, provider] {
+            endpoint.close().await;
+        }
     }
 }
