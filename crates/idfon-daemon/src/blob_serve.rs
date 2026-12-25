@@ -94,6 +94,8 @@ struct Reading {
     known: Arc<Semaphore>,
     strangers: Arc<Semaphore>,
     /// The turns of each remote connected now ([`REMOTE_REQUESTS`]).
+    // carried-state: scope=connection, ends=a remote's last connection drops its turns; turns_of removes
+    // the dead entries when it adds one
     turns: Arc<Mutex<HashMap<EndpointId, Weak<Semaphore>>>>,
     timeout: Duration,
 }

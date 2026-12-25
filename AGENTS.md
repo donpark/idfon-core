@@ -565,7 +565,7 @@ reach, design the authorization first and add a negative test.
 State that outlives what made it (a static, a singleton's field, a saved
 value, a queue, a memo kept past a call, a ring, a run or a build) says what
 it belongs to and what ends it, in a `// carried-state: scope=…, ends=…`
-comment; `scripts/carried-state.py crates swift` checks every site (CI runs
+comment; `pnpm carried-state` checks every site (`pnpm lint` and CI run
 it). A saved value that steers a decision is a memo (`idfon_core::memo`,
 IdfonShared `MemoSlot`): versioned, dated in wall-clock time (`Instant`
 stops while a phone sleeps) and expiring; a change to what it means, or a
@@ -693,8 +693,8 @@ same way.
   test binary. Clippy refuses `iroh::Endpoint::builder`; a test that needs
   plain iroh wraps it in `relay::loopback_only`.
 - Rust: `cargo test -p <crate>`, `cargo check --workspace --all-targets`, and
-  `pnpm lint` (`pnpm fmt --check`, then `cargo clippy --workspace --all-targets
-  -- -D warnings`; `pnpm test` runs it first). Fix a clippy warning rather than
+  `pnpm lint` (`pnpm carried-state`, `pnpm fmt --check`, then `cargo clippy
+  --workspace --all-targets -- -D warnings`; `pnpm test` runs it first). Fix a clippy warning rather than
   allowing it; a targeted `#[allow(..., reason = "...")]` only where the fix is
   worse.
 - `pnpm clean` (`scripts/cargo-gc.py`, `-n` for a dry run) deletes stale cargo

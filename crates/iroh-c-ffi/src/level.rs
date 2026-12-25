@@ -10,6 +10,7 @@ use idfon_protocol::level::{Behind, Levels};
 /// call with. Lives as long as the process: never free it.
 #[no_mangle]
 pub extern "C" fn idfon_levels() -> *const c_char {
+    // carried-state: scope=build, ends=process exit; this build's own levels, never written again
     static LINE: LazyLock<CString> =
         LazyLock::new(|| CString::new(Levels::ours().line()).expect("digits and a dash hold no NUL"));
     LINE.as_ptr()

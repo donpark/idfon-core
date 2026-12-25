@@ -1,7 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Lint first: formatted (rustfmt.toml), and clippy clean (warnings are errors).
+# Lint first: carried state annotated (docs/carried-state.md), formatted
+# (rustfmt.toml), and clippy clean (warnings are errors).
+python3 ./scripts/carried-state.py crates swift
 sh ./scripts/fmt.sh --check
 sh ./scripts/check-lock.sh
 cargo clippy --workspace --all-targets -- -D warnings
