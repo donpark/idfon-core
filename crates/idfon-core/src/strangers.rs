@@ -136,7 +136,7 @@ pub(crate) fn lift(connection: &Connection) {
 /// takes that of the one that has been at it longest, after [`PATIENCE`].
 #[derive(Debug, Default)]
 pub(crate) struct Readers {
-    // carried-state: scope=message, ends=Turn::drop removes its own entry, take_from_oldest() the ones it cuts off
+    // carried-state: scope=request, ends=Turn::drop removes its own entry, take_from_oldest() the ones it cuts off
     reading: Mutex<VecDeque<(Instant, Arc<Notify>)>>,
 }
 
