@@ -278,9 +278,11 @@ mod tests {
             let data = |byte: u8, len: usize| vec![byte; len];
             let store = FsStore::load(&root).await.unwrap();
             let mut hashes = Vec::new();
-            // Forgotten, big and small; still tagged; and never tagged.
+            // Forgotten, big and small; still tagged; and never tagged. No
+            // other test's file: a purge leaves one that is being fetched,
+            // whichever test in this process fetches it.
             for bytes in [
-                data(1, 100_000),
+                data(11, 100_000),
                 data(2, 10),
                 data(3, 100_000),
                 data(4, 100_000),
