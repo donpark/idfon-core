@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use idfon_core::strangers::Reach;
 use idfon_core::transport::{pump, IrohTransport, TransportManager};
 use idfon_protocol::{Capability, ErrorCode, Request, Response};
 use iroh::EndpointAddr;
@@ -83,7 +84,7 @@ pub async fn spawn_inbound(manager: Arc<TransportManager>, store: Arc<Mutex<Stor
         return;
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let side = transport.add_side_channel(MCP_ALPN, tx);
+    let side = transport.add_limited_side_channel(MCP_ALPN, tx, Reach::Small);
     let sessions = Sessions::default();
     tokio::spawn(async move {
         // Held for the task's lifetime: dropping it unregisters the ALPN.

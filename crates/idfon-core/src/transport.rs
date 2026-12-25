@@ -25,6 +25,8 @@ use iroh::{
 use iroh_gossip::{Gossip, GossipTopic, TopicId};
 use thiserror::Error;
 
+use crate::strangers::{Reach, Readers, Strangers, STRANGER_STREAMS, STRANGER_WINDOW};
+
 /// Bounded dial-and-exchange: a first handshake can be aborted by a competing
 /// multi-path handshake ("authentication failed" compliance error) and the
 /// connection then sits dead until iroh's internal dial gives up ~30 s later —
@@ -98,6 +100,8 @@ struct InboundLimits {
     frames: Arc<Semaphore>,
     /// [`INBOUND_STRANGER_FRAMES`], shared by every other remote.
     stranger_frames: Arc<Semaphore>,
+    /// Who holds those, so that a silent one gives way.
+    stranger_readers: Arc<Readers>,
     /// Which lane a remote's frames take.
     known: Arc<KnownRemotes>,
     /// [`INBOUND_FRAME_TIMEOUT`], also the most a stream takes to accept its
@@ -111,20 +115,34 @@ impl Default for InboundLimits {
             streams: INBOUND_STREAMS,
             frames: Arc::new(Semaphore::new(INBOUND_FRAMES)),
             stranger_frames: Arc::new(Semaphore::new(INBOUND_STRANGER_FRAMES)),
+            stranger_readers: Arc::default(),
             known: Arc::default(),
             frame_timeout: INBOUND_FRAME_TIMEOUT,
         }
     }
 }
 
-impl InboundLimits {
-    /// The frame slots `remote`'s messages wait for.
-    fn frames_for(&self, remote: &EndpointId) -> &Arc<Semaphore> {
-        if self.known.contains(remote) {
-            &self.frames
-        } else {
-            &self.stranger_frames
-        }
+/// How this endpoint's connections behave; `window` bounds what a remote may
+/// send before it is read, all streams of a connection together.
+///
+/// CUBIC, iroh's own default, for call media (it rides this endpoint
+/// on iOS), messages and blobs alike. WARNING: Regression Zone. iroh-live
+/// sets BBR3 for media, and BBR3 paces to the delivery rate it measures;
+/// a call's media sends below the link (app-limited), so that estimate
+/// sinks to what the call sends. In the patchbay lab (2026-12-04,
+/// docs/media-adaptation.md item 22) BBR3 paced a 200 Mbit Wi-Fi link at
+/// 290-700 kbps: keyframes queued 200-550 ms in the sender and the video
+/// rate fell to ~640 kbps (CUBIC: 1.56 Mbps). Audio-only calls got extra
+/// dropouts after each fade (LTE: 279 ms per side per call). Tests
+/// cannot see this. Before changing the controller, run the paired
+/// patchbay campaign (wifi, wifi-fades, lte-fades, a deep buffer, slow
+/// links, with and without --no-camera) and compare audio first.
+fn transport_config(window: Option<u32>) -> iroh::endpoint::QuicTransportConfig {
+    let config = iroh::endpoint::QuicTransportConfig::builder()
+        .congestion_controller_factory(Arc::new(noq_proto::congestion::CubicConfig::default()));
+    match window {
+        Some(window) => config.receive_window(window.into()).build(),
+        None => config.build(),
     }
 }
 
@@ -267,7 +285,7 @@ impl GossipService {
                 });
             }
         });
-        let side_channel = transport.add_side_channel(iroh_gossip::ALPN, tx);
+        let side_channel = transport.add_limited_side_channel(iroh_gossip::ALPN, tx, Reach::Counted);
         Self {
             gossip,
             _side_channel: side_channel,
@@ -303,7 +321,7 @@ where
 
 /// Who takes the inbound connections of each side-channel ALPN: the newest
 /// registration still held, the last of its list.
-type SideChannels = HashMap<Vec<u8>, Vec<mpsc::Sender<Connection>>>;
+type SideChannels = HashMap<Vec<u8>, Vec<(mpsc::Sender<Connection>, Reach)>>;
 
 /// Unregisters a side-channel forwarder when dropped (see
 /// [`IrohTransport::add_side_channel`]): its own only. An ALPN can be
@@ -323,7 +341,10 @@ impl Drop for SideChannelGuard {
         let Some(senders) = channels.get_mut(&self.alpn) else {
             return;
         };
-        if let Some(own) = senders.iter().rposition(|sender| sender.same_channel(&self.sender)) {
+        if let Some(own) = senders
+            .iter()
+            .rposition(|(sender, _)| sender.same_channel(&self.sender))
+        {
             senders.remove(own);
         }
         if senders.is_empty() {
@@ -555,6 +576,11 @@ pub struct IrohTransport {
     /// [`Levels::ours`], others in tests.
     levels: Levels,
     hello_slots: Arc<Semaphore>,
+    /// Limits on remotes the owner doesn't know; `None` on an endpoint that
+    /// keeps no [`KnownRemotes`], as a server's.
+    strangers: Option<Arc<Strangers>>,
+    /// The endpoint has a direct-path gate (`relay-gate`).
+    gated: bool,
 }
 
 /// A message connection kept open, and when it closes unless another
@@ -604,25 +630,10 @@ impl IrohTransport {
         // impossible (enterprise NAT); its WebSocket transport uses TCP 443,
         // which such networks allow.
         let relay = crate::relay::resolve();
-        // CUBIC, iroh's own default, for call media (it rides this endpoint
-        // on iOS), messages and blobs alike. WARNING: Regression Zone. iroh-live
-        // sets BBR3 for media, and BBR3 paces to the delivery rate it measures;
-        // a call's media sends below the link (app-limited), so that estimate
-        // sinks to what the call sends. In the patchbay lab (2026-12-04,
-        // docs/media-adaptation.md item 22) BBR3 paced a 200 Mbit Wi-Fi link at
-        // 290-700 kbps: keyframes queued 200-550 ms in the sender and the video
-        // rate fell to ~640 kbps (CUBIC: 1.56 Mbps). Audio-only calls got extra
-        // dropouts after each fade (LTE: 279 ms per side per call). Tests
-        // cannot see this. Before changing the controller, run the paired
-        // patchbay campaign (wifi, wifi-fades, lte-fades, a deep buffer, slow
-        // links, with and without --no-camera) and compare audio first.
-        let transport_config = iroh::endpoint::QuicTransportConfig::builder()
-            .congestion_controller_factory(std::sync::Arc::new(noq_proto::congestion::CubicConfig::default()))
-            .build();
         let mut builder = crate::relay::apply(
             crate::tls::builder()
                 .alpns(vec![MESSAGE_ALPN.to_vec(), crate::alpn::HELLO.to_vec()])
-                .transport_config(transport_config),
+                .transport_config(transport_config(None)),
             &relay,
         )
         .map_err(|error| TransportError::Failed(error.to_string()))?;
@@ -663,6 +674,8 @@ impl IrohTransport {
             inbound: InboundLimits::default(),
             levels: Levels::ours(),
             hello_slots: Arc::new(Semaphore::new(HELLO_SLOTS)),
+            strangers: None,
+            gated: false,
         })
     }
 
@@ -840,18 +853,46 @@ impl IrohTransport {
     /// accepted set immediately; dropping the returned guard unregisters
     /// the forwarder (the ALPN stays accepted — re-register on next use) and
     /// gives the ALPN back to the one registered before it, if still held.
+    ///
+    /// Strangers get as far on it as anyone, as call media needs. A protocol
+    /// anyone may knock on takes [`Self::add_limited_side_channel`].
     pub fn add_side_channel(&self, alpn: &[u8], sender: mpsc::Sender<Connection>) -> SideChannelGuard {
+        self.add_limited_side_channel(alpn, sender, Reach::Open)
+    }
+
+    /// [`Self::add_side_channel`] on which strangers only get as far as
+    /// `reach`, on an endpoint that knows its remotes ([`KnownRemotes`]).
+    pub fn add_limited_side_channel(
+        &self,
+        alpn: &[u8],
+        sender: mpsc::Sender<Connection>,
+        reach: Reach,
+    ) -> SideChannelGuard {
         {
             let mut channels = self.side_channels.lock().expect("side channels poisoned");
-            channels.entry(alpn.to_vec()).or_default().push(sender.clone());
+            channels.entry(alpn.to_vec()).or_default().push((sender.clone(), reach));
             let mut accepted = vec![MESSAGE_ALPN.to_vec(), crate::alpn::HELLO.to_vec()];
             accepted.extend(channels.keys().cloned());
+            self.accept_strangers_on(accepted.clone());
             self.endpoint.set_alpns(accepted);
         }
         SideChannelGuard {
             alpn: alpn.to_vec(),
             sender,
             channels: self.side_channels.clone(),
+        }
+    }
+
+    /// Limits strangers from here on. Not on a gated endpoint's config: see
+    /// [`Strangers`].
+    fn limit_strangers(&mut self, strangers: Strangers) {
+        self.strangers = Some(Arc::new(strangers));
+        self.accept_strangers_on(vec![MESSAGE_ALPN.to_vec(), crate::alpn::HELLO.to_vec()]);
+    }
+
+    fn accept_strangers_on(&self, alpns: Vec<Vec<u8>>) {
+        if let Some(strangers) = self.strangers.as_ref().filter(|_| !self.gated) {
+            strangers.accept(&self.endpoint, alpns, transport_config(Some(STRANGER_WINDOW)));
         }
     }
 
@@ -937,12 +978,22 @@ impl IrohTransport {
             let kept = Arc::clone(&self.kept);
             let levels = self.levels;
             let hello_slots = Arc::clone(&self.hello_slots);
+            let strangers = self.strangers.clone();
             // The handshake is awaited inside the task: a half-open or
             // abandoned handshake (stray UDP, a competing multi-path dial)
             // must not head-of-line block every later connection for its full
             // ~30 s timeout — that was the intermittent 30 s message stall.
             tokio::spawn(async move {
-                let connection = match incoming.await {
+                let config = strangers.as_ref().and_then(|strangers| strangers.config());
+                let accepting = match config {
+                    Some(config) => incoming.accept_with(config),
+                    None => incoming.accept(),
+                };
+                let connection = match accepting {
+                    Ok(accepting) => accepting.await.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let connection = match connection {
                     Ok(connection) => connection,
                     Err(error) => {
                         // Expected noise, per iroh's Incoming::accept docs: the
@@ -953,6 +1004,19 @@ impl IrohTransport {
                     }
                 };
                 let remote_id = connection.remote_id();
+                let forwarder = side_channels
+                    .lock()
+                    .expect("side channels poisoned")
+                    .get(connection.alpn())
+                    .and_then(|senders| senders.last().cloned());
+                if let Some(strangers) = &strangers {
+                    let reach = match &forwarder {
+                        Some((_, reach)) => *reach,
+                        None if connection.alpn() == alpn => Reach::Counted,
+                        None => Reach::Small,
+                    };
+                    strangers.meet(&connection, reach, &inbound.known);
+                }
                 if connection.alpn() == crate::alpn::HELLO {
                     match hello_slots.try_acquire() {
                         Ok(_slot) => answer_hello(connection, levels).await,
@@ -963,12 +1027,7 @@ impl IrohTransport {
                 // Side-channel ALPNs (e.g. live-call MoQ sessions) are handed to
                 // whoever registered them; nobody home → close. They never reach
                 // the message path below (which owns the connection).
-                let forwarder = side_channels
-                    .lock()
-                    .expect("side channels poisoned")
-                    .get(connection.alpn())
-                    .and_then(|senders| senders.last().cloned());
-                if let Some(sender) = forwarder {
+                if let Some((sender, _)) = forwarder {
                     if sender.send(connection).await.is_err() {
                         tracing::warn!("side channel closed, inbound connection dropped");
                     }
@@ -993,9 +1052,13 @@ impl IrohTransport {
                 // wait in QUIC instead of each holding a task and a frame.
                 // The message path opens no unidirectional streams, and the
                 // peer gets no credit for more streams than are served.
+                let streams = match strangers {
+                    Some(_) if !inbound.known.contains(&remote_id) => inbound.streams.min(STRANGER_STREAMS),
+                    _ => inbound.streams,
+                };
                 connection.set_max_concurrent_uni_streams(0u8.into());
-                connection.set_max_concurrent_bi_streams((inbound.streams as u32).into());
-                let slots = Arc::new(Semaphore::new(inbound.streams));
+                connection.set_max_concurrent_bi_streams((streams as u32).into());
+                let slots = Arc::new(Semaphore::new(streams));
                 loop {
                     let Ok(slot) = slots.clone().acquire_owned().await else {
                         return;
@@ -1065,16 +1128,29 @@ where
     // message is as large as its frame. Not while the answer goes out: a
     // sender that reads no answer kept its slot for as long as its connection.
     let (frame, frame_slot) = tokio::time::timeout(limits.frame_timeout, async {
-        let slot = limits
-            .frames_for(&remote_id)
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|error| TransportError::Failed(error.to_string()))?;
-        let frame = recv
-            .read_to_end(MAX_FRAME_BYTES + 4)
-            .await
-            .map_err(|error| TransportError::Failed(error.to_string()))?;
+        let closed = || TransportError::Failed("the endpoint is closing".into());
+        let (slot, turn) = if limits.known.contains(&remote_id) {
+            let slot = Arc::clone(&limits.frames).acquire_owned().await;
+            (slot.map_err(|_| closed())?, None)
+        } else {
+            let place = limits.stranger_readers.place(&limits.stranger_frames).await;
+            let (slot, turn) = place.ok_or_else(closed)?;
+            (slot, Some(turn))
+        };
+        let given_up = async {
+            match &turn {
+                Some(turn) => turn.is_over().await,
+                None => std::future::pending().await,
+            }
+        };
+        let frame = tokio::select! {
+            // A frame that is all here is served, cut off or not.
+            biased;
+            frame = recv.read_to_end(MAX_FRAME_BYTES + 4) => {
+                frame.map_err(|error| TransportError::Failed(error.to_string()))?
+            }
+            () = given_up => return Err(TransportError::Failed("too slow while others waited".into())),
+        };
         Ok::<_, TransportError>((frame, slot))
     })
     .await
@@ -1270,6 +1346,11 @@ impl TransportManager {
     ) -> Result<IrohTransport, TransportError> {
         let mut transport = IrohTransport::bind_configured(key, port, &self.configure(identity)).await?;
         transport.inbound.known = self.known_remotes(identity);
+        #[cfg(feature = "relay-gate")]
+        {
+            transport.gated = self.gates.is_some();
+        }
+        transport.limit_strangers(Strangers::new());
         Ok(transport)
     }
 
@@ -1300,7 +1381,7 @@ impl TransportManager {
         {
             let gate = self.direct_gate(identity);
             move |builder| match &gate {
-                Some(gate) => gate.attach(builder),
+                Some(gate) => gate.attach(builder.transport_config(transport_config(Some(STRANGER_WINDOW)))),
                 None => builder,
             }
         }
@@ -2332,6 +2413,177 @@ mod tests {
             task.abort();
             client.endpoint().close().await;
             receiver.endpoint().close().await;
+        });
+    }
+
+    /// How much of 10 MB `connection`'s remote takes without reading any.
+    async fn unread_bytes_taken(connection: &Connection) -> usize {
+        let mut taken = 0;
+        for _ in 0..10 {
+            let mut stream = connection.open_uni().await.unwrap();
+            let mut left = 1024 * 1024;
+            while left > 0 {
+                let write = stream.write(&[0; 64 * 1024][..left.min(64 * 1024)]);
+                match tokio::time::timeout(Duration::from_millis(500), write).await {
+                    Ok(written) => {
+                        let written = written.unwrap();
+                        taken += written;
+                        left -= written;
+                    }
+                    Err(_) => return taken,
+                }
+            }
+            // Dropping the stream would finish it, not take its bytes back.
+        }
+        taken
+    }
+
+    /// One stranger's connection held 125 MB on a phone, on any protocol that
+    /// leaves a stream unread. Now it holds two messages; a contact's, call
+    /// media and what we dial ourselves hold what they did.
+    #[test]
+    fn a_strangers_connection_holds_little_memory() {
+        const LIMITED: &[u8] = b"idfon-test/limited";
+        const MEDIA: &[u8] = b"idfon-test/media";
+        const ALL: usize = 10 * 1024 * 1024;
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let managers = [
+                TransportManager::bind(None, None).await.unwrap(),
+                #[cfg(feature = "relay-gate")]
+                TransportManager::bind_gated(None, None).await.unwrap(),
+            ];
+            for manager in managers {
+                let receiver = manager.current("default").unwrap();
+                let (tx, mut held) = mpsc::channel(8);
+                let _limited = receiver.add_limited_side_channel(LIMITED, tx.clone(), Reach::Counted);
+                let _media = receiver.add_side_channel(MEDIA, tx);
+                let task = accept_all(&receiver);
+                let addr = receiver.endpoint().addr();
+
+                let contact = IrohTransport::builder().bind().await.unwrap();
+                contact.endpoint().set_alpns(vec![LIMITED.to_vec()]);
+                manager.known_remotes("default").set([contact.endpoint().id()]);
+                // Without a relay a gated endpoint can dial nobody else.
+                #[cfg(feature = "relay-gate")]
+                if let Some(gate) = manager.direct_gate("default") {
+                    gate.set_allowed([contact.endpoint().id()]);
+                }
+                let stranger = IrohTransport::builder().bind().await.unwrap();
+
+                let connection = stranger.endpoint().connect(addr.clone(), LIMITED).await.unwrap();
+                let taken = unread_bytes_taken(&connection).await;
+                assert!(taken <= STRANGER_WINDOW as usize, "a stranger left {taken} bytes");
+                let connection = stranger.endpoint().connect(addr.clone(), MEDIA).await.unwrap();
+                assert_eq!(unread_bytes_taken(&connection).await, ALL, "call media");
+                let connection = contact.endpoint().connect(addr, LIMITED).await.unwrap();
+                assert_eq!(unread_bytes_taken(&connection).await, ALL, "a contact");
+
+                let target = contact.endpoint().addr();
+                let (dialed, accepted) = tokio::join!(receiver.endpoint().connect(target, LIMITED), async {
+                    contact.endpoint().accept().await.unwrap().await.unwrap()
+                });
+                let _dialed = dialed.unwrap();
+                assert_eq!(unread_bytes_taken(&accepted).await, ALL, "one we dialed");
+
+                task.abort();
+                held.close();
+                for endpoint in [stranger.endpoint(), contact.endpoint(), receiver.endpoint()] {
+                    endpoint.close().await;
+                }
+            }
+        });
+    }
+
+    /// Strangers could keep any number of connections open. The oldest makes
+    /// room for the newest, who may be someone with a new card; a contact's
+    /// stays, and so does a stranger's on another protocol (a download).
+    #[test]
+    fn the_oldest_strangers_connection_makes_room() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.limit_strangers(Strangers::at_most(2));
+            let contact = IrohTransport::builder().bind().await.unwrap();
+            receiver.known_remotes().set([contact.endpoint().id()]);
+            let receiver = Arc::new(receiver);
+            let task = accept_all(&receiver);
+            let addr = receiver.endpoint().addr();
+
+            const FILES: &[u8] = b"idfon-test/files";
+            let (tx, _downloads) = mpsc::channel(8);
+            let _files = receiver.add_limited_side_channel(FILES, tx, Reach::Counted);
+            let kept = contact.endpoint().connect(addr.clone(), MESSAGE_ALPN).await.unwrap();
+            let stranger = IrohTransport::builder().bind().await.unwrap();
+            let download = stranger.endpoint().connect(addr.clone(), FILES).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let oldest = stranger.endpoint().connect(addr.clone(), MESSAGE_ALPN).await.unwrap();
+            // Handshakes are finished side by side: let this one come first.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let younger = stranger.endpoint().connect(addr.clone(), MESSAGE_ALPN).await.unwrap();
+            let newcomer = IrohTransport::builder().bind().await.unwrap();
+            newcomer.send(&addr, &text_message("hi")).await.expect("delivered");
+            tokio::time::timeout(Duration::from_secs(5), oldest.closed())
+                .await
+                .expect("the oldest closes");
+            for connection in [&younger, &kept, &download] {
+                assert!(connection.close_reason().is_none());
+            }
+
+            task.abort();
+            for endpoint in [
+                contact.endpoint(),
+                stranger.endpoint(),
+                newcomer.endpoint(),
+                receiver.endpoint(),
+            ] {
+                endpoint.close().await;
+            }
+        });
+    }
+
+    /// Two silent strangers held every place for strangers' messages, and a
+    /// newcomer's first message waited ten seconds. Now it takes the place of
+    /// the one that has been silent longest, and of nobody else.
+    #[test]
+    fn a_newcomers_message_takes_a_silent_strangers_place() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.inbound.stranger_frames = Arc::new(Semaphore::new(2));
+            let receiver = Arc::new(receiver);
+            let task = accept_all(&receiver);
+            let addr = receiver.endpoint().addr();
+            let stranger = IrohTransport::builder().bind().await.unwrap();
+            let mut silent = Vec::new();
+            for _ in 0..2 {
+                let connection = stranger.endpoint().connect(addr.clone(), MESSAGE_ALPN).await.unwrap();
+                let (mut send, recv) = connection.open_bi().await.unwrap();
+                send.write_all(&[0]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                silent.push((connection, send, recv));
+            }
+            // Both have had their second.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(receiver.inbound.stranger_frames.available_permits(), 0);
+
+            let newcomer = IrohTransport::builder().bind().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), newcomer.send(&addr, &text_message("hi")))
+                .await
+                .expect("a newcomer does not wait for the silent")
+                .expect("delivered");
+            tokio::time::timeout(Duration::from_secs(3), silent[0].0.closed())
+                .await
+                .expect("the oldest gave way");
+            assert!(silent[1].0.close_reason().is_none(), "one place was enough");
+
+            task.abort();
+            for endpoint in [stranger.endpoint(), newcomer.endpoint(), receiver.endpoint()] {
+                endpoint.close().await;
+            }
         });
     }
 

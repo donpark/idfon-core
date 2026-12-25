@@ -22,8 +22,9 @@ pub mod path;
 #[cfg(not(target_family = "wasm"))]
 pub mod relay;
 #[cfg(not(target_family = "wasm"))]
-pub mod tls;
+pub mod strangers;
 #[cfg(not(target_family = "wasm"))]
+pub mod tls;
 pub mod transport;
 
 #[derive(Debug, Error, PartialEq, Eq)]

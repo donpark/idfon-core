@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BeforeConnectOutcome, Builder, Connection, EndpointHooks, WeakConnectionHandle,
+    AfterHandshakeOutcome, BeforeConnectOutcome, Builder, Connection, EndpointHooks, Side, WeakConnectionHandle,
 };
 use iroh::{EndpointAddr, EndpointId};
 
@@ -106,6 +106,11 @@ impl EndpointHooks for DirectGateHook {
     }
 
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
+        // A gated endpoint has the strangers' small window in its own config
+        // (`strangers::Strangers`), and that covers what we dial too.
+        if conn.side() == Side::Client {
+            crate::strangers::lift(conn);
+        }
         if self.0.admit(conn) {
             AfterHandshakeOutcome::accept()
         } else {

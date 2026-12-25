@@ -194,8 +194,8 @@ reach, design the authorization first and add a negative test.
   sync batch is authorized only after its frame is read, and anyone who knows
   an endpoint id can connect, so reading is bounded for everyone
   (`InboundLimits` in idfon-core's transport, `serve_sync` in idfon-daemon):
-  8 message streams served at once per connection (more wait unaccepted, so
-  an outbox flush still goes through), 64 frames in flight per endpoint
+  8 message streams served at once per connection, 2 on a stranger's (more
+  wait unaccepted, so an outbox flush still goes through), 64 frames in flight per endpoint
   from its known remotes (contacts and own devices, `KnownRemotes`, which
   every save refreshes) and 16 from everyone else, in separate lanes (one
   shared pool let a stranger's one-byte streams hold every slot while
@@ -226,6 +226,24 @@ reach, design the authorization first and add a negative test.
   `requests_that_never_arrive_hold_up_no_contact`,
   `a_request_that_waits_too_long_for_its_turn_ends_alone`,
   `probes_that_never_ask_are_closed`, `only_the_far_end_reads_a_calls_health`.
+- **A stranger's connection holds little, and only so many stay open**
+  (`strangers.rs` in idfon-core, on endpoints `TransportManager` binds). A
+  handshake grants anyone a hundred streams each way of a megabyte and more,
+  and lowering the number later takes none back, so inbound connections
+  start with a small window for all their streams together (2 MB) and
+  `Strangers::meet` lifts it for known remotes and call media. A gated
+  endpoint (`relay-gate`) has the small window in its own config instead,
+  because `Incoming::accept_with` would drop the gate, and `DirectGateHook`
+  lifts it for what we dial. Past 32 strangers' connections on one protocol
+  (messages, files, gossip) the oldest closes, never the newest; a silent
+  stranger's message gives its frame slot to the next one after a second;
+  sync takes only the identity's own devices (`syncs_with`). A new side
+  channel is `add_limited_side_channel` unless it carries call media, never
+  limited (`Reach`). Tests: `a_strangers_connection_holds_little_memory` (run
+  it with `--features relay-gate` too, and on every iroh or noq pin move),
+  `the_oldest_strangers_connection_makes_room`,
+  `a_newcomers_message_takes_a_silent_strangers_place`,
+  `strangers_take_no_place_in_sync`.
 - **A side channel's guard ends only its own registration**
   (`SideChannelGuard`). An ALPN can be registered again before the older
   guard drops, and removing whatever was there closed every later inbound

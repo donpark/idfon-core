@@ -1462,6 +1462,7 @@ fn mount_on_identity(
     node: &Node,
     health: bool,
 ) -> Vec<idfon_core::transport::SideChannelGuard> {
+    use idfon_core::strangers::Reach;
     use iroh::protocol::ProtocolHandler;
     // moq-lite-07, and moq-lite-06, which builds before 0.20 dial with (docs/forks.md).
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
@@ -1482,7 +1483,7 @@ fn mount_on_identity(
         return guards;
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
-    guards.push(transport.add_side_channel(crate::health::HEALTH_ALPN, tx));
+    guards.push(transport.add_limited_side_channel(crate::health::HEALTH_ALPN, tx, Reach::Small));
     tokio::spawn(async move {
         while let Some(connection) = rx.recv().await {
             tokio::spawn(async move {

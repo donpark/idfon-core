@@ -55,6 +55,7 @@ use axum::{
 };
 use event_log::EVENT_RETENTION;
 use futures_util::StreamExt;
+use idfon_core::strangers::Reach;
 use idfon_core::transport::{room_topic, FakeTransport, IrohTransport, MessageTransport, SideChannelGuard, SYNC_ALPN};
 use idfon_gateway::{
     issue_scoped_token, resource_scope_path, AccountResolver, Authorizer, Backend, Caller, Config as GatewayConfig,
@@ -2859,11 +2860,18 @@ async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Stor
         return;
     };
     let (tx, mut rx) = mpsc::channel::<Connection>(16);
-    let guard = endpoint.add_side_channel(SYNC_ALPN, tx);
+    let guard = endpoint.add_limited_side_channel(SYNC_ALPN, tx, Reach::Small);
     store.lock().expect("store mutex poisoned").run.sync_guards.push(guard);
     tokio::spawn(async move {
         let slots = Arc::new(tokio::sync::Semaphore::new(SYNC_CONNECTIONS));
         while let Some(connection) = rx.recv().await {
+            // Before a slot is taken: strangers held all of them, and the
+            // user's own devices were turned away.
+            let remote = connection.remote_id().to_string();
+            if !syncs_with(&store.lock().expect("store mutex poisoned"), &identity, &remote) {
+                connection.close(1u32.into(), b"sync endpoint is not an enrolled account device");
+                continue;
+            }
             let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
                 connection.close(1u32.into(), b"sync busy");
                 continue;
@@ -2879,8 +2887,7 @@ async fn wire_sync_identity(transport: Arc<TransportMode>, store: Arc<Mutex<Stor
 }
 
 /// Sync connections served at once per identity; more are closed. Sync is
-/// between the user's own few devices, but anyone who knows the endpoint id
-/// can connect: the batch is authorized only after it is read.
+/// between the user's own few devices ([`syncs_with`]).
 const SYNC_CONNECTIONS: usize = 8;
 
 /// How long a sync connection has to open its stream and deliver its batch.
@@ -2962,6 +2969,14 @@ fn sync_sender_allowed(state: &Store, identity: &str, account_id: &str, remote: 
             .peers
             .iter()
             .any(|peer| peer.identity == identity && peer.id == account_id && peer.knows_endpoint(remote))
+}
+
+/// Whether any batch from `remote` could be admitted: it is one of the
+/// identity's own enrolled devices.
+fn syncs_with(state: &Store, identity: &str, remote: &str) -> bool {
+    let own = state.identities.iter().find(|item| item.id == identity);
+    own.and_then(|item| item.public_key.as_deref())
+        .is_some_and(|account| sync_sender_allowed(state, identity, account, remote))
 }
 
 /// Applies a verified batch's new events (deduplicated by event id) and
@@ -19751,6 +19766,60 @@ mod tests {
         serving.abort();
         stranger.endpoint().close().await;
         receiver.endpoint().close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Strangers who said nothing held every place there is for sync, and the
+    /// user's own devices were told it was busy. They get none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strangers_take_no_place_in_sync() {
+        no_relay();
+        let dir = temp_dir("sync-strangers");
+        let mut state = Store::load(&dir).unwrap();
+        let account = idfon_core::IdentityKey::generate();
+        let laptop = IrohTransport::builder().bind().await.unwrap();
+        for identity in state.identities.iter_mut().filter(|identity| identity.id == "default") {
+            identity.public_key = Some(account.peer_id());
+        }
+        let mut own = test_peer(&account.peer_id(), "default", "Laptop");
+        own.endpoint_id = Some(laptop.endpoint().id().to_string());
+        state.peers.push(own);
+        let store = Arc::new(Mutex::new(state));
+        let manager = idfon_core::transport::TransportManager::bind(None, None).await.unwrap();
+        let phone = manager.current("default").unwrap();
+        wire_sync_identity(
+            Arc::new(TransportMode::Iroh(Arc::new(manager))),
+            Arc::clone(&store),
+            "default".into(),
+        )
+        .await;
+        let serving = Arc::clone(&phone);
+        let serving = tokio::spawn(async move {
+            let unused = |_| async { Err(idfon_core::transport::TransportError::Failed("unused".into())) };
+            let _ = serving.serve(unused).await;
+        });
+
+        let addr = phone.endpoint().addr();
+        let stranger = IrohTransport::builder().bind().await.unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..SYNC_CONNECTIONS {
+            silent.push(stranger.endpoint().connect(addr.clone(), SYNC_ALPN).await.unwrap());
+        }
+        let event = sync_event("grant", "cur_1", "carol");
+        let envelope = idfon_core::sign_state_sync(&account, account.peer_id(), "batch".into(), vec![event]);
+        let (_connection, mut send, mut recv) = laptop.open_bi_stream(&addr, SYNC_ALPN).await.unwrap();
+        send.write_all(&serde_json::to_vec(&envelope).unwrap()).await.unwrap();
+        send.finish().unwrap();
+        let answer = recv.read_to_end(1024).await.expect("the own device is served");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&answer).unwrap()["added"],
+            1
+        );
+
+        serving.abort();
+        for endpoint in [stranger.endpoint(), laptop.endpoint(), phone.endpoint()] {
+            endpoint.close().await;
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

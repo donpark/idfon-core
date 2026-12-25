@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use http::Method;
+use idfon_core::strangers::Reach;
 use idfon_core::transport::{IrohTransport, SideChannelGuard, TransportError};
 use iroh::{address_lookup::memory::MemoryLookup, protocol::ProtocolHandler, EndpointAddr, EndpointId};
 use iroh_h3_axum::IrohAxum;
@@ -47,7 +48,7 @@ impl Drop for H3Server {
 /// ALPN, so without it no H3 connection is ever accepted.
 pub fn serve_router(transport: &Arc<IrohTransport>, router: Router) -> H3Server {
     let (tx, mut rx) = mpsc::channel(16);
-    let guard = transport.add_side_channel(ALPN, tx);
+    let guard = transport.add_limited_side_channel(ALPN, tx, Reach::Small);
     let handler = Arc::new(IrohAxum::new(router));
     let task = tokio::spawn(async move {
         while let Some(connection) = rx.recv().await {
