@@ -398,6 +398,11 @@ not save it, or it is a group's message that came before the group (next
 paragraph). The daemon logs `message send refused by the receiver`
 with the code.
 
+**A conversation is never a person.** An app files a message under the
+`conversation` it names, so one that names a peer id (`<peer id>`, with or
+without `@<card>`) is refused with `invalid_request`: a contact could put words
+into the chat with another.
+
 **A group's message before the group.** Room membership is local to each
 daemon, so a member's message can reach someone who hasn't had the group's
 invite yet, or whose invite didn't name that member yet. A message whose

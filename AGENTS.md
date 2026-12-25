@@ -38,6 +38,10 @@ Each was a real hole (security review 2026-11-26, in the private repo's
 back. Do not weaken a guard to make a feature work; if a feature needs more
 reach, design the authorization first and add a negative test.
 
+- **A message names no person as its conversation.** Apps file a message under
+  its `conversation`; one that holds a peer id is refused (`judge` in
+  idfon-daemon's groups.rs), or a contact could write into the chat with
+  another (`a_message_that_names_another_contact_as_its_conversation_is_refused`).
 - **State sync is between the user's own devices only.** `idfon/sync/1` and
   `events.merge` apply a batch only when it is signed by the receiving
   identity's own account key and (over iroh) arrives from an endpoint enrolled

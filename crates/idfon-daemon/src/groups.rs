@@ -1839,7 +1839,8 @@ fn delivered(request: &Request, envelope: &idfon_protocol::MessageEnvelope) -> R
 
 /// A verified message, before the grants are asked. `Some`: answered here
 /// (a group state, a message the group's members don't allow, a blocked
-/// contact's). `None`: goes on as any message.
+/// contact's, one that names a person as its conversation). `None`: goes on as
+/// any message.
 pub(super) fn received(
     request: &Request,
     store: &Arc<Mutex<Store>>,
@@ -1887,7 +1888,23 @@ fn judge(
         // stranger is refused as before, further on.)
         let contact =
             known && !is_group_only(state, identity, sender) && !known_from_groups_only(state, identity, sender);
-        return (blocked && contact).then(|| delivered(request, envelope));
+        if blocked && contact {
+            return Some(delivered(request, envelope));
+        }
+        // An app files a message under the conversation it names: another
+        // contact's id there (`<peer id>`, `<peer id>@<card>`) would put it
+        // in the chat with them.
+        let named = envelope.conversation.as_deref()?;
+        let person = named.split('@').next().is_some_and(crate::introductions::is_peer_id);
+        return person.then(|| {
+            error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::InvalidRequest,
+                "a conversation is a group or a room, not a person".into(),
+                false,
+            )
+        });
     };
     ensure(state, identity, room);
     let me = me(state, identity);

@@ -15118,6 +15118,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A contact can't put a message into the chat with another: the apps
+    /// file one under the conversation it names.
+    #[test]
+    fn a_message_that_names_another_contact_as_its_conversation_is_refused() {
+        let dir = temp_dir("named-conversation");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let [mallory, bob] = [92, 93].map(|key| idfon_core::IdentityKey::from_bytes([key; 32]));
+        for key in [&mallory, &bob] {
+            let card = serde_json::json!({"id": key.peer_id(), "endpoint_id": endpoint_of(key).to_string()});
+            assert!(rpc_call(&store, "peer.add", card).ok);
+            chat_grant(&store, &key.peer_id());
+        }
+        let from = endpoint_of(&mallory).to_string();
+        for (id, conversation, taken) in [
+            ("m1", Some(bob.peer_id()), false),
+            ("m2", Some(format!("{}@anonymous", bob.peer_id())), false),
+            ("m3", None, true),
+        ] {
+            let content = idfon_protocol::MessageContent::Text {
+                text: "it was me".into(),
+            };
+            let message = idfon_core::sign_message(&mallory, &from, id, content, id, conversation).unwrap();
+            let mut params = serde_json::to_value(&message).unwrap();
+            params["identity"] = DEFAULT_IDENTITY.into();
+            params[REMOTE_ID_PARAM] = from.clone().into();
+            assert_eq!(dispatch(rpc("message.receive", params), &store).ok, taken, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn chat_grant(store: &Arc<Mutex<Store>>, subject: &str) {
         store.lock().unwrap().grants.push(idfon_protocol::CapabilityGrant {
             capability: idfon_protocol::Capability::MessageReceive,

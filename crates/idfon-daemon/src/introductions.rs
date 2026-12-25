@@ -127,7 +127,7 @@ fn find_peer<'a>(state: &'a Store, identity: &str, reference: &str) -> Option<&'
     crate::contacts::find(&state.peers, Some(identity), reference)
 }
 
-fn is_peer_id(value: &str) -> bool {
+pub(crate) fn is_peer_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
