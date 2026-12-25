@@ -2921,6 +2921,9 @@ async fn serve_sync(
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the sync answer was not taken in time"))?
             .map_err(io::Error::other)?;
         send.finish().map_err(io::Error::other)?;
+        // Until the sender has it and hangs up: dropping the connection
+        // closes it, and takes back an answer still on its way.
+        let _ = tokio::time::timeout(read_timeout, connection.closed()).await;
         Ok::<(), io::Error>(())
     }
     .await;
@@ -19667,6 +19670,26 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A transport that serves `store`'s "default" identity's sync, for as
+    /// long as the task runs.
+    async fn serving_sync(store: Arc<Mutex<Store>>) -> (Arc<IrohTransport>, tokio::task::JoinHandle<()>) {
+        let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
+        let (tx, mut rx) = mpsc::channel::<Connection>(4);
+        let serving = Arc::clone(&receiver);
+        let task = tokio::spawn(async move {
+            let _guard = serving.add_side_channel(SYNC_ALPN, tx);
+            let messages =
+                serving.serve(|_| async { Err(idfon_core::transport::TransportError::Failed("unused".into())) });
+            let sync = async {
+                while let Some(connection) = rx.recv().await {
+                    serve_sync(connection, &store, "default", Duration::from_millis(300)).await;
+                }
+            };
+            let _ = tokio::join!(messages, sync);
+        });
+        (receiver, task)
+    }
+
     /// A sync connection that never sends its batch is closed, not kept:
     /// anyone can connect on `idfon/sync/1`.
     #[tokio::test(flavor = "multi_thread")]
@@ -19674,20 +19697,7 @@ mod tests {
         no_relay();
         let dir = temp_dir("sync-silent");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
-        let receiver = Arc::new(IrohTransport::builder().bind().await.unwrap());
-        let (tx, mut rx) = mpsc::channel::<Connection>(4);
-        let _guard = receiver.add_side_channel(SYNC_ALPN, tx);
-        let serving = Arc::clone(&receiver);
-        let accept = tokio::spawn(async move {
-            let _ = serving
-                .serve(|_| async { Err(idfon_core::transport::TransportError::Failed("unused".into())) })
-                .await;
-        });
-        let sync = tokio::spawn(async move {
-            while let Some(connection) = rx.recv().await {
-                serve_sync(connection, &store, "default", Duration::from_millis(300)).await;
-            }
-        });
+        let (receiver, serving) = serving_sync(store).await;
 
         let stranger = IrohTransport::builder().bind().await.unwrap();
         let connection = stranger
@@ -19701,10 +19711,47 @@ mod tests {
             .await
             .expect("a sync connection that stalls is closed");
 
-        accept.abort();
-        sync.abort();
+        serving.abort();
         stranger.endpoint().close().await;
         receiver.endpoint().close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The device that sent a batch is told how many events were new. The
+    /// connection was dropped with the answer still on its way, which closed
+    /// it: the sync had worked and the sender reported that it failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_batch_gets_its_answer() {
+        no_relay();
+        let dir = temp_dir("sync-answer");
+        let mut state = Store::load(&dir).unwrap();
+        let account = idfon_core::IdentityKey::generate();
+        let laptop = IrohTransport::builder().bind().await.unwrap();
+        for identity in state.identities.iter_mut().filter(|identity| identity.id == "default") {
+            identity.public_key = Some(account.peer_id());
+        }
+        let mut own = test_peer(&account.peer_id(), "default", "Laptop");
+        own.endpoint_id = Some(laptop.endpoint().id().to_string());
+        state.peers.push(own);
+        let (phone, serving) = serving_sync(Arc::new(Mutex::new(state))).await;
+
+        for batch in 0..10 {
+            let event = sync_event(&format!("grant-{batch}"), "cur_1", "carol");
+            let envelope = idfon_core::sign_state_sync(&account, account.peer_id(), "batch".into(), vec![event]);
+            let (_connection, mut send, mut recv) = laptop
+                .open_bi_stream(&phone.endpoint().addr(), SYNC_ALPN)
+                .await
+                .unwrap();
+            send.write_all(&serde_json::to_vec(&envelope).unwrap()).await.unwrap();
+            send.finish().unwrap();
+            let answer = recv.read_to_end(1024).await.expect("the answer arrives");
+            let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            assert_eq!(answer["added"], 1);
+        }
+
+        serving.abort();
+        laptop.endpoint().close().await;
+        phone.endpoint().close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
