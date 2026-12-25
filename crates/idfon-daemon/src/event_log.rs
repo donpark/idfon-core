@@ -47,6 +47,7 @@ impl EventLog {
         Arc::clone(&self.added)
     }
 
+    /// To change anything but `data`, whose weight is counted at the push.
     pub(crate) fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = RecordMut<'_, Event>> + ExactSizeIterator {
         self.records.iter_mut()
     }

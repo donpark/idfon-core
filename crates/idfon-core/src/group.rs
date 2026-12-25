@@ -188,7 +188,7 @@ impl Person {
 /// id, the card, and 192 bytes for the rest (an author's id is at most
 /// [`MAX_ID_BYTES`]).
 fn person_bytes(id: &str, person: &Person) -> usize {
-    id.len() + bytes(&person.card).len() + MAX_ID_BYTES + 64
+    bytes(&id).len() + bytes(&person.card).len() + MAX_ID_BYTES + 64
 }
 
 fn people_bytes(people: &BTreeMap<String, Person>) -> usize {
@@ -545,11 +545,11 @@ fn gone(member: &str, by: &str) -> Change {
     }
 }
 
-/// An id as JSON writes it, byte for byte: one that needs escapes would take
-/// six times its length.
+/// As JSON: one full of escapes would take six times its length there. (An
+/// id may have a space or an accent: a contact added by hand has the id that
+/// was typed.)
 fn fits_id(id: &str) -> bool {
-    let plain = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\');
-    !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(plain)
+    !id.is_empty() && bytes(&id).len() <= MAX_ID_BYTES + 2
 }
 
 fn fits_author(by: &str) -> bool {
@@ -955,7 +955,8 @@ mod tests {
             for id in ["ann", "bob", "mallory"] {
                 ours.put_in("ann", id, card(id)).unwrap();
             }
-            let by = "m".repeat(MAX_ID_BYTES);
+            let by = rng.pick(&["m", "\"\"", "\u{1}", "é"]);
+            let by = by.repeat(MAX_ID_BYTES / (bytes(&by).len() - 2));
             for turn in 0..4 {
                 let mut theirs = GroupState {
                     id: "r".into(),
@@ -977,7 +978,11 @@ mod tests {
                     let id = match index {
                         0 => "bob".into(),
                         1 => "ann".into(),
-                        _ => format!("{:x<64}", rng.below(4) * MAX_PEOPLE + index),
+                        _ => format!(
+                            "{:x<64}{}",
+                            rng.below(4) * MAX_PEOPLE + index,
+                            "\"".repeat(rng.below(33))
+                        ),
                     };
                     let mut card = card(&long(rng, each.clamp(8, 1300)));
                     card.n = turn;
@@ -1117,6 +1122,8 @@ mod tests {
             ..GroupState::default()
         };
         state.put_in("ann", "ann", card("Ann")).unwrap();
+        // An id typed by hand.
+        state.put_in("ann", "home café", card("Home")).unwrap();
         state.set_photo("ann", "abcd".into()).unwrap();
         let text = state.encode().unwrap();
         assert!(GroupState::is_state(&text));

@@ -243,8 +243,8 @@ reach, design the authorization first and add a negative test.
   change, taking someone out and leaving included, sends the whole state, so
   a merge that made it larger than a message ended them all.
   `GroupState::merge` keeps the people under `MAX_PEOPLE_BYTES`, with room
-  left for the largest photo, name and details, and ids and photos are read
-  only as text JSON writes as it is. What a state makes this device do is
+  left for the largest photo, name and details, and ids and photos are
+  measured as JSON writes them, escapes included. What a state makes this device do is
   bounded as well: 4096 people known from groups only (`MAX_GROUP_PEERS`),
   and 32 MiB of states waiting for people who are offline
   (`MAX_WAITING_STATE_BYTES`; the digests bring the rest later). Tests:
