@@ -16,6 +16,7 @@ use iroh::{endpoint::Connection, EndpointAddr, EndpointId};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    sync::Semaphore,
 };
 
 const MCP_ALPN: &[u8] = idfon_core::alpn::MCP;
@@ -146,7 +147,7 @@ async fn serve(key: [u8; 32], mcp_command: String, contact_account: Option<Strin
             .context("bind iroh endpoint")?,
     );
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
     // Held for the process lifetime: dropping the guard unregisters the ALPN.
     let _side = transport.add_side_channel(MCP_ALPN, tx);
 
@@ -197,21 +198,35 @@ async fn serve(key: [u8; 32], mcp_command: String, contact_account: Option<Strin
     println!("{ticket}");
     tracing::info!(target: "idfon.mcp", identity = %transport.endpoint().id(), "serving");
 
-    while let Some(connection) = rx.recv().await {
-        let command = mcp_command.clone();
+    serve_connections(rx, &mcp_command).await;
+    Ok(())
+}
+
+async fn serve_connections(mut connections: tokio::sync::mpsc::Receiver<Connection>, mcp_command: &str) {
+    let places = std::sync::Arc::new(Semaphore::new(SESSIONS));
+    while let Some(connection) = connections.recv().await {
+        let command = mcp_command.to_owned();
+        let places = std::sync::Arc::clone(&places);
         tokio::spawn(async move {
-            if let Err(error) = serve_connection(connection, command).await {
+            if let Err(error) = serve_connection(connection, command, &places).await {
                 tracing::warn!(target: "idfon.mcp", error = %error, "connection ended");
             }
         });
     }
-    Ok(())
 }
+
+/// Sessions served at once, each a process on this machine; more are closed.
+const SESSIONS: usize = 16;
 
 /// One inbound bi-stream ↔ one freshly spawned MCP server. Stream-scoped
 /// lifecycle: closing the stream terminates and reaps the child.
-async fn serve_connection(connection: Connection, mcp_command: String) -> Result<()> {
+async fn serve_connection(connection: Connection, mcp_command: String, places: &Semaphore) -> Result<()> {
     let (send, recv) = connection.accept_bi().await.context("accept bi-stream")?;
+    let Ok(_place) = places.try_acquire() else {
+        tracing::warn!(target: "idfon.mcp", peer = %connection.remote_id(), "mcp session refused: too many open");
+        connection.close(3u32.into(), b"too many mcp sessions");
+        return Ok(());
+    };
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&mcp_command)
@@ -386,4 +401,60 @@ fn parse_peer(peer: &str) -> Result<EndpointAddr> {
     }
     let id: EndpointId = peer.parse().context("parse endpoint id")?;
     Ok(EndpointAddr::new(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever has the ticket may dial, and each session is a process here:
+    /// one client could start any number. Past the bound a session is
+    /// refused by name, and one that ends makes room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_past_the_bound_are_refused_until_one_ends() {
+        idfon_core::relay::test_without_relay();
+        let bind = || async { std::sync::Arc::new(IrohTransport::builder().bind().await.unwrap()) };
+        let (server, client) = (bind().await, bind().await);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let _side = server.add_side_channel(MCP_ALPN, tx);
+        tokio::spawn(async move { serve_connections(rx, "cat").await });
+        let accepting = std::sync::Arc::clone(&server);
+        tokio::spawn(async move {
+            let refuse = |_| async { Err::<MessageAck, _>(TransportError::Failed("no messages".into())) };
+            accepting.serve(refuse).await
+        });
+        // A session, once its command has answered; else why it ended.
+        let open = || async {
+            let address = server.endpoint().addr();
+            let (connection, mut send, mut recv) = client.open_bi_stream(&address, MCP_ALPN).await.unwrap();
+            let mut echo = [0; 5];
+            let answered = async {
+                send.write_all(b"ping\n").await.ok()?;
+                recv.read_exact(&mut echo).await.ok()
+            };
+            match answered.await {
+                Some(()) => Ok((connection, send, recv)),
+                None => Err(connection.closed().await.to_string()),
+            }
+        };
+        let mut sessions = Vec::new();
+        for _ in 0..SESSIONS {
+            sessions.push(open().await.expect("a session"));
+        }
+        let refused = open().await.expect_err("one too many");
+        assert!(refused.contains("too many mcp sessions"), "{refused}");
+
+        sessions.pop().unwrap().0.close(0u32.into(), b"done");
+        let reopened = async {
+            while open().await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), reopened)
+            .await
+            .expect("room again");
+        for transport in [client, server] {
+            transport.endpoint().close().await;
+        }
+    }
 }

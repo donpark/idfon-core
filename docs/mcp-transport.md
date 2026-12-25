@@ -119,6 +119,9 @@ and routes to its configured local MCP server. The binding is identical
 regardless of whether a given deployment packages the node as an embedded
 library or a daemon — only the local plumbing differs.
 
+Each session is a process on the server's machine, so 16 are served at once;
+the next connection is closed with code 3, "too many mcp sessions".
+
 ### Framing — stream profile (primary)
 
 Reuse the stdio framing verbatim, as the specification recommends for custom

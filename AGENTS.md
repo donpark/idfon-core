@@ -441,7 +441,9 @@ reach, design the authorization first and add a negative test.
 - **A peer's MCP session is bounded and sees no credentials.** The command
   gets an allow-listed environment (`idfon_config::passes_to_commands`), 4
   sessions a peer and 16 in all, 10 s to open its stream, and ends within 2 s
-  of its grant. Tests: `a_peer_holds_only_so_many_sessions`,
+  of its grant. `idfon-mcp serve`, open to whoever has its ticket, serves 16
+  too. Tests: `a_peer_holds_only_so_many_sessions`,
+  `sessions_past_the_bound_are_refused_until_one_ends`,
   `a_served_command_sees_no_credentials`,
   `a_served_command_gets_settings_but_no_credentials`.
 - **Nothing in a shared directory is trusted by its name.** Anyone can make
