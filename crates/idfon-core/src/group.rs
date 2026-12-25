@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 /// The first line of a group state sent as a message.
 pub const HEADER: &str = "IDFON-GROUP/2";
-/// People a group can have had in all, in or out. Past it the greatest ids
-/// are dropped, the same on every device.
+/// People a group can have had in all, in or out. Past it nobody new is
+/// taken. Those with a whole card reach [`MAX_PEOPLE_BYTES`] first.
 pub const MAX_PEOPLE: usize = 512;
 /// The longest state sent or read, as message text.
 pub const MAX_TEXT_BYTES: usize = 512 * 1024;
@@ -184,15 +184,15 @@ impl Person {
     }
 }
 
-/// The most `person` takes in a state, whoever changes their fact later: the
+/// The most a person takes in a state, whoever changes their fact later: the
 /// id, the card, and 192 bytes for the rest (an author's id is at most
 /// [`MAX_ID_BYTES`]).
-fn person_bytes(id: &str, person: &Person) -> usize {
-    bytes(&id).len() + bytes(&person.card).len() + MAX_ID_BYTES + 64
+fn person_bytes(id: &str, card: &Card) -> usize {
+    bytes(&id).len() + bytes(card).len() + MAX_ID_BYTES + 64
 }
 
 fn people_bytes(people: &BTreeMap<String, Person>) -> usize {
-    people.iter().map(|(id, person)| person_bytes(id, person)).sum()
+    people.iter().map(|(id, person)| person_bytes(id, &person.card)).sum()
 }
 
 #[allow(
@@ -312,6 +312,30 @@ impl GroupState {
         Ok(vec![Change::Photo { by: by.into(), removed }])
     }
 
+    /// Drops the cards of people who are out, to make room. Such a card is
+    /// read only when that person is added again, by someone who has it.
+    /// Only a group at its bound does this: a card gone from one copy alone
+    /// leaves the digests different.
+    fn drop_cards_of_out(&mut self) {
+        for person in self.people.values_mut().filter(|person| !person.is_in) {
+            person.card = Card::default();
+        }
+    }
+
+    /// Whether the people fit with `card` as `id`'s, once room is made. A
+    /// card no larger than the one it replaces always does.
+    fn make_room(&mut self, id: &str, card: &Card) -> bool {
+        let fits = |state: &Self| {
+            let people = people_bytes(&state.people);
+            let had = state.people.get(id).map_or(0, |was| person_bytes(id, &was.card));
+            people - had + person_bytes(id, card) <= people.max(MAX_PEOPLE_BYTES)
+        };
+        if !fits(self) {
+            self.drop_cards_of_out();
+        }
+        fits(self)
+    }
+
     /// `by` adds `member`. Someone already in keeps their fact.
     pub fn put_in(&mut self, by: &str, member: &str, card: Card) -> Result<Vec<Change>, Refused> {
         if self.is_in(member) {
@@ -334,8 +358,7 @@ impl GroupState {
             is_in: true,
             card: said.unwrap_or(card),
         };
-        let had = self.people.get(member).map_or(0, |was| person_bytes(member, was));
-        if people_bytes(&self.people) - had + person_bytes(member, &person) > MAX_PEOPLE_BYTES {
+        if !self.make_room(member, &person.card) {
             return Err(Refused::TooLarge);
         }
         self.people.insert(member.into(), person);
@@ -346,22 +369,23 @@ impl GroupState {
     }
 
     /// `member` restates their own card (a new name, address or devices):
-    /// one above the card they had. False when nothing differs, or the group
-    /// has no room for it.
+    /// one above the card they had. False when nothing differs, or the card
+    /// is larger and the group has no room for it.
     pub fn restate_card(&mut self, member: &str, mut card: Card) -> bool {
-        let people = people_bytes(&self.people);
-        let Some(person) = self.people.get_mut(member) else {
+        let Some(said) = self.people.get(member).map(|person| &person.card) else {
             return false;
         };
-        card.n = person.card.n;
-        if person.card == card || bytes(&card).len() > MAX_CARD_BYTES {
+        card.n = said.n;
+        if *said == card || bytes(&card).len() > MAX_CARD_BYTES {
             return false;
         }
-        card.n = person.card.n.saturating_add(1);
-        if people - bytes(&person.card).len() + bytes(&card).len() > MAX_PEOPLE_BYTES {
+        card.n = said.n.saturating_add(1);
+        if !self.make_room(member, &card) {
             return false;
         }
-        person.card = card;
+        if let Some(person) = self.people.get_mut(member) {
+            person.card = card;
+        }
         true
     }
 
@@ -411,6 +435,18 @@ impl GroupState {
         state
     }
 
+    /// How much more the people would take with all of `theirs` taken in.
+    fn news_bytes(&self, theirs: &Self) -> usize {
+        let more = |(id, person): (&String, &Person)| match self.people.get(id) {
+            None => person_bytes(id, &person.card),
+            Some(mine) if person.card.beats(&mine.card) => {
+                bytes(&person.card).len().saturating_sub(bytes(&mine.card).len())
+            }
+            Some(_) => 0,
+        };
+        theirs.people.iter().map(more).sum()
+    }
+
     /// Takes in `theirs`: per fact, the greater one. A fact above `ceiling`
     /// is left where it is. Returns what changed here.
     pub fn merge(&mut self, theirs: &Self, ceiling: u64) -> Vec<Change> {
@@ -444,14 +480,22 @@ impl GroupState {
             }
             self.photo = theirs.photo.clone();
         }
+        // Near the bound the cards of people who are out make room, theirs too.
+        let tight = people_bytes(&self.people) + self.news_bytes(theirs) > MAX_PEOPLE_BYTES;
+        if tight {
+            self.drop_cards_of_out();
+        }
         let mut people = people_bytes(&self.people);
+        let no_card = Card::default();
         for (id, person) in &theirs.people {
+            let newest = self.people.get(id).filter(|mine| !person.beats(mine)).unwrap_or(person);
+            let card = if tight && !newest.is_in { &no_card } else { &person.card };
             let Some(mine) = self.people.get_mut(id) else {
                 // Full: whoever is held stays, and nobody new comes. Any other
                 // rule lets one state full of made-up people push real ones
                 // out. (Two devices can then hold different people; the
                 // digests say so, and that ends with an hourly answer.)
-                let size = person_bytes(id, person);
+                let size = person_bytes(id, card);
                 let fits = self.people.len() < MAX_PEOPLE && people + size <= MAX_PEOPLE_BYTES;
                 if fits && person.stamp.n <= ceiling && person.card.n <= ceiling {
                     if person.is_in {
@@ -461,16 +505,20 @@ impl GroupState {
                         });
                     }
                     people += size;
-                    self.people.insert(id.clone(), person.clone());
+                    let person = Person {
+                        card: card.clone(),
+                        ..person.clone()
+                    };
+                    self.people.insert(id.clone(), person);
                 }
                 continue;
             };
-            if person.card.n <= ceiling && person.card.beats(&mine.card) {
+            if card.n <= ceiling && card.beats(&mine.card) {
                 // A larger card is news only while there is room for it.
-                let size = people - bytes(&mine.card).len() + bytes(&person.card).len();
+                let size = people - bytes(&mine.card).len() + bytes(card).len();
                 if size <= people.max(MAX_PEOPLE_BYTES) {
                     people = size;
-                    mine.card = person.card.clone();
+                    mine.card = card.clone();
                 }
             }
             if person.stamp.n > ceiling || !person.beats(mine) {
@@ -1014,6 +1062,53 @@ mod tests {
             }
             ours.encode().expect("and so can a changed one");
         });
+    }
+
+    /// In a group as large as can be sent, someone who is out takes no room
+    /// from who comes next, and a member can still say a card no larger than
+    /// the one they had.
+    #[test]
+    fn who_is_out_leaves_their_room_to_others() {
+        let mut ours = GroupState::default();
+        ours.put_in("ann", "ann", card("Ann")).unwrap();
+        let known = || Card {
+            endpoint_addr: Some("a".repeat(1000)),
+            ..card("Bo")
+        };
+        let mut last = String::new();
+        for index in 0..MAX_PEOPLE {
+            let id = format!("m{index:03}");
+            if ours.put_in("ann", &id, known()).is_err() {
+                break;
+            }
+            last = id;
+        }
+        assert_eq!(ours.put_in("ann", "zed", known()), Err(Refused::TooLarge));
+        // The same group on a device that merged before there was a bound.
+        let mut older = ours.clone();
+        older.people.get_mut("m000").unwrap().card.device_set = Some("d".repeat(4000));
+        let said = |device_set: Option<String>| Card {
+            name: None,
+            device_set,
+            ..known()
+        };
+        assert!(!older.clone().restate_card("m001", said(Some("d".repeat(500)))));
+        assert!(older.restate_card("m001", said(None)));
+
+        ours.take_out("ann", &last);
+        let mut theirs = ours.clone();
+        ours.put_in("ann", "zed", known()).expect("there is room again");
+        ours.encode().unwrap();
+        // It reaches someone whose copy is as full, and theirs brings back
+        // no card that has gone.
+        theirs.merge(&ours, CEILING);
+        assert!(theirs.is_in("zed") && theirs.is_out(&last));
+        ours.merge(&theirs, CEILING);
+        assert_eq!(ours, theirs);
+        assert_eq!(ours.put_in("ann", &last, known()), Err(Refused::TooLarge));
+        ours.take_out("ann", "m005");
+        ours.put_in("ann", &last, known()).unwrap();
+        assert_eq!(ours.people[&last].card, known(), "added again by who knows them");
     }
 
     /// Removal against add at the same count: out. A newer add brings them

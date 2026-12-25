@@ -244,11 +244,16 @@ reach, design the authorization first and add a negative test.
   a merge that made it larger than a message ended them all.
   `GroupState::merge` keeps the people under `MAX_PEOPLE_BYTES`, with room
   left for the largest photo, name and details, and ids and photos are
-  measured as JSON writes them, escapes included. What a state makes this device do is
-  bounded as well: 4096 people known from groups only (`MAX_GROUP_PEERS`),
-  and 32 MiB of states waiting for people who are offline
-  (`MAX_WAITING_STATE_BYTES`; the digests bring the rest later). Tests:
-  `a_copy_can_always_be_sent` (idfon-core), `groups_with_a_hostile_member`,
+  measured as JSON writes them, escapes included. At that bound people who
+  are out give up their cards for those who come. What a state makes this
+  device do is bounded as well: 4096 people known from groups only
+  (`MAX_GROUP_PEERS`), and the states waiting for people who are offline:
+  4 MiB a group (`MAX_WAITING_GROUP_BYTES`; one group must not spend the
+  others' share), 32 MiB in all. Past either, news is not kept (the digests
+  bring it later), but an added person's invite, "you are out" and a leaving
+  are, cut short: only this device may bring them (`Wait::Always`). Tests:
+  `a_copy_can_always_be_sent`, `who_is_out_leaves_their_room_to_others`
+  (idfon-core), `groups_with_a_hostile_member`,
   `people_known_from_groups_only_are_bounded`,
   `states_waiting_for_people_who_are_offline_are_bounded`.
 - **A card can't leave a store that does not load.** The store is JSON, read

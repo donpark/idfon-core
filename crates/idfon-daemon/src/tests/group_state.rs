@@ -51,7 +51,12 @@ impl Box {
     /// A contact: a peer we may write to and take messages from.
     pub(super) fn contact(&self, name: &str) -> idfon_core::IdentityKey {
         let key = idfon_core::IdentityKey::generate();
-        let endpoint = endpoint_of(&key);
+        self.befriend(&key, name);
+        key
+    }
+
+    fn befriend(&self, key: &idfon_core::IdentityKey, name: &str) {
+        let endpoint = endpoint_of(key);
         self.rpc(
             "peer.add",
             serde_json::json!({"id": key.peer_id(), "name": name, "endpoint_id": endpoint.to_string(),
@@ -63,7 +68,10 @@ impl Box {
                 serde_json::json!({"subject": key.peer_id(), "capability": capability}),
             );
         }
-        key
+    }
+
+    fn key(&self) -> idfon_core::IdentityKey {
+        self.store.lock().unwrap().identity_key("default").unwrap()
     }
 
     pub(super) fn group(&self, members: &[&idfon_core::IdentityKey]) -> String {
@@ -140,6 +148,16 @@ impl Box {
         waiting.retain(|envelope| all.iter().all(|sent| sent.message_id != envelope.message_id));
         all.extend(waiting);
         all
+    }
+
+    /// A message for `to`, who is offline: the head of their queue is what is
+    /// tried, so whatever comes after stays queued.
+    fn keep_trying(&self, to: &idfon_core::IdentityKey) {
+        let to = to.peer_id();
+        self.rpc(
+            "message.send",
+            serde_json::json!({"to": to, "text": "hello", "idempotency_key": to, "durable": true}),
+        );
     }
 
     fn peer(&self, id: &str) -> Option<serde_json::Value> {
@@ -821,6 +839,7 @@ fn only_the_newest_state_waits_and_one_too_large_changes_nothing() {
     let bob = ann.contact("Bob");
     let room = ann.group(&[&bob]);
     ann.fake.set_mode(idfon_core::transport::FakeMode::Fail);
+    ann.keep_trying(&bob);
     for name in ["One", "Two", "Three"] {
         ann.rpc("room.update", serde_json::json!({"room": room, "name": name}));
     }
@@ -1281,43 +1300,120 @@ fn members_who_are_not_contacts_meet_through_the_groups_state() {
     assert!(!cy.store.lock().unwrap().peers.iter().any(|peer| peer.id == bob.peer_id));
 }
 
-/// A state is kept for a member who is offline only while there is room: a
-/// contact that made groups of unreachable people had this device keep a
-/// copy for each of them, tens of megabytes a group.
+/// States kept for members who are offline are bounded, a group at a time: a
+/// contact that made groups of unreachable people had this device keep a copy
+/// for each of them, tens of megabytes a group. Past the bound nobody loses
+/// what only this device can bring them: someone just added gets enough of
+/// the group to be in it, what waited already still waits, and who is out is
+/// told.
 #[test]
 fn states_waiting_for_people_who_are_offline_are_bounded() {
     let ann = Box::new("group-waiting");
-    let bob = ann.contact("Bob");
+    let (cys, bob) = (Box::new("group-waiting-cy"), ann.contact("Bob"));
+    let cy = cys.key();
+    ann.befriend(&cy, "Cy");
+    cys.befriend(&ann.key(), "Ann");
     let (first, second) = (ann.group(&[&bob]), ann.group(&[&bob]));
     assert_eq!(ann.states_to(&bob.peer_id()).len(), 2);
     ann.fake.set_mode(idfon_core::transport::FakeMode::Fail);
-    let waits = |room: &str| {
+    ann.keep_trying(&bob);
+    ann.keep_trying(&cy);
+    // The states of `room` that wait for `to`.
+    let waiting = |room: &str, to: &idfon_core::IdentityKey| -> Vec<GroupState> {
         let state = ann.store.lock().unwrap();
-        let waiting = state.operations.iter().find(|operation| {
-            let conversation = operation
-                .outbound
-                .as_ref()
-                .and_then(|outbound| outbound.conversation.as_deref());
-            operation.durable && conversation == Some(room)
+        let to = to.peer_id();
+        let states = state.operations.iter().filter(|operation| {
+            operation.durable
+                && operation.status == idfon_protocol::OperationStatus::Queued
+                && operation.target.as_deref() == Some(to.as_str())
         });
-        waiting.cloned()
+        states
+            .filter_map(|operation| operation.outbound.as_ref())
+            .filter(|outbound| is_state(outbound) && outbound.conversation.as_deref() == Some(room))
+            .map(|outbound| {
+                let idfon_protocol::MessageContent::Text { text } = &outbound.content;
+                GroupState::decode(text).expect("a state")
+            })
+            .collect()
     };
-    ann.rpc("room.update", serde_json::json!({"room": first, "name": "Rowing"}));
-    let mut waiting = waits(&first).expect("kept for Bob");
-    // As many more, for others, as may wait.
-    waiting.target = Some("someone".into());
-    if let Some(outbound) = &mut waiting.outbound {
+    // Their names (None: one that says none).
+    let waits = |room: &str, to: &idfon_core::IdentityKey| -> Vec<Option<String>> {
+        waiting(room, to).into_iter().map(|state| state.name.v).collect()
+    };
+    let named = |name: &str| vec![Some(name.to_owned())];
+    let rename = |room: &str, name: &str| {
+        ann.rpc("room.update", serde_json::json!({"room": room, "name": name}));
+    };
+    rename(&first, "Rowing");
+    assert_eq!(waits(&first, &bob), named("Rowing"));
+    // `count` states of the largest size wait for others in `room`.
+    let fill = |room: &str, count: usize| {
+        let mut state = ann.store.lock().unwrap();
+        let states = |operation: &&idfon_protocol::Operation| operation.outbound.as_ref().is_some_and(is_state);
+        let mut waiting = state.operations.iter().find(states).expect("one waits").clone();
+        waiting.target = Some("someone".into());
+        let outbound = waiting.outbound.as_mut().expect("it waits");
+        outbound.conversation = Some(room.to_owned());
         let payload = "x".repeat(idfon_core::group::MAX_TEXT_BYTES - 32);
         let text = format!("{}\npayload={payload}", idfon_core::group::HEADER);
         outbound.content = idfon_protocol::MessageContent::Text { text };
+        for _ in 0..count {
+            waiting.operation_id = format!("op_other_{}", state.operations.len());
+            state.operations.push(waiting.clone());
+        }
+    };
+
+    // One group's people take only its own share.
+    fill(&first, 8);
+    rename(&first, "Sculling");
+    assert_eq!(
+        waits(&first, &bob),
+        named("Rowing"),
+        "no room for the newer; the older stays"
+    );
+    rename(&second, "Sailing");
+    assert_eq!(waits(&second, &bob), named("Sailing"));
+
+    // Nor do all of them together take what a change must bring.
+    fill(&random_room_id(), 64);
+    rename(&second, "Surfing");
+    assert_eq!(waits(&second, &bob), named("Sailing"));
+    for room in [&first, &second] {
+        // Asked for again and again, they are no more to keep.
+        for _ in 0..4 {
+            ann.rpc("room.add", serde_json::json!({"room": room, "members": [cy.peer_id()]}));
+        }
+        assert_eq!(waits(room, &cy).len(), 2);
     }
-    for index in 0..64 {
-        waiting.operation_id = format!("op_other_{index}");
-        ann.store.lock().unwrap().operations.push(waiting.clone());
+    let invite = waiting(&first, &cy).remove(0);
+    assert_eq!(invite.name.v.as_deref(), Some("Sculling"));
+    assert!(!invite.people.contains_key(&bob.peer_id()), "a small one");
+    // Someone taken out is told, and so is a leaving.
+    ann.rpc(
+        "room.remove",
+        serde_json::json!({"room": second, "member": bob.peer_id()}),
+    );
+    assert_eq!(waits(&second, &bob), [Some("Sailing".to_owned()), None]);
+    assert!(waiting(&second, &bob).remove(1).is_out(&bob.peer_id()));
+    ann.rpc("room.leave", serde_json::json!({"room": second}));
+    assert_eq!(waits(&second, &cy), [Some("Surfing".to_owned()), None]);
+    assert!(waiting(&second, &cy).remove(1).is_out(&ann.me()));
+
+    // Cy is back: in the group, and the rest follows from their answer.
+    ann.fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+    let text_of = |envelope: &idfon_protocol::MessageEnvelope| {
+        let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+        text.clone()
+    };
+    cys.takes(&ann.key(), &invite);
+    for answer in cys.states_to(&ann.me()) {
+        ann.hears(&cy, &text_of(&answer), Some(&first), None);
     }
-    ann.rpc("room.update", serde_json::json!({"room": second, "name": "Sailing"}));
-    assert!(waits(&second).is_none(), "no room to keep another");
-    assert!(waits(&first).is_some());
+    for state in ann.states_to(&cy.peer_id()) {
+        cys.hears(&ann.key(), &text_of(&state), state.conversation.as_deref(), None);
+    }
+    assert_eq!(cys.held(&first), ann.held(&first));
+    assert!(cys.held(&first).is_in(&bob.peer_id()));
 }
 
 /// The people one identity knows from groups alone are bounded: each is a

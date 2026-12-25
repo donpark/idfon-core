@@ -587,12 +587,18 @@ payload=<base64 of the JSON below>
   above `(unix seconds + 86 400) × 1024` is not taken.
 - Sent as an ordinary signed message with `conversation` = the group id, to
   every person in the sender's copy who is in, plus anyone the change took
-  out. Never shown: it makes no `message.received` event.
-- Bounds: 512 people in all (past it nobody new is taken, and nobody held is
-  dropped), 512 KiB as text, ids 128 bytes as JSON writes them, the name 256,
-  a card 8 KiB. A state past any is not read. A merge also takes nobody new,
-  and no larger card, once the people take what the largest photo, name and
-  details leave of the 512 KiB (`MAX_PEOPLE_BYTES`): a copy can always be sent.
+  out. Never shown: it makes no `message.received` event. When too many
+  already wait for people who are offline, someone added gets a small one
+  (the name, themselves, the sender and who added them), which their answer
+  completes, and an "out" goes alone (`GroupState::only`).
+- Bounds: 512 people in all, in or out (past it nobody new is taken, and
+  nobody held is dropped), 512 KiB as text, ids 128 bytes as JSON writes them,
+  the name 256, a card 8 KiB. A state past any is not read. Nobody new is
+  taken either, and no larger card, once the people take what the largest
+  photo, name and details leave of the 512 KiB (`MAX_PEOPLE_BYTES`): a copy
+  can always be sent. That comes first: about 470 people with one device and
+  a relay address each, 330 with three devices and direct addresses. At that
+  bound the cards of people who are out are dropped to make room.
 - `idfon_core::group` (`GroupState`) is the reference: `decode`, `merge`,
   `encode`, `digest`, `brings_back`, `disowned`, `only`. A client without a
   daemon (an agent's holder) uses it directly and follows "Who is believed"
@@ -642,7 +648,7 @@ member who is not a peer.
 | method | params | result |
 |---|---|---|
 | `room.create` | `{ id?, name?, members?: [peer ref], kind?, icon?, repo?, call_auto_close? }` | `{ room }`. For a group id: you and `members` are in; the state goes to them. `kind` defaults to `group` for a group id |
-| `room.add` | `{ room, members: [peer ref], via_link? }` | `{ room, added: [account id] }`. Each must be a peer of the group's identity. Someone already in is not added again: the state is sent to them once more. `via_link: true` refuses (`capability_denied`, "taken out of the group") someone another member took out; one who left may come back. Past 512 people: `invalid_request`, "the group has had too many people" |
+| `room.add` | `{ room, members: [peer ref], via_link? }` | `{ room, added: [account id] }`. Each must be a peer of the group's identity. Someone already in is not added again: the state is sent to them once more. `via_link: true` refuses (`capability_denied`, "taken out of the group") someone another member took out; one who left may come back. Past 512 people: `invalid_request`, "the group has had too many people"; more than fit in a message (from about 330, see Bounds): "the group is too large to send" |
 | `room.remove` | `{ room, member: peer ref }` | `{ room }`. Not in the group: nothing changes |
 | `room.update` | `{ room, name?, icon?, repo?, kind?, call_auto_close? }` | `{ room }`. An empty `name`, `icon` or `repo` clears it. `members` is refused for a group (`room.add`, `room.remove`); for other rooms it works as before. `call_auto_close` stays local |
 | `room.photo.set` | `{ room, photo }` | `{ room }`. `photo`: base64 JPEG, at most 64 KiB of text; `""` removes it |

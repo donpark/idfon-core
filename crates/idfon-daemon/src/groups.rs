@@ -6,7 +6,7 @@
 //! the state, and asks the state who may write in the group. The apps ask
 //! for changes (`room.add`, `room.remove`, …) and read events.
 
-use idfon_core::group::{self, Card, Change, Details, GroupState, Person};
+use idfon_core::group::{self, Card, Change, Details, Fact, GroupState, Person};
 
 use super::*;
 
@@ -34,10 +34,16 @@ const MAX_ADDS: usize = 64;
 /// sender likes, and each person is a peer and two grants, looked through
 /// with every message; past it nobody more is made a peer.
 pub(super) const MAX_GROUP_PEERS: usize = 4096;
-/// What group states may take while they wait for people who are offline. A
-/// state for one more is tried once and not kept: the digests on the next
-/// message between the two bring it.
+/// What the states of one group may take while they wait for people who are
+/// offline, and those of all groups together. A group's people are whoever
+/// its members say, so one group can't spend the others' share. Past either,
+/// news is tried once and not kept, and an older state that waits stays: the
+/// digests on the next message between the two bring the rest. What only
+/// this device can bring waits whatever is there ([`Wait::Always`]), short.
+const MAX_WAITING_GROUP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WAITING_STATE_BYTES: usize = 32 * 1024 * 1024;
+/// What a waiting state takes besides its text, about.
+const WAITING_OVERHEAD: usize = 2 * 1024;
 /// Tickets kept for states (`room.add`'s `tickets`).
 const MAX_TICKETS: usize = 2048;
 /// Changes one event carries; a merge with more makes several events.
@@ -76,7 +82,25 @@ struct Outgoing {
     to: String,
     /// Shared: a state goes to every member.
     text: Arc<str>,
-    durable: bool,
+    /// What goes instead when there is no room for `text` to wait: that
+    /// they are out, or this device, and nothing else; or enough of the
+    /// group to be in it.
+    short: Option<Arc<str>>,
+    wait: Wait,
+}
+
+/// Whether a state waits for someone who is offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// A healing state: tried once, and asked for again by the digests.
+    No,
+    /// News for someone who holds the group: while there is room
+    /// ([`MAX_WAITING_GROUP_BYTES`]).
+    IfRoom,
+    /// A change made here that nobody else may bring them: they were added
+    /// (no copy, so no digest that asks for one) or taken out, or this
+    /// device left.
+    Always,
 }
 
 /// What this run remembers of sends: nothing remote grows it past
@@ -776,7 +800,20 @@ fn emit(
 // MARK: - Sending
 
 /// Queues `text` for `to`, to go at the next [`flush`].
-fn queue(state: &mut Store, identity: &str, room: &str, to: &str, text: &Arc<str>, durable: bool) {
+fn queue(state: &mut Store, identity: &str, room: &str, to: &str, text: &Arc<str>, wait: Wait) {
+    queue_or_short(state, identity, room, to, text, None, wait);
+}
+
+/// [`queue`], with what goes when `text` has no room to wait.
+fn queue_or_short(
+    state: &mut Store,
+    identity: &str,
+    room: &str,
+    to: &str,
+    text: &Arc<str>,
+    short: Option<Arc<str>>,
+    wait: Wait,
+) {
     let sends = &mut state.run.group_sends;
     if sends.queue.len() >= Sends::MAX {
         return;
@@ -786,7 +823,8 @@ fn queue(state: &mut Store, identity: &str, room: &str, to: &str, text: &Arc<str
         room: room.into(),
         to: to.into(),
         text: Arc::clone(text),
-        durable,
+        short,
+        wait,
     });
 }
 
@@ -811,7 +849,27 @@ fn queue_heal(state: &mut Store, identity: &str, room: &str, to: &str, text: &Ar
     sends
         .healed
         .insert(key, (std::time::Instant::now(), ours.into(), theirs.into()));
-    queue(state, identity, room, to, text, false);
+    queue(state, identity, room, to, text, Wait::No);
+}
+
+/// Enough of `group` for `member` to be in it: its name, them, this device
+/// and who added them. They answer with their own card, which brings them
+/// the rest; whoever asks by the group's link is added, so what waits for
+/// each must be small.
+fn invite_text(group: &GroupState, me: &str, member: &str) -> Option<Arc<str>> {
+    let by = &group.people.get(member)?.stamp.by;
+    let mut invite = GroupState {
+        photo: Fact::default(),
+        ..group.clone()
+    };
+    invite.people.retain(|id, _| id == me || id == member || id == by);
+    Some(invite.encode().ok()?.into())
+}
+
+/// The one fact `group` has of `member`, as text.
+fn only_text(group: &GroupState, member: &str) -> Option<Arc<str>> {
+    let fact = group.people.get(member)?.clone();
+    Some(GroupState::only(&group.id, member, fact).encode().ok()?.into())
 }
 
 /// Sends `group` to `to` to bring the two copies together, within the
@@ -841,46 +899,20 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportM
     let pending = std::mem::take(&mut store.lock().expect("store mutex poisoned").run.group_sends.queue);
     let mut operations = Vec::new();
     for outgoing in pending {
-        let mut durable = outgoing.durable;
-        let ticket = {
+        let (text, durable, ticket) = {
             let mut state = store.lock().expect("store mutex poisoned");
-            if outgoing.durable {
-                // Only the newest state of a group waits for someone offline.
-                let stamp = now();
-                let mut waiting = outgoing.text.len();
-                for mut operation in state.operations.iter_mut() {
-                    let Some(outbound) = operation
-                        .outbound
-                        .as_ref()
-                        .filter(|outbound| is_state_envelope(outbound))
-                    else {
-                        continue;
-                    };
-                    let older = operation.identity == outgoing.identity
-                        && operation.target.as_deref() == Some(outgoing.to.as_str())
-                        && operation.status == idfon_protocol::OperationStatus::Queued
-                        && outbound.conversation.as_deref() == Some(outgoing.room.as_str());
-                    if older {
-                        operation.status = idfon_protocol::OperationStatus::Cancelled;
-                        operation.updated_at.clone_from(&stamp);
-                        drop_sent_state(&mut operation);
-                    } else {
-                        let idfon_protocol::MessageContent::Text { text } = &outbound.content;
-                        waiting += text.len();
-                    }
-                }
-                durable = waiting <= MAX_WAITING_STATE_BYTES;
-            }
-            state
+            let (text, durable) = settle_waiting(&mut state, &outgoing);
+            let ticket = state
                 .group_tickets
                 .iter()
                 .find(|(identity, peer, _)| *identity == outgoing.identity && *peer == outgoing.to)
-                .map(|(_, _, ticket)| ticket.clone())
+                .map(|(_, _, ticket)| ticket.clone());
+            (text, durable, ticket)
         };
         let mut params = serde_json::json!({
             "identity": outgoing.identity,
             "to": outgoing.to,
-            "text": &*outgoing.text,
+            "text": &*text,
             "conversation": outgoing.room,
             "durable": durable,
             "idempotency_key": room_calls::unique_key("group"),
@@ -906,6 +938,72 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportM
         }
     }
     operations
+}
+
+/// What goes to `outgoing.to` now, and whether it waits when they are
+/// offline. Only the newest state of a group waits: it ends the one that
+/// did. One without room to wait ends none.
+fn settle_waiting(state: &mut Store, outgoing: &Outgoing) -> (Arc<str>, bool) {
+    if outgoing.wait == Wait::No {
+        return (Arc::clone(&outgoing.text), false);
+    }
+    let older = |operation: &idfon_protocol::Operation, room: Option<&str>| {
+        operation.identity == outgoing.identity
+            && operation.target.as_deref() == Some(outgoing.to.as_str())
+            && operation.status == idfon_protocol::OperationStatus::Queued
+            && room == Some(outgoing.room.as_str())
+    };
+    let (mut of_group, mut of_all) = (0, 0);
+    for operation in &state.operations {
+        let Some(outbound) = operation
+            .outbound
+            .as_ref()
+            .filter(|outbound| is_state_envelope(outbound))
+        else {
+            continue;
+        };
+        let room = outbound.conversation.as_deref();
+        if older(operation, room) {
+            continue;
+        }
+        let idfon_protocol::MessageContent::Text { text } = &outbound.content;
+        of_all += text.len() + WAITING_OVERHEAD;
+        if operation.identity == outgoing.identity && room == Some(outgoing.room.as_str()) {
+            of_group += text.len() + WAITING_OVERHEAD;
+        }
+    }
+    let has_room = |text: &str| {
+        let takes = text.len() + WAITING_OVERHEAD;
+        of_group + takes <= MAX_WAITING_GROUP_BYTES && of_all + takes <= MAX_WAITING_STATE_BYTES
+    };
+    let short = outgoing.short.as_ref().filter(|_| !has_room(&outgoing.text));
+    let text = short.unwrap_or(&outgoing.text);
+    if outgoing.wait != Wait::Always && !has_room(text) {
+        return (Arc::clone(text), false);
+    }
+    // A short one leaves the first in place: that one may say more.
+    let mut stays = usize::from(short.is_some());
+    let stamp = now();
+    for mut operation in state.operations.iter_mut() {
+        let Some(outbound) = operation
+            .outbound
+            .as_ref()
+            .filter(|outbound| is_state_envelope(outbound))
+        else {
+            continue;
+        };
+        if !older(&operation, outbound.conversation.as_deref()) {
+            continue;
+        }
+        if stays > 0 {
+            stays -= 1;
+            continue;
+        }
+        operation.status = idfon_protocol::OperationStatus::Cancelled;
+        operation.updated_at.clone_from(&stamp);
+        drop_sent_state(&mut operation);
+    }
+    (Arc::clone(text), true)
 }
 
 /// Makes peers of the members [`reconcile`] found without one, from their
@@ -1088,7 +1186,8 @@ pub(super) fn change(
                 .collect()
         };
         for to in &first {
-            queue(&mut state, &identity, &room, to, &text, true);
+            let short = only_text(&group, if leaving { &me } else { to });
+            queue_or_short(&mut state, &identity, &room, to, &text, short, Wait::Always);
         }
         (identity, room, group, changes, text)
     };
@@ -1112,7 +1211,15 @@ pub(super) fn change(
         if !found.left {
             emit(&mut state, &identity, "room.updated", &room, &changes, &names);
             for to in &members {
-                queue(&mut state, &identity, &room, to, &text, true);
+                let added = changes
+                    .iter()
+                    .any(|change| matches!(change, Change::Added { member, .. } if member == to));
+                if added {
+                    let short = invite_text(&group, &me, to);
+                    queue_or_short(&mut state, &identity, &room, to, &text, short, Wait::Always);
+                } else {
+                    queue(&mut state, &identity, &room, to, &text, Wait::IfRoom);
+                }
             }
         }
         if let Err(error) = state.save(&state.data_dir) {
@@ -1233,12 +1340,17 @@ pub(super) fn created(
         group.encode()
     };
     let text = build().map_err(|error| refused(request, &error))?.into();
+    let short: Vec<_> = room
+        .members
+        .iter()
+        .map(|member| invite_text(&group, &me, member))
+        .collect();
     keep_tickets(state, &identity, &request.params);
     state.rooms.push(room.clone());
     put(state, &identity, group);
     reconcile(state, &identity, &room.id);
-    for member in &room.members {
-        queue(state, &identity, &room.id, member, &text, true);
+    for (member, short) in room.members.iter().zip(short) {
+        queue_or_short(state, &identity, &room.id, member, &text, short, Wait::Always);
     }
     Ok(())
 }
@@ -1300,10 +1412,13 @@ pub(super) fn add(request: &Request, store: &Arc<Mutex<Store>>, transport: Optio
             // goes to them once more.
             if changes.is_empty() && !again.is_empty() {
                 let mut state = store.lock().expect("store mutex poisoned");
-                if let Some(text) = held(&state, &identity, &room).and_then(|group| group.encode().ok()) {
+                let me = me(&state, &identity);
+                let group = held(&state, &identity, &room).cloned();
+                if let Some((group, text)) = group.and_then(|group| group.encode().ok().map(|text| (group, text))) {
                     let text = text.into();
                     for to in &again {
-                        queue(&mut state, &identity, &room, to, &text, true);
+                        let short = invite_text(&group, &me, to);
+                        queue_or_short(&mut state, &identity, &room, to, &text, short, Wait::Always);
                     }
                 }
                 drop(state);
@@ -1843,7 +1958,7 @@ fn judge(
                         .cloned()
                         .collect();
                     for to in &members {
-                        queue(state, identity, room, to, &text, true);
+                        queue(state, identity, room, to, &text, Wait::IfRoom);
                     }
                 }
                 state.save_or_warn();
@@ -1889,10 +2004,12 @@ fn judge(
     if group.disowned(&me, &theirs) {
         changes.extend(group.take_out(&me, &me));
         // Said to everyone who believes this device, before it lets go.
+        // While there is room: a member brought this about, and one who
+        // missed it is told when they next write (the gate above).
         if let Ok(text) = group.encode() {
-            let text = text.into();
+            let (text, short) = (text.into(), only_text(&group, &me));
             for to in before.members().filter(|id| **id != me) {
-                queue(state, identity, room, to, &text, true);
+                queue_or_short(state, identity, room, to, &text, short.clone(), Wait::IfRoom);
             }
         }
     } else if group.digest() != theirs.digest() {
