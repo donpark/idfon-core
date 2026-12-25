@@ -3,8 +3,10 @@
 //! it leaves behind always loads: one that does not is a phone that no longer
 //! rings.
 
+use idfon_core::group::{self, Card, GroupState};
 use idfon_stress::{changed, Rng};
 
+use super::group_state::Box as Daemon;
 use super::*;
 
 /// The contact's device.
@@ -134,6 +136,102 @@ fn messages() {
     assert!(call["call_id"].is_string(), "{status:?}");
     loads_again(&dir, &store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A group state with its JSON changed, as text again.
+fn changed_state(rng: &mut Rng, state: &GroupState) -> String {
+    use base64::Engine as _;
+    let json = changed(rng, &serde_json::to_string(state).unwrap());
+    let payload = base64::engine::general_purpose::STANDARD.encode(json);
+    format!("{}\npayload={payload}", group::HEADER)
+}
+
+/// A member of a group, sending its states, messages and call controls in
+/// any order and shape. What this device holds is always a group it is in and
+/// can send, and its owner can still rename it, take that member out, leave,
+/// and talk with someone else.
+#[test]
+fn groups_with_a_hostile_member() {
+    let ann = Daemon::new("stress-groups");
+    let (mallory, bob) = (ann.contact("Mallory"), ann.contact("Bob"));
+    let (me, them) = (ann.me(), mallory.peer_id());
+    let ours = ann.group(&[&mallory, &bob]);
+    let others: Vec<String> = (0..6).map(|_| random_room_id()).collect();
+    let now = group::ceiling(now_secs());
+    idfon_stress::rounds("group members", |rng| {
+        let room = if rng.one_in(3) {
+            &others[rng.below(others.len())]
+        } else {
+            &ours
+        };
+        let mut state = groups::held(&ann.store.lock().unwrap(), "default", room)
+            .cloned()
+            .unwrap_or_else(|| GroupState {
+                id: room.clone(),
+                ..GroupState::default()
+            });
+        for id in [&them, &me] {
+            if rng.one_in(2) {
+                state.put_in(&them, id, Card::default()).ok();
+            }
+        }
+        for _ in 0..rng.below(4) {
+            let id = match rng.below(4) {
+                0 => me.clone(),
+                1 => bob.peer_id(),
+                _ => format!("{:064x}", rng.below(40)),
+            };
+            let card = Card {
+                n: rng.number() % (now + 2),
+                name: Some(some(rng, &["Dee", "Bob"])),
+                endpoint_id: Some(some(rng, &[&device()])),
+                endpoint_addr: Some(some(rng, &["{}"])),
+                device_set: None,
+            };
+            if rng.one_in(3) {
+                state.take_out(&them, &id);
+            } else if state.put_in(&them, &id, card.clone()).is_ok() && rng.one_in(2) {
+                state.restate_card(&id, card);
+            }
+            if let Some(person) = state.people.get_mut(&id).filter(|_| rng.one_in(4)) {
+                person.stamp.n = rng.number() % (now + 2);
+            }
+        }
+        let digest = rng.one_in(3).then(|| some(rng, &[&state.digest()]));
+        let text = match rng.below(6) {
+            0 => "hello".to_owned(),
+            1 => some(
+                rng,
+                &["IDFON-LIVE/1\naction=join\nroom=r1\ncall_id=c1\nseq=2\nticket=t\n"],
+            )
+            .replace("r1", room),
+            2 => state.encode().unwrap(),
+            _ => changed_state(rng, &state),
+        };
+        ann.hears(&mallory, &text, Some(room), digest);
+        let store = ann.store.lock().unwrap();
+        for record in store.groups.iter() {
+            assert!(record.state.is_in(&me), "it holds only groups it is in");
+            record.state.encode().expect("and can send them");
+        }
+        assert!(store.events.len() <= EVENT_RETENTION);
+    });
+    let held: Vec<String> = {
+        let state = ann.store.lock().unwrap();
+        state.groups.iter().map(|record| record.state.id.clone()).collect()
+    };
+    for room in held {
+        ann.rpc("room.update", serde_json::json!({"room": room, "name": "Ours"}));
+        ann.rpc("room.remove", serde_json::json!({"room": room, "member": them}));
+        assert!(!ann.hears(&mallory, "still here", Some(&room), None).ok);
+        ann.rpc("room.leave", serde_json::json!({"room": room}));
+    }
+    let room = ann.group(&[&bob]);
+    assert_eq!(
+        result_of(&ann.hears(&bob, "hi", Some(&room), None))["status"],
+        "delivered"
+    );
+    loads_again(&ann.dir, &ann.store);
 }
 
 /// An agent's card, saying `capabilities` (JSON) of itself.

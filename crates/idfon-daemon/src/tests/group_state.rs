@@ -5,16 +5,16 @@ use idfon_core::group::{Card, GroupState};
 use super::*;
 
 /// A daemon with a transport, in a runtime (a group change sends).
-struct Box {
-    _runtime: tokio::runtime::Runtime,
-    dir: PathBuf,
-    store: Arc<Mutex<Store>>,
-    fake: FakeTransport,
-    transport: Arc<TransportMode>,
+pub(super) struct Box {
+    pub(super) _runtime: tokio::runtime::Runtime,
+    pub(super) dir: PathBuf,
+    pub(super) store: Arc<Mutex<Store>>,
+    pub(super) fake: FakeTransport,
+    pub(super) transport: Arc<TransportMode>,
 }
 
 impl Box {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = temp_dir(name);
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
@@ -31,7 +31,7 @@ impl Box {
         }
     }
 
-    fn call(&self, method: &str, params: serde_json::Value) -> Response {
+    pub(super) fn call(&self, method: &str, params: serde_json::Value) -> Response {
         let _entered = self._runtime.enter();
         let request = Request {
             version: PROTOCOL_VERSION,
@@ -42,14 +42,14 @@ impl Box {
         dispatch_with_transport(request, &self.store, Some(&self.transport))
     }
 
-    fn rpc(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+    pub(super) fn rpc(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
         let response = self.call(method, params);
         assert!(response.ok, "{method}: {response:?}");
         result_of(&response)
     }
 
     /// A contact: a peer we may write to and take messages from.
-    fn contact(&self, name: &str) -> idfon_core::IdentityKey {
+    pub(super) fn contact(&self, name: &str) -> idfon_core::IdentityKey {
         let key = idfon_core::IdentityKey::generate();
         let endpoint = endpoint_of(&key);
         self.rpc(
@@ -66,7 +66,7 @@ impl Box {
         key
     }
 
-    fn group(&self, members: &[&idfon_core::IdentityKey]) -> String {
+    pub(super) fn group(&self, members: &[&idfon_core::IdentityKey]) -> String {
         let room = random_room_id();
         let members: Vec<String> = members.iter().map(|key| key.peer_id()).collect();
         self.rpc(
@@ -76,18 +76,18 @@ impl Box {
         room
     }
 
-    fn held(&self, room: &str) -> GroupState {
+    pub(super) fn held(&self, room: &str) -> GroupState {
         groups::held(&self.store.lock().unwrap(), "default", room)
             .cloned()
             .expect("the group is held")
     }
 
-    fn me(&self) -> String {
+    pub(super) fn me(&self) -> String {
         groups::me(&self.store.lock().unwrap(), "default")
     }
 
     /// `text` from `from` in `room`, with their copy's digest when given.
-    fn hears(
+    pub(super) fn hears(
         &self,
         from: &idfon_core::IdentityKey,
         text: &str,
@@ -104,7 +104,7 @@ impl Box {
         dispatch_with_transport(request, &self.store, Some(&self.transport))
     }
 
-    fn takes(&self, from: &idfon_core::IdentityKey, state: &GroupState) -> Response {
+    pub(super) fn takes(&self, from: &idfon_core::IdentityKey, state: &GroupState) -> Response {
         self.hears(from, &state.encode().unwrap(), Some(&state.id), None)
     }
 
@@ -161,7 +161,7 @@ impl Box {
             .collect()
     }
 
-    fn reload(&mut self) {
+    pub(super) fn reload(&mut self) {
         let fresh = Store::load(&self.dir).unwrap();
         self.store = Arc::new(Mutex::new(fresh));
         room_calls::set_live_transport(&self.store, Arc::clone(&self.transport));
@@ -1279,4 +1279,76 @@ fn members_who_are_not_contacts_meet_through_the_groups_state() {
     assert_eq!(left["names"][&ann.peer_id], "Ann");
     assert_eq!(digest(&ann), digest(&cy));
     assert!(!cy.store.lock().unwrap().peers.iter().any(|peer| peer.id == bob.peer_id));
+}
+
+/// A state is kept for a member who is offline only while there is room: a
+/// contact that made groups of unreachable people had this device keep a
+/// copy for each of them, tens of megabytes a group.
+#[test]
+fn states_waiting_for_people_who_are_offline_are_bounded() {
+    let ann = Box::new("group-waiting");
+    let bob = ann.contact("Bob");
+    let (first, second) = (ann.group(&[&bob]), ann.group(&[&bob]));
+    assert_eq!(ann.states_to(&bob.peer_id()).len(), 2);
+    ann.fake.set_mode(idfon_core::transport::FakeMode::Fail);
+    let waits = |room: &str| {
+        let state = ann.store.lock().unwrap();
+        let waiting = state.operations.iter().find(|operation| {
+            let conversation = operation
+                .outbound
+                .as_ref()
+                .and_then(|outbound| outbound.conversation.as_deref());
+            operation.durable && conversation == Some(room)
+        });
+        waiting.cloned()
+    };
+    ann.rpc("room.update", serde_json::json!({"room": first, "name": "Rowing"}));
+    let mut waiting = waits(&first).expect("kept for Bob");
+    // As many more, for others, as may wait.
+    waiting.target = Some("someone".into());
+    if let Some(outbound) = &mut waiting.outbound {
+        let payload = "x".repeat(idfon_core::group::MAX_TEXT_BYTES - 32);
+        let text = format!("{}\npayload={payload}", idfon_core::group::HEADER);
+        outbound.content = idfon_protocol::MessageContent::Text { text };
+    }
+    for index in 0..64 {
+        waiting.operation_id = format!("op_other_{index}");
+        ann.store.lock().unwrap().operations.push(waiting.clone());
+    }
+    ann.rpc("room.update", serde_json::json!({"room": second, "name": "Sailing"}));
+    assert!(waits(&second).is_none(), "no room to keep another");
+    assert!(waits(&first).is_some());
+}
+
+/// The people one identity knows from groups alone are bounded: each is a
+/// peer and its grants, looked through with every message.
+#[test]
+fn people_known_from_groups_only_are_bounded() {
+    let ann = Box::new("group-crowd");
+    let bob = ann.contact("Bob");
+    {
+        let mut state = ann.store.lock().unwrap();
+        state.group_peers = (1..groups::MAX_GROUP_PEERS)
+            .map(|index| ("default".to_owned(), format!("{index:064x}")))
+            .collect();
+    }
+    let room = ann.group(&[&bob]);
+    let mut state = ann.held(&room);
+    let newcomers = [[21; 32], [22; 32]].map(idfon_core::IdentityKey::from_bytes);
+    for key in &newcomers {
+        let endpoint = endpoint_of(key);
+        let card = Card {
+            endpoint_id: Some(endpoint.to_string()),
+            endpoint_addr: Some(serde_json::to_string(&EndpointAddr::new(endpoint)).unwrap()),
+            ..Card::default()
+        };
+        state.put_in(&bob.peer_id(), &key.peer_id(), card).unwrap();
+    }
+    ann.takes(&bob, &state);
+    let known = newcomers
+        .iter()
+        .filter(|key| ann.peer(&key.peer_id()).is_some())
+        .count();
+    assert_eq!(known, 1, "room for one more");
+    assert_eq!(ann.held(&room).members().count(), 4, "all of them are in the group");
 }

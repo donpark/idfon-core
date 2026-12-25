@@ -30,6 +30,14 @@ const HEAL_EVERY: Duration = Duration::from_secs(60);
 const HEAL_SAME_EVERY: Duration = Duration::from_secs(3600);
 /// Members made peers from one state's cards in one go.
 const MAX_ADDS: usize = 64;
+/// People one identity knows from its groups only. Cards name whoever their
+/// sender likes, and each person is a peer and two grants, looked through
+/// with every message; past it nobody more is made a peer.
+pub(super) const MAX_GROUP_PEERS: usize = 4096;
+/// What group states may take while they wait for people who are offline. A
+/// state for one more is tried once and not kept: the digests on the next
+/// message between the two bring it.
+const MAX_WAITING_STATE_BYTES: usize = 32 * 1024 * 1024;
 /// Tickets kept for states (`room.add`'s `tickets`).
 const MAX_TICKETS: usize = 2048;
 /// Changes one event carries; a merge with more makes several events.
@@ -66,7 +74,8 @@ struct Outgoing {
     identity: String,
     room: String,
     to: String,
-    text: String,
+    /// Shared: a state goes to every member.
+    text: Arc<str>,
     durable: bool,
 }
 
@@ -431,6 +440,8 @@ pub(super) fn reconcile(state: &mut Store, identity: &str, room_id: &str) -> Rec
         }
     }
     let mut missing = Vec::new();
+    let known_here = state.group_peers.iter().filter(|(of, _)| of == identity).count();
+    let most = MAX_ADDS.min(MAX_GROUP_PEERS.saturating_sub(known_here));
     for member in &members {
         let known = state
             .peers
@@ -442,7 +453,7 @@ pub(super) fn reconcile(state: &mut Store, identity: &str, room_id: &str) -> Rec
                 .get(member)
                 .map(|person| person.card.clone())
                 .unwrap_or_default();
-            if card.endpoint_id.is_some() && card.endpoint_addr.is_some() && missing.len() < MAX_ADDS {
+            if card.endpoint_id.is_some() && card.endpoint_addr.is_some() && missing.len() < most {
                 missing.push((member.clone(), card));
             }
             continue;
@@ -560,32 +571,37 @@ fn leave_here(state: &mut Store, identity: &str, room_id: &str, me: &str, fact: 
 /// sent to them. Someone only marked (`peer.mark_group_only`) or added by
 /// link has no such grant and stays.
 pub(super) fn sweep(state: &mut Store, identity: &str) {
-    let candidates: Vec<String> = state
+    // One pass over each collection, not one per person: a group may name
+    // hundreds, and this runs with every state.
+    let mut in_effect: HashSet<&str> = HashSet::new();
+    let mut ended: HashSet<&str> = HashSet::new();
+    for grant in state.grants.iter().filter(|grant| grant.identity == identity) {
+        if in_force(grant) {
+            in_effect.insert(&grant.subject);
+        } else if grant.revoked_at.is_some() && grant.conversation.is_some() {
+            ended.insert(&grant.subject);
+        }
+    }
+    let waiting: HashSet<&str> = state
+        .operations
+        .iter()
+        .filter(|operation| operation.identity == identity && pending(&operation.status))
+        .filter_map(|operation| operation.target.as_deref())
+        .collect();
+    let let_go: Vec<String> = state
         .group_peers
         .iter()
-        .filter(|(of, _)| of == identity)
+        .filter(|(of, peer)| of == identity && ended.contains(peer.as_str()) && !in_effect.contains(peer.as_str()))
+        .filter(|(_, peer)| !waiting.contains(peer.as_str()) && !in_a_group(state, identity, peer))
+        .filter(|(_, peer)| {
+            !state
+                .expected_groups
+                .iter()
+                .any(|expected| expected.identity == identity && expected.from == *peer)
+        })
         .map(|(_, peer)| peer.clone())
         .collect();
-    for peer in &candidates {
-        let theirs = |grant: &&idfon_protocol::CapabilityGrant| grant.identity == identity && grant.subject == *peer;
-        let let_go = state
-            .grants
-            .iter()
-            .filter(theirs)
-            .any(|grant| grant.revoked_at.is_some() && grant.conversation.is_some())
-            && !state.grants.iter().filter(theirs).any(in_force);
-        let expected = state
-            .expected_groups
-            .iter()
-            .any(|expected| expected.identity == identity && expected.from == *peer);
-        let waiting = state.operations.iter().any(|operation| {
-            operation.identity == identity
-                && operation.target.as_deref() == Some(peer.as_str())
-                && pending(&operation.status)
-        });
-        if !let_go || in_a_group(state, identity, peer) || expected || waiting {
-            continue;
-        }
+    for peer in &let_go {
         set_group_only(state, identity, peer, false);
         let Some(index) = state
             .peers
@@ -760,7 +776,7 @@ fn emit(
 // MARK: - Sending
 
 /// Queues `text` for `to`, to go at the next [`flush`].
-fn queue(state: &mut Store, identity: &str, room: &str, to: &str, text: &str, durable: bool) {
+fn queue(state: &mut Store, identity: &str, room: &str, to: &str, text: &Arc<str>, durable: bool) {
     let sends = &mut state.run.group_sends;
     if sends.queue.len() >= Sends::MAX {
         return;
@@ -769,14 +785,14 @@ fn queue(state: &mut Store, identity: &str, room: &str, to: &str, text: &str, du
         identity: identity.into(),
         room: room.into(),
         to: to.into(),
-        text: text.into(),
+        text: Arc::clone(text),
         durable,
     });
 }
 
 /// Queues a healing state for `to`, unless one went in the last minute, or
 /// in the last hour for the same pair of digests (`ours`, `theirs`).
-fn queue_heal(state: &mut Store, identity: &str, room: &str, to: &str, text: &str, ours: &str, theirs: &str) {
+fn queue_heal(state: &mut Store, identity: &str, room: &str, to: &str, text: &Arc<str>, ours: &str, theirs: &str) {
     let key = format!("{identity}|{room}|{to}");
     let sends = &mut state.run.group_sends;
     #[cfg(test)]
@@ -803,7 +819,15 @@ fn queue_heal(state: &mut Store, identity: &str, room: &str, to: &str, text: &st
 fn heal(state: &mut Store, identity: &str, room: &str, to: &str, group: &GroupState, theirs: Option<&str>) {
     if let Ok(text) = group.encode() {
         let ours = group.digest();
-        queue_heal(state, identity, room, to, &text, &ours, theirs.unwrap_or_default());
+        queue_heal(
+            state,
+            identity,
+            room,
+            to,
+            &text.into(),
+            &ours,
+            theirs.unwrap_or_default(),
+        );
     }
 }
 
@@ -817,25 +841,35 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportM
     let pending = std::mem::take(&mut store.lock().expect("store mutex poisoned").run.group_sends.queue);
     let mut operations = Vec::new();
     for outgoing in pending {
+        let mut durable = outgoing.durable;
         let ticket = {
             let mut state = store.lock().expect("store mutex poisoned");
             if outgoing.durable {
                 // Only the newest state of a group waits for someone offline.
                 let stamp = now();
+                let mut waiting = outgoing.text.len();
                 for mut operation in state.operations.iter_mut() {
+                    let Some(outbound) = operation
+                        .outbound
+                        .as_ref()
+                        .filter(|outbound| is_state_envelope(outbound))
+                    else {
+                        continue;
+                    };
                     let older = operation.identity == outgoing.identity
                         && operation.target.as_deref() == Some(outgoing.to.as_str())
                         && operation.status == idfon_protocol::OperationStatus::Queued
-                        && operation.outbound.as_ref().is_some_and(|outbound| {
-                            outbound.conversation.as_deref() == Some(outgoing.room.as_str())
-                                && is_state_envelope(outbound)
-                        });
+                        && outbound.conversation.as_deref() == Some(outgoing.room.as_str());
                     if older {
                         operation.status = idfon_protocol::OperationStatus::Cancelled;
                         operation.updated_at.clone_from(&stamp);
                         drop_sent_state(&mut operation);
+                    } else {
+                        let idfon_protocol::MessageContent::Text { text } = &outbound.content;
+                        waiting += text.len();
                     }
                 }
+                durable = waiting <= MAX_WAITING_STATE_BYTES;
             }
             state
                 .group_tickets
@@ -846,9 +880,9 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportM
         let mut params = serde_json::json!({
             "identity": outgoing.identity,
             "to": outgoing.to,
-            "text": outgoing.text,
+            "text": &*outgoing.text,
             "conversation": outgoing.room,
-            "durable": outgoing.durable,
+            "durable": durable,
             "idempotency_key": room_calls::unique_key("group"),
         });
         if let Some(ticket) = ticket {
@@ -862,7 +896,7 @@ pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportM
         };
         let response = send_message(&request, store, Some(&transport));
         match &response.body {
-            ResponseBody::Success { result, .. } if outgoing.durable => {
+            ResponseBody::Success { result, .. } if durable => {
                 operations.extend(result["operation_id"].as_str().map(str::to_owned));
             }
             ResponseBody::Success { .. } => {}
@@ -1033,7 +1067,7 @@ pub(super) fn change(
         let mut group = held(&state, &identity, &room).cloned().unwrap_or_default();
         restate_me(&state, transport, &identity, &mut group);
         let changes = apply(&mut state, &identity, &me, &mut group)?;
-        let text = group.encode().map_err(|error| refused(request, &error))?;
+        let text: Arc<str> = group.encode().map_err(|error| refused(request, &error))?.into();
         let leaving = changes
             .iter()
             .any(|change| matches!(change, Change::Left { member } if *member == me));
@@ -1198,7 +1232,7 @@ pub(super) fn created(
         )?;
         group.encode()
     };
-    let text = build().map_err(|error| refused(request, &error))?;
+    let text = build().map_err(|error| refused(request, &error))?.into();
     keep_tickets(state, &identity, &request.params);
     state.rooms.push(room.clone());
     put(state, &identity, group);
@@ -1267,6 +1301,7 @@ pub(super) fn add(request: &Request, store: &Arc<Mutex<Store>>, transport: Optio
             if changes.is_empty() && !again.is_empty() {
                 let mut state = store.lock().expect("store mutex poisoned");
                 if let Some(text) = held(&state, &identity, &room).and_then(|group| group.encode().ok()) {
+                    let text = text.into();
                     for to in &again {
                         queue(&mut state, &identity, &room, to, &text, true);
                     }
@@ -1800,6 +1835,7 @@ fn judge(
                 // What this device says of itself (its card: only it knows
                 // its name) goes to every member, as any change does.
                 if let Some(text) = said {
+                    let text = text.into();
                     let members: Vec<String> = held(state, identity, room)
                         .into_iter()
                         .flat_map(GroupState::members)
@@ -1854,6 +1890,7 @@ fn judge(
         changes.extend(group.take_out(&me, &me));
         // Said to everyone who believes this device, before it lets go.
         if let Ok(text) = group.encode() {
+            let text = text.into();
             for to in before.members().filter(|id| **id != me) {
                 queue(state, identity, room, to, &text, true);
             }

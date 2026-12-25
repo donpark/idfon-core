@@ -95,6 +95,12 @@ pub const MAX_MOVES: u32 = 3;
 /// smaller id than its own and repeats it in every announcement, so one near a
 /// frame's size would leave no room for them.
 const MAX_CALL_ID_BYTES: usize = 256;
+/// The longest `ticket` and `addr` read (ours are under a kilobyte), and the
+/// longest `audio_codec` (a word). Every member of a call is in each roster
+/// event and in `room.call.status`: one member's megabyte in either was more
+/// than one event may be, and nobody saw who was in the call.
+const MAX_MEDIA_BYTES: usize = 4 * 1024;
+const MAX_CODEC_BYTES: usize = 64;
 /// How long a sender's last `seq` is kept after it is gone.
 const SEEN_KEEP_MS: u64 = 10 * 60_000;
 
@@ -216,6 +222,11 @@ impl RoomCallControl {
         if action == RoomCallAction::Join && ticket.is_none() {
             return None;
         }
+        let audio_codec = fields.get("audio_codec").map(|c| c.to_string());
+        let past = |value: &Option<String>, most: usize| value.as_ref().is_some_and(|value| value.len() > most);
+        if past(&ticket, MAX_MEDIA_BYTES) || past(&addr, MAX_MEDIA_BYTES) || past(&audio_codec, MAX_CODEC_BYTES) {
+            return None;
+        }
         Some(Self {
             action,
             room,
@@ -225,7 +236,7 @@ impl RoomCallControl {
             since: fields.get("since").and_then(|v| v.parse().ok()),
             ticket,
             addr,
-            audio_codec: fields.get("audio_codec").map(|c| c.to_string()),
+            audio_codec,
             reply: fields.get("reply").is_some_and(|r| *r == "1"),
             auto_close: fields.get("auto_close").map(|v| *v == "1"),
         })
@@ -913,6 +924,18 @@ mod tests {
         let id = "0".repeat(MAX_CALL_ID_BYTES + 1);
         let long = RoomCallControl::bare(RoomCallAction::Leave, "r", &id, 1).encode();
         assert_eq!(RoomCallControl::decode(&long), None);
+        // And one whose media would fill the roster everyone reads.
+        let join = |ticket: usize, addr: usize, codec: usize| {
+            let mut control = RoomCallControl::bare(RoomCallAction::Join, "r", "c", 1);
+            control.ticket = Some("t".repeat(ticket));
+            control.addr = Some("a".repeat(addr));
+            control.audio_codec = Some("o".repeat(codec));
+            RoomCallControl::decode(&control.encode())
+        };
+        assert!(join(MAX_MEDIA_BYTES, MAX_MEDIA_BYTES, MAX_CODEC_BYTES).is_some());
+        assert_eq!(join(MAX_MEDIA_BYTES + 1, 1, 1), None);
+        assert_eq!(join(1, MAX_MEDIA_BYTES + 1, 1), None);
+        assert_eq!(join(1, 1, MAX_CODEC_BYTES + 1), None);
     }
 
     fn local(name: &str) -> LocalJoin {

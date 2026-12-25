@@ -52,6 +52,7 @@ use axum::{
     routing::get,
     Router as AxumRouter,
 };
+use event_log::EVENT_RETENTION;
 use futures_util::StreamExt;
 use idfon_core::transport::{room_topic, FakeTransport, IrohTransport, MessageTransport, SideChannelGuard, SYNC_ALPN};
 use idfon_gateway::{
@@ -82,7 +83,6 @@ const DEFAULT_IDENTITY: &str = "default";
 /// anonymous card"): its own key, endpoint, doorbell key and name, so its
 /// card links to nothing else of yours. Its endpoint starts on first use.
 const ANONYMOUS_IDENTITY: &str = "anonymous";
-const EVENT_RETENTION: usize = 1000;
 const MAX_RESOURCE_BYTES: usize = 512 * 1024;
 /// Cap on the unsigned per-turn `context` a sender may attach. Pushed by the
 /// UI for active caller-side state; receivers treat it as untrusted data.
@@ -586,9 +586,10 @@ struct Store {
     #[serde(default)]
     revoked_tickets: Vec<String>,
     /// Held messages from senders who aren't peers (docs/protocol.md
-    /// "Contact requests"), oldest first.
-    #[serde(default)]
-    contact_requests: Vec<idfon_protocol::ContactRequest>,
+    /// "Contact requests"), oldest first. A row per request: what strangers
+    /// may leave here (megabytes) must not be rewritten with every save.
+    #[serde(default, skip_serializing)]
+    contact_requests: Records<idfon_protocol::ContactRequest>,
     /// Senders whose request was declined with `block`: refused without a
     /// request while they aren't peers.
     #[serde(default)]
@@ -698,6 +699,7 @@ struct Persisted {
     events: Vec<Row<idfon_protocol::Event>>,
     grants: Vec<Row<idfon_protocol::CapabilityGrant>>,
     groups: Vec<Row<groups::GroupRecord>>,
+    contact_requests: Vec<Row<idfon_protocol::ContactRequest>>,
 }
 
 impl std::fmt::Debug for Persisted {
@@ -1042,6 +1044,12 @@ impl Store {
             store.events = event_log::EventLog::from_rows(&events);
             store.grants = Records::from_rows(&grants);
             store.groups = Records::from_rows(&groups);
+            // A store from before 2026-12-25 has them in the `state` row: the
+            // next save writes their rows.
+            let contact_requests = read_rows(connection, "contact_requests", &mut next_seq, Undecodable::Skip)?;
+            if store.contact_requests.is_empty() {
+                store.contact_requests = Records::from_rows(&contact_requests);
+            }
             store.persisted = Mutex::new(Some(Persisted {
                 data_dir: data_dir.to_path_buf(),
                 db_id,
@@ -1052,6 +1060,7 @@ impl Store {
                 events,
                 grants,
                 groups,
+                contact_requests,
             }));
         }
         Ok(Some(store))
@@ -1128,7 +1137,7 @@ impl Store {
                     group_tickets: Vec::new(),
                     rooms: Vec::new(),
                     revoked_tickets: Vec::new(),
-                    contact_requests: Vec::new(),
+                    contact_requests: Records::default(),
                     blocked_senders: Vec::new(),
                     pending_introductions: Vec::new(),
                     swap_tokens: Vec::new(),
@@ -1673,6 +1682,13 @@ impl Store {
                 &self.groups,
                 &mut next_seq,
             )?;
+            let contact_requests = write_rows(
+                &transaction,
+                "contact_requests",
+                base.map_or(&[][..], |last| &last.contact_requests),
+                &self.contact_requests,
+                &mut next_seq,
+            )?;
             if base.is_none_or(|last| last.state != state) {
                 count_rows(1);
                 transaction.execute(
@@ -1697,6 +1713,7 @@ impl Store {
                 events,
                 grants,
                 groups,
+                contact_requests,
             })
         })?;
         // Only after the commit: a failed save leaves the base as the
@@ -2958,10 +2975,7 @@ fn merge_synced_events(state: &mut Store, identity: &str, events: &[idfon_protoc
         state.events.push(event);
         added += 1;
     }
-    if state.events.len() > EVENT_RETENTION {
-        let excess = state.events.len() - EVENT_RETENTION;
-        state.events.remove_range(..excess);
-    }
+    state.events.trim();
     Ok(added)
 }
 
@@ -7678,10 +7692,7 @@ fn set_operation_status(
         identity: "default".into(),
         data: serde_json::json!({"operation_id": operation_id, "status": status, "message_id": message_id, "failure": failure, "needs_update": needs_update}),
     });
-    if state.events.len() > EVENT_RETENTION {
-        let excess = state.events.len() - EVENT_RETENTION;
-        state.events.remove_range(..excess);
-    }
+    state.events.trim();
 }
 
 /// The send ends `failed` for `reason` (`Operation::failure`), with its
@@ -8195,10 +8206,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         // proves it; what a call's media admits (`media_live_admit`).
         data: serde_json::json!({"message_id": envelope.message_id, "peer_id": envelope.sender.peer_id, "endpoint_id": sender_endpoint, "conversation": envelope.conversation, "idempotency_key": envelope.idempotency_key, "text": match &envelope.content { idfon_protocol::MessageContent::Text { text } => text }}),
     });
-    if state.events.len() > EVENT_RETENTION {
-        let excess = state.events.len() - EVENT_RETENTION;
-        state.events.remove_range(..excess);
-    }
+    state.events.trim();
     // Their doorbell key (`IDFON-DOORBELL/2`): kept for `peer.doorbell`.
     doorbell::on_received(&mut state, &receiving_identity, &envelope.sender.peer_id, text);
     let result = state.save(&state.data_dir);
@@ -8317,6 +8325,7 @@ fn oversized_field(envelope: &idfon_protocol::MessageEnvelope) -> Option<&'stati
         ("telemetry", envelope.telemetry.as_deref()),
         ("swap", envelope.swap.as_deref()),
         ("device_set", envelope.device_set.as_deref()),
+        ("group_digest", envelope.group_digest.as_deref()),
     ]
     .into_iter()
     .find(|(_, value)| value.is_some_and(|value| value.len() > MAX_MESSAGE_FIELD_BYTES))
@@ -8475,10 +8484,7 @@ fn push_event(state: &mut Store, identity: &str, event_id: String, event_type: &
         identity: identity.into(),
         data,
     });
-    if state.events.len() > EVENT_RETENTION {
-        let excess = state.events.len() - EVENT_RETENTION;
-        state.events.remove_range(..excess);
-    }
+    state.events.trim();
 }
 
 /// A verified message from a sender who isn't a peer of `identity`, carrying
@@ -8738,7 +8744,7 @@ fn hold_contact_request(
             request_id
         }
     };
-    let held = state
+    let mut held = state
         .contact_requests
         .iter_mut()
         .find(|held| held.request_id == request_id)
@@ -12463,10 +12469,7 @@ fn record_state_event(state: &mut Store, identity: &str, event_type: &str, mut d
         identity: identity.into(),
         data,
     });
-    if state.events.len() > EVENT_RETENTION {
-        let excess = state.events.len() - EVENT_RETENTION;
-        state.events.remove_range(..excess);
-    }
+    state.events.trim();
 }
 
 fn success(request: &Request, result: serde_json::Value) -> Response {
@@ -17034,6 +17037,24 @@ mod tests {
             requests[0]["messages"][0]["message_id"],
             format!("m-{}", MAX_REQUEST_SENDERS - 1)
         );
+        // Kept apart from the state row, which nearly every save writes.
+        let state = store.lock().unwrap();
+        let row = state.persisted.lock().unwrap().as_ref().unwrap().state.clone();
+        assert!(!row.contains("m-1"), "{row}");
+        // A store that still has them there loads, and the next save moves them.
+        let mut older: serde_json::Value = serde_json::from_str(&row).unwrap();
+        older["contact_requests"] = serde_json::to_value(&state.contact_requests).unwrap();
+        Store::db(&dir)
+            .unwrap()
+            .execute_batch("DELETE FROM records WHERE collection = 'contact_requests'")
+            .unwrap();
+        Store::db(&dir)
+            .unwrap()
+            .execute("UPDATE state SET json = ?1", [older.to_string()])
+            .unwrap();
+        Store::load(&dir).unwrap().save(&dir).unwrap();
+        assert_eq!(Store::load(&dir).unwrap().contact_requests.len(), MAX_REQUEST_SENDERS);
+        drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -17081,10 +17102,12 @@ mod tests {
                     }
                 ));
             }
-            // Unsigned fields are logged for anyone: bounded too.
-            let mut traced = signed_text(sender, "msg-trace", "hi", "k-trace", None);
-            traced.params["trace"] = long.clone().into();
-            assert!(!dispatch(traced, &store).ok);
+            // Unsigned fields are logged or kept for anyone: bounded too.
+            for field in ["trace", "group_digest"] {
+                let mut unsigned = signed_text(sender, "msg-unsigned", "hi", "k-unsigned", None);
+                unsigned.params[field] = long.clone().into();
+                assert!(!dispatch(unsigned, &store).ok, "{field}");
+            }
         }
         {
             let state = store.lock().unwrap();

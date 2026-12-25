@@ -219,12 +219,30 @@ reach, design the authorization first and add a negative test.
   and only a stranger's text was capped: ids rode into held requests,
   operations, the duplicate table, every event and the log as sent.
   `message.receive` refuses, before it logs or stores anything, a message
-  whose `message_id`, `idempotency_key`, `conversation`, sender ids, `trace`
-  or `telemetry` is over 512 bytes (`oversized_field`), for contacts too; a
-  stranger's whole message is held only up to 16 KiB as JSON. A new envelope
-  field that is stored or logged joins `oversized_field`. Tests:
-  `oversized_message_ids_are_refused_for_everyone`,
-  `a_strangers_whole_message_is_capped`, `contact_request_bounds_hold`.
+  whose `message_id`, `idempotency_key`, `conversation`, sender ids, `trace`,
+  `telemetry` or `group_digest` is over 512 bytes (`oversized_field`), for
+  contacts too; a stranger's whole message is held only up to 16 KiB as JSON.
+  A new envelope field that is stored or logged joins `oversized_field`. The
+  sums are bounded too: the event log by 32 MiB as well as by 1000 events
+  (`EventLog::trim`), a group call member's ticket and address by 4 KiB each
+  (everyone in the call is in each roster event), and what strangers leave is
+  kept a row per request, not in the `state` row that nearly every save
+  writes. Tests: `oversized_message_ids_are_refused_for_everyone`,
+  `a_strangers_whole_message_is_capped`, `contact_request_bounds_hold`,
+  `a_log_of_large_events_is_bounded`,
+  `controls_roundtrip_and_ignore_one_to_one_invites`.
+- **A group member can't leave the others a group they can't change.** Every
+  change, taking someone out and leaving included, sends the whole state, so
+  a merge that made it larger than a message ended them all.
+  `GroupState::merge` keeps the people under `MAX_PEOPLE_BYTES`, with room
+  left for the largest photo, name and details, and ids and photos are read
+  only as text JSON writes as it is. What a state makes this device do is
+  bounded as well: 4096 people known from groups only (`MAX_GROUP_PEERS`),
+  and 32 MiB of states waiting for people who are offline
+  (`MAX_WAITING_STATE_BYTES`; the digests bring the rest later). Tests:
+  `a_copy_can_always_be_sent` (idfon-core), `groups_with_a_hostile_member`,
+  `people_known_from_groups_only_are_bounded`,
+  `states_waiting_for_people_who_are_offline_are_bounded`.
 - **A card can't leave a store that does not load.** The store is JSON, read
   back only up to 128 levels deep, and an agent's card brings its own
   `server/discover` answer, of any shape: one nested deep enough was saved and

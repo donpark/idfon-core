@@ -34,6 +34,12 @@ const MAX_ID_BYTES: usize = 128;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_REPO_BYTES: usize = 512;
 const MAX_CARD_BYTES: usize = 8 * 1024;
+/// What the people of a state may take of it ([`people_bytes`]): the rest is
+/// for the largest photo, name and details. So whatever was merged, a device
+/// can still send its copy, and every change made to it: someone taken out,
+/// or its own leaving.
+const MAX_PEOPLE_BYTES: usize = (MAX_TEXT_BYTES - HEADER.len() - PAYLOAD.len()) / 4 * 3 - MAX_PHOTO_BYTES - 8 * 1024;
+const PAYLOAD: &str = "\npayload=";
 
 /// The highest count a fact may have at `unix_secs`: it grows with time, so
 /// nobody can stamp a fact so high that no later change can pass it. A fact
@@ -178,6 +184,17 @@ impl Person {
     }
 }
 
+/// The most `person` takes in a state, whoever changes their fact later: the
+/// id, the card, and 192 bytes for the rest (an author's id is at most
+/// [`MAX_ID_BYTES`]).
+fn person_bytes(id: &str, person: &Person) -> usize {
+    id.len() + bytes(&person.card).len() + MAX_ID_BYTES + 64
+}
+
+fn people_bytes(people: &BTreeMap<String, Person>) -> usize {
+    people.iter().map(|(id, person)| person_bytes(id, person)).sum()
+}
+
 #[allow(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's skip_serializing_if passes a reference"
@@ -281,7 +298,7 @@ impl GroupState {
     }
 
     pub fn set_photo(&mut self, by: &str, photo: String) -> Result<Vec<Change>, Refused> {
-        if photo.len() > MAX_PHOTO_BYTES {
+        if !fits_photo(&photo) {
             return Err(Refused::TooLong);
         }
         if self.photo.v == photo {
@@ -317,6 +334,10 @@ impl GroupState {
             is_in: true,
             card: said.unwrap_or(card),
         };
+        let had = self.people.get(member).map_or(0, |was| person_bytes(member, was));
+        if people_bytes(&self.people) - had + person_bytes(member, &person) > MAX_PEOPLE_BYTES {
+            return Err(Refused::TooLarge);
+        }
         self.people.insert(member.into(), person);
         Ok(vec![Change::Added {
             member: member.into(),
@@ -325,8 +346,10 @@ impl GroupState {
     }
 
     /// `member` restates their own card (a new name, address or devices):
-    /// one above the card they had. False when nothing differs.
+    /// one above the card they had. False when nothing differs, or the group
+    /// has no room for it.
     pub fn restate_card(&mut self, member: &str, mut card: Card) -> bool {
+        let people = people_bytes(&self.people);
         let Some(person) = self.people.get_mut(member) else {
             return false;
         };
@@ -335,6 +358,9 @@ impl GroupState {
             return false;
         }
         card.n = person.card.n.saturating_add(1);
+        if people - bytes(&person.card).len() + bytes(&card).len() > MAX_PEOPLE_BYTES {
+            return false;
+        }
         person.card = card;
         true
     }
@@ -418,13 +444,15 @@ impl GroupState {
             }
             self.photo = theirs.photo.clone();
         }
+        let mut people = people_bytes(&self.people);
         for (id, person) in &theirs.people {
             let Some(mine) = self.people.get_mut(id) else {
                 // Full: whoever is held stays, and nobody new comes. Any other
                 // rule lets one state full of made-up people push real ones
                 // out. (Two devices can then hold different people; the
                 // digests say so, and that ends with an hourly answer.)
-                let fits = self.people.len() < MAX_PEOPLE;
+                let size = person_bytes(id, person);
+                let fits = self.people.len() < MAX_PEOPLE && people + size <= MAX_PEOPLE_BYTES;
                 if fits && person.stamp.n <= ceiling && person.card.n <= ceiling {
                     if person.is_in {
                         changes.push(Change::Added {
@@ -432,12 +460,18 @@ impl GroupState {
                             by: person.stamp.by.clone(),
                         });
                     }
+                    people += size;
                     self.people.insert(id.clone(), person.clone());
                 }
                 continue;
             };
             if person.card.n <= ceiling && person.card.beats(&mine.card) {
-                mine.card = person.card.clone();
+                // A larger card is news only while there is room for it.
+                let size = people - bytes(&mine.card).len() + bytes(&person.card).len();
+                if size <= people.max(MAX_PEOPLE_BYTES) {
+                    people = size;
+                    mine.card = person.card.clone();
+                }
             }
             if person.stamp.n > ceiling || !person.beats(mine) {
                 continue;
@@ -464,7 +498,7 @@ impl GroupState {
 
     /// As message text, or why it can't be sent.
     pub fn encode(&self) -> Result<String, Refused> {
-        let text = format!("{HEADER}\npayload={}", BASE64.encode(bytes(self)));
+        let text = format!("{HEADER}{PAYLOAD}{}", BASE64.encode(bytes(self)));
         if text.len() > MAX_TEXT_BYTES {
             return Err(Refused::TooLarge);
         }
@@ -489,13 +523,13 @@ impl GroupState {
     fn fits(&self) -> bool {
         let stamps = [&self.name.stamp, &self.details.stamp, &self.photo.stamp];
         fits_id(&self.id)
-            && stamps.iter().all(|stamp| stamp.by.len() <= MAX_ID_BYTES)
+            && stamps.iter().all(|stamp| fits_author(&stamp.by))
             && self.name.v.as_ref().is_none_or(|name| name.len() <= MAX_NAME_BYTES)
             && fits_details(&self.details.v)
-            && self.photo.v.len() <= MAX_PHOTO_BYTES
+            && fits_photo(&self.photo.v)
             && self.people.len() <= MAX_PEOPLE
             && self.people.iter().all(|(id, person)| {
-                fits_id(id) && person.stamp.by.len() <= MAX_ID_BYTES && bytes(&person.card).len() <= MAX_CARD_BYTES
+                fits_id(id) && fits_author(&person.stamp.by) && bytes(&person.card).len() <= MAX_CARD_BYTES
             })
     }
 }
@@ -511,8 +545,20 @@ fn gone(member: &str, by: &str) -> Change {
     }
 }
 
+/// An id as JSON writes it, byte for byte: one that needs escapes would take
+/// six times its length.
 fn fits_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_ID_BYTES
+    let plain = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\');
+    !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(plain)
+}
+
+fn fits_author(by: &str) -> bool {
+    by.is_empty() || fits_id(by)
+}
+
+/// As JSON, for the same reason.
+fn fits_photo(photo: &str) -> bool {
+    photo.len() <= MAX_PHOTO_BYTES && bytes(&photo).len() <= MAX_PHOTO_BYTES + 2
 }
 
 fn fits_details(details: &Details) -> bool {
@@ -893,6 +939,76 @@ mod tests {
         assert_eq!(ours.put_in("m0000", "zzz", Card::default()), Err(Refused::Full));
         ours.take_out("m0000", "m0018");
         assert!(ours.put_in("m0000", "m0018", Card::default()).is_ok());
+    }
+
+    /// Whatever a member sends, each state within its own bounds, a device
+    /// can still send its copy: the photo changed, the member taken out, and
+    /// its own leaving. One whose copy had grown past what can be sent could
+    /// do none of them, for good.
+    #[test]
+    fn a_copy_can_always_be_sent() {
+        idfon_stress::rounds("group-size", |rng| {
+            let mut ours = GroupState {
+                id: "r".into(),
+                ..GroupState::default()
+            };
+            for id in ["ann", "bob", "mallory"] {
+                ours.put_in("ann", id, card(id)).unwrap();
+            }
+            let by = "m".repeat(MAX_ID_BYTES);
+            for turn in 0..4 {
+                let mut theirs = GroupState {
+                    id: "r".into(),
+                    ..GroupState::default()
+                };
+                let filler = rng.pick(&["x", "\u{1}", "\"", "é"]);
+                let long = |rng: &mut idfon_stress::Rng, most: usize| filler.repeat(rng.below(most / filler.len()));
+                theirs.name = Fact {
+                    stamp: theirs.next(&by),
+                    v: Some(long(rng, MAX_NAME_BYTES)),
+                };
+                theirs.photo = Fact {
+                    stamp: theirs.next(&by),
+                    v: long(rng, MAX_PHOTO_BYTES),
+                };
+                let count = rng.below(MAX_PEOPLE);
+                let each = 340_000 / (count + 1);
+                for index in 0..count {
+                    let id = match index {
+                        0 => "bob".into(),
+                        1 => "ann".into(),
+                        _ => format!("{:x<64}", rng.below(4) * MAX_PEOPLE + index),
+                    };
+                    let mut card = card(&long(rng, each.clamp(8, 1300)));
+                    card.n = turn;
+                    let stamp = Stamp {
+                        n: rng.below(9) as u64,
+                        by: by.clone(),
+                    };
+                    theirs.people.insert(
+                        id,
+                        Person {
+                            stamp,
+                            is_in: rng.one_in(2),
+                            card,
+                        },
+                    );
+                }
+                let Ok(text) = theirs.encode() else { continue };
+                let Some(theirs) = GroupState::decode(&text) else {
+                    continue;
+                };
+                ours.merge(&theirs, CEILING);
+            }
+            ours.encode().expect("a merged copy can be sent");
+            drop(ours.put_in("ann", "dee", card(&"d".repeat(4000))));
+            ours.restate_card("ann", card(&"a".repeat(4000)));
+            ours.set_photo("ann", "p".repeat(MAX_PHOTO_BYTES)).unwrap();
+            for id in ours.people.keys().cloned().collect::<Vec<_>>() {
+                ours.take_out(&by, &id);
+            }
+            ours.encode().expect("and so can a changed one");
+        });
     }
 
     /// Removal against add at the same count: out. A newer add brings them

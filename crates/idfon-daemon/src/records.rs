@@ -70,9 +70,12 @@ impl<T: Clone> Records<T> {
         self.0.is_empty()
     }
 
-    #[cfg(test)]
     pub(crate) fn insert(&mut self, index: usize, record: T) {
         self.0.insert(index, Arc::new(record));
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) -> T {
+        Arc::unwrap_or_clone(self.0.remove(index))
     }
 
     #[cfg(test)]

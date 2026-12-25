@@ -589,8 +589,11 @@ payload=<base64 of the JSON below>
   every person in the sender's copy who is in, plus anyone the change took
   out. Never shown: it makes no `message.received` event.
 - Bounds: 512 people in all (past it nobody new is taken, and nobody held is
-  dropped), 512 KiB as text, ids 128 bytes, the name 256, a card 8 KiB. A
-  state past any is not read.
+  dropped), 512 KiB as text, ids 128 bytes of visible ASCII without `"` and
+  `\`, the name 256, a card 8 KiB. A state past any is not read. A merge also
+  takes nobody new, and no larger card, once the people take what the largest
+  photo, name and details leave of the 512 KiB (`MAX_PEOPLE_BYTES`): a copy
+  can always be sent.
 - `idfon_core::group` (`GroupState`) is the reference: `decode`, `merge`,
   `encode`, `digest`, `brings_back`, `disowned`, `only`. A client without a
   daemon (an agent's holder) uses it directly and follows "Who is believed"
