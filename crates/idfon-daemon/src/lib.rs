@@ -430,6 +430,8 @@ where
     }
     let all = matches!(mode, Some(idfon_protocol::DeliveryMode::All));
     let mut last_error = None;
+    // One device's "one of us has to update" outlives another's silence.
+    let keep = |last: Option<io::Error>, error| last.filter(|last| behind(last).is_some()).or(Some(error));
     let mut last_ack = None;
     if together {
         let mut dials = targets
@@ -440,7 +442,7 @@ where
             match result {
                 Ok(ack) if !all => return Ok(ack),
                 Ok(ack) => last_ack = Some(ack),
-                Err(error) => last_error = Some(error),
+                Err(error) => last_error = keep(last_error, error),
             }
         }
     } else {
@@ -453,7 +455,7 @@ where
                     last_ack = Some(ack);
                 }
                 Err(error) => {
-                    last_error = Some(error);
+                    last_error = keep(last_error, error);
                     // Failover keeps walking the device list; only `One` (a
                     // single target anyway) stops at the first failure. Breaking
                     // here used to disable failover entirely (C17).
@@ -3089,6 +3091,21 @@ fn refused(error: &io::Error) -> bool {
     too_large(error) || rejection(error).is_some_and(|error| !error.retryable)
 }
 
+/// Who has to update before this send can arrive, on their device's word.
+fn needs_update(delivery: &io::Result<idfon_protocol::MessageAck>) -> Option<idfon_protocol::level::Behind> {
+    behind(delivery.as_ref().err()?)
+}
+
+fn behind(error: &io::Error) -> Option<idfon_protocol::level::Behind> {
+    match error
+        .get_ref()?
+        .downcast_ref::<idfon_core::transport::TransportError>()?
+    {
+        idfon_core::transport::TransportError::UpdateRequired(behind) => Some(*behind),
+        _ => None,
+    }
+}
+
 /// The receiver is there but not in this group yet, or doesn't have us in
 /// it ([`refuse_until_in_group`]): only what we send to that group waits.
 fn not_in_group_yet(error: &io::Error) -> bool {
@@ -3232,6 +3249,13 @@ type OutboxQueue = (String, String);
 fn resume_pending_operations(store: Arc<Mutex<Store>>, transport: Arc<TransportMode>) {
     release_interrupted(&store);
     heal_failed_sends(&store);
+    // Said to the build that ran before, which this one may replace. What
+    // they have to do stands until they answer.
+    for mut operation in store.lock().expect("store mutex poisoned").operations.iter_mut() {
+        if operation.needs_update == Some(idfon_protocol::level::Behind::Us) {
+            operation.needs_update = None;
+        }
+    }
     // A new phone (Transfer to New iPhone leaves the endpoint key behind)
     // tells its contacts where it is now.
     announce_devices(&store, &transport);
@@ -3642,10 +3666,11 @@ impl OutboxRound {
                     tracing::warn!(target: "idfon.daemon", identity = %operation.identity, operation_id = %operation.operation_id, error = %error, "outbox send refused by the receiver");
                 }
             }
-            // Not in the group yet: half a second changes nothing.
+            // Not in the group yet, or an update away: half a second changes nothing.
             if result
                 .as_ref()
                 .map_or_else(|error| refused(error) || not_in_group_yet(error), |_| true)
+                || needs_update(&result).is_some()
             {
                 break;
             }
@@ -3660,6 +3685,7 @@ impl OutboxRound {
             doorbell::delivered(&operation.identity, &peer.id);
         }
         let mut state = self.store.lock().expect("store mutex poisoned");
+        learn_needs_update(&mut state, &operation, &result);
         let sent = match &result {
             Ok(_) => {
                 set_operation_status(
@@ -3908,12 +3934,14 @@ fn spawn_receiver(
                         ResponseBody::Success { result, .. } => Ok(idfon_protocol::MessageAck {
                             message_id: result["message_id"].as_str().unwrap_or_default().into(),
                             status: idfon_protocol::AckStatus::Accepted,
+                            levels: None,
                         }),
                         // Refused: tell the sender why, so it stops resending
                         // what would be refused again.
                         ResponseBody::Failure { error, .. } => Ok(idfon_protocol::MessageAck {
                             message_id,
                             status: idfon_protocol::AckStatus::Rejected(error),
+                            levels: None,
                         }),
                     }
                 }
@@ -6424,6 +6452,7 @@ fn gossip_room_send(request: &Request, store: &Arc<Mutex<Store>>, transport: &Ar
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         };
         state.operations.push(operation.clone());
         state.trim_history();
@@ -7301,6 +7330,7 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
         attempts: 0,
         next_attempt_at: None,
         failure: None,
+        needs_update: None,
     };
     // A time-bound send leaves no operation, and saves only a new grant.
     let result = if !time_bound {
@@ -7364,6 +7394,7 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     let worker_peer = peer.clone();
     let worker_policy = delivery_policy.clone();
     let worker_identity = identity.id.clone();
+    let worker_operation = operation.clone();
     tokio::spawn(async move {
         if !time_bound {
             let transition = tokio::task::spawn_blocking({
@@ -7430,7 +7461,8 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
                     tracing::error!(target: "idfon.daemon", identity = %worker_identity, operation_id = %operation_id, message_id = %worker_envelope.message_id, error = %error, "message send attempt failed")
                 }
             }
-            if delivery.as_ref().map_or_else(refused, |_| true) {
+            // Refused, or the builds don't fit: a second try gets the same.
+            if delivery.as_ref().map_or_else(refused, |_| true) || needs_update(&delivery).is_some() {
                 break;
             }
             if attempt < retries {
@@ -7468,14 +7500,14 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             let identity = worker_identity.clone();
             let reason = failure_reason(&delivery);
             let _ = tokio::task::spawn_blocking(move || {
+                let mut state = worker_store.lock().expect("store mutex poisoned");
+                learn_needs_update(&mut state, &worker_operation, &delivery);
                 if status == idfon_protocol::OperationStatus::Failed {
-                    let mut state = worker_store.lock().expect("store mutex poisoned");
                     set_operation_failed(&mut state, &operation_id, &identity, reason);
-                    state.save_or_warn();
-                    Ok(())
                 } else {
-                    update_operation(&worker_store, &operation_id, &identity, status)
+                    set_operation_status(&mut state, &operation_id, &identity, status);
                 }
+                state.save_or_warn();
             })
             .await;
         }
@@ -7635,6 +7667,7 @@ fn set_operation_status(
     }
     let message_id = operation.message_id.clone();
     let failure = operation.failure.clone();
+    let needs_update = operation.needs_update;
     let event_number = next_event_number(&state.events);
     let cursor = format!("cur_{event_number:020}");
     state.events.push(idfon_protocol::Event {
@@ -7643,7 +7676,7 @@ fn set_operation_status(
         r#type: "operation.state_changed".into(),
         timestamp: now(),
         identity: "default".into(),
-        data: serde_json::json!({"operation_id": operation_id, "status": status, "message_id": message_id, "failure": failure}),
+        data: serde_json::json!({"operation_id": operation_id, "status": status, "message_id": message_id, "failure": failure, "needs_update": needs_update}),
     });
     if state.events.len() > EVENT_RETENTION {
         let excess = state.events.len() - EVENT_RETENTION;
@@ -7667,9 +7700,52 @@ fn set_operation_failed(state: &mut Store, operation_id: &str, identity: &str, r
     set_operation_status(state, operation_id, identity, idfon_protocol::OperationStatus::Failed);
 }
 
+/// What a try says about updates (`Operation::needs_update`), for this send
+/// and those waiting behind it. A try nobody answered says nothing, so what
+/// their device said last stands, for a message written since too: it is
+/// asleep more often than not. A call never goes by an old word. Call
+/// before this send's own status is set, whose event carries it.
+fn learn_needs_update(
+    state: &mut Store,
+    sent: &idfon_protocol::Operation,
+    delivery: &io::Result<idfon_protocol::MessageAck>,
+) {
+    let mut behind = needs_update(delivery);
+    let answered = match delivery {
+        Ok(_) => true,
+        Err(error) => rejection(error).is_some(),
+    };
+    if behind.is_none() && !answered {
+        behind = state
+            .operations
+            .iter()
+            .filter(|other| other.identity == sent.identity && other.target == sent.target && is_outbox_item(other))
+            .find_map(|other| other.needs_update);
+        if behind.is_none() || !sent.durable {
+            return;
+        }
+    }
+    let mut behind_it = Vec::new();
+    for mut operation in state.operations.iter_mut() {
+        if operation.identity != sent.identity || operation.target != sent.target || operation.needs_update == behind {
+            continue;
+        }
+        if operation.operation_id == sent.operation_id {
+            operation.needs_update = behind;
+        } else if is_outbox_item(&operation) {
+            operation.needs_update = behind;
+            behind_it.push((operation.operation_id.clone(), operation.status.clone()));
+        }
+    }
+    for (operation_id, status) in behind_it {
+        set_operation_status(state, &operation_id, &sent.identity, status);
+    }
+}
+
 /// Why a send that did not deliver failed (`Operation::failure`).
 fn failure_reason(delivery: &io::Result<idfon_protocol::MessageAck>) -> &'static str {
     match delivery {
+        _ if needs_update(delivery).is_some() => "update_required",
         Err(error) if refused(error) => "refused",
         _ => "unreachable",
     }
@@ -7760,6 +7836,26 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
                 ErrorCode::Unauthorized,
                 "the sending endpoint is not one of the sender's devices".into(),
                 false,
+            );
+        }
+    }
+    // A build that no longer writes our level: its text would show as is, or
+    // not at all, and it would read "Delivered". The same answer to anyone.
+    // Not to a call signal: its form is for good (docs/protocol.md "Protocol
+    // level"), and the receiver answers it itself.
+    let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+    if remote.is_some() && !text.starts_with(idfon_protocol::room_call::LIVE_PREFIX) {
+        if let Some(behind) = envelope
+            .levels
+            .and_then(|theirs| idfon_protocol::level::Levels::ours().behind(theirs))
+        {
+            tracing::info!(target: "idfon.daemon", message_id = %envelope.message_id, sender = %envelope.sender.peer_id, ?behind, "message refused: the two builds don't fit");
+            return error_response(
+                request.id.clone(),
+                &request.method,
+                ErrorCode::UpdateRequired,
+                "one of the two builds has to update".into(),
+                true,
             );
         }
     }
@@ -8000,6 +8096,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             &envelope.sender.peer_id,
             envelope.conversation.as_deref(),
             text,
+            remote.as_ref().and(envelope.levels),
         );
         if grants_changed {
             state.save_or_warn();
@@ -8070,6 +8167,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         attempts: 0,
         next_attempt_at: None,
         failure: None,
+        needs_update: None,
     };
     state.received.push(ReceivedKey::new(
         &receiving_identity,
@@ -12548,6 +12646,7 @@ mod tests {
             Ok(MessageAck {
                 message_id: id.to_owned(),
                 status: AckStatus::Accepted,
+                levels: None,
             })
         };
         let policy = |mode| DeliveryPolicy {
@@ -12599,6 +12698,26 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(tried, ["dev-a", "dev-b"]);
 
+        // One has to update and the next one sleeps: that is why.
+        for together in [false, true] {
+            let result = deliver(
+                Some(&policy(DeliveryMode::All)),
+                targets(),
+                together,
+                |device, _addr| {
+                    std::future::ready(Err(if device == "dev-a" {
+                        io::Error::other(idfon_core::transport::TransportError::UpdateRequired(
+                            idfon_protocol::level::Behind::Them,
+                        ))
+                    } else {
+                        io::Error::other("connect timed out")
+                    }))
+                },
+            )
+            .await;
+            assert_eq!(needs_update(&result), Some(idfon_protocol::level::Behind::Them));
+        }
+
         // Failover with every device dead: fail.
         let dead = |_, _| std::future::ready(Err(io::Error::other("down")));
         assert!(deliver(Some(&policy(DeliveryMode::Failover)), targets(), false, dead)
@@ -12625,6 +12744,7 @@ mod tests {
             Ok(MessageAck {
                 message_id: "m".into(),
                 status: AckStatus::Accepted,
+                levels: None,
             })
         };
         assert_eq!(fan_out_status(&[ack(), ack()]), OperationStatus::Delivered);
@@ -12664,6 +12784,7 @@ mod tests {
                     Ok(MessageAck {
                         message_id: device,
                         status: AckStatus::Accepted,
+                        levels: None,
                     })
                 }),
             )
@@ -13312,6 +13433,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         });
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let wait = |params: serde_json::Value| -> serde_json::Value {
@@ -14940,6 +15062,54 @@ mod tests {
             method: "message.receive".into(),
             params,
         }
+    }
+
+    /// A contact on a build that dropped our level writes: refused, so that
+    /// it waits there and never reads "Delivered". Their call signal comes
+    /// through for the app to answer, and a build one level up just writes.
+    #[test]
+    fn a_message_from_a_build_that_does_not_fit_is_refused() {
+        let dir = temp_dir("unfit-message");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let key = idfon_core::IdentityKey::from_bytes([91; 32]);
+        let me = endpoint_of(&key).to_string();
+        assert!(
+            rpc_call(
+                &store,
+                "peer.add",
+                serde_json::json!({"id": key.peer_id(), "endpoint_id": me})
+            )
+            .ok
+        );
+        chat_grant(&store, &key.peer_id());
+        let receive = |id: &str, text: &str, levels: serde_json::Value| {
+            let content = idfon_protocol::MessageContent::Text { text: text.into() };
+            let message = idfon_core::sign_message(&key, &me, id, content, id, None).unwrap();
+            let mut params = serde_json::to_value(&message).unwrap();
+            params["identity"] = DEFAULT_IDENTITY.into();
+            params["levels"] = levels;
+            params[REMOTE_ID_PARAM] = me.clone().into();
+            let response = dispatch(rpc("message.receive", params), &store);
+            match response.body {
+                ResponseBody::Failure { error, .. } => Some((error.code, error.retryable)),
+                ResponseBody::Success { .. } => None,
+            }
+        };
+        let gone = serde_json::json!({"speaks": 9, "least": 9});
+        assert_eq!(
+            receive("m1", "hi", gone.clone()),
+            Some((ErrorCode::UpdateRequired, true))
+        );
+        assert_eq!(
+            receive("m1", "hi", serde_json::json!({"speaks": 9, "least": 1})),
+            None,
+            "updated: the same message"
+        );
+        assert_eq!(
+            receive("c1", "IDFON-LIVE/1\naction=start\ncall_id=c\nlevels=9-9", gone),
+            None
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn chat_grant(store: &Arc<Mutex<Store>>, subject: &str) {
@@ -17901,6 +18071,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         });
         state.save(&dir).unwrap();
         let restored = Store::load(&dir).unwrap();
@@ -18830,6 +19001,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         });
         let response = dispatch(
             Request {
@@ -20565,6 +20737,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         }
     }
 
@@ -21883,6 +22056,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         }
     }
 
@@ -22006,6 +22180,78 @@ mod tests {
                 .all(|id| operation_named(&store, id).status == idfon_protocol::OperationStatus::Delivered)
         });
         assert_eq!(texts(), ["just you", "group one", "group two"], "in their order");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Their device answers that one of the two builds has to update: the
+    /// message waits, and it and all behind it say whose. That stands while
+    /// nobody answers, and is gone once they get through.
+    #[test]
+    fn sends_waiting_for_an_update_say_whose() {
+        use idfon_core::transport::FakeMode;
+        use idfon_protocol::level::Behind;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (dir, store, fake, transport, bob) = outbox_fixture("outbox-update");
+        fake.set_mode(FakeMode::Fail);
+        let mut ids = Vec::new();
+        let send = |text: &str| {
+            let sent = dispatch_with_transport(
+                rpc(
+                    "message.send",
+                    serde_json::json!({"to": bob, "text": text, "idempotency_key": format!("k-{text}"), "durable": true, "retries": 0}),
+                ),
+                &store,
+                Some(&transport),
+            );
+            result_of(&sent)["operation_id"].as_str().unwrap().to_owned()
+        };
+        ids.extend(["one", "two"].map(send));
+        let idle = || store.lock().unwrap().run.outbox_rounds.is_empty();
+        wait_until(&runtime, "the first rounds end", || fake.attempts() >= 1 && idle());
+        let said = || -> Vec<_> { ids.iter().map(|id| operation_named(&store, id).needs_update).collect() };
+        assert_eq!(said(), [None, None], "nobody answered");
+
+        let round = |mode| {
+            fake.set_mode(mode);
+            let before = fake.attempts();
+            resume_queued(&store, &transport, Some(&bob), None, false, 3);
+            wait_until(&runtime, "the round ends", || fake.attempts() > before && idle());
+            fake.attempts() - before
+        };
+        assert_eq!(
+            round(FakeMode::UpdateRequired(Behind::Them)),
+            1,
+            "a second try gets the same answer"
+        );
+        assert_eq!(said(), [Some(Behind::Them); 2]);
+        let event = store
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.data["operation_id"] == ids[1].as_str())
+            .cloned();
+        assert_eq!(event.unwrap().data["needs_update"], "them");
+        round(FakeMode::Fail);
+        assert_eq!(said(), [Some(Behind::Them); 2], "asleep, not updated");
+        let before = fake.attempts();
+        let third = send("three");
+        wait_until(&runtime, "the third is tried", || fake.attempts() > before && idle());
+        assert_eq!(
+            operation_named(&store, &third).needs_update,
+            Some(Behind::Them),
+            "it waits for the same"
+        );
+        round(FakeMode::Deliver);
+        for id in ids.iter().chain([&third]) {
+            let operation = operation_named(&store, id);
+            assert_eq!(
+                (operation.status, operation.needs_update),
+                (idfon_protocol::OperationStatus::Delivered, None)
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -22533,6 +22779,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         });
         assert_eq!(resume_queued(&store, &transport, None, None, true, 1), 0);
         std::fs::remove_dir_all(dir).unwrap();
@@ -22576,6 +22823,7 @@ mod tests {
                 attempts: 0,
                 next_attempt_at: None,
                 failure: None,
+                needs_update: None,
             });
         }
         assert_eq!(
@@ -23140,6 +23388,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         });
         // A store saved before the counter existed: continue past its operations.
         assert_eq!(state.next_message_id(), "msg_2");
@@ -23177,6 +23426,7 @@ mod tests {
             attempts: 0,
             next_attempt_at: None,
             failure: None,
+            needs_update: None,
         };
         let key = |n: usize, at: u64| ReceivedKey {
             at,
@@ -24332,6 +24582,7 @@ mod tests {
                         let ack = idfon_protocol::MessageAck {
                             message_id: message.message_id.clone(),
                             status: idfon_protocol::AckStatus::Accepted,
+                            levels: None,
                         };
                         let _ = tx.send((message, remote.id));
                         Ok(ack)

@@ -16,11 +16,14 @@ pub const SYNC: &[u8] = b"idfon/sync/1";
 pub const MCP: &[u8] = b"idfon/mcp/1";
 /// HTTP/3 over iroh (`idfon-h3`).
 pub const HTTP3: &[u8] = b"idfon/http3/1";
+/// Which protocol levels a build speaks, for two builds that share no message
+/// protocol. Never change it: it is how a build that is out finds out.
+pub const HELLO: &[u8] = b"idfon/hello/1";
 /// Connection health probes. Legacy spelling: do not copy.
 pub const HEALTH: &[u8] = b"idfon-health/1";
 
 /// Every registered ALPN, for diagnostics and duplicate checks.
-pub const ALL: &[&[u8]] = &[MESSAGE, SYNC, MCP, HTTP3, HEALTH];
+pub const ALL: &[&[u8]] = &[MESSAGE, SYNC, MCP, HTTP3, HELLO, HEALTH];
 
 #[cfg(test)]
 mod tests {

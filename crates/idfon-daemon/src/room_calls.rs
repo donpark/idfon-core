@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use idfon_protocol::level::Levels;
 use idfon_protocol::room_call::{is_room_call_control, Effect, LocalJoin, RoomCall, RoomCallControl};
 use idfon_protocol::{ErrorCode, Request, Response, PROTOCOL_VERSION};
 
@@ -179,6 +180,7 @@ fn call_json(call: &RoomCall, ended: bool) -> serde_json::Value {
         "auto_close": call.auto_close,
         "refused": call.refused,
         "waiting": call.waiting.is_some(),
+        "needs_update": call.needs_update(),
         "ended": ended,
     })
 }
@@ -314,12 +316,14 @@ pub(super) fn tick_all(store: &Arc<Mutex<Store>>) {
 /// A received message, under the store lock. Feeds room controls from room
 /// members to the room's call; ignores everything else. Returns whether the
 /// message was a room control.
+/// `levels`: the sender's, when the control came straight from their device.
 pub(super) fn on_received(
     state: &mut Store,
     identity: &str,
     sender: &str,
     conversation: Option<&str>,
     text: &str,
+    levels: Option<Levels>,
 ) -> bool {
     if !is_room_call_control(text) {
         return false;
@@ -348,7 +352,13 @@ pub(super) fn on_received(
     let now = state.room_calls.now_ms();
     let call = call_for(state, identity, &room);
     let before = call_json(call, false);
-    let effects = call.receive(sender, &control, now);
+    let effects = match levels.and_then(|theirs| Levels::ours().behind(theirs)) {
+        Some(behind) => {
+            call.receive_unfit(sender, &control, behind, now);
+            Vec::new()
+        }
+        None => call.receive(sender, &control, now),
+    };
     let call = call.clone();
     // A refresh that changes nothing is the steady state: debug only.
     let changed = call_json(&call, false) != before;
@@ -611,6 +621,46 @@ mod tests {
         .unwrap()
     }
 
+    /// Someone whose build can't share the call is named, not played, and the
+    /// call goes on for the others.
+    #[test]
+    fn a_member_whose_build_does_not_fit_is_named_not_played() {
+        let dir = std::env::temp_dir().join(format!("idfon-room-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = Store::load(&dir).unwrap();
+        let identity = state.identities[0].id.clone();
+        let identity = identity.as_str();
+        let mut group = room("r-1", false);
+        group.members = vec!["bob".into(), "cy".into()];
+        group.identity = identity.into();
+        state.rooms.push(group);
+        let ours = Levels::ours();
+        let newer = Levels {
+            speaks: ours.speaks + 2,
+            least: ours.speaks + 1,
+        };
+        let mut hear = |member: &str, action, seq, levels| {
+            let mut control = RoomCallControl::bare(action, "r-1", "c1", seq);
+            control.since = Some(1);
+            control.ticket = Some(format!("ticket-{member}"));
+            assert!(on_received(
+                &mut state,
+                identity,
+                member,
+                Some("r-1"),
+                &control.encode(),
+                levels
+            ));
+            let last = state.events.iter().next_back().unwrap().data.clone();
+            (last["members"].as_array().unwrap().len(), last["needs_update"].clone())
+        };
+        use idfon_protocol::room_call::RoomCallAction::{Join, Leave};
+        assert_eq!(hear("bob", Join, 1, Some(ours)), (1, serde_json::json!({})));
+        assert_eq!(hear("cy", Join, 1, Some(newer)), (1, serde_json::json!({"cy": "us"})));
+        assert_eq!(hear("cy", Leave, 2, Some(newer)), (1, serde_json::json!({})));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Setting the clock during a call neither expires its members nor stops
     /// this side's refreshes, and sleep counts: the calls' time follows the
     /// steady clock from the wall time it began at.
@@ -683,7 +733,14 @@ mod tests {
                 .collect()
         };
         for member in ["bob", "cy"] {
-            assert!(on_received(&mut state, identity, member, Some("r-1"), &join(member, 1)));
+            assert!(on_received(
+                &mut state,
+                identity,
+                member,
+                Some("r-1"),
+                &join(member, 1),
+                None
+            ));
         }
         assert_eq!(members(&state), ["bob", "cy"]);
 
@@ -693,7 +750,7 @@ mod tests {
         members_changed(&mut state, &group);
         assert_eq!(members(&state), ["bob"]);
         assert_eq!(state.events[events].r#type, "room.call.updated");
-        on_received(&mut state, identity, "cy", Some("r-1"), &join("cy", 2));
+        on_received(&mut state, identity, "cy", Some("r-1"), &join("cy", 2), None);
         assert_eq!(members(&state), ["bob"], "and does not get back in");
 
         state.room_calls.outbox.clear();
@@ -733,7 +790,7 @@ mod tests {
         for member in ["bob", "cy"] {
             let mut control = RoomCallControl::bare(RoomCallAction::Join, "r-1", "call-1", 1);
             control.ticket = Some(format!("ticket-{member}"));
-            on_received(&mut state, identity, member, Some("r-1"), &control.encode());
+            on_received(&mut state, identity, member, Some("r-1"), &control.encode(), None);
         }
         let call = &state.room_calls.calls[&key(identity, "r-1")];
         let heard: Vec<&String> = call.members.keys().collect();
@@ -762,7 +819,7 @@ mod tests {
         let hear = |state: &mut Store, member: &str, at: u64| {
             let mut control = RoomCallControl::bare(RoomCallAction::Join, "r-1", "call-1", at);
             control.ticket = Some(format!("ticket-{member}"));
-            on_received(state, identity, member, Some("r-1"), &control.encode());
+            on_received(state, identity, member, Some("r-1"), &control.encode(), None);
         };
         hear(&mut state, "bob", 1);
         hear(&mut state, "cy", 1);

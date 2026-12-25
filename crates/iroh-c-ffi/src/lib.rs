@@ -11,6 +11,7 @@ pub mod daemon;
 mod forward;
 pub mod health;
 mod ink;
+pub mod level;
 pub mod liquid;
 pub mod media;
 mod mixer;

@@ -21,6 +21,10 @@ use moq_audio::Format;
 use crate::seam::AudioCapture;
 use crate::seam::FileAudioCapture;
 
+/// The media protocols a call is accepted on (idfon-daemon's
+/// `tests/protocol_level.rs` holds them per protocol level).
+pub use iroh_live::node::ACCEPTED_ALPNS;
+
 /// How much audio one moq group carries on our call tracks: one 20 ms Opus
 /// frame. Each group is its own stream, and a loss stalls the rest of its
 /// group, so a single frame per group keeps a loss to one packet (which FEC

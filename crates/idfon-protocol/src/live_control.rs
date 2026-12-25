@@ -22,6 +22,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::level::{Behind, Levels};
 pub use crate::room_call::LIVE_PREFIX;
 use crate::VoiceHalf;
 
@@ -107,6 +108,13 @@ pub enum CallEndReason {
     Busy,
     /// The callee can't take the call (said in place of `busy` to everyone else).
     Unavailable,
+    /// The callee's build can't take a call from the caller's
+    /// ([`crate::level`]).
+    Update,
+    /// A reason this build doesn't know. Like all but `declined`, it speaks
+    /// for one device and never ends a connected call.
+    #[serde(other)]
+    Other,
 }
 
 /// One 1:1 `IDFON-LIVE/1` control. Every field but `action` is optional on
@@ -180,6 +188,10 @@ pub struct LiveControl {
     /// chat between the two sides (the key reactions and edits name it by).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// The protocol levels the sender's build speaks, as [`Levels::line`]
+    /// has them, on every start and on a stop with [`CallEndReason::Update`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<String>,
     /// Lines this codec does not know, in order. Kept so a newer sender's
     /// fields can be logged, and re-encoded after the known ones.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -299,6 +311,8 @@ impl LiveControl {
                     CallEndReason::Declined => "declined",
                     CallEndReason::Busy => "busy",
                     CallEndReason::Unavailable => "unavailable",
+                    CallEndReason::Update => "update",
+                    CallEndReason::Other => "other",
                 },
             );
         }
@@ -308,10 +322,19 @@ impl LiveControl {
         if let Some(item) = &self.item {
             line("item", item);
         }
+        if let Some(levels) = &self.levels {
+            line("levels", levels);
+        }
         for (key, value) in &self.extra {
             line(key, value);
         }
         text
+    }
+
+    /// Who has to update before a call with the sender of this control can
+    /// work; `None`: nobody, as far as it says.
+    pub fn behind(&self) -> Option<Behind> {
+        Levels::ours().behind(Levels::read(self.levels.as_deref()?)?)
     }
 
     /// Parse a 1:1 control. `None` for anything else: other text, a body whose
@@ -370,11 +393,14 @@ impl LiveControl {
                         "declined" => Some(CallEndReason::Declined),
                         "busy" => Some(CallEndReason::Busy),
                         "unavailable" => Some(CallEndReason::Unavailable),
-                        _ => None,
+                        "update" => Some(CallEndReason::Update),
+                        "" => None,
+                        _ => Some(CallEndReason::Other),
                     }
                 }
                 "text_b64" => control.text = unb64(value).filter(|s| !s.is_empty()),
                 "item" => control.item = text(value),
+                "levels" => control.levels = text(value),
                 _ => control.extra.push((key.to_owned(), value.to_owned())),
             }
         }

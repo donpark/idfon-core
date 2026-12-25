@@ -54,6 +54,7 @@ fn message(id: &str) -> MessageEnvelope {
     MessageEnvelope {
         device_set: None,
         group_digest: None,
+        levels: None,
         message_id: id.into(),
         sender: PeerAuth {
             peer_id: "peer".into(),
@@ -90,6 +91,7 @@ async fn node(key: Option<[u8; 32]>, port: u16) -> Node {
             Ok::<_, TransportError>(MessageAck {
                 message_id: message.message_id,
                 status: AckStatus::Accepted,
+                levels: None,
             })
         })
         .await

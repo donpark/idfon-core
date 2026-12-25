@@ -187,6 +187,7 @@ pub fn sign_message_with_ticket(
     let unsigned = MessageEnvelope {
         device_set: None,
         group_digest: None,
+        levels: None,
         message_id: message_id.into(),
         sender: sender.clone(),
         content,

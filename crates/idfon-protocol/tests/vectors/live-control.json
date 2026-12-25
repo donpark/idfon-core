@@ -3,7 +3,7 @@
   "vectors": [
     {
       "name": "every field, in canonical order",
-      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c9\nmedia=video-call\nticket=ilv1:t\nreturn=1\naddr=eyJpZCI6IjxtZWRpYT4ifQ==\nreturn_addr=eyJpZCI6IjxkYWVtb24+In0=\naudio_codec=opus\naudio_sample_rate=48000\nscore=70\nurgent=1\nvideo=1\nstt=s1\ntts=t1\nstt_side=client\ntts_side=server\ncontext_b64=c2hvdz1MaXZl\nposition=12.5\nduration=60.0\nreason=unavailable\ntext_b64=aGk=\nitem=k1\nnext_field=1",
+      "wire": "IDFON-LIVE/1\naction=start\ncall_id=c9\nmedia=video-call\nticket=ilv1:t\nreturn=1\naddr=eyJpZCI6IjxtZWRpYT4ifQ==\nreturn_addr=eyJpZCI6IjxkYWVtb24+In0=\naudio_codec=opus\naudio_sample_rate=48000\nscore=70\nurgent=1\nvideo=1\nstt=s1\ntts=t1\nstt_side=client\ntts_side=server\ncontext_b64=c2hvdz1MaXZl\nposition=12.5\nduration=60.0\nreason=unavailable\ntext_b64=aGk=\nitem=k1\nlevels=2-1\nnext_field=1",
       "canonical": true,
       "control": {
         "action": "start",
@@ -28,6 +28,7 @@
         "reason": "unavailable",
         "text": "hi",
         "item": "k1",
+        "levels": "2-1",
         "extra": [
           [
             "next_field",
@@ -307,11 +308,32 @@
     },
     {
       "name": "values a known key cannot hold read as absent",
-      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:t\naudio_sample_rate=fast\nscore=high\nposition=-3\nduration=0\nstt_side=both\nreason=maybe\ncontext_b64=%%%\nurgent=yes",
+      "wire": "IDFON-LIVE/1\naction=start\nticket=ilv1:t\naudio_sample_rate=fast\nscore=high\nposition=-3\nduration=0\nstt_side=both\ncontext_b64=%%%\nurgent=yes",
       "canonical": false,
       "control": {
         "action": "start",
         "ticket": "ilv1:t"
+      }
+    },
+    {
+      "name": "the callee's build is too old or too new for the call",
+      "wire": "IDFON-LIVE/1\naction=stop\ncall_id=c5\nreason=update\nlevels=3-2",
+      "canonical": true,
+      "control": {
+        "action": "stop",
+        "call_id": "c5",
+        "reason": "update",
+        "levels": "3-2"
+      }
+    },
+    {
+      "name": "a reason from a newer build is still a reason, not a hang-up",
+      "wire": "IDFON-LIVE/1\naction=stop\ncall_id=c5\nreason=asleep",
+      "canonical": false,
+      "control": {
+        "action": "stop",
+        "call_id": "c5",
+        "reason": "other"
       }
     },
     {

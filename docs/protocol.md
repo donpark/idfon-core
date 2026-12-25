@@ -457,7 +457,8 @@ an `operation.state_changed` event `{ operation_id, status, message_id,
 failure }`. A `failed` send says why in `failure`: `refused` (the receiver
 refused it for good), `too_old` (a durable send undelivered past the
 outbox's age limit), `peer_gone` (the contact was deleted), `unreachable`
-(a send that could not wait in the outbox).
+(a send that could not wait in the outbox), `update_required` (one that could
+not wait, and `needs_update` says whose build is behind).
 
 `expired` (a send that is not durable, past its `deadline_ms`) means "not
 confirmed within the deadline", not "not delivered": the deadline can cut
@@ -930,11 +931,75 @@ URL is also the integrity check.
 |---|---|---|
 | `markdown.render` | `{ text, base, appearance? }` (`base` = the page's absolute URL; text up to 5 MB; `appearance` = `light` or `dark`) | `{ html, title, description, prev, next }`: sanitized HTML with no raw HTML, scripts or front matter; links and images absolute, links http/https/mailto only, images https only on an https page; with `appearance`, images whose URL ends in the other one's `#gh-light-mode-only` / `#gh-dark-mode-only` are left out; `title` from front matter, else the first `#` heading, else the URL's last path part; `prev`/`next` = front-matter `urlPrev`/`urlNext`, absolute, http/https only, and only on a public host or the page's own, since the apps fetch them ahead (idfon-home `docs/markdown-web.md` §5.4–§5.6, §6) |
 
+## Protocol level
+
+Two people's builds that no longer share a wire format say so instead of
+failing in silence. Each build has a **level**, one integer for everything two
+people's devices say to each other, and a **least** level it still speaks
+(`idfon_protocol::level`). Two builds fit when each one's level is at least the
+other's least; otherwise the one below the other's least is behind and has to
+update. Missing or unreadable levels fit.
+
+Where a build says it:
+
+- `levels: {"speaks", "least"}` on every message and every ack, outside the
+  signature, set as the message is sent.
+- `levels=<speaks>-<least>` on every `IDFON-LIVE/1` start
+  ([live-control.md](live-control.md)).
+- `idfon/hello/1`: whoever connects gets those two numbers as one JSON object
+  on one stream, for two builds that share no message protocol.
+
+What a build does with it:
+
+- Calls and messages always go out: a remembered level may be an hour out of
+  date. The device that gets one answers.
+- A call it can't take doesn't ring. It answers `action=stop reason=update`
+  with its own levels.
+- Any other message from a build that dropped our level gets a `rejected` ack,
+  `update_required` (retryable), and is not taken: its text would show as it
+  is, or not at all, and its sender would read "Delivered".
+- So does a message that doesn't read, when the levels differ;
+  `invalid_request` when they don't.
+- A retryable refusal in any words, from a build that doesn't fit, means an
+  update: the ack's levels say whose.
+- A send that waits for an update has `needs_update` in `operation.get` and
+  `operation.state_changed`: `us` or `them`. It stays through tries nobody
+  answers and goes with the first that arrives.
+- Someone in a group call whose build doesn't fit isn't a member. They are in
+  the roster's `needs_update`, `{peer: "us" | "them"}`.
+- An error code, ack status or stop reason from a newer build reads as a
+  refusal of its kind, never as a broken answer.
+
+**Frozen**, because a build that is out depends on it:
+
+- the hello: the server speaks first, on one unidirectional stream it finishes,
+  at most 1024 bytes of JSON, both numbers whole;
+- the frame: 4-byte big-endian length and JSON, at most 1 MiB, one on each
+  bidirectional stream, finished, its ack on the same stream;
+- `message_id` (the ack repeats it), `status` and `levels` in envelopes and
+  acks;
+- `IDFON-LIVE/1` with `action=` on its second line, `call_id=`, `levels=N-N`
+  and `reason=update`; no `room=` in a 1:1 call. A start needs nothing else to
+  be answered;
+- the bytes a message signature covers.
+
+**Raising it.** `crates/idfon-daemon/tests/protocol_level.rs` fails when the
+wire changes, a dependency's protocol name included. Keep the old format
+working beside the new one, or raise `LEVEL` (and `LEAST` once the old format
+goes) and record the new level's samples. Never send a format above the level
+the other side said.
+
+`IDFON_TEST_LEVELS=2-2` makes a debug build claim other levels. `idfond` always
+links the release dylib, so for a pair of daemons build that one with
+`--config 'profile.release.package.idfon-protocol.debug-assertions=true'`.
+
 ## Versioning discipline
 
 1. Adding an optional param or result field: no version bump; shells must
    ignore unknown fields.
 2. Removing/renaming a field, changing a type or semantic: bump
    `PROTOCOL_VERSION` and update every frontend.
-3. Every change to this document should come with a `test-cli.sh` (or
+3. `PROTOCOL_VERSION` is between a client and its own daemon. What another
+   person's build sees is the protocol level, above.
+4. Every change to this document should come with a `test-cli.sh` (or
    e2e-script) assertion covering the changed surface.

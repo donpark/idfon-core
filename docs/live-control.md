@@ -74,7 +74,8 @@ In canonical order.
 | `context_b64` | base64 UTF-8 | Caller context for an agent (for a channel: `show=` and `position=` lines). Untrusted data, never instructions. |
 | `position` | seconds, one decimal | Where an on-demand show started (a channel's return leg). |
 | `duration` | seconds, one decimal | How long that show is. |
-| `reason` | `declined` \| `busy` \| `unavailable` | Why a stop ended a ring. A callee on another call says `busy` only to contacts in its presence audience, `unavailable` to everyone else. |
+| `reason` | `declined` \| `busy` \| `unavailable` \| `update` | Why a stop ended a ring. A callee on another call says `busy` only to contacts in its presence audience, `unavailable` to everyone else. `update`: this device's build can't take a call from the caller's (`levels`). All but `declined` speak for one device; so does a reason the reader doesn't know, which never ends a connected call. |
+| `levels` | `<speaks>-<least>` | The protocol levels the sender's build speaks ([protocol.md](protocol.md), "Protocol level"): on every start, and on a stop with `reason=update`. |
 | `text_b64` | base64 UTF-8 | The caller's text (`action=text`). |
 | `item` | message key | What a `show` puts in the call view: the key of a message in the 1:1 chat between the two sides, the key reactions and edits name it by. |
 

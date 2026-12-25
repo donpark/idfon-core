@@ -9,6 +9,7 @@ pub mod calls;
 pub mod diag;
 pub mod from;
 pub mod intro;
+pub mod level;
 pub mod live_control;
 pub mod room_call;
 pub mod rpc;
@@ -131,12 +132,28 @@ pub struct MessageEnvelope {
     /// receivers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_digest: Option<String>,
+    /// The protocol levels the sending build speaks. Outside the message
+    /// signature like `trace`; the transport sets it as it sends, so a
+    /// message that waited through an update names the build that sent it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "level::lenient"
+    )]
+    pub levels: Option<level::Levels>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageAck {
     pub message_id: MessageId,
     pub status: AckStatus,
+    /// The protocol levels the answering build speaks, set by the transport.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "level::lenient"
+    )]
+    pub levels: Option<level::Levels>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,8 +177,51 @@ pub struct MediaSession {
     pub created_at: String,
 }
 
+impl MessageAck {
+    /// The answer to a frame that is no [`MessageEnvelope`] this build can
+    /// read, so its sender learns why instead of trying forever. `None`: it
+    /// doesn't even name a message.
+    pub fn for_unread(frame: &[u8], ours: level::Levels) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Unread {
+            message_id: MessageId,
+            #[serde(default, deserialize_with = "level::lenient")]
+            levels: Option<level::Levels>,
+        }
+        let unread: Unread = decode_frame(frame).ok()?;
+        if unread.message_id.len() > MAX_UNREAD_ID_BYTES {
+            return None;
+        }
+        // Worth another try only once one of the two has updated.
+        let update = unread
+            .levels
+            .and_then(|theirs| ours.behind_when_unread(theirs))
+            .is_some();
+        Some(Self {
+            message_id: unread.message_id,
+            status: AckStatus::Rejected(ApiError {
+                code: if update {
+                    ErrorCode::UpdateRequired
+                } else {
+                    ErrorCode::InvalidRequest
+                },
+                message: "this build can't read that message".into(),
+                retryable: update,
+                retry_after_ms: None,
+                next: Vec::new(),
+            }),
+            levels: Some(ours),
+        })
+    }
+}
+
+/// The longest message id echoed to a sender whose message didn't read.
+const MAX_UNREAD_ID_BYTES: usize = 512;
+
+/// A status this build doesn't know reads as a refusal worth trying again: a
+/// newer build answered, so the answer isn't broken.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "ReadAckStatus")]
 pub enum AckStatus {
     Accepted,
     Duplicate,
@@ -170,6 +230,39 @@ pub enum AckStatus {
     /// connection, and does not resend unless `retryable` is set: the same
     /// message would be refused again.
     Rejected(ApiError),
+}
+
+/// [`AckStatus`] as it is read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadAckStatus {
+    Known(KnownAckStatus),
+    Unknown(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KnownAckStatus {
+    Accepted,
+    Duplicate,
+    Rejected(ApiError),
+}
+
+impl From<ReadAckStatus> for AckStatus {
+    fn from(status: ReadAckStatus) -> Self {
+        match status {
+            ReadAckStatus::Known(KnownAckStatus::Accepted) => Self::Accepted,
+            ReadAckStatus::Known(KnownAckStatus::Duplicate) => Self::Duplicate,
+            ReadAckStatus::Known(KnownAckStatus::Rejected(error)) => Self::Rejected(error),
+            ReadAckStatus::Unknown(_) => Self::Rejected(ApiError {
+                code: ErrorCode::Unknown,
+                message: "an answer this build doesn't know".into(),
+                retryable: true,
+                retry_after_ms: None,
+                next: Vec::new(),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -233,7 +326,13 @@ pub enum ErrorCode {
     Timeout,
     /// The caller stopped it (`blob.cancel`).
     Cancelled,
+    /// The other build can't read this one, or the other way around: one of
+    /// them has to update ([`level`]).
+    UpdateRequired,
     Internal,
+    /// A code from a newer build.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -291,10 +390,15 @@ pub struct Operation {
     /// Why a send ended `failed`: `refused` (the receiver refused it for
     /// good), `too_old` (a durable send undelivered past the outbox's age
     /// limit), `peer_gone` (the contact was deleted), `unreachable` (a send
-    /// that could not wait in the outbox). `None` on a failure recorded by
+    /// that could not wait in the outbox), `update_required` (one that could
+    /// not wait, see `needs_update`). `None` on a failure recorded by
     /// a build before 2026-12-20, which the daemon heals at start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// Who has to update before this send can arrive, when their device said
+    /// so on the last try. `None`: nobody, or nobody answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_update: Option<level::Behind>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -1093,6 +1197,26 @@ pub enum FrameError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer from a newer build is a refusal worth trying again, never a
+    /// broken answer: that was resent forever.
+    #[test]
+    fn an_answer_from_a_newer_build_still_reads() {
+        let ack = |status: serde_json::Value| -> MessageAck {
+            serde_json::from_value(serde_json::json!({"message_id": "m1", "status": status})).unwrap()
+        };
+        for status in [serde_json::json!("parked"), serde_json::json!({"held": {"until": 5}})] {
+            let AckStatus::Rejected(error) = ack(status).status else {
+                panic!("not a refusal")
+            };
+            assert_eq!((error.code, error.retryable), (ErrorCode::Unknown, true));
+        }
+        let refused = serde_json::json!({"rejected": {"code": "too_shiny", "message": "", "retryable": false}});
+        let AckStatus::Rejected(error) = ack(refused).status else {
+            panic!("not a refusal")
+        };
+        assert_eq!((error.code, error.retryable), (ErrorCode::Unknown, false));
+    }
 
     #[test]
     fn rejects_wrong_version() {

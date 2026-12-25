@@ -70,6 +70,8 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::level::Behind;
+
 pub const LIVE_PREFIX: &str = "IDFON-LIVE/1\n";
 
 /// People a call holds at most, including this member.
@@ -360,6 +362,12 @@ pub struct RoomCall {
     moves: BTreeMap<String, (u64, u32)>,
     #[serde(default, skip)]
     last_withdrawn: Option<LocalJoin>,
+    /// People in the call whose build can't share one with ours
+    /// ([`crate::level`]): who has to update, and when they last said they
+    /// are in. Not members: nothing of theirs would play.
+    // carried-state: scope=room, ends=their leave, a join that fits, or tick() EXPIRE_MS after the last
+    #[serde(default, skip)]
+    needs_update: BTreeMap<String, (Behind, u64)>,
 }
 
 impl RoomCall {
@@ -384,6 +392,7 @@ impl RoomCall {
             lost: BTreeMap::new(),
             moves: BTreeMap::new(),
             last_withdrawn: None,
+            needs_update: BTreeMap::new(),
         }
     }
 
@@ -398,6 +407,32 @@ impl RoomCall {
             && self.members.is_empty()
             && self.lost.is_empty()
             && self.seen.is_empty()
+            && self.needs_update.is_empty()
+    }
+
+    /// A control from someone whose build can't share this call with ours.
+    /// The call goes on for everyone else: they are only named.
+    pub fn receive_unfit(&mut self, sender: &str, control: &RoomCallControl, behind: Behind, now_ms: u64) {
+        if control.room != self.room {
+            return;
+        }
+        match control.action {
+            RoomCallAction::Join => {
+                self.needs_update.insert(sender.to_owned(), (behind, now_ms));
+            }
+            RoomCallAction::Leave => {
+                self.needs_update.remove(sender);
+            }
+            RoomCallAction::Full => {}
+        }
+    }
+
+    /// Who is in the call but can't be heard, or hear us, until one updates.
+    pub fn needs_update(&self) -> BTreeMap<&str, Behind> {
+        self.needs_update
+            .iter()
+            .map(|(peer, (behind, _))| (peer.as_str(), *behind))
+            .collect()
     }
 
     /// People in the call, this side included when it is in.
@@ -602,6 +637,8 @@ impl RoomCall {
         }
         self.moves
             .retain(|_, (first, _)| now_ms.saturating_sub(*first) <= EXPIRE_MS);
+        self.needs_update
+            .retain(|_, (_, said)| now_ms.saturating_sub(*said) <= EXPIRE_MS);
         // Probe the members lost by media: forget them once probing ran out.
         self.lost
             .retain(|_, (lost_at, _)| now_ms.saturating_sub(*lost_at) <= EXPIRE_MS);
@@ -694,6 +731,7 @@ impl RoomCall {
         );
         // Heard from: no longer probed (a join re-adds it, a leave ends it).
         self.lost.remove(sender);
+        self.needs_update.remove(sender);
         match control.action {
             RoomCallAction::Join => self.receive_join(sender, control, now_ms),
             RoomCallAction::Leave => {

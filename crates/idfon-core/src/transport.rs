@@ -13,11 +13,12 @@ use tokio::{
 };
 
 use idfon_protocol::{
-    decode_frame, encode_frame, room_call, AckStatus, ApiError, MessageAck, MessageContent, MessageEnvelope,
-    MAX_FRAME_BYTES,
+    decode_frame, encode_frame,
+    level::{Behind, Levels},
+    room_call, AckStatus, ApiError, ErrorCode, MessageAck, MessageContent, MessageEnvelope, MAX_FRAME_BYTES,
 };
 use iroh::{
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, SendStream},
     protocol::ProtocolHandler,
     Endpoint, EndpointAddr, EndpointId, SecretKey,
 };
@@ -160,7 +161,9 @@ where
             Ok(Ok(value)) => return Ok(value),
             // The receiver answered and refused: a fresh connection would
             // get the same answer.
-            Ok(Err(rejected @ TransportError::Rejected(_))) => return Err(rejected),
+            Ok(Err(answered @ (TransportError::Rejected(_) | TransportError::UpdateRequired(_)))) => {
+                return Err(answered)
+            }
             Ok(Err(failure)) => error = failure,
             Err(_) => {
                 error = TransportError::Timeout(per_try);
@@ -171,6 +174,71 @@ where
         }
     }
     Err(error)
+}
+
+/// Bound on one `idfon/hello/1` exchange, asked or answered.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+/// The hellos answered at once: anyone may ask, and nobody asks often.
+const HELLO_SLOTS: usize = 16;
+/// The longest hello read: two numbers, and room for keys to come.
+const MAX_HELLO_BYTES: usize = 1024;
+
+/// Answers `idfon/hello/1`: our levels as one JSON object on one stream, and
+/// the connection closes. We speak first, so a stranger who connects can make
+/// this side read nothing.
+async fn answer_hello(connection: Connection, levels: Levels) {
+    connection.set_max_concurrent_uni_streams(0u8.into());
+    connection.set_max_concurrent_bi_streams(0u8.into());
+    let said = tokio::time::timeout(HELLO_TIMEOUT, async {
+        let mut send = connection.open_uni().await.ok()?;
+        send.write_all(&serde_json::to_vec(&levels).ok()?).await.ok()?;
+        send.finish().ok()?;
+        // Theirs to close: ours could overtake the answer.
+        connection.closed().await;
+        Some(())
+    })
+    .await;
+    if said != Ok(Some(())) {
+        connection.close(0u8.into(), b"");
+    }
+}
+
+/// Asks a device which levels it speaks. `None`: no answer, or not a build
+/// that says.
+async fn ask_hello(endpoint: &Endpoint, target: &EndpointAddr) -> Option<Levels> {
+    tokio::time::timeout(HELLO_TIMEOUT, async {
+        let connection = endpoint.connect(target.clone(), crate::alpn::HELLO).await.ok()?;
+        let hello = async {
+            let mut recv = connection.accept_uni().await.ok()?;
+            let said = recv.read_to_end(MAX_HELLO_BYTES).await.ok()?;
+            serde_json::from_slice(&said).ok()
+        }
+        .await;
+        connection.close(0u8.into(), b"");
+        hello
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Whether a dial failed because the device answered and speaks none of the
+/// protocols offered (TLS's `no_application_protocol` alert, 120).
+fn no_common_protocol(error: &ConnectError) -> bool {
+    let refused = noq_proto::TransportErrorCode::crypto(120);
+    let connection = match error {
+        ConnectError::Connection { source, .. } => source,
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => source,
+        _ => return false,
+    };
+    match connection {
+        ConnectionError::ConnectionClosed(close) => close.error_code == refused,
+        ConnectionError::TransportError(error) => error.code == refused,
+        _ => false,
+    }
 }
 
 pub const MESSAGE_ALPN: &[u8] = crate::alpn::MESSAGE;
@@ -279,6 +347,10 @@ pub enum TransportError {
     /// error is `retryable`.
     #[error("rejected by the receiver ({:?}): {}", .0.code, .0.message)]
     Rejected(ApiError),
+    /// The two builds don't share a protocol: `Us` or `Them` has to update.
+    /// The other device said so, so a later try is worth it only after that.
+    #[error("the two builds can't talk until one updates ({0:?})")]
+    UpdateRequired(Behind),
     /// Anything else, with the underlying error's text.
     #[error("transport failed: {0}")]
     Failed(String),
@@ -312,6 +384,8 @@ pub enum FakeMode {
     Fail,
     /// The dial never finishes, as with a hung connection.
     Stall,
+    /// The device answers that one of the two builds has to update.
+    UpdateRequired(Behind),
 }
 
 /// Deterministic transport used by daemon tests. It models successful remote
@@ -420,6 +494,7 @@ impl MessageTransport for FakeTransport {
                 FakeMode::Deliver => {}
                 FakeMode::Fail => return Err(TransportError::Failed("fake: unreachable".into())),
                 FakeMode::Stall => std::future::pending::<()>().await,
+                FakeMode::UpdateRequired(behind) => return Err(TransportError::UpdateRequired(behind)),
             }
             if encode_frame(message)
                 .map_err(|_| TransportError::MessageTooLarge)?
@@ -447,6 +522,7 @@ impl MessageTransport for FakeTransport {
             Ok(MessageAck {
                 message_id: message.message_id.clone(),
                 status: AckStatus::Accepted,
+                levels: None,
             })
         })
     }
@@ -475,6 +551,10 @@ pub struct IrohTransport {
     room_idle: Duration,
     /// Bounds on inbound message streams, smaller in tests.
     inbound: InboundLimits,
+    /// The protocol levels this side names on every message and answer:
+    /// [`Levels::ours`], others in tests.
+    levels: Levels,
+    hello_slots: Arc<Semaphore>,
 }
 
 /// A message connection kept open, and when it closes unless another
@@ -541,7 +621,7 @@ impl IrohTransport {
             .build();
         let mut builder = crate::relay::apply(
             crate::tls::builder()
-                .alpns(vec![MESSAGE_ALPN.to_vec()])
+                .alpns(vec![MESSAGE_ALPN.to_vec(), crate::alpn::HELLO.to_vec()])
                 .transport_config(transport_config),
             &relay,
         )
@@ -581,7 +661,22 @@ impl IrohTransport {
             idle: MESSAGE_IDLE,
             room_idle: ROOM_CALL_IDLE,
             inbound: InboundLimits::default(),
+            levels: Levels::ours(),
+            hello_slots: Arc::new(Semaphore::new(HELLO_SLOTS)),
         })
+    }
+
+    /// Why a dial failed. A device that answered but speaks no message
+    /// protocol of ours is asked which levels it speaks.
+    async fn dial_failure(&self, target: &EndpointAddr, error: &ConnectError) -> TransportError {
+        if no_common_protocol(error) {
+            let theirs = ask_hello(&self.endpoint, target).await;
+            tracing::warn!(target: "idfon.core", remote = %target.id, ?theirs, "no common message protocol");
+            if let Some(behind) = theirs.and_then(|theirs| self.levels.behind_when_unread(theirs)) {
+                return TransportError::UpdateRequired(behind);
+            }
+        }
+        TransportError::Failed(error.to_string())
     }
 
     /// The open connection kept for `remote`, if any.
@@ -749,7 +844,7 @@ impl IrohTransport {
         {
             let mut channels = self.side_channels.lock().expect("side channels poisoned");
             channels.entry(alpn.to_vec()).or_default().push(sender.clone());
-            let mut accepted = vec![MESSAGE_ALPN.to_vec()];
+            let mut accepted = vec![MESSAGE_ALPN.to_vec(), crate::alpn::HELLO.to_vec()];
             accepted.extend(channels.keys().cloned());
             self.endpoint.set_alpns(accepted);
         }
@@ -840,6 +935,8 @@ impl IrohTransport {
             let side_channels = self.side_channels.clone();
             let inbound = self.inbound.clone();
             let kept = Arc::clone(&self.kept);
+            let levels = self.levels;
+            let hello_slots = Arc::clone(&self.hello_slots);
             // The handshake is awaited inside the task: a half-open or
             // abandoned handshake (stray UDP, a competing multi-path dial)
             // must not head-of-line block every later connection for its full
@@ -856,6 +953,13 @@ impl IrohTransport {
                     }
                 };
                 let remote_id = connection.remote_id();
+                if connection.alpn() == crate::alpn::HELLO {
+                    match hello_slots.try_acquire() {
+                        Ok(_slot) => answer_hello(connection, levels).await,
+                        Err(_) => connection.close(0u8.into(), b"busy"),
+                    }
+                    return;
+                }
                 // Side-channel ALPNs (e.g. live-call MoQ sessions) are handed to
                 // whoever registered them; nobody home → close. They never reach
                 // the message path below (which owns the connection).
@@ -904,7 +1008,7 @@ impl IrohTransport {
                     let inbound = inbound.clone();
                     tokio::spawn(async move {
                         let _slot = slot;
-                        if let Err(error) = serve_stream(send, recv, remote_id, handler, &inbound).await {
+                        if let Err(error) = serve_stream(send, recv, remote_id, handler, &inbound, levels).await {
                             tracing::warn!(target: "idfon.core", error = %error, "message protocol failed");
                             connection.close(1u8.into(), b"message rejected");
                         }
@@ -936,6 +1040,7 @@ async fn serve_stream<F, Fut>(
     remote_id: EndpointId,
     handler: F,
     limits: &InboundLimits,
+    levels: Levels,
 ) -> Result<(), TransportError>
 where
     F: Fn(MessageEnvelope, EndpointId) -> Fut,
@@ -959,10 +1064,15 @@ where
     })
     .await
     .map_err(|_| TransportError::Failed("no whole message in time".into()))??;
-    let message: MessageEnvelope =
-        decode_frame(&frame).map_err(|error| TransportError::Failed(format!("invalid message: {error}")))?;
-    drop(frame);
-    let ack = handler(message, remote_id).await?;
+    let mut ack = match decode_frame::<MessageEnvelope>(&frame) {
+        Ok(message) => {
+            drop(frame);
+            handler(message, remote_id).await?
+        }
+        Err(error) => MessageAck::for_unread(&frame, levels)
+            .ok_or_else(|| TransportError::Failed(format!("invalid message: {error}")))?,
+    };
+    ack.levels = Some(levels);
     drop(frame_slot);
     if let AckStatus::Rejected(error) = &ack.status {
         tracing::info!(target: "idfon.core", remote = %remote_id, code = ?error.code, reason = %error.message, "message rejected");
@@ -1324,13 +1434,19 @@ impl TransportManager {
 impl MessageTransport for IrohTransport {
     fn send<'a>(&'a self, target: &'a EndpointAddr, message: &'a MessageEnvelope) -> SendFuture<'a> {
         Box::pin(async move {
+            // Here, not where it was written: it may have waited through an
+            // update of ours.
+            let message = &MessageEnvelope {
+                levels: Some(self.levels),
+                ..message.clone()
+            };
             let frame = encode_frame(message).map_err(|_| TransportError::MessageTooLarge)?;
             let idle = self.idle_after(message);
             if let Some((connection, suspect)) = self.kept_entry(target.id) {
                 let started = std::time::Instant::now();
                 let bound = if suspect { SUSPECT_TIMEOUT } else { KEPT_TIMEOUT };
                 match tokio::time::timeout(bound, exchange(&connection, &frame, message)).await {
-                    Ok(result @ (Ok(_) | Err(TransportError::Rejected(_)))) => {
+                    Ok(result @ (Ok(_) | Err(TransportError::Rejected(_) | TransportError::UpdateRequired(_)))) => {
                         tracing::debug!(
                             target: "idfon.core",
                             message_id = %message.message_id,
@@ -1354,17 +1470,16 @@ impl MessageTransport for IrohTransport {
             // [`connect_attempts`] for why a bare attempt is unsafe).
             connect_attempts(EXCHANGE_ATTEMPTS, EXCHANGE_TIMEOUT, || async {
                 let started = std::time::Instant::now();
-                let connection = self
-                    .endpoint
-                    .connect(target.clone(), &self.alpn)
-                    .await
-                    .map_err(|error| TransportError::Failed(error.to_string()))?;
+                let connection = match self.endpoint.connect(target.clone(), &self.alpn).await {
+                    Ok(connection) => connection,
+                    Err(error) => return Err(self.dial_failure(target, &error).await),
+                };
                 let connect_ms = started.elapsed().as_millis() as u64;
                 let result = exchange(&connection, &frame, message).await;
                 match &result {
                     // The receiver answered, refused or not: the connection
                     // serves the next message.
-                    Ok(_) | Err(TransportError::Rejected(_)) => {
+                    Ok(_) | Err(TransportError::Rejected(_) | TransportError::UpdateRequired(_)) => {
                         tracing::debug!(
                             target: "idfon.core",
                             message_id = %message.message_id,
@@ -1408,7 +1523,18 @@ async fn exchange(
         return Err(TransportError::Failed("acknowledgment message ID mismatch".into()));
     }
     match ack.status {
-        AckStatus::Rejected(error) => Err(TransportError::Rejected(error)),
+        AckStatus::Rejected(error) => {
+            // Their word on the levels, from the connection that proves it.
+            // Whatever they call it: a later build may have another word.
+            let behind = match (message.levels, ack.levels) {
+                (Some(ours), Some(theirs)) if error.code == ErrorCode::UpdateRequired => {
+                    ours.behind_when_unread(theirs)
+                }
+                (Some(ours), Some(theirs)) if error.retryable => ours.behind(theirs),
+                _ => None,
+            };
+            Err(behind.map_or(TransportError::Rejected(error), TransportError::UpdateRequired))
+        }
         _ => Ok(ack),
     }
 }
@@ -1452,6 +1578,136 @@ mod tests {
         });
     }
 
+    const fn levels(speaks: u32, least: u32) -> Levels {
+        Levels { speaks, least }
+    }
+
+    async fn bound(key: u8, levels: Levels) -> IrohTransport {
+        IrohTransport {
+            levels,
+            ..IrohTransport::builder().secret_key([key; 32]).bind().await.unwrap()
+        }
+    }
+
+    /// Two builds that share no message protocol: the dial is refused, and
+    /// the hello says which one is out.
+    #[test]
+    fn builds_without_a_common_protocol_learn_who_is_behind() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for (ours, theirs, behind) in [
+                (levels(1, 1), levels(2, 2), Behind::Us),
+                (levels(2, 2), levels(1, 1), Behind::Them),
+            ] {
+                let far = bound(21, theirs).await;
+                // As a build that speaks another message protocol would.
+                far.endpoint
+                    .set_alpns(vec![crate::alpn::HELLO.to_vec(), b"idfon/message/9".to_vec()]);
+                let target = far.endpoint.addr();
+                let serving = tokio::spawn(async move {
+                    let _ = far
+                        .serve(|_| async { Err(TransportError::Failed("no message can come".into())) })
+                        .await;
+                });
+                let near = bound(22, ours).await;
+                let started = std::time::Instant::now();
+                let answer = near.send(&target, &text_message("m1")).await;
+                assert!(
+                    matches!(&answer, Err(TransportError::UpdateRequired(who)) if *who == behind),
+                    "{answer:?}"
+                );
+                assert!(started.elapsed() < EXCHANGE_TIMEOUT, "answered, not timed out");
+                serving.abort();
+            }
+        });
+    }
+
+    /// A message no build of ours could write: its sender is answered, and
+    /// told to update only when that would help. So is one who only says hello.
+    #[test]
+    fn a_message_that_does_not_read_is_answered() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let far = bound(23, levels(1, 1)).await;
+            let far_channel = far.add_side_channel(b"idfon-health/1", mpsc::channel(1).0);
+            let target = far.endpoint.addr();
+            let serving = tokio::spawn(async move {
+                let _ = far
+                    .serve(|_| async { Err(TransportError::Failed("nothing here reads".into())) })
+                    .await;
+            });
+            // An app's other protocols leave the hello accepted, and its bytes
+            // are what every build after the first reads.
+            let _channel = far_channel;
+            let near = bound(24, levels(1, 1)).await;
+            let hello = near.endpoint.connect(target.clone(), b"idfon/hello/1").await.unwrap();
+            let said = hello.accept_uni().await.unwrap().read_to_end(1024).await.unwrap();
+            assert_eq!(said, br#"{"speaks":1,"least":1}"#);
+            hello.close(0u8.into(), b"");
+            let ask = async |levels: serde_json::Value| -> MessageAck {
+                let connection = near.endpoint.connect(target.clone(), MESSAGE_ALPN).await.unwrap();
+                let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                let message =
+                    serde_json::json!({"message_id": "m1", "content": {"type": "hologram"}, "levels": levels});
+                send.write_all(&encode_frame(&message).unwrap()).await.unwrap();
+                send.finish().unwrap();
+                decode_frame(&recv.read_to_end(MAX_FRAME_BYTES).await.unwrap()).unwrap()
+            };
+            for (theirs, code, retryable) in [
+                (
+                    serde_json::json!({"speaks": 2, "least": 1}),
+                    ErrorCode::UpdateRequired,
+                    true,
+                ),
+                (
+                    serde_json::json!({"speaks": 1, "least": 1}),
+                    ErrorCode::InvalidRequest,
+                    false,
+                ),
+                (serde_json::json!("newest"), ErrorCode::InvalidRequest, false),
+            ] {
+                let ack = ask(theirs.clone()).await;
+                assert_eq!(ack.message_id, "m1");
+                assert_eq!(ack.levels, Some(levels(1, 1)));
+                let AckStatus::Rejected(error) = ack.status else {
+                    panic!("{theirs}: {:?}", ack.status)
+                };
+                assert_eq!((error.code, error.retryable), (code, retryable), "{theirs}");
+            }
+            serving.abort();
+        });
+    }
+
+    /// A later build may refuse in other words: its levels say why.
+    #[test]
+    fn a_refusal_from_a_build_that_does_not_fit_means_an_update() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let far = bound(25, levels(3, 3)).await;
+            let target = far.endpoint.addr();
+            let serving = tokio::spawn(async move {
+                let _ = far
+                    .serve(|_| async {
+                        Ok(serde_json::from_value(
+                            serde_json::json!({"message_id": "m1", "status": "not_in_this_form"}),
+                        )
+                        .unwrap())
+                    })
+                    .await;
+            });
+            let near = bound(26, levels(1, 1)).await;
+            let answer = near.send(&target, &text_message("m1")).await;
+            assert!(
+                matches!(answer, Err(TransportError::UpdateRequired(Behind::Us))),
+                "{answer:?}"
+            );
+            serving.abort();
+        });
+    }
+
     /// Direct on loopback: tests never use a public relay.
     fn no_relay() {
         crate::relay::test_without_relay();
@@ -1485,6 +1741,7 @@ mod tests {
                 Ok(MessageAck {
                     message_id: message.message_id,
                     status: AckStatus::Accepted,
+                    levels: None,
                 })
             };
             let served = {
@@ -1553,6 +1810,7 @@ mod tests {
                         Ok(MessageAck {
                             message_id: message.message_id,
                             status: AckStatus::Accepted,
+                            levels: None,
                         })
                     })
                     .await
@@ -1560,6 +1818,7 @@ mod tests {
             let message = MessageEnvelope {
                 device_set: None,
                 group_digest: None,
+                levels: None,
                 message_id: "msg-iroh".into(),
                 sender: PeerAuth {
                     peer_id: "peer".into(),
@@ -1612,6 +1871,7 @@ mod tests {
                                     retry_after_ms: None,
                                     next: Vec::new(),
                                 }),
+                                levels: None,
                             })
                         }
                     })
@@ -1620,6 +1880,7 @@ mod tests {
             let message = MessageEnvelope {
                 device_set: None,
                 group_digest: None,
+                levels: None,
                 message_id: "msg-rejected".into(),
                 sender: PeerAuth {
                     peer_id: "peer".into(),
@@ -1653,6 +1914,7 @@ mod tests {
         MessageEnvelope {
             device_set: None,
             group_digest: None,
+            levels: None,
             message_id: id.into(),
             sender: PeerAuth {
                 peer_id: "peer".into(),
@@ -1680,6 +1942,7 @@ mod tests {
                     Ok(MessageAck {
                         message_id: message.message_id,
                         status: AckStatus::Accepted,
+                        levels: None,
                     })
                 })
                 .await
@@ -1908,6 +2171,7 @@ mod tests {
                         Ok(MessageAck {
                             message_id: message.message_id,
                             status: AckStatus::Accepted,
+                            levels: None,
                         })
                     }
                 })
@@ -2143,6 +2407,7 @@ mod tests {
         let message = MessageEnvelope {
             device_set: None,
             group_digest: None,
+            levels: None,
             message_id: "msg-1".into(),
             sender: PeerAuth {
                 peer_id: "peer".into(),
