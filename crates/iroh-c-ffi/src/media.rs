@@ -1103,7 +1103,7 @@ impl MediaCall {
     /// The peers whose media sessions the call uses on its plane: its legs,
     /// its audience (the members admitted before a leg exists too), its group
     /// members, the members it watches, and its warm-up dial's peer.
-    fn peers(&self) -> BTreeSet<EndpointId> {
+    pub(crate) fn peers(&self) -> BTreeSet<EndpointId> {
         let mut peers = {
             let state = self.state();
             let mut peers = state.audience.get();
@@ -7118,6 +7118,44 @@ mod tests {
         assert!(!crate::health::attached());
         assert!(!crate::health::media_health_last_report().to_str().is_empty());
         drop(session);
+    }
+
+    /// The health probe answers the far end of the call health follows and
+    /// nobody else: whoever had the endpoint id could read how a call was
+    /// going, and a few who never asked kept the far end's own probe out.
+    #[test]
+    fn only_the_far_end_reads_a_calls_health() {
+        let _guard = crate::util::MEDIA_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let a = TestCall::open();
+        let _ticket = a.publish(AudioCodec::Opus, 48_000, 1);
+        let (far, stranger) = (remote_listener(&a), unadmitted_listener());
+        let addr = publisher_addr(a.handle);
+        let dial = |from: &super::MediaPlane, alpn: &'static [u8]| {
+            let (endpoint, addr) = (from.endpoint.clone(), addr.clone());
+            super::tokio_executor(async move { endpoint.connect(addr, alpn).await.expect("dial the publisher") })
+        };
+        let conn = dial(&far, iroh_live::node::ACCEPTED_ALPNS[0]);
+        let attach = |call: &TestCall| {
+            let (_tx, signals) = tokio::sync::watch::channel(crate::health::NetworkSignals::default());
+            crate::health::attach(&call.call, &far.endpoint, &conn, signals)
+        };
+        let answered = |from: &super::MediaPlane| {
+            let probe = crate::health::fetch_remote_leg(from.endpoint.clone(), addr.clone(), 1);
+            super::tokio_executor(probe).is_some()
+        };
+
+        assert!(attach(&a));
+        let _silent: Vec<_> = (0..4).map(|_| dial(&stranger, crate::health::HEALTH_ALPN)).collect();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(answered(&far));
+        assert!(!answered(&stranger));
+        let b = TestCall::open();
+        assert!(attach(&b));
+        assert!(!answered(&far), "their call is no longer the one health follows");
+        super::media_call_close(b.handle);
+        super::media_call_close(a.handle);
     }
 
     /// A stop is not always the hang-up: stereo, or an audio route that

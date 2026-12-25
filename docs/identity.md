@@ -84,7 +84,8 @@ under the anonymous key or fails).
   the same way, held or not. `blob.put` mints the ticket on the identity's
   endpoint, so pass `peer` (or `identity`) on every chunk; `message.send`
   refuses a file whose ticket names the other identity's endpoint.
-- **The health probe:** only the named identity's call plane answers it.
+- **The health probe:** only the named identity's call plane answers it, and
+  only to the peers of the call health follows.
 - **Queued sends:** a message on one endpoint resends only that identity's
   queue to the sender.
 - **State sync** carries one identity's events, to your own devices only;

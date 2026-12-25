@@ -204,8 +204,11 @@ reach, design the authorization first and add a negative test.
   unidirectional stream is closed (`next_bi_stream`): the handshake has
   already granted a hundred, and unread they hold a megabyte each. The file
   provider reads requests under the same bounds (`blob_serve::Reading`: 8 per
-  connection, 64 known, 16 strangers, 10 s, only while they are read), and
-  the health probe answers 4 at once, 10 s to ask and 10 s to take it. A new
+  remote over all its connections, 64 known, 16 strangers, only while they
+  are read): one that has its turn and says nothing for 10 s ends the
+  connection, one that waited 10 s for its turn ends alone, or it would take
+  the downloads beside it. The health probe answers only the peers of the
+  call health follows, 4 at once, 10 s to ask and 10 s to take it. A new
   stream-reading handler needs the same three bounds (time, per
   connection, overall) and must not let strangers take contacts' share.
   Tests: `a_connection_is_served_a_few_message_streams_at_a_time`,
@@ -217,7 +220,8 @@ reach, design the authorization first and add a negative test.
   `a_silent_sync_connection_is_closed`,
   `a_unidirectional_stream_closes_a_message_connection`,
   `requests_that_never_arrive_hold_up_no_contact`,
-  `probes_that_never_ask_are_closed`.
+  `a_request_that_waits_too_long_for_its_turn_ends_alone`,
+  `probes_that_never_ask_are_closed`, `only_the_far_end_reads_a_calls_health`.
 - **A side channel's guard ends only its own registration**
   (`SideChannelGuard`). An ALPN can be registered again before the older
   guard drops, and removing whatever was there closed every later inbound

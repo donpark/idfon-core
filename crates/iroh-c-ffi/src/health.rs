@@ -1104,12 +1104,19 @@ pub(crate) struct HealthProtocol;
 impl ProtocolHandler for HealthProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         static PROBES: Semaphore = Semaphore::const_new(PROBES_AT_ONCE);
+        // Before it takes a turn: anyone who knows the endpoint id may dial
+        // while a call runs, and neither the call's quality nor the far
+        // end's turn is theirs.
+        let remote = connection.remote_id();
+        if !owner_call().is_some_and(|call| call.peers().contains(&remote)) {
+            connection.close(1u8.into(), b"not in this call");
+            return Ok(());
+        }
         answer_probe(connection, &PROBES, PROBE_WAIT).await
     }
 }
 
-/// Probes answered at once; more are closed. Anyone who knows the endpoint id
-/// may dial while a call runs.
+/// Probes answered at once; more are closed.
 const PROBES_AT_ONCE: usize = 4;
 
 /// How long a probe may take to say what it wants, and to take its answer.
@@ -1183,7 +1190,7 @@ async fn sample_leg(window: Duration) -> Leg {
 }
 
 /// Ask the far end for its leg over the health ALPN, on the session endpoint.
-async fn fetch_remote_leg(endpoint: Endpoint, addr: EndpointAddr, probe_ms: u64) -> Option<Leg> {
+pub(crate) async fn fetch_remote_leg(endpoint: Endpoint, addr: EndpointAddr, probe_ms: u64) -> Option<Leg> {
     let connection = endpoint.connect(addr, HEALTH_ALPN).await.ok()?;
     let (mut send, mut recv) = connection.open_bi().await.ok()?;
     let request = serde_json::to_vec(&Probe { probe_ms }).ok()?;
@@ -1334,10 +1341,9 @@ mod tests {
         }
     }
 
-    /// Anyone who knows the endpoint id may dial the health protocol while a
-    /// call runs. One that never asked was waited on for as long as it
-    /// stayed; now it is closed, more than a few at once are refused, and the
-    /// far end's own probe is answered after.
+    /// A probe that never asked was waited on for as long as it stayed; now
+    /// it is closed, more than a few at once are refused, and the next one is
+    /// answered after.
     #[tokio::test(flavor = "multi_thread")]
     async fn probes_that_never_ask_are_closed() {
         idfon_core::relay::test_without_relay();
