@@ -42,6 +42,7 @@ mod mcp;
 mod peer_path;
 mod records;
 mod relay_auth;
+pub mod rest;
 mod room_calls;
 mod swaps;
 
@@ -1884,6 +1885,7 @@ static LIVE: RwLock<Option<Live>> = RwLock::new(None);
 /// startup or from the moment the contact is added, so a call never needs to
 /// start one.
 pub fn in_process_transport(identity: &str) -> Option<Arc<IrohTransport>> {
+    rest::wake();
     let live = LIVE.read().ok()?.clone()?;
     live.transport?.current_transport(identity)
 }
@@ -1938,6 +1940,7 @@ pub fn request_json(payload: &[u8]) -> io::Result<(Vec<u8>, bool)> {
             let Some(live) = live else {
                 return Err(io::Error::new(io::ErrorKind::NotConnected, "feature set not started"));
             };
+            let _asked = rest::asked(&request.method);
             live.runtime
                 .block_on(handle_request(request, &live.store, live.transport.as_ref()))?
         }
@@ -2062,6 +2065,10 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             let store = Arc::clone(&store);
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                if cfg!(target_os = "android") {
+                    // Not every second the process was frozen for, at once, when a push thaws it.
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                }
                 loop {
                     interval.tick().await;
                     let store = Arc::clone(&store);

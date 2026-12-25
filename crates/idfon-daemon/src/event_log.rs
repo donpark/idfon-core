@@ -31,6 +31,9 @@ pub(crate) struct EventLog {
     bytes: usize,
     #[serde(skip)]
     added: Arc<Notify>,
+    /// Events added since the start.
+    #[serde(skip)]
+    pushes: u64,
 }
 
 impl EventLog {
@@ -38,7 +41,13 @@ impl EventLog {
     pub(crate) fn push(&mut self, event: Event) {
         self.bytes += weight(&event.data);
         self.records.push(event);
+        self.pushes += 1;
         self.added.notify_waiters();
+    }
+
+    /// Tells whether one was added meanwhile.
+    pub(crate) fn pushes(&self) -> u64 {
+        self.pushes
     }
 
     /// Rings at each [`EventLog::push`]. It wakes only who already listens:
@@ -89,6 +98,7 @@ impl From<Records<Event>> for EventLog {
             bytes: records.iter().map(|event| weight(&event.data)).sum(),
             records,
             added: Arc::default(),
+            pushes: 0,
         }
     }
 }

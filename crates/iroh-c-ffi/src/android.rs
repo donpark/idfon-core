@@ -47,3 +47,17 @@ pub unsafe fn idfon_android_init(vm: *mut c_void, context: *mut c_void) -> i32 {
     *ready = done.is_ok();
     i32::from(!*ready)
 }
+
+/// Holds the core still while Android counts the app among those nobody uses:
+/// `idfon_daemon::rest`. Blocks for up to a second. 1 when it rests, 0 when
+/// it had something to do. Any request, or a call that starts, ends it.
+#[ffi_export]
+pub fn idfon_android_rest() -> i32 {
+    i32::from(idfon_daemon::rest::rest())
+}
+
+/// Ends a rest; harmless without one.
+#[ffi_export]
+pub fn idfon_android_wake() {
+    idfon_daemon::rest::wake();
+}
