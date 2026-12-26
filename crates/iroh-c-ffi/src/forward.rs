@@ -27,6 +27,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use idfon_adapt::forward_delay::{ForwardDelay, Report};
+use idfon_adapt::upload_guard::SEVERE;
+use idfon_adapt::LinkSample;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +55,47 @@ const FRESH: Duration = Duration::from_millis(1_000);
 /// with each failure in a row, up to [`REOPEN_MAX`].
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
 const REOPEN_MAX: Duration = Duration::from_secs(8);
+
+/// What the round trip says of the queue on a path.
+///
+/// WARNING: Regression Zone. A frame's wait counts from the camera, so it holds
+/// the time its encoder took and what a busy phone adds before it looks. That
+/// read as a queue: between two Android emulators on a clear link every call
+/// went to the lowest rate (docs/media-adaptation.md item 37).
+#[derive(Debug, Default)]
+pub(crate) struct RoundTrip {
+    /// The path (`LinkSample::path_generation`), and the smallest round trip
+    /// ever seen on it. The sample's own minimum forgets after 15 s, and a
+    /// queue that stood that long would then read as none.
+    least: Option<(u64, Duration)>,
+}
+
+impl RoundTrip {
+    /// The longest queue the path of `link` can hold now: a packet and the
+    /// answer to it pass the queues of both directions, so neither is longer
+    /// than what the round trip has grown by. `None` when nothing bounds it: no
+    /// round trip yet, or a relay, whose rate limit lets a batch through every
+    /// 100 ms and so hides a queue from the round trip.
+    pub(crate) fn most(&mut self, link: &LinkSample) -> Option<Duration> {
+        let (rtt, min_rtt) = (link.rtt?, link.min_rtt?);
+        let least = match self.least {
+            Some((path, least)) if path == link.path_generation => least.min(min_rtt),
+            _ => min_rtt,
+        };
+        self.least = Some((link.path_generation, least));
+        (!link.relayed).then(|| rtt.saturating_sub(least))
+    }
+}
+
+/// `queue` held to `most`, what the path can hold. A [`SEVERE`] one stays: on
+/// a path with little buffer the video waits in its sender's own streams,
+/// where the round trip does not show it.
+pub(crate) fn held(queue: Duration, most: Option<Duration>) -> Duration {
+    match most {
+        Some(most) if queue < SEVERE => queue.min(most),
+        _ => queue,
+    }
+}
 
 /// One sender's entry on the wire.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -107,6 +150,10 @@ pub(crate) struct Forward {
     /// What we measure of each peer's stream.
     // carried-state: scope=call, ends=drops with its MediaCall (media_call_close); a new path restarts a peer's measure
     measured: Mutex<HashMap<EndpointId, ForwardDelay>>,
+    /// The longest queue the path from each peer can hold
+    /// ([`RoundTrip::most`]), as of the last look.
+    // carried-state: scope=call, ends=each look at the link writes it anew (video.rs); drops with its MediaCall
+    bounds: Mutex<HashMap<EndpointId, Option<Duration>>>,
     /// What each viewer last reported of ours, and when it arrived.
     // carried-state: scope=call, ends=read only within FRESH (1 s) of arrival; drops with its MediaCall
     heard: Mutex<HashMap<EndpointId, (Instant, Report)>>,
@@ -127,6 +174,11 @@ impl Forward {
             .entry(peer)
             .or_default()
             .record(arrival, pts_us, path)
+    }
+
+    /// The path from `peer` holds a queue of at most `most`, if that is known.
+    pub(crate) fn bound(&self, peer: EndpointId, most: Option<Duration>) {
+        lock(&self.bounds).insert(peer, most);
     }
 
     /// What `viewer` last reported on the path to it, if fresh: the
@@ -169,10 +221,12 @@ impl Forward {
 
     /// What we measured since the last call, per sender, for the track.
     fn take_reports(&self) -> Reports {
+        let bounds = lock(&self.bounds);
         lock(&self.measured)
             .iter_mut()
             .filter_map(|(peer, meter)| {
-                let report = meter.report()?;
+                let mut report = meter.report()?;
+                report.queue = held(report.queue, bounds.get(peer).copied().flatten());
                 Some((
                     peer.to_string(),
                     Wire {
@@ -401,6 +455,56 @@ mod tests {
             None,
             "a stale report is not used"
         );
+    }
+
+    /// What a viewer reports of frames that turned `late_ms` late on a path
+    /// that `bound`s its queue so.
+    fn reported(late_ms: u64, bound: Option<Duration>) -> Duration {
+        let sender = id(1);
+        let viewer = Forward::default();
+        let start = Instant::now();
+        for n in 0..60u32 {
+            let sent = Duration::from_millis(33) * n;
+            let late = Duration::from_millis(if n < 10 { 0 } else { late_ms });
+            viewer.record(sender, start + sent + late, 1_000 + sent.as_micros() as u64, 0);
+        }
+        viewer.bound(sender, bound);
+        Duration::from_micros(viewer.take_reports()[&sender.to_string()].queue_us)
+    }
+
+    /// Frames 40 ms late on a path whose round trip grew by 4 ms: the phones
+    /// were slow, not the path. A relay's round trip says nothing of it, and
+    /// 300 ms is late whatever the round trip says.
+    #[test]
+    fn a_wait_the_round_trip_does_not_show_is_no_queue() {
+        let ms = Duration::from_millis;
+        let link = LinkSample {
+            rtt: Some(ms(11)),
+            min_rtt: Some(ms(7)),
+            ..LinkSample::default()
+        };
+        let direct = RoundTrip::default().most(&link);
+        let relayed = RoundTrip::default().most(&LinkSample { relayed: true, ..link });
+        assert_eq!(reported(40, direct), ms(4));
+        assert_eq!(reported(40, relayed), ms(40));
+        assert_eq!(reported(300, direct), ms(300));
+    }
+
+    /// A queue that stands so long that the sample's minimum holds it too
+    /// still shows; another path starts over.
+    #[test]
+    fn a_queue_that_stands_does_not_become_the_least_round_trip() {
+        let ms = Duration::from_millis;
+        let link = |rtt, min_rtt, path_generation| LinkSample {
+            rtt: Some(ms(rtt)),
+            min_rtt: Some(ms(min_rtt)),
+            path_generation,
+            ..LinkSample::default()
+        };
+        let mut path = RoundTrip::default();
+        assert_eq!(path.most(&link(10, 10, 0)), Some(ms(0)));
+        assert_eq!(path.most(&link(35, 35, 0)), Some(ms(25)));
+        assert_eq!(path.most(&link(60, 60, 1)), Some(ms(0)));
     }
 
     /// A viewer whose path just changed says so, and its sender reads no

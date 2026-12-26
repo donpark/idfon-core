@@ -2318,6 +2318,51 @@ Measure first — everything below needs the same instrumentation to prove out.
     - Check: `a_sink_has_a_chunk_in_reserve_from_the_first_one`,
       `a_quick_refill_adds_no_second_lead`, `a_dropout_fades_out_and_back_in`.
 
+37. **A busy phone read as a slow network** (2026-12-26). On a real call
+    between an Android tablet and an iPhone on one Wi-Fi network, the picture
+    on the tablet turned coarse as soon as the tablet's own camera came on.
+    The iPhone's rate fell from 1.46 Mbps to 169 kbps and needed about 90 s
+    to come back. The round trip stood at 8-13 ms all the while and nothing
+    was lost, but the tablet reported a queue of 24-40 ms. Two causes, both
+    ends of the same mistake: a frame's wait counted the phones' own time.
+
+    - A frame was timed when its decoder gave it back. It is now timed when
+      its data landed (`FrameTiming::arrived`).
+    - A frame's wait counts from the camera, so it still holds what its
+      encoder took. On a direct path a queue is now held to what the round
+      trip has grown by over the least seen on that path
+      (`forward::RoundTrip`), where the report is made and again where it is
+      read: a packet and the answer to it pass both directions' queues, so
+      neither is longer. A relay path has no such limit; its rate limiter
+      hides a queue from the round trip.
+    - A queue of 100 ms or more always counts in full. On a link with little
+      buffer CUBIC keeps the window small and the video waits in its sender's
+      own streams, which the round trip does not show (found in review, by
+      Fable 5.2). With every queue limited, a link that dropped to 500 kbps
+      with 20 ms of buffer read as 63-73 ms for 5 s while the picture ran
+      hundreds of ms late, and the rate took 6 s to come under 400 kbps; now
+      2.6-2.8 s, as without the limit.
+
+    Two Android emulators (software codecs) on a clear link, 60 s calls: the
+    rate each side sent fell to the 100 kbps floor and both watched the lowest
+    rung; now 1.0-1.4 Mbps and 720p, also with four busy loops beside one of
+    them. The first change alone was not enough there: in each of three
+    calls at least one side still went to the floor.
+
+    A link that does fill, 500 kbps from mid-call on: the first cut came
+    after 0.8-2.0 s (0.9-1.0 s without the limit) and the voice starved about
+    1 s on average, as without it, also with a viewer who is muted, camera
+    off, and so sends little to time the round trip by. On 500 kbps from the
+    start the emulators starved more, 1.4 → 2.0 s a minute over both sides:
+    the rate used to sit at the floor, and now the picture climbs back and
+    pays for a software encoder's 720p keyframe (item 19). VideoToolbox, on
+    the Mac harness's relay cap of 500 kbps, 6 sides each: 375 → 414 ms a
+    side (single sides 221-593), 720p for 20 → 43% of the frames.
+
+    Tried and dropped: a higher priority for the threads that carry packets
+    and voice on Android. The mic's pump woke late as often as before
+    (300-500 times a minute on the emulators).
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.

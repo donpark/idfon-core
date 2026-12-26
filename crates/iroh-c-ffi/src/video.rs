@@ -1392,6 +1392,7 @@ async fn play(
         key.finish()
     };
     let mut path_generation = player.stats().network.map_or(0, |network| network.path_generation);
+    let mut round_trip = crate::forward::RoundTrip::default();
     let mut oversized = false;
     while !stop.load(Ordering::Relaxed) {
         let next_due = early.front().map(|(_, due)| tokio::time::Instant::from_std(*due));
@@ -1400,6 +1401,7 @@ async fn play(
                 if stop.load(Ordering::Relaxed) { break; }
                 let now = Instant::now();
                 if let Some(network) = player.stats().network {
+                    call.forward.bound(ticket.peer(), round_trip.most(&link_sample(&network)));
                     if network.path_generation != path_generation {
                         let first = path_generation == 0;
                         path_generation = network.path_generation;
@@ -1563,10 +1565,20 @@ async fn play(
         if let Some(watch) = target.member() {
             lock(&watch.trouble).frame(last_frame_at, pts_us);
         }
-        if let Some(wait) = call
-            .forward
-            .record(ticket.peer(), last_frame_at, pts_us, path_of(path_generation))
-        {
+        // Timed when its data landed, not when its decoder gave it back; a
+        // frame whose landing isn't known is left out.
+        //
+        // WARNING: Regression Zone. Timed after the decoder, a decoder that
+        // slowed down read as a queue on the path: on a real call (2026-12-26)
+        // a tablet reported 30-40 ms from the moment its own camera came on,
+        // with a steady round trip of 8-13 ms and nothing lost. The other side
+        // cut its picture from 1.4 Mbps to 170 kbps and needed 90 s to get
+        // back.
+        let landed = player.video_timing(frame.timestamp).and_then(|timing| timing.arrived);
+        if let Some(wait) = landed.and_then(|landed| {
+            call.forward
+                .record(ticket.peer(), landed, pts_us, path_of(path_generation))
+        }) {
             let sender_bps = call.forward.sending_from(&ticket.peer(), last_frame_at);
             crate::health::note_frame_wait(call.id, wait, sender_bps);
         }

@@ -160,6 +160,7 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>, mut revive: Revive) {
     let mut was_idle = None;
     // The connection and path the media last rode, for the path log.
     let mut media_path = None;
+    let mut round_trip = crate::forward::RoundTrip::default();
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -257,19 +258,18 @@ async fn drive(call: u64, rungs: Vec<(String, u64)>, mut revive: Revive) {
         // What the viewer reports of our stream outranks the round trip,
         // which carries its uplink's queue too (crate::forward).
         let heard = crate::media::lookup(call).and_then(|call| call.forward.queue_to(peer, now));
-        let forward = heard.and_then(crate::forward::Heard::queue);
+        let path = crate::video::link_sample(&sample);
+        let most = round_trip.most(&path);
+        let forward = heard
+            .and_then(crate::forward::Heard::queue)
+            .map(|queue| crate::forward::held(queue, most));
         let link = Link {
             video,
             rung_bps,
             idle,
             forward,
             settling: heard == Some(crate::forward::Heard::Settling),
-            ..with_path_counts(
-                Link::from(&crate::video::link_sample(&sample)),
-                session.connection(),
-                call,
-                &mut media_path,
-            )
+            ..with_path_counts(Link::from(&path), session.connection(), call, &mut media_path)
         };
         let change = control.sample(now, link);
         // Each tick's counts, so a restarted driver (a device switch) or a
