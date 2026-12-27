@@ -583,6 +583,7 @@ payload=<base64 of the JSON below>
  "details": {"n": 1, "by": "<account id>", "v": {"kind": "group", "icon": "⛵", "repo": "…"}},
  "photo":   {"n": 0, "by": "", "v": ""},
  "policies": {"close": {"n": 4, "by": "<account id>", "v": "never"}},
+ "more":    {"<name>": {"n": 5, "by": "<account id>", "v": "<text>"}},
  "people":  {"<account id>": {"n": 2, "by": "<account id>", "in": true,
              "card": {"n": 1, "name": "Ann", "endpoint_id": "…", "endpoint_addr": "…", "device_set": "d1.…"}}}}
 ```
@@ -590,8 +591,9 @@ payload=<base64 of the JSON below>
 - One fact each for the name (`v` null: none), the details (`kind` is
   `group` or `project`; `icon`, `repo` optional), the photo (`v`: a square JPEG
   in base64, at most 64 KiB of text; empty: none), the policies of its calls
-  (below; left out until someone sets one), and every person who is or was in
-  the group (`in` false: taken out, or left when `by` is that person).
+  (below; left out until someone sets one), what later builds add (`more`,
+  below; left out likewise), and every person who is or was in the group (`in`
+  false: taken out, or left when `by` is that person).
 - `n`, `by`: the fact's stamp. A change sets `n` to one above the highest `n`
   in the sender's copy. `n` 0 with an empty `by` is a fact nobody stated (a
   room from before group state).
@@ -607,14 +609,16 @@ payload=<base64 of the JSON below>
 - Bounds: 512 people in all, in or out (past it nobody new is taken, and
   nobody held is dropped), 512 KiB as text, ids 128 bytes as JSON writes them,
   the name 256, a card 8 KiB, the policies 8 KiB in all, each counted as its
-  key and value in JSON and 192 more (`MAX_POLICIES_BYTES`). A state past any
-  is not read, so a build can't raise one while others with the old bound are
-  in use. Nobody new is taken either, and no larger card, once the people take
-  what the largest photo, name, details and policies leave of the 512 KiB
-  (`MAX_PEOPLE_BYTES`): a copy can always be sent. That comes first: about 460
-  people with one device and a relay address each, 320 with three devices and
-  direct addresses. At that bound the cards of people who are out are dropped
-  to make room.
+  key and value in JSON and 192 more (`MAX_POLICIES_BYTES`), `more` 32 KiB
+  counted the same way (`MAX_MORE_BYTES`). A state past any is not read, so a
+  build can't raise one while others with the old bound are in use. A policy or
+  a fact of `more` that doesn't fit beside those held is not taken; the empty
+  ones left of those taken back count too. Nobody new is taken either, and no
+  larger card, once the people take what the largest photo, name, details,
+  policies and `more` leave of the 512 KiB (`MAX_PEOPLE_BYTES`): a copy can
+  always be sent. That comes first: about 410 people with one device and a
+  relay address each, 285 with three devices and direct addresses. At that
+  bound the cards of people who are out are dropped to make room.
 - `idfon_core::group` (`GroupState`) is the reference: `decode`, `merge`,
   `encode`, `digest`, `brings_back`, `disowned`, `only`. A client without a
   daemon (an agent's holder) uses it directly and follows "Who is believed"
@@ -633,6 +637,18 @@ A policy that isn't safe to ignore is named by the joins of those who follow
 it: `needs=a,b` on `IDFON-LIVE/1` `action=join`. Someone whose join names one
 this build doesn't follow is no member of the call here, and is listed in its
 `needs_update` as `us`. No policy needs that yet.
+
+**What later builds add.** A build drops the fields it doesn't know, from its
+copy and from all it sends. So whatever a group gets from now on is a fact in
+`more`, by name, not a new field anywhere in the state: every build keeps,
+merges and passes on those. The value is text (JSON, if it has parts), because
+builds don't write the same object in the same order, and digests compare
+bytes. Every build merges it by the rule above and takes it from any member;
+one that is taken back keeps an empty value. There is room for a few dozen
+small ones, so a name is used again rather than made for each new thing: nothing
+of every member's (at `role/<account id>` that ends near 120 people), and a
+large thing as a reference to it. An invite cut short leaves `more` out, like
+the photo.
 
 **Who is believed.** A device that holds the group merges a state only from a
 sender who is in, in its own copy. A device that does not hold it takes a
@@ -678,7 +694,7 @@ member who is not a peer.
 | method | params | result |
 |---|---|---|
 | `room.create` | `{ id?, name?, members?: [peer ref], kind?, icon?, repo?, policies? }` | `{ room }`. For a group id: you and `members` are in; the state goes to them. `kind` defaults to `group` for a group id |
-| `room.add` | `{ room, members: [peer ref], via_link? }` | `{ room, added: [account id] }`. Each must be a peer of the group's identity. Someone already in is not added again: the state is sent to them once more. `via_link: true` refuses (`capability_denied`, "taken out of the group") someone another member took out; one who left may come back. Past 512 people: `invalid_request`, "the group has had too many people"; more than fit in a message (from about 330, see Bounds): "the group is too large to send" |
+| `room.add` | `{ room, members: [peer ref], via_link? }` | `{ room, added: [account id] }`. Each must be a peer of the group's identity. Someone already in is not added again: the state is sent to them once more. `via_link: true` refuses (`capability_denied`, "taken out of the group") someone another member took out; one who left may come back. Past 512 people: `invalid_request`, "the group has had too many people"; more than fit in a message (from about 285, see Bounds): "the group is too large to send" |
 | `room.remove` | `{ room, member: peer ref }` | `{ room }`. Not in the group: nothing changes |
 | `room.update` | `{ room, name?, icon?, repo?, kind?, policies? }` | `{ room }`. An empty `name`, `icon` or `repo` clears it. `members` is refused for a group (`room.add`, `room.remove`); for other rooms it works as before. `policies`: those to change, an empty value clears one; one this build doesn't know is refused |
 | `room.photo.set` | `{ room, photo }` | `{ room }`. `photo`: base64 JPEG, at most 64 KiB of text; `""` removes it |

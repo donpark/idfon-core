@@ -867,6 +867,7 @@ fn invite_text(group: &GroupState, me: &str, member: &str) -> Option<Arc<str>> {
     let by = &group.people.get(member)?.stamp.by;
     let mut invite = GroupState {
         photo: Fact::default(),
+        more: group::Facts::new(),
         ..group.clone()
     };
     invite.people.retain(|id, _| id == me || id == member || id == by);

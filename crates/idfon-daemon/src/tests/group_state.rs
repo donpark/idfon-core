@@ -745,6 +745,33 @@ fn a_state_that_was_sent_is_not_kept() {
     assert!(!is_state(&kept[0]));
 }
 
+/// What a later build says of a group outlasts a restart of this one, and
+/// goes on to whoever this one adds.
+#[test]
+fn what_a_later_build_says_goes_on_to_whoever_is_added() {
+    let mut ann = Box::new("group-later");
+    let (bob, cat) = (ann.contact("Bob"), ann.contact("Cat"));
+    let room = ann.group(&[&bob]);
+    let mut theirs = ann.held(&room);
+    let welcome = idfon_core::group::Fact {
+        stamp: idfon_core::group::Stamp {
+            n: theirs.max_count() + 1,
+            by: bob.peer_id(),
+        },
+        v: "Hi".to_owned(),
+    };
+    theirs.more.insert("welcome".into(), welcome.clone());
+    ann.takes(&bob, &theirs);
+    ann.reload();
+    ann.rpc(
+        "room.add",
+        serde_json::json!({"room": room, "members": [cat.peer_id()]}),
+    );
+    let told = ann.states_to(&cat.peer_id()).pop().unwrap();
+    let idfon_protocol::MessageContent::Text { text } = &told.content;
+    assert_eq!(GroupState::decode(text).unwrap().more["welcome"], welcome);
+}
+
 /// One contact can't use up every group this device can hold.
 #[test]
 fn one_person_adds_you_to_a_bounded_number_of_groups() {

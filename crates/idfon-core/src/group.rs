@@ -4,8 +4,9 @@
 //! No server holds a group: every member's device keeps a copy and sends the
 //! whole of it (`IDFON-GROUP/2`) when it changes something. The state is a set
 //! of facts: the name, the details, the photo, one per policy of its calls,
-//! and one per person who was ever in the group (in or out). Each fact has
-//! its own stamp, a count and its author; a change stamps only the fact it
+//! one per person who was ever in the group (in or out), and those of later
+//! builds, which this one passes on ([`GroupState::more`]). Each fact has its
+//! own stamp, a count and its author; a change stamps only the fact it
 //! changes, one above the highest count its device has seen in the group.
 //!
 //! [`GroupState::merge`] keeps, fact by fact, the greater of two under one
@@ -34,15 +35,20 @@ const MAX_ID_BYTES: usize = 128;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_REPO_BYTES: usize = 512;
 const MAX_CARD_BYTES: usize = 8 * 1024;
-/// The policies in all ([`policy_bytes`]). Every build in use has to agree:
+/// The policies in all ([`facts_bytes`]). Every build in use has to agree:
 /// one that allows fewer doesn't read the state of one that allows more.
 const MAX_POLICIES_BYTES: usize = 8 * 1024;
+/// The facts of later builds in all, for good like the policies' bound.
+const MAX_MORE_BYTES: usize = 32 * 1024;
 /// What the people of a state may take of it ([`people_bytes`]): the rest is
-/// for the largest photo, name, details and policies. So whatever was
-/// merged, a device can still send its copy, and every change made to it:
-/// someone taken out, or its own leaving.
-const MAX_PEOPLE_BYTES: usize =
-    (MAX_TEXT_BYTES - HEADER.len() - PAYLOAD.len()) / 4 * 3 - MAX_PHOTO_BYTES - MAX_POLICIES_BYTES - 8 * 1024;
+/// for the largest photo, name, details, policies and later facts. So
+/// whatever was merged, a device can still send its copy, and every change
+/// made to it: someone taken out, or its own leaving.
+const MAX_PEOPLE_BYTES: usize = (MAX_TEXT_BYTES - HEADER.len() - PAYLOAD.len()) / 4 * 3
+    - MAX_PHOTO_BYTES
+    - MAX_POLICIES_BYTES
+    - MAX_MORE_BYTES
+    - 8 * 1024;
 const PAYLOAD: &str = "\npayload=";
 
 /// The highest count a fact may have at `unix_secs`: it grows with time, so
@@ -147,12 +153,23 @@ pub struct GroupState {
     /// What the group's calls follow (idfon-protocol `policy`), a fact each:
     /// whoever changes one can't undo another it hasn't heard of. A value is
     /// empty once cleared.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub policies: BTreeMap<String, Fact<String>>,
+    #[serde(default, skip_serializing_if = "Facts::is_empty")]
+    pub policies: Facts,
+    /// What later builds say of the group, by name: kept, merged and passed
+    /// on here without being understood. Whatever is added to a group from
+    /// now on goes here, never beside the fields above or inside them: a
+    /// build that doesn't know a field drops it. Text, so that every build
+    /// writes the same bytes and digests agree; one that is taken back stays,
+    /// empty.
+    #[serde(default, skip_serializing_if = "Facts::is_empty")]
+    pub more: Facts,
     /// By account id.
     #[serde(default)]
     pub people: BTreeMap<String, Person>,
 }
+
+/// Small facts by name.
+pub type Facts = BTreeMap<String, Fact<String>>;
 
 fn bytes<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
@@ -205,13 +222,21 @@ fn people_bytes(people: &BTreeMap<String, Person>) -> usize {
     people.iter().map(|(id, person)| person_bytes(id, &person.card)).sum()
 }
 
-/// The same for a policy.
-fn policy_bytes(key: &str, value: &str) -> usize {
+/// The same for a policy or a later fact.
+fn fact_bytes(key: &str, value: &str) -> usize {
     bytes(&key).len() + bytes(&value).len() + MAX_ID_BYTES + 64
 }
 
-fn policies_bytes(policies: &BTreeMap<String, Fact<String>>) -> usize {
-    policies.iter().map(|(key, fact)| policy_bytes(key, &fact.v)).sum()
+fn facts_bytes(facts: &Facts) -> usize {
+    facts.iter().map(|(key, fact)| fact_bytes(key, &fact.v)).sum()
+}
+
+/// Whether `fact` beats the one of its name in `held`, and fits there. Full,
+/// those held stay, as with people ([`GroupState::merge`]).
+fn takes(held: &Facts, key: &str, fact: &Fact<String>, most: usize) -> bool {
+    let mine = held.get(key);
+    let freed = mine.map_or(0, |mine| fact_bytes(key, &mine.v));
+    fact.beats(mine.unwrap_or(&Fact::default())) && facts_bytes(held) - freed + fact_bytes(key, &fact.v) <= most
 }
 
 #[allow(
@@ -261,9 +286,9 @@ impl GroupState {
     /// The highest count in this copy.
     pub fn max_count(&self) -> u64 {
         let people = self.people.values().map(|person| person.stamp.n).max().unwrap_or(0);
-        let policies = self.policies.values().map(|fact| fact.stamp.n).max().unwrap_or(0);
+        let facts = self.policies.values().chain(self.more.values());
         people
-            .max(policies)
+            .max(facts.map(|fact| fact.stamp.n).max().unwrap_or(0))
             .max(self.name.stamp.n)
             .max(self.details.stamp.n)
             .max(self.photo.stamp.n)
@@ -347,17 +372,12 @@ impl GroupState {
                 stamp: self.next(by),
                 v: value.clone(),
             };
-            if !self.fits_policy(key, &fact) {
+            if !takes(&self.policies, key, &fact, MAX_POLICIES_BYTES) {
                 return Err(Refused::TooLong);
             }
             changes.extend(self.take_policy(key, fact));
         }
         Ok(changes)
-    }
-
-    fn fits_policy(&self, key: &str, fact: &Fact<String>) -> bool {
-        let held = self.policies.get(key).map_or(0, |held| policy_bytes(key, &held.v));
-        policies_bytes(&self.policies) - held + policy_bytes(key, &fact.v) <= MAX_POLICIES_BYTES
     }
 
     /// `fact` is what this copy says from now on. What changed, if anything.
@@ -539,12 +559,15 @@ impl GroupState {
             }
             self.photo = theirs.photo.clone();
         }
-        let unset = Fact::default();
-        for (key, fact) in &theirs.policies {
-            let news = fact.beats(self.policies.get(key).unwrap_or(&unset));
-            // Full: those held stay, as with the people below.
-            if fact.stamp.n <= ceiling && news && self.fits_policy(key, fact) {
+        // Twice: one may fit only once a shorter one, later by name, is in.
+        for (key, fact) in theirs.policies.iter().chain(&theirs.policies) {
+            if fact.stamp.n <= ceiling && takes(&self.policies, key, fact, MAX_POLICIES_BYTES) {
                 changes.extend(self.take_policy(key, fact.clone()));
+            }
+        }
+        for (key, fact) in theirs.more.iter().chain(&theirs.more) {
+            if fact.stamp.n <= ceiling && takes(&self.more, key, fact, MAX_MORE_BYTES) {
+                self.more.insert(key.clone(), fact.clone());
             }
         }
         // Near the bound the cards of people who are out make room, theirs too.
@@ -637,13 +660,17 @@ impl GroupState {
 
     fn fits(&self) -> bool {
         let stamps = [&self.name.stamp, &self.details.stamp, &self.photo.stamp];
-        let policies = self.policies.values().map(|fact| &fact.stamp);
+        let facts = self.policies.values().chain(self.more.values());
         fits_id(&self.id)
-            && stamps.into_iter().chain(policies).all(|stamp| fits_author(&stamp.by))
+            && stamps
+                .into_iter()
+                .chain(facts.map(|fact| &fact.stamp))
+                .all(|stamp| fits_author(&stamp.by))
             && self.name.v.as_ref().is_none_or(|name| name.len() <= MAX_NAME_BYTES)
             && fits_details(&self.details.v)
             && fits_photo(&self.photo.v)
-            && policies_bytes(&self.policies) <= MAX_POLICIES_BYTES
+            && facts_bytes(&self.policies) <= MAX_POLICIES_BYTES
+            && facts_bytes(&self.more) <= MAX_MORE_BYTES
             && self.people.len() <= MAX_PEOPLE
             && self.people.iter().all(|(id, person)| {
                 fits_id(id) && fits_author(&person.stamp.by) && bytes(&person.card).len() <= MAX_CARD_BYTES
@@ -800,7 +827,7 @@ mod tests {
                 if let Some(copy) = devices[at].copy.as_mut() {
                     let other = ids[rng.below(count)].clone();
                     let before = copy.clone();
-                    match rng.below(9) {
+                    match rng.below(10) {
                         0 => drop(copy.set_name(&me, Some(format!("name-{}", rng.below(5))))),
                         1 => drop(copy.set_photo(&me, format!("photo-{}", rng.below(3)))),
                         2 => {
@@ -817,6 +844,13 @@ mod tests {
                             let value = ["", "a", "b"][rng.below(3)];
                             let policies = [(format!("p{}", rng.below(2)), value.into())].into();
                             drop(copy.set_policies(&me, &policies));
+                        }
+                        9 => {
+                            let later = Fact {
+                                stamp: copy.next(&me),
+                                v: format!("v{}", rng.below(3)),
+                            };
+                            copy.more.insert(format!("m{}", rng.below(2)), later);
                         }
                         6 => drop(copy.restate_card(&me, card(&format!("{me}-{}", rng.below(4))))),
                         _ => drop(copy.take_out(&me, &me)),
@@ -967,6 +1001,53 @@ mod tests {
         merged.set_policies("ann", &policy("later", "")).unwrap();
         merged.merge(&new, CEILING);
         assert_eq!(merged.policies(), policy("close", "never"));
+    }
+
+    /// What a later build says reaches the others through this one, which
+    /// doesn't know it: read, merged, changed elsewhere and sent on, to
+    /// someone who had nothing as well.
+    #[test]
+    fn what_a_later_build_says_is_passed_on() {
+        let mut later = GroupState {
+            id: "r".into(),
+            ..GroupState::default()
+        };
+        later.put_in("ann", "ann", card("ann")).unwrap();
+        later.put_in("ann", "bob", card("bob")).unwrap();
+        let mut ours = later.clone();
+        let fact = Fact {
+            stamp: later.next("ann"),
+            v: r#"{"text":"Hi","at":1}"#.to_owned(),
+        };
+        later.more.insert("welcome".into(), fact.clone());
+        let news = GroupState::decode(&later.encode().unwrap()).unwrap();
+        assert_eq!(ours.merge(&news, CEILING), [], "nothing this build can tell of");
+        assert_eq!(ours.digest(), later.digest());
+        ours.set_name("bob", Some("Weekend".into())).unwrap();
+        ours.put_in("bob", "cat", card("cat")).unwrap();
+        let sent = GroupState::decode(&ours.encode().unwrap()).unwrap();
+        let mut cat = GroupState {
+            id: "r".into(),
+            ..GroupState::default()
+        };
+        cat.merge(&sent, CEILING);
+        assert_eq!(cat.more["welcome"], fact);
+        // Someone from before it, or who never heard of it, takes it away
+        // from nobody.
+        cat.more.clear();
+        ours.merge(&cat, CEILING);
+        assert_eq!(ours.more["welcome"], fact);
+
+        // Too much until another, later by name, is taken back.
+        let long = |n: u64, length: usize| Fact {
+            stamp: Stamp { n, by: "ann".into() },
+            v: "x".repeat(length),
+        };
+        ours.more.insert("z".into(), long(100, MAX_MORE_BYTES * 2 / 3));
+        cat.more.insert("a".into(), long(101, MAX_MORE_BYTES / 2));
+        cat.more.insert("z".into(), long(102, 0));
+        ours.merge(&cat, CEILING);
+        assert_eq!(ours.more["a"], cat.more["a"]);
     }
 
     /// Put back by someone who is then taken out, before any other member
@@ -1134,6 +1215,13 @@ mod tests {
                         v: long(rng, 100),
                     };
                     theirs.policies.insert(format!("p{turn}-{index}"), policy);
+                }
+                for index in 0..rng.below(9) {
+                    let later = Fact {
+                        stamp: theirs.next(&by),
+                        v: long(rng, 5000),
+                    };
+                    theirs.more.insert(format!("m{turn}-{index}"), later);
                 }
                 let count = rng.below(MAX_PEOPLE);
                 let each = 340_000 / (count + 1);
