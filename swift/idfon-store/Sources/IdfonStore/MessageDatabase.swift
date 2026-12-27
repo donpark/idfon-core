@@ -453,14 +453,28 @@ public final class MessageDatabase {
         rows("SELECT id, chat, ts, body, text FROM messages ORDER BY seq")
     }
 
+    /// Every chat, and the `seq` of its `perChat`th newest row (null: it has
+    /// fewer). Each is one look in the index, whatever the chats hold: every
+    /// launch asks, and ranking all rows went through every message there is.
+    private static func starts(perChat: Int) -> String {
+        """
+        WITH RECURSIVE chats(chat) AS (SELECT MIN(chat) FROM messages UNION ALL
+            SELECT (SELECT MIN(m.chat) FROM messages m WHERE m.chat > chats.chat) FROM chats WHERE chats.chat IS NOT NULL),
+        starts(chat, seq) AS (SELECT chat,
+            (SELECT m.seq FROM messages m WHERE m.chat = chats.chat ORDER BY m.seq DESC LIMIT 1 OFFSET \(perChat - 1))
+            FROM chats WHERE chat IS NOT NULL)
+        """
+    }
+
     /// The latest `perChat` rows of every chat, plus every pending row, in
-    /// log order: what the store keeps in memory.
+    /// log order: what the store keeps in memory. Sorted here: SQLite would
+    /// sort whole messages.
     public func window(perChat: Int) -> [Row] {
-        rows("""
-            SELECT id, chat, ts, body, text FROM (
-                SELECT *, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY seq DESC) AS rank FROM messages)
-            WHERE rank <= \(perChat) OR pending = 1 ORDER BY seq
-            """)
+        sequencedRows("""
+            \(Self.starts(perChat: perChat)) SELECT id, chat, ts, body, text, seq FROM messages WHERE rowid IN (
+                SELECT m.rowid FROM starts JOIN messages m ON m.chat = starts.chat AND m.seq >= COALESCE(starts.seq, 0)
+                UNION ALL SELECT rowid FROM messages WHERE pending = 1)
+            """, bind: []).sorted { $0.seq < $1.seq }.map(\.row)
     }
 
     /// For each chat with more rows than `window(perChat:)` holds, the `seq`
@@ -468,9 +482,8 @@ public final class MessageDatabase {
     /// (`page`).
     public func floors(perChat: Int) -> [String: Int64] {
         guard let statement = prepare("""
-            SELECT chat, MIN(CASE WHEN rank <= \(perChat) THEN seq END) FROM (
-                SELECT chat, seq, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY seq DESC) AS rank FROM messages)
-            GROUP BY chat HAVING MAX(rank) > \(perChat)
+            \(Self.starts(perChat: perChat)) SELECT chat, seq FROM starts
+            WHERE EXISTS (SELECT 1 FROM messages m WHERE m.chat = starts.chat AND m.seq < starts.seq)
             """) else { return [:] }
         defer { sqlite3_finalize(statement) }
         var floors: [String: Int64] = [:]
