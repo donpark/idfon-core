@@ -101,7 +101,9 @@ front and every couple of minutes while it stays there, and `offline` when it
 leaves. It sends only to the contacts allowed to see it
 (`visibility.audience { aspect: "presence" }`, see `identity.md`; no one until
 the person turns "Online" on), with one
-attempt and never queued. The receiver shows someone as online for a few
+attempt and never queued. Someone the last `online` didn't reach is left out
+for longer and longer, up to ten minutes, until something comes from them, the
+network changes or the app is opened again. The receiver shows someone as online for a few
 minutes after their last `online`, or after any message from them. A
 contact who just came online may get an `online` back, so both see each other.
 
