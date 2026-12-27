@@ -3020,17 +3020,14 @@ pub(crate) struct LegRetry {
     /// frame, and the last one that skipped a retry's wait.
     pub(crate) kick_answered: u64,
     pub(crate) kick_skipped: u64,
-    /// The leg's place in the mix, kept over a refresh ([`KEEPS_PLACE`]).
+    /// The leg's place in the mix, kept until the next subscription takes it.
+    /// A leg that left for a refresh cost about 40 ms of silence, as the mix
+    /// starts and ends with its second member (crate::mixer): with two others
+    /// in a call, one silent, the one who talked was cut at every
+    /// [`PAUSE_BACKSTOP`]. Check:
+    /// `a_silent_members_refresh_leaves_the_mix_alone`.
     place: Option<Arc<crate::mixer::MemberInput>>,
 }
-
-/// Whether a leg that ends its subscription only to refresh it stays in the
-/// mix until the next one takes its place. It left, and the mix starts and
-/// ends with its second member, about 40 ms of silence each time
-/// (crate::mixer): with two others in a call, one silent, the one who talked
-/// was cut at every [`PAUSE_BACKSTOP`]. Only Android so far. Check:
-/// `a_silent_members_refresh_leaves_the_mix_alone`.
-const KEEPS_PLACE: bool = cfg!(any(test, target_os = "android"));
 
 /// Whether the publisher put other audio in the place of what this leg plays
 /// (`media_live_switch_audio`: music mode, or the codec loaded mid-call),
@@ -3755,11 +3752,17 @@ fn has_network(addr: &EndpointAddr) -> bool {
 /// Whether this device has no network, so a dial could only be lost: QUIC then
 /// waits up to 2 s before it sends again, and every later dial of the peer
 /// joins the one that waits. A relay-only endpoint never lists an address, so
-/// it can't tell. Android only for now: the other platforms take it with their
-/// next release.
+/// it can't tell. Phones only: a computer may call an agent of its own, which
+/// it reaches over loopback without a network.
 fn offline(endpoint: &Endpoint) -> bool {
-    cfg!(target_os = "android") && !has_network(&endpoint.addr()) && !idfon_core::relay::resolve().only
+    cfg!(any(target_os = "android", target_os = "ios"))
+        && !has_network(&endpoint.addr())
+        && !idfon_core::relay::resolve().only
 }
+
+/// How often a redial that waits for a network has the endpoint look for one:
+/// a change its monitor missed would keep the call silent until it ends.
+const NETWORK_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Waits until this device has a network, or for `stop`. The endpoint lists a
 /// new address once its sockets are on the new network, so a dial from then on
@@ -3773,8 +3776,10 @@ async fn wait_for_network(endpoint: &Endpoint, stop: &AtomicBool) {
     tracing::info!(target: "idfon.media", "no network: the redial waits for one");
     let back = async {
         while !has_network(&addrs.get()) {
-            if addrs.updated().await.is_err() {
-                break;
+            match tokio::time::timeout(NETWORK_CHECK, addrs.updated()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => break,
+                Err(_) => endpoint.network_change().await,
             }
         }
     };
@@ -4147,9 +4152,7 @@ async fn subscribe_decode_once(
                     input.channels,
                     call.capture.focused.clone(),
                 ));
-                if KEEPS_PLACE {
-                    leg.place = Some(member.clone());
-                }
+                leg.place = Some(member.clone());
                 let channels = input.channels;
                 // Reused per 10 ms chunk; only the pacing thread takes it.
                 let scratch = Mutex::new(Vec::<f32>::new());
@@ -8493,7 +8496,7 @@ mod tests {
 
     /// A camera that is off is not watched, and is again once it is on. A
     /// player held for it opened a decoder here and an encoder there every
-    /// 15 s of a voice call (`crate::video`'s `RESTS`).
+    /// 15 s of a voice call (`crate::video`).
     #[test]
     #[cfg(target_os = "macos")] // Elsewhere a host may have no encoder at all.
     fn a_camera_that_is_off_is_not_watched() {

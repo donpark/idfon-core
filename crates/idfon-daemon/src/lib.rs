@@ -2066,10 +2066,8 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             let store = Arc::clone(&store);
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-                if cfg!(target_os = "android") {
-                    // Not every second the process was frozen for, at once, when a push thaws it.
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                }
+                // Not every second the process was suspended for, at once, when a push wakes it.
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
                     let store = Arc::clone(&store);
