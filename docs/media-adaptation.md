@@ -2362,6 +2362,27 @@ Measure first — everything below needs the same instrumentation to prove out.
     Tried and dropped: a higher priority for the threads that carry packets
     and voice on Android. The mic's pump woke late as often as before
     (300-500 times a minute on the emulators).
+38. **An Android picture waited for the next one** (2026-12-26). On a real
+    call the viewer dropped to the lowest rung for 10 s ("repeated skips") when
+    the Android side changed cameras twice in 4 s, on a link with a round trip
+    of 6-21 ms and nothing lost. moq-video's MediaCodec encoder and decoder
+    looked for their output only when the next frame went in. So every picture
+    was 33 ms late on each side, and the last one before a camera change came
+    out after it: a jump in the timeline of 0.8 s received within 33 ms, which
+    is what a skipped group looks like. Both now wait up to 20 ms for what
+    they were just given (moq fork `c767ecfd4`).
+
+    On a Galaxy Tab S6 Lite at 720p, median and 90th percentile: encoder 8 and
+    9-12 ms, decoder 6 and 6-11 ms. Two camera changes 4 s apart in a call
+    between two peers there: 360p after them in 2 of 2 runs before, 720p
+    throughout in 2 of 2 now, and the same on an emulator.
+
+    Left as it is: a codec that needs more than 20 ms, on a loaded phone, still
+    keeps the last picture before a camera change. Collecting between frames
+    would cover it, at the price of a change to both forks' loops. And
+    `SlideDown` still times a frame when its decoder gives it back, unlike the
+    forward report (item 37): a phone that decodes too slowly should get a
+    smaller picture.
 
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
