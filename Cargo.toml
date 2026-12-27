@@ -39,7 +39,8 @@ strip = "symbols"
 #   concealment, Opus FEC knob. The VideoToolbox decoder opens a new session when
 #   iOS drops its own (kVTInvalidSessionErr after the app was in the background).
 #   The encoder's reopen, openh264's first keyframe rate and the reader's record
-#   fold are upstream now.
+#   fold are upstream now. A waiter kept past 16 lists joins each list once
+#   (kio 0.7.4's fix, moq-dev/moq#13208).
 # - iroh-live: donpark/iroh-live branch idfon-f17a5d5, on n0-computer main f17a5d5.
 #   It dials moq-lite-07 only (n0-computer/iroh-live#190); our commit accepts
 #   moq-lite-06 too, so a build before 0.20 (which dials 06, accepts 07) and a
@@ -49,8 +50,9 @@ strip = "symbols"
 #   media's path, less its MTU probes. An audio rendition encodes only while it is
 #   read (2026-12-22: calls encoded LiquidCodec and Opus for one listener). Built with `crypto-aws-lc-rs`, the provider
 #   idfon-core installs, and `openh264` (idfon-media/Cargo.toml).
-# - iroh + noq: donpark/iroh branch idfon-1.7-21eba9a on iroh v1.7.0, and donpark/noq
-#   branch idfon-1.7-d7a1a35 on noq main d7a1a35 (2026-12-18).
+# - iroh + noq: donpark/iroh branch idfon-1.7-8c8b4be on iroh main 8c8b4be4 (1.7.0 and
+#   three commits, 2026-12-23), and donpark/noq branch idfon-1.7-e8516f8 on noq main
+#   e8516f8c (2026-12-23).
 #   Nat traversal gate: an endpoint with hooks keeps strangers on the relay until it
 #   allows direct paths (n0-computer/iroh#3535; idfon-home docs/ip-exposure.md).
 #   Without hooks, behaves as 1.7.0. Used by the `relay-gate` feature of idfon-core.
@@ -91,25 +93,25 @@ strip = "symbols"
 # Keep idfon-sdk's and idfon-edge's [patch] on the same revs: they build these
 # crates by path.
 [patch.crates-io]
-iroh = { git = "https://github.com/donpark/iroh", rev = "aedb2a67717499fa90d119a3e1d4619e95369ee8" }
-iroh-base = { git = "https://github.com/donpark/iroh", rev = "aedb2a67717499fa90d119a3e1d4619e95369ee8" }
-iroh-dns = { git = "https://github.com/donpark/iroh", rev = "aedb2a67717499fa90d119a3e1d4619e95369ee8" }
-iroh-relay = { git = "https://github.com/donpark/iroh", rev = "aedb2a67717499fa90d119a3e1d4619e95369ee8" }
-noq = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
-noq-proto = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
-noq-udp = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344a5e10dc0fe420c5011c" }
+iroh = { git = "https://github.com/donpark/iroh", rev = "8b2ccc6117c1cd6dd0f031809f79fed7ecfd9a62" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "8b2ccc6117c1cd6dd0f031809f79fed7ecfd9a62" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "8b2ccc6117c1cd6dd0f031809f79fed7ecfd9a62" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "8b2ccc6117c1cd6dd0f031809f79fed7ecfd9a62" }
+noq = { git = "https://github.com/donpark/noq", rev = "788ebea14f64430df02880a3047183cbeff73e55" }
+noq-proto = { git = "https://github.com/donpark/noq", rev = "788ebea14f64430df02880a3047183cbeff73e55" }
+noq-udp = { git = "https://github.com/donpark/noq", rev = "788ebea14f64430df02880a3047183cbeff73e55" }
 netwatch = { git = "https://github.com/donpark/net-tools", rev = "45d7c2e7da20f6ca219f04a67fad657e98009601" }
 
 [patch."https://github.com/moq-dev/moq"]
-hang = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-kio = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-kio-macros = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-moq-audio = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-moq-json = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-moq-msf = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-moq-mux = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-moq-net = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
-moq-video = { git = "https://github.com/donpark/moq", rev = "c767ecfd45063d309a72ca1ce8fcd352fbd46cfb" }
+hang = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+kio = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+kio-macros = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+moq-audio = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+moq-json = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+moq-msf = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+moq-mux = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+moq-net = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
+moq-video = { git = "https://github.com/donpark/moq", rev = "67e3e5929ac43b93cb0c869d840609963ef6fefb" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
 iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "7a07ebdb4b3213e55a27c1fc31a0780f12b65e42" }
