@@ -334,7 +334,7 @@ fn a_private_nickname_never_enters_a_group_state() {
             kind: "group".into(),
             icon: None,
             repo: None,
-            call_auto_close: None,
+            policies: Default::default(),
             photo: None,
             me: None,
         });
@@ -778,27 +778,43 @@ fn only_a_fact_that_says_out_ends_a_group() {
     assert!(state.rooms.iter().any(|held| held.id == room), "still here");
 }
 
-/// A setting of this device alone is not sent to anyone, and the event it
-/// makes has the new value.
+/// The policies of a group's calls are its members', whoever sets them, and
+/// a call that runs follows a change at once. One this build doesn't know
+/// is not set for the others.
 #[test]
-fn a_local_setting_is_nobody_elses_news() {
-    let ann = Box::new("group-local-setting");
+fn a_groups_calls_follow_the_policies_its_members_share() {
+    let ann = Box::new("group-policies");
     let bob = ann.contact("Bob");
     let room = ann.group(&[&bob]);
-    let before = ann.states_to(&bob.peer_id()).len();
-    ann.rpc(
-        "room.update",
-        serde_json::json!({"room": room, "call_auto_close": false}),
-    );
-    assert_eq!(ann.states_to(&bob.peer_id()).len(), before);
-    let state = ann.store.lock().unwrap();
-    let event = state
-        .events
-        .iter()
-        .rfind(|event| event.r#type == "room.updated")
-        .unwrap();
-    assert_eq!(event.data["room"]["call_auto_close"], false);
-    assert_eq!(event.data["changes"], serde_json::json!([]));
+    let call = |method: &str| {
+        let answer = ann.rpc(method, serde_json::json!({"room": room, "ticket": "ilv1:ann"}));
+        answer["call"]["call_id"].clone()
+    };
+    let set = |close: &str| {
+        let policies = serde_json::json!({"room": room, "policies": {"close": close}});
+        ann.rpc("room.update", policies)["room"]["policies"].clone()
+    };
+    let told = || {
+        let state = ann.states_to(&bob.peer_id()).pop().unwrap();
+        let idfon_protocol::MessageContent::Text { text } = state.content;
+        GroupState::decode(&text).unwrap().policies()
+    };
+    assert_eq!(set("never"), serde_json::json!({"close": "never"}));
+    assert_eq!(told(), [("close".into(), "never".into())].into());
+    let open = call("room.call.join");
+    call("room.call.leave");
+    assert_eq!(call("room.call.status"), open, "open and empty");
+    assert!(set("").is_null());
+    assert!(told().is_empty());
+    assert!(call("room.call.status").is_null(), "over");
+
+    for unknown in [
+        serde_json::json!({"later": "x"}),
+        serde_json::json!({"close": "at-noon"}),
+    ] {
+        let update = serde_json::json!({"room": room, "policies": unknown});
+        assert!(!ann.call("room.update", update).ok);
+    }
 }
 
 /// One list, whichever way someone got on it.

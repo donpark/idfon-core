@@ -3,6 +3,7 @@
 //! number, and what was read, written again, reads the same.
 
 use idfon_protocol::live_control::LiveControl;
+use idfon_protocol::policy::Close;
 use idfon_protocol::room_call::{is_room_call_control, LocalJoin, RoomCall, RoomCallAction, RoomCallControl};
 use idfon_protocol::*;
 use idfon_stress::Rng;
@@ -161,7 +162,7 @@ fn live_controls() {
     });
 }
 
-const ROOM_JOIN: &str = "IDFON-LIVE/1\naction=join\nroom=r1\ncall_id=c5\ninc=7\nseq=42\nsince=1000\nticket=ilv1:x\naddr=eyJpZCI6IngifQ==\naudio_codec=liquid\nreply=1\nauto_close=0";
+const ROOM_JOIN: &str = "IDFON-LIVE/1\naction=join\nroom=r1\ncall_id=c5\ninc=7\nseq=42\nsince=1000\nticket=ilv1:x\naddr=eyJpZCI6IngifQ==\naudio_codec=liquid\nreply=1\nneeds=later";
 
 #[test]
 fn room_call_controls() {
@@ -204,11 +205,11 @@ fn room_call_state() {
             addr: None,
             audio_codec: None,
             reply: rng.one_in(2),
-            auto_close: rng.one_in(2).then(|| rng.one_in(2)),
+            needs: rng.one_in(9).then(|| "later".into()).into_iter().collect(),
         }
     };
     idfon_stress::rounds("room call state", |rng| {
-        let mut call = RoomCall::new("r1", "me", rng.one_in(2));
+        let mut call = RoomCall::new("r1", "me", if rng.one_in(2) { Close::Empty } else { Close::Never });
         let mut now = 1_700_000_000_000u64;
         for _ in 0..40 {
             now += rng.bits() % 100_000;

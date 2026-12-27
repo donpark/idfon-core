@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use idfon_protocol::level::Levels;
+use idfon_protocol::policy::Close;
 use idfon_protocol::room_call::{is_room_call_control, Effect, LocalJoin, RoomCall, RoomCallControl};
 use idfon_protocol::{ErrorCode, Request, Response, PROTOCOL_VERSION};
 
@@ -156,17 +157,15 @@ pub(super) fn self_peer(state: &Store, identity: &str) -> String {
         .unwrap_or_else(|| identity.to_string())
 }
 
-/// The room's call, created on first use. Its room setting is read again
-/// on every use: kept from creation, a changed setting never reached it.
+/// The room's call, created on first use. A policy that changes reaches it
+/// through [`room_changed`].
 fn call_for<'a>(state: &'a mut Store, identity: &str, room: &idfon_protocol::Room) -> &'a mut RoomCall {
     let me = self_peer(state, identity);
-    let call = state
+    state
         .room_calls
         .calls
         .entry(key(identity, &room.id))
-        .or_insert_with(|| RoomCall::new(room.id.clone(), me, room.call_auto_close()));
-    call.room_auto_close = room.call_auto_close();
-    call
+        .or_insert_with(|| RoomCall::new(room.id.clone(), me, Close::of(&room.policies)))
 }
 
 /// The event payload: the roster and this side's place in it.
@@ -177,7 +176,6 @@ fn call_json(call: &RoomCall, ended: bool) -> serde_json::Value {
         "joined": call.joined.is_some(),
         "people": call.people(),
         "members": call.members.values().collect::<Vec<_>>(),
-        "auto_close": call.auto_close,
         "refused": call.refused,
         "waiting": call.waiting.is_some(),
         "needs_update": call.needs_update(),
@@ -203,11 +201,12 @@ fn apply(state: &mut Store, identity: &str, call: &RoomCall, effects: Vec<Effect
     }
 }
 
-/// The room's member list changed: whoever is no longer on it is out of its
-/// call here at once. Their own controls are ignored from now on, so they
-/// used to stay, heard and hearing, until they expired minutes later.
+/// The room's members or policies changed: whoever is no longer on the list
+/// is out of its call here at once. Their own controls are ignored from now
+/// on, so they used to stay, heard and hearing, until they expired minutes
+/// later. And an empty call the policies kept open may be over.
 /// Call [`flush_live`] after, outside the store lock.
-pub(super) fn members_changed(state: &mut Store, room: &idfon_protocol::Room) {
+pub(super) fn room_changed(state: &mut Store, room: &idfon_protocol::Room) {
     let blocked: Vec<&String> = room
         .members
         .iter()
@@ -217,9 +216,10 @@ pub(super) fn members_changed(state: &mut Store, room: &idfon_protocol::Room) {
         return;
     };
     let before = call_json(call, false);
-    let effects = call.keep_only(|peer| {
+    let mut effects = call.keep_only(|peer| {
         room.members.iter().any(|member| member == peer) && !blocked.iter().any(|member| *member == peer)
     });
+    effects.extend(call.set_close(Close::of(&room.policies)));
     let call = call.clone();
     apply(state, &room.identity, &call, effects, Some(before));
 }
@@ -237,7 +237,7 @@ pub(super) fn blocks_changed(state: &mut Store) {
         .cloned()
         .collect();
     for room in rooms {
-        members_changed(state, &room);
+        room_changed(state, &room);
     }
 }
 
@@ -260,8 +260,7 @@ pub(super) fn leave_room(state: &mut Store, identity: &str, room_id: &str) -> bo
 
 /// Drops the calls nothing keeps: idle ones ([`RoomCall::is_idle`]), and
 /// those of rooms this identity no longer has (left or deleted). They were
-/// kept for the life of the process, along with the room setting they were
-/// made with.
+/// kept for the life of the process.
 fn drop_unused(state: &mut Store) {
     let rooms: std::collections::HashSet<String> =
         state.rooms.iter().map(|room| key(&room.identity, &room.id)).collect();
@@ -474,7 +473,6 @@ pub(super) fn join(request: &Request, store: &Arc<Mutex<Store>>, transport: Opti
         };
         let now = state.room_calls.now_ms();
         let call = call_for(&mut state, &identity, &room);
-        call.room_auto_close = room.call_auto_close();
         let before = call_json(call, false);
         let had_call = call.call_id.is_some();
         let effects = call.join(local, now, new_call_id);
@@ -495,7 +493,8 @@ pub(super) fn join(request: &Request, store: &Arc<Mutex<Store>>, transport: Opti
 }
 
 /// `room.call.leave { room }`: leave the room's call. The session goes on for
-/// the others (or ends, with auto-close, if this was the last member).
+/// the others (or ends, if this was the last member and the room's `close`
+/// policy says so).
 pub(super) fn leave(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&Arc<TransportMode>>) -> Response {
     let Some(transport) = transport else {
         return transport_not_ready(request);
@@ -611,12 +610,12 @@ mod tests {
     use super::*;
     use idfon_protocol::room_call::RoomCallAction;
 
-    fn room(id: &str, auto_close: bool) -> idfon_protocol::Room {
+    fn room(id: &str, close: &str) -> idfon_protocol::Room {
         serde_json::from_value(serde_json::json!({
             "id": id,
             "identity": crate::DEFAULT_IDENTITY,
             "members": [],
-            "call_auto_close": auto_close,
+            "policies": {"close": close},
         }))
         .unwrap()
     }
@@ -630,7 +629,7 @@ mod tests {
         let mut state = Store::load(&dir).unwrap();
         let identity = state.identities[0].id.clone();
         let identity = identity.as_str();
-        let mut group = room("r-1", false);
+        let mut group = room("r-1", "never");
         group.members = vec!["bob".into(), "cy".into()];
         group.identity = identity.into();
         state.rooms.push(group);
@@ -671,7 +670,7 @@ mod tests {
         let (wall, steady) = (1_800_000_000_000, 5_000);
         let start = clock.read(false, wall, steady);
         assert_eq!(start, wall, "join times are wall times, which members compare");
-        let mut call = RoomCall::new("r-1", "me", false);
+        let mut call = RoomCall::new("r-1", "me", Close::Never);
         let me = LocalJoin {
             ticket: "t".into(),
             addr: None,
@@ -711,7 +710,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("idfond-room-out-{}", wall_ms()));
         let mut state = Store::load(&dir).unwrap();
         let identity = crate::DEFAULT_IDENTITY;
-        let mut group = room("r-1", true);
+        let mut group = room("r-1", "empty");
         group.members = vec!["bob".into(), "cy".into()];
         state.rooms.push(group.clone());
         let me = LocalJoin {
@@ -747,7 +746,7 @@ mod tests {
         let events = state.events.len();
         group.members = vec!["bob".into()];
         state.rooms[0] = group.clone();
-        members_changed(&mut state, &group);
+        room_changed(&mut state, &group);
         assert_eq!(members(&state), ["bob"]);
         assert_eq!(state.events[events].r#type, "room.call.updated");
         on_received(&mut state, identity, "cy", Some("r-1"), &join("cy", 2), None);
@@ -772,7 +771,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("idfond-room-blocked-{}", wall_ms()));
         let mut state = Store::load(&dir).unwrap();
         let identity = crate::DEFAULT_IDENTITY;
-        let mut group = room("r-1", true);
+        let mut group = room("r-1", "empty");
         group.members = vec!["bob".into(), "cy".into()];
         state.rooms.push(group.clone());
         state.blocked_senders.push(crate::BlockedSender {
@@ -808,7 +807,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("idfond-room-block-live-{}", wall_ms()));
         let mut state = Store::load(&dir).unwrap();
         let identity = crate::DEFAULT_IDENTITY;
-        let mut group = room("r-1", true);
+        let mut group = room("r-1", "empty");
         group.members = vec!["bob".into(), "cy".into()];
         state.rooms.push(group.clone());
         let me = LocalJoin {
@@ -867,7 +866,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("idfond-room-calls-{}", wall_ms()));
         let mut state = Store::load(&dir).unwrap();
         let identity = crate::DEFAULT_IDENTITY;
-        let (idle, live, gone) = (room("r-idle", true), room("r-live", true), room("r-gone", true));
+        let (idle, live, gone) = (
+            room("r-idle", "empty"),
+            room("r-live", "empty"),
+            room("r-gone", "empty"),
+        );
         state.rooms.extend([idle.clone(), live.clone(), gone.clone()]);
         call_for(&mut state, identity, &idle);
         let join = || LocalJoin {
@@ -882,10 +885,6 @@ mod tests {
         let mut kept: Vec<&String> = state.room_calls.calls.keys().collect();
         kept.sort();
         assert_eq!(kept, [&key(identity, "r-live")]);
-        // The room's setting changed: the call reads it at its next use.
-        assert!(state.room_calls.calls[&key(identity, "r-live")].room_auto_close);
-        call_for(&mut state, identity, &room("r-live", false));
-        assert!(!state.room_calls.calls[&key(identity, "r-live")].room_auto_close);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

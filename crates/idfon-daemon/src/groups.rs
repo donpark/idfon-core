@@ -7,6 +7,7 @@
 //! for changes (`room.add`, `room.remove`, …) and read events.
 
 use idfon_core::group::{self, Card, Change, Details, Fact, GroupState, Person};
+use idfon_protocol::policy;
 
 use super::*;
 
@@ -424,6 +425,8 @@ pub(super) fn reconcile(state: &mut Store, identity: &str, room_id: &str) -> Rec
     };
     let photo = photo_tag(&group.photo.v);
     let mut members_changed = false;
+    let mut policies_changed = false;
+    let policies = group.policies();
     match state
         .rooms
         .iter_mut()
@@ -431,11 +434,13 @@ pub(super) fn reconcile(state: &mut Store, identity: &str, room_id: &str) -> Rec
     {
         Some(room) => {
             members_changed = room.members != members;
+            policies_changed = room.policies != policies;
             room.name.clone_from(&group.name.v);
             room.kind = kind;
             room.icon.clone_from(&details.icon);
             room.repo.clone_from(&details.repo);
             room.members.clone_from(&members);
+            room.policies = policies;
             room.photo = photo;
             room.me = Some(me.clone());
         }
@@ -447,7 +452,7 @@ pub(super) fn reconcile(state: &mut Store, identity: &str, room_id: &str) -> Rec
             kind,
             icon: details.icon.clone(),
             repo: details.repo.clone(),
-            call_auto_close: None,
+            policies,
             photo,
             me: Some(me.clone()),
         }),
@@ -520,14 +525,14 @@ pub(super) fn reconcile(state: &mut Store, identity: &str, room_id: &str) -> Rec
         }
     }
     cancel_sends(state, identity, room_id, |target| !group.is_in(target));
-    if members_changed {
+    if members_changed || policies_changed {
         if let Some(room) = state
             .rooms
             .iter()
             .find(|room| room.identity == identity && room.id == room_id)
             .cloned()
         {
-            room_calls::members_changed(state, &room);
+            room_calls::room_changed(state, &room);
         }
     }
     sweep(state, identity);
@@ -749,7 +754,9 @@ fn change_names(state: &Store, identity: &str, changes: &[Change]) -> serde_json
     let ids = changes.iter().flat_map(|change| match change {
         Change::Added { member, by } | Change::Removed { member, by } => vec![member.as_str(), by.as_str()],
         Change::Left { member } => vec![member.as_str()],
-        Change::Renamed { by, .. } | Change::Details { by } | Change::Photo { by, .. } => vec![by.as_str()],
+        Change::Renamed { by, .. } | Change::Details { by } | Change::Photo { by, .. } | Change::Policy { by, .. } => {
+            vec![by.as_str()]
+        }
     });
     names_of(state, identity, &me, ids)
 }
@@ -1202,7 +1209,7 @@ pub(super) fn change(
             return Err(refuse(request, ErrorCode::InvalidRequest, "room not found"));
         };
         now.merge(&group, ceiling());
-        // A setting of this device alone is nobody else's news.
+        // What it already said is nobody's news.
         let is_news = held(&state, &identity, &room) != Some(&now);
         let members: Vec<String> = now.members().filter(|id| is_news && **id != me).cloned().collect();
         let names = change_names(&state, &identity, &changes);
@@ -1337,6 +1344,7 @@ pub(super) fn created(
                 repo: room.repo.clone(),
             },
         )?;
+        group.set_policies(&me, &room.policies)?;
         group.encode()
     };
     let text = build().map_err(|error| refused(request, &error))?.into();
@@ -1458,7 +1466,29 @@ pub(super) fn remove(request: &Request, store: &Arc<Mutex<Store>>, transport: Op
     answer(request, store, done)
 }
 
-/// `room.update` for a group: the name and the details are shared facts.
+/// The policies the request changes; an empty value clears one.
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err is the RPC Response the handler returns as is"
+)]
+pub(super) fn policies_of(request: &Request) -> Result<policy::Shared, Response> {
+    let changed: policy::Shared = match request.params.get("policies") {
+        None | Some(serde_json::Value::Null) => return Ok(policy::Shared::new()),
+        Some(changed) => serde_json::from_value(changed.clone())
+            .map_err(|_| refuse(request, ErrorCode::InvalidRequest, "policies are text, key to value"))?,
+    };
+    match changed.iter().find(|(key, value)| !policy::is_known(key, value)) {
+        None => Ok(changed),
+        Some((key, value)) => Err(refuse(
+            request,
+            ErrorCode::InvalidRequest,
+            &format!("no such policy: {key}={value}"),
+        )),
+    }
+}
+
+/// `room.update` for a group: the name, the details and the policies are
+/// shared facts.
 #[allow(
     clippy::result_large_err,
     reason = "the Err is the RPC Response the handler returns as is"
@@ -1471,12 +1501,12 @@ pub(super) fn update(request: &Request, store: &Arc<Mutex<Store>>, transport: Op
             "a group's members change with room.add and room.remove",
         );
     }
-    let auto_close = request
-        .params
-        .get("call_auto_close")
-        .and_then(serde_json::Value::as_bool);
     let text = |key: &str| request_text(&request.params, key);
-    let done = change(request, store, transport, |state, identity, me, group| {
+    let policies = match policies_of(request) {
+        Ok(policies) => policies,
+        Err(response) => return response,
+    };
+    let done = change(request, store, transport, |_, _, me, group| {
         let mut changes = Vec::new();
         if let Some(name) = text("name") {
             let name = (!name.is_empty()).then_some(name);
@@ -1497,16 +1527,11 @@ pub(super) fn update(request: &Request, store: &Arc<Mutex<Store>>, transport: Op
                 .set_details(me, details)
                 .map_err(|error| refused(request, &error))?,
         );
-        // Stays on this device, and is in the event the change makes.
-        if let Some(auto_close) = auto_close {
-            if let Some(found) = state
-                .rooms
-                .iter_mut()
-                .find(|item| item.identity == identity && item.id == group.id)
-            {
-                found.call_auto_close = Some(auto_close);
-            }
-        }
+        changes.extend(
+            group
+                .set_policies(me, &policies)
+                .map_err(|error| refused(request, &error))?,
+        );
         Ok(changes)
     });
     answer(request, store, done)

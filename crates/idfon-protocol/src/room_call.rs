@@ -18,7 +18,8 @@
 //! audio_codec=liquid
 //! reply=1                (a roster reply or refresh, which is answered only by
 //!                         members who did not know the sender)
-//! auto_close=1           (the session's auto-close, set by whoever started it)
+//! needs=a,b              (policies the sender follows that nobody can safely
+//!                         ignore; no line: none)
 //! ```
 //!
 //! The rules, each checked by the simulator (`tests/room_call_sim.rs`) under
@@ -54,11 +55,11 @@
 //! - **Cap: 12 people, by join time.** Every member orders the call by
 //!   (`since`, peer id), the same everywhere, and only the first 12 are in.
 //!   One ranked out withdraws and is told why (`full`, also sent as advice).
-//! - **Auto-close** is a room setting: on, the session ends when the last
-//!   member leaves; off, it stays open empty and a later join re-enters the
-//!   same `call_id`. Room settings are not shared between members yet (that
-//!   needs room admins, docs/room-admins.md), so the member who starts a
-//!   session stamps its setting on the session and every join carries it.
+//! - **Close** is a policy the members share ([`crate::policy`]): the session
+//!   ends when the last member leaves, or stays open empty and a later join
+//!   re-enters the same `call_id`.
+//! - **Needs.** A join that names a policy this build doesn't follow is no
+//!   member here, neither heard nor hearing: this build has to update.
 //!
 //! [`RoomCall`] is the per-room state machine. It does no I/O and reads no
 //! clock: the caller passes the time, checks that a control's sender belongs
@@ -71,6 +72,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::level::Behind;
+use crate::policy::{self, Close};
 
 pub const LIVE_PREFIX: &str = "IDFON-LIVE/1\n";
 
@@ -132,8 +134,8 @@ pub struct RoomCallControl {
     pub audio_codec: Option<String>,
     /// A roster reply or refresh: answered only by members who did not know the sender.
     pub reply: bool,
-    /// The session's auto-close (`join` only).
-    pub auto_close: Option<bool>,
+    /// The policies a member has to follow (`join` only).
+    pub needs: Vec<String>,
 }
 
 impl RoomCallControl {
@@ -150,7 +152,7 @@ impl RoomCallControl {
             addr: None,
             audio_codec: None,
             reply: false,
-            auto_close: None,
+            needs: Vec::new(),
         }
     }
 
@@ -187,8 +189,8 @@ impl RoomCallControl {
         if self.reply {
             text.push_str("\nreply=1");
         }
-        if let Some(auto_close) = self.auto_close {
-            text.push_str(if auto_close { "\nauto_close=1" } else { "\nauto_close=0" });
+        if !self.needs.is_empty() {
+            text.push_str(&format!("\nneeds={}", self.needs.join(",")));
         }
         text
     }
@@ -238,7 +240,13 @@ impl RoomCallControl {
             addr,
             audio_codec,
             reply: fields.get("reply").is_some_and(|r| *r == "1"),
-            auto_close: fields.get("auto_close").map(|v| *v == "1"),
+            needs: fields
+                .get("needs")
+                .map(|names| names.split(',').filter(|name| !name.is_empty()))
+                .into_iter()
+                .flatten()
+                .map(str::to_owned)
+                .collect(),
         })
     }
 }
@@ -283,7 +291,7 @@ pub enum Effect {
     Subscribe(CallMember),
     /// Stop playing this member.
     Unsubscribe(String),
-    /// The session ended (auto-close, last member gone).
+    /// The session ended: its last member is gone.
     Ended,
 }
 
@@ -340,10 +348,9 @@ pub struct RoomCall {
     /// Remote members in the call, by peer id. Tracked even while this side is
     /// not in the call, so the app can show "call in progress (3)".
     pub members: BTreeMap<String, CallMember>,
-    /// The current session's auto-close: the starter's room setting.
-    pub auto_close: bool,
-    /// This member's room setting, used when it starts a session.
-    pub room_auto_close: bool,
+    /// When it is over: the group's policy.
+    #[serde(default)]
+    close: Close,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refusal>,
     /// Refused for a full call but still wanting in: joins by itself when a
@@ -382,7 +389,7 @@ pub struct RoomCall {
 }
 
 impl RoomCall {
-    pub fn new(room: impl Into<String>, me: impl Into<String>, auto_close: bool) -> Self {
+    pub fn new(room: impl Into<String>, me: impl Into<String>, close: Close) -> Self {
         Self {
             room: room.into(),
             me: me.into(),
@@ -391,8 +398,7 @@ impl RoomCall {
             since: 0,
             media_since: 0,
             members: BTreeMap::new(),
-            auto_close,
-            room_auto_close: auto_close,
+            close,
             refused: None,
             waiting: None,
             seen: BTreeMap::new(),
@@ -410,7 +416,7 @@ impl RoomCall {
     /// Nothing left to keep: no session, this side neither in nor waiting,
     /// no member, lost member or recently gone sender (whose last `seq`
     /// still turns away a late duplicate). The daemon drops an idle call;
-    /// the next use starts a fresh one from the room's current setting.
+    /// the next use starts a fresh one.
     pub fn is_idle(&self) -> bool {
         self.call_id.is_none()
             && self.joined.is_none()
@@ -478,7 +484,6 @@ impl RoomCall {
             addr: joined.addr,
             audio_codec: joined.audio_codec,
             reply,
-            auto_close: Some(self.auto_close),
             ..RoomCallControl::bare(RoomCallAction::Join, &self.room, &call_id, 0)
         })
     }
@@ -518,7 +523,6 @@ impl RoomCall {
         self.waiting = None;
         if self.call_id.is_none() {
             self.call_id = Some(new_call_id());
-            self.auto_close = self.room_auto_close;
         }
         self.joined = Some(local);
         self.since = now_ms;
@@ -594,6 +598,12 @@ impl RoomCall {
             }
         }
         (now_ms.saturating_sub(self.last_refresh_ms) >= REFRESH_MS).then_some(true)
+    }
+
+    /// The group's policy says when the call is over: an empty one may be now.
+    pub fn set_close(&mut self, close: Close) -> Vec<Effect> {
+        self.close = close;
+        self.end_if_empty()
     }
 
     /// The room's members changed: drop whoever `stays` refuses, and stop
@@ -743,6 +753,14 @@ impl RoomCall {
         // Heard from: no longer probed (a join re-adds it, a leave ends it).
         self.lost.remove(sender);
         self.needs_update.remove(sender);
+        if control.action == RoomCallAction::Join && !policy::follows(&control.needs) {
+            // They follow something this build doesn't: not a member, or no
+            // longer one.
+            self.receive_unfit(sender, control, Behind::Us, now_ms);
+            let mut effects = self.remove(sender);
+            effects.extend(self.end_if_empty());
+            return effects;
+        }
         match control.action {
             RoomCallAction::Join => self.receive_join(sender, control, now_ms),
             RoomCallAction::Leave => {
@@ -762,14 +780,11 @@ impl RoomCall {
 
     fn receive_join(&mut self, sender: &str, control: &RoomCallControl, now_ms: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let adopt = |call: &mut Self| {
-            call.call_id = Some(control.call_id.clone());
-            if let Some(auto_close) = control.auto_close {
-                call.auto_close = auto_close;
-            }
-        };
+        let adopt = |call: &mut Self| call.call_id = Some(control.call_id.clone());
         match self.call_id.clone() {
             None => adopt(self),
+            // Open and empty here: nobody holds on to it, so theirs is the call.
+            Some(_) if self.people() == 0 => adopt(self),
             Some(mine) if mine == control.call_id => {}
             Some(mine) if control.call_id < mine => {
                 // Glare, and theirs wins: move to it and re-announce, unless
@@ -881,9 +896,8 @@ impl RoomCall {
     }
 
     fn end_if_empty(&mut self) -> Vec<Effect> {
-        if self.auto_close && self.joined.is_none() && self.members.is_empty() && self.call_id.is_some() {
+        if self.close == Close::Empty && self.people() == 0 && self.call_id.is_some() {
             self.call_id = None;
-            self.auto_close = self.room_auto_close;
             return vec![Effect::Ended];
         }
         Vec::new()
@@ -907,7 +921,7 @@ mod tests {
             addr: Some("{\"id\":\"x\"}".into()),
             audio_codec: Some("liquid".into()),
             reply: true,
-            auto_close: Some(false),
+            needs: vec!["sends".into(), "later".into()],
         };
         let text = control.encode();
         assert!(is_room_call_control(&text));
@@ -956,10 +970,47 @@ mod tests {
             .unwrap_or_else(|| panic!("no room send in {effects:?}"))
     }
 
+    fn join_of(who: &str, call_id: &str, seq: u64, needs: &[&str]) -> RoomCallControl {
+        let mut join = RoomCallControl::bare(RoomCallAction::Join, "r", call_id, seq);
+        join.ticket = Some(format!("ilv1:{who}"));
+        join.needs = needs.iter().map(|name| (*name).into()).collect();
+        join
+    }
+
+    /// Someone whose calls follow what this build doesn't know is no member:
+    /// not played, not let in, and their call id moves nobody. A member who
+    /// begins to is no longer one.
+    #[test]
+    fn a_join_that_needs_more_than_this_build_knows_is_no_member() {
+        let mut call = RoomCall::new("r", "me", Close::Empty);
+        call.join(local("me"), 1, || "c5".into());
+        assert_eq!(call.receive("bob", &join_of("bob", "c1", 1, &["later"]), 2), []);
+        assert_eq!((call.people(), call.call_id.as_deref()), (1, Some("c5")));
+        assert_eq!(call.needs_update()["bob"], Behind::Us);
+        call.receive("bob", &join_of("bob", "c5", 2, &[]), 3);
+        assert_eq!((call.people(), call.needs_update().len()), (2, 0));
+        let effects = call.receive("bob", &join_of("bob", "c5", 3, &["later"]), 4);
+        assert_eq!(effects, [Effect::Unsubscribe("bob".into())]);
+        assert_eq!((call.people(), call.needs_update()["bob"]), (1, Behind::Us));
+    }
+
+    /// Open and empty here while someone who lost it (a restart) starts
+    /// another: theirs is the call, whichever id is smaller. Ignored, it did
+    /// not show here until this side joined.
+    #[test]
+    fn an_empty_call_gives_way_to_one_with_people() {
+        let mut call = RoomCall::new("r", "me", Close::Never);
+        call.join(local("me"), 1, || "c1".into());
+        call.leave(2);
+        assert_eq!(call.call_id.as_deref(), Some("c1"), "open and empty");
+        call.receive("bob", &join_of("bob", "c9", 1, &[]), 3);
+        assert_eq!((call.people(), call.call_id.as_deref()), (1, Some("c9")));
+    }
+
     #[test]
     fn a_join_delayed_behind_its_leave_is_ignored() {
-        let mut b = RoomCall::new("r", "me", true);
-        let mut a = RoomCall::new("r", "me", true);
+        let mut b = RoomCall::new("r", "me", Close::Empty);
+        let mut a = RoomCall::new("r", "me", Close::Empty);
         let join = sent(&a.join(local("a"), 1_000, || "c1".into()));
         let leave = sent(&a.leave(2_000));
         b.receive("a", &leave, 2_100);
@@ -972,8 +1023,8 @@ mod tests {
     /// is. The same media again is nothing.
     #[test]
     fn joining_again_with_new_media_replaces_the_old() {
-        let mut a = RoomCall::new("r", "a", false);
-        let mut b = RoomCall::new("r", "b", false);
+        let mut a = RoomCall::new("r", "a", Close::Never);
+        let mut b = RoomCall::new("r", "b", Close::Never);
         b.join(local("b"), 500, || "c1".into());
         let first = sent(&a.join(local("a1"), 1_000, || "c1".into()));
         b.receive("a", &first, 1_100);
@@ -1007,7 +1058,7 @@ mod tests {
     /// minutes; another member's glare still counts, and so does its own later.
     #[test]
     fn a_member_cannot_keep_moving_the_call() {
-        let mut call = RoomCall::new("r", "me", false);
+        let mut call = RoomCall::new("r", "me", Close::Never);
         call.join(local("me"), 1_000, || "c9".into());
         let mut seq = 0;
         let mut join = |call: &mut RoomCall, sender: &str, id: &str, now_ms: u64| {
@@ -1039,8 +1090,8 @@ mod tests {
 
     #[test]
     fn the_call_counts_what_it_heard_and_sent() {
-        let mut b = RoomCall::new("r", "b", false);
-        let mut a = RoomCall::new("r", "a", false);
+        let mut b = RoomCall::new("r", "b", Close::Never);
+        let mut a = RoomCall::new("r", "a", Close::Never);
         b.join(local("b"), 0, || "c1".into());
         let join = sent(&a.join(local("a"), 0, || "c1".into()));
         b.receive("a", &join, 10);
@@ -1068,8 +1119,8 @@ mod tests {
 
     #[test]
     fn a_silent_member_expires_and_a_refresh_brings_it_back() {
-        let mut b = RoomCall::new("r", "me", false);
-        let mut a = RoomCall::new("r", "me", false);
+        let mut b = RoomCall::new("r", "me", Close::Never);
+        let mut a = RoomCall::new("r", "me", Close::Never);
         let join = sent(&a.join(local("a"), 0, || "c1".into()));
         b.receive("a", &join, 10);
         assert_eq!(b.members.len(), 1);
@@ -1089,7 +1140,7 @@ mod tests {
 
     #[test]
     fn the_first_minute_re_announces_then_refreshes_slowly() {
-        let mut a = RoomCall::new("r", "a", false);
+        let mut a = RoomCall::new("r", "a", Close::Never);
         a.join(local("a"), 0, || "c1".into());
         let mut sends = Vec::new();
         for now in (1_000..=420_000).step_by(1_000) {
@@ -1116,8 +1167,8 @@ mod tests {
 
     #[test]
     fn a_member_lost_by_media_is_probed_and_comes_back() {
-        let mut a = RoomCall::new("r", "a", false);
-        let mut b = RoomCall::new("r", "b", false);
+        let mut a = RoomCall::new("r", "a", Close::Never);
+        let mut b = RoomCall::new("r", "b", Close::Never);
         b.join(local("b"), 0, || "c1".into());
         let join = sent(&a.join(local("a"), 0, || "c1".into()));
         b.receive("a", &join, 10);
@@ -1140,8 +1191,8 @@ mod tests {
 
     #[test]
     fn a_dead_member_is_probed_until_expiry_then_forgotten() {
-        let mut a = RoomCall::new("r", "a", false);
-        let mut b = RoomCall::new("r", "b", false);
+        let mut a = RoomCall::new("r", "a", Close::Never);
+        let mut b = RoomCall::new("r", "b", Close::Never);
         b.join(local("b"), 0, || "c1".into());
         let join = sent(&a.join(local("a"), 0, || "c1".into()));
         b.receive("a", &join, 10);
@@ -1163,7 +1214,7 @@ mod tests {
 
     #[test]
     fn the_cap_keeps_the_twelve_earliest() {
-        let mut me = RoomCall::new("r", "me", true);
+        let mut me = RoomCall::new("r", "me", Close::Empty);
         me.join(local("me"), 5_000, || "c1".into());
         for i in 0..12u64 {
             let control = RoomCallControl {
@@ -1193,13 +1244,13 @@ mod tests {
     /// sender's last `seq` is remembered.
     #[test]
     fn a_call_is_idle_only_with_nothing_to_keep() {
-        let mut call = RoomCall::new("room", "me", true);
+        let mut call = RoomCall::new("room", "me", Close::Empty);
         assert!(call.is_idle());
         call.join(local("me"), 1_000, || "call-1".into());
         assert!(!call.is_idle(), "in the call");
         call.leave(2_000);
-        assert!(call.is_idle(), "left an auto-close call alone: the session ended");
-        let mut kept = RoomCall::new("room", "me", false);
+        assert!(call.is_idle(), "left alone: the session ended");
+        let mut kept = RoomCall::new("room", "me", Close::Never);
         kept.join(local("me"), 1_000, || "call-2".into());
         kept.leave(2_000);
         assert!(!kept.is_idle(), "a room whose session stays");

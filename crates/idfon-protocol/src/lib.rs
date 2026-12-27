@@ -11,6 +11,7 @@ pub mod from;
 pub mod intro;
 pub mod level;
 pub mod live_control;
+pub mod policy;
 pub mod room_call;
 pub mod rpc;
 pub mod speech;
@@ -1074,25 +1075,15 @@ pub struct Room {
     /// P6: optional repo address for a project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// `call.auto_close`: a group call ends when its last member leaves
-    /// (`None` means the default, on). Off keeps the empty session open.
-    /// Local until room admins share settings;
-    /// a session follows its starter's value (`room_call`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_auto_close: Option<bool>,
+    /// What its group calls follow ([`policy`]). A group's members share it.
+    #[serde(default, skip_serializing_if = "policy::Shared::is_empty")]
+    pub policies: policy::Shared,
     /// A group's photo, as a tag of its bytes (fetch with `room.photo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo: Option<String>,
     /// A group: this identity's account id in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub me: Option<String>,
-}
-
-impl Room {
-    /// The room's `call.auto_close`, defaulting to on.
-    pub fn call_auto_close(&self) -> bool {
-        self.call_auto_close.unwrap_or(true)
-    }
 }
 
 fn default_room_kind() -> String {

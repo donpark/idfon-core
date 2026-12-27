@@ -582,14 +582,16 @@ payload=<base64 of the JSON below>
  "name":    {"n": 3, "by": "<account id>", "v": "Weekend"},
  "details": {"n": 1, "by": "<account id>", "v": {"kind": "group", "icon": "⛵", "repo": "…"}},
  "photo":   {"n": 0, "by": "", "v": ""},
+ "policies": {"close": {"n": 4, "by": "<account id>", "v": "never"}},
  "people":  {"<account id>": {"n": 2, "by": "<account id>", "in": true,
              "card": {"n": 1, "name": "Ann", "endpoint_id": "…", "endpoint_addr": "…", "device_set": "d1.…"}}}}
 ```
 
 - One fact each for the name (`v` null: none), the details (`kind` is
   `group` or `project`; `icon`, `repo` optional), the photo (`v`: a square JPEG
-  in base64, at most 64 KiB of text; empty: none), and every person who is or
-  was in the group (`in` false: taken out, or left when `by` is that person).
+  in base64, at most 64 KiB of text; empty: none), the policies of its calls
+  (below; left out until someone sets one), and every person who is or was in
+  the group (`in` false: taken out, or left when `by` is that person).
 - `n`, `by`: the fact's stamp. A change sets `n` to one above the highest `n`
   in the sender's copy. `n` 0 with an empty `by` is a fact nobody stated (a
   room from before group state).
@@ -604,16 +606,33 @@ payload=<base64 of the JSON below>
   completes, and an "out" goes alone (`GroupState::only`).
 - Bounds: 512 people in all, in or out (past it nobody new is taken, and
   nobody held is dropped), 512 KiB as text, ids 128 bytes as JSON writes them,
-  the name 256, a card 8 KiB. A state past any is not read. Nobody new is
-  taken either, and no larger card, once the people take what the largest
-  photo, name and details leave of the 512 KiB (`MAX_PEOPLE_BYTES`): a copy
-  can always be sent. That comes first: about 470 people with one device and
-  a relay address each, 330 with three devices and direct addresses. At that
-  bound the cards of people who are out are dropped to make room.
+  the name 256, a card 8 KiB, the policies 8 KiB in all, each counted as its
+  key and value in JSON and 192 more (`MAX_POLICIES_BYTES`). A state past any
+  is not read, so a build can't raise one while others with the old bound are
+  in use. Nobody new is taken either, and no larger card, once the people take
+  what the largest photo, name, details and policies leave of the 512 KiB
+  (`MAX_PEOPLE_BYTES`): a copy can always be sent. That comes first: about 460
+  people with one device and a relay address each, 320 with three devices and
+  direct addresses. At that bound the cards of people who are out are dropped
+  to make room.
 - `idfon_core::group` (`GroupState`) is the reference: `decode`, `merge`,
   `encode`, `digest`, `brings_back`, `disowned`, `only`. A client without a
   daemon (an agent's holder) uses it directly and follows "Who is believed"
   and "Healing" below.
+
+**Policies.** What the group's calls follow, `key` to `value`
+(`idfon_protocol::policy`), a fact each: changing one leaves the others as they
+are, and one that is cleared keeps an empty value. Key and value are text. A
+build passes on the ones it doesn't know and otherwise ignores them.
+
+| key | values | without it |
+|---|---|---|
+| `close` | `empty`: a call ends when its last member leaves. `never`: it stays open empty, and a later join re-enters it | `empty` |
+
+A policy that isn't safe to ignore is named by the joins of those who follow
+it: `needs=a,b` on `IDFON-LIVE/1` `action=join`. Someone whose join names one
+this build doesn't follow is no member of the call here, and is listed in its
+`needs_update` as `us`. No policy needs that yet.
 
 **Who is believed.** A device that holds the group merges a state only from a
 sender who is in, in its own copy. A device that does not hold it takes a
@@ -658,10 +677,10 @@ member who is not a peer.
 
 | method | params | result |
 |---|---|---|
-| `room.create` | `{ id?, name?, members?: [peer ref], kind?, icon?, repo?, call_auto_close? }` | `{ room }`. For a group id: you and `members` are in; the state goes to them. `kind` defaults to `group` for a group id |
+| `room.create` | `{ id?, name?, members?: [peer ref], kind?, icon?, repo?, policies? }` | `{ room }`. For a group id: you and `members` are in; the state goes to them. `kind` defaults to `group` for a group id |
 | `room.add` | `{ room, members: [peer ref], via_link? }` | `{ room, added: [account id] }`. Each must be a peer of the group's identity. Someone already in is not added again: the state is sent to them once more. `via_link: true` refuses (`capability_denied`, "taken out of the group") someone another member took out; one who left may come back. Past 512 people: `invalid_request`, "the group has had too many people"; more than fit in a message (from about 330, see Bounds): "the group is too large to send" |
 | `room.remove` | `{ room, member: peer ref }` | `{ room }`. Not in the group: nothing changes |
-| `room.update` | `{ room, name?, icon?, repo?, kind?, call_auto_close? }` | `{ room }`. An empty `name`, `icon` or `repo` clears it. `members` is refused for a group (`room.add`, `room.remove`); for other rooms it works as before. `call_auto_close` stays local |
+| `room.update` | `{ room, name?, icon?, repo?, kind?, policies? }` | `{ room }`. An empty `name`, `icon` or `repo` clears it. `members` is refused for a group (`room.add`, `room.remove`); for other rooms it works as before. `policies`: those to change, an empty value clears one; one this build doesn't know is refused |
 | `room.photo.set` | `{ room, photo }` | `{ room }`. `photo`: base64 JPEG, at most 64 KiB of text; `""` removes it |
 | `room.photo` | `{ room }` | `{ photo, by }`: the base64 JPEG, `""` when none; who set it |
 | `room.leave` | `{ room }` | `{ removed }`. For a group: the others are told first, then it is gone here |
@@ -686,7 +705,7 @@ only, and `"blocked": true`.
 | event | data |
 |---|---|
 | `room.created` | `{ "room": Room, "me": id, "changes": [Change] }`. You made the group, or were added: then `changes` has `{"kind":"added","member": me,"by": …}` |
-| `room.updated` | `{ "room": Room, "me": id, "changes": [Change] }`. Yours and everyone's alike; `changes` is empty for a local-only change (`call_auto_close`) |
+| `room.updated` | `{ "room": Room, "me": id, "changes": [Change] }`. Yours and everyone's alike |
 | `room.left` | `{ "room": "<id>", "identity": "…", "me": id, "by": id, "reason": "left" \| "removed" }`. The group is gone from this device. `left`: you left (`by` is you), here or on another device of yours, or the daemon left for you (see `disowned`) |
 | `peer.blocked`, `peer.unblocked` | `{ "peer_id": "…" }` |
 
@@ -696,6 +715,7 @@ only, and `"blocked": true`.
 {"kind": "renamed", "name": "Weekend", "by": "<id>"}        // name null: cleared
 {"kind": "details", "by": "<id>"}
 {"kind": "photo",   "by": "<id>", "removed": false}
+{"kind": "policy",  "key": "close", "by": "<id>"}
 {"kind": "added",   "member": "<id>", "by": "<id>"}
 {"kind": "removed", "member": "<id>", "by": "<id>"}
 {"kind": "left",    "member": "<id>"}
@@ -709,7 +729,7 @@ who are not contacts are there, `group_only`); `me` is "You".
 #### What the daemon does by itself
 
 - Reads `IDFON-GROUP/2`, merges it, and keeps the room in step (`Room.name`,
-  `kind`, `icon`, `repo`, `members`).
+  `kind`, `icon`, `repo`, `policies`, `members`).
 - Makes a peer of each member it doesn't know, from their card (`group_only`;
   named by the card, with their short id when a contact has that name), and
   grants them `message.send` and `message.receive` for that group. A member

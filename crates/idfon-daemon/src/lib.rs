@@ -6577,10 +6577,11 @@ fn room_create(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
     let kind = request_text(&request.params, "kind").unwrap_or_else(|| "project".into());
     let icon = request_text(&request.params, "icon");
     let repo = request_text(&request.params, "repo");
-    let call_auto_close = request
-        .params
-        .get("call_auto_close")
-        .and_then(serde_json::Value::as_bool);
+    let mut policies = idfon_protocol::policy::Shared::new();
+    match groups::policies_of(request) {
+        Ok(changed) => idfon_protocol::policy::change(&mut policies, changed),
+        Err(response) => return response,
+    }
     let member_refs: Vec<String> = request
         .params
         .get("members")
@@ -6632,7 +6633,7 @@ fn room_create(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
         kind,
         icon,
         repo,
-        call_auto_close,
+        policies,
         photo: None,
         me: None,
     };
@@ -6809,6 +6810,12 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
             false,
         );
     };
+    let policies = room.policies.clone();
+    match groups::policies_of(request) {
+        Ok(changed) => idfon_protocol::policy::change(&mut room.policies, changed),
+        Err(response) => return response,
+    }
+    let policies_changed = policies != room.policies;
     if let Some(name) = request_text(&request.params, "name") {
         room.name = (!name.is_empty()).then_some(name);
     }
@@ -6832,8 +6839,8 @@ fn room_update(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<&
         "room.updated",
         serde_json::json!({"room": room}),
     );
-    if members_changed {
-        room_calls::members_changed(&mut state, &room);
+    if members_changed || policies_changed {
+        room_calls::room_changed(&mut state, &room);
     }
     // The change holds from here on, saved or not; a member taken out who
     // would be back after a restart must not be answered as gone.
@@ -23564,7 +23571,7 @@ mod tests {
         route();
         assert_eq!(members_of(0), ids(&[2]));
         assert_eq!(members_of(2), ids(&[0]));
-        // a and c leave: auto-close ends the session for everyone.
+        // a and c leave: the empty session ends for everyone.
         rpc(&nodes[0], "room.call.leave", serde_json::json!({"room": "r_call"}));
         route();
         rpc(&nodes[2], "room.call.leave", serde_json::json!({"room": "r_call"}));

@@ -435,9 +435,10 @@ methods! {
         pub name: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub members: Vec<String>,
-        /// `false` keeps a group call open when its last member leaves.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub call_auto_close: Option<bool>,
+        /// What its group calls follow: `close=never` keeps one open when its
+        /// last member leaves.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub policies: BTreeMap<String, String>,
         /// A group: capability tickets by the account id that issued each;
         /// one goes on the group's states to that member only.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -465,8 +466,9 @@ methods! {
         pub repo: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub kind: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub call_auto_close: Option<bool>,
+        /// Those to change; an empty value clears one.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub policies: BTreeMap<String, String>,
     }
     "room.photo" => RoomPhoto { pub room: String }
     // `photo`: base64, empty to clear.

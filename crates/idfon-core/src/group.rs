@@ -3,10 +3,10 @@
 //!
 //! No server holds a group: every member's device keeps a copy and sends the
 //! whole of it (`IDFON-GROUP/2`) when it changes something. The state is a set
-//! of facts: the name, the details, the photo, and one fact per person who was
-//! ever in the group (in or out). Each fact has its own stamp, a count and
-//! its author; a change stamps only the fact it changes, one above the
-//! highest count its device has seen in the group.
+//! of facts: the name, the details, the photo, one per policy of its calls,
+//! and one per person who was ever in the group (in or out). Each fact has
+//! its own stamp, a count and its author; a change stamps only the fact it
+//! changes, one above the highest count its device has seen in the group.
 //!
 //! [`GroupState::merge`] keeps, fact by fact, the greater of two under one
 //! total order: the higher count; for a person, out before in; then the
@@ -34,11 +34,15 @@ const MAX_ID_BYTES: usize = 128;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_REPO_BYTES: usize = 512;
 const MAX_CARD_BYTES: usize = 8 * 1024;
+/// The policies in all ([`policy_bytes`]). Every build in use has to agree:
+/// one that allows fewer doesn't read the state of one that allows more.
+const MAX_POLICIES_BYTES: usize = 8 * 1024;
 /// What the people of a state may take of it ([`people_bytes`]): the rest is
-/// for the largest photo, name and details. So whatever was merged, a device
-/// can still send its copy, and every change made to it: someone taken out,
-/// or its own leaving.
-const MAX_PEOPLE_BYTES: usize = (MAX_TEXT_BYTES - HEADER.len() - PAYLOAD.len()) / 4 * 3 - MAX_PHOTO_BYTES - 8 * 1024;
+/// for the largest photo, name, details and policies. So whatever was
+/// merged, a device can still send its copy, and every change made to it:
+/// someone taken out, or its own leaving.
+const MAX_PEOPLE_BYTES: usize =
+    (MAX_TEXT_BYTES - HEADER.len() - PAYLOAD.len()) / 4 * 3 - MAX_PHOTO_BYTES - MAX_POLICIES_BYTES - 8 * 1024;
 const PAYLOAD: &str = "\npayload=";
 
 /// The highest count a fact may have at `unix_secs`: it grows with time, so
@@ -58,7 +62,7 @@ pub struct Stamp {
     pub by: String,
 }
 
-/// The name, the details or the photo.
+/// The name, the details, the photo or a policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Fact<T> {
     #[serde(flatten)]
@@ -116,6 +120,7 @@ pub enum Change {
     Renamed { name: Option<String>, by: String },
     Details { by: String },
     Photo { by: String, removed: bool },
+    Policy { key: String, by: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -139,6 +144,11 @@ pub struct GroupState {
     /// A small square JPEG in base64; empty: none.
     #[serde(default)]
     pub photo: Fact<String>,
+    /// What the group's calls follow (idfon-protocol `policy`), a fact each:
+    /// whoever changes one can't undo another it hasn't heard of. A value is
+    /// empty once cleared.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub policies: BTreeMap<String, Fact<String>>,
     /// By account id.
     #[serde(default)]
     pub people: BTreeMap<String, Person>,
@@ -195,6 +205,15 @@ fn people_bytes(people: &BTreeMap<String, Person>) -> usize {
     people.iter().map(|(id, person)| person_bytes(id, &person.card)).sum()
 }
 
+/// The same for a policy.
+fn policy_bytes(key: &str, value: &str) -> usize {
+    bytes(&key).len() + bytes(&value).len() + MAX_ID_BYTES + 64
+}
+
+fn policies_bytes(policies: &BTreeMap<String, Fact<String>>) -> usize {
+    policies.iter().map(|(key, fact)| policy_bytes(key, &fact.v)).sum()
+}
+
 #[allow(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's skip_serializing_if passes a reference"
@@ -242,7 +261,9 @@ impl GroupState {
     /// The highest count in this copy.
     pub fn max_count(&self) -> u64 {
         let people = self.people.values().map(|person| person.stamp.n).max().unwrap_or(0);
+        let policies = self.policies.values().map(|fact| fact.stamp.n).max().unwrap_or(0);
         people
+            .max(policies)
             .max(self.name.stamp.n)
             .max(self.details.stamp.n)
             .max(self.photo.stamp.n)
@@ -310,6 +331,44 @@ impl GroupState {
             v: photo,
         };
         Ok(vec![Change::Photo { by: by.into(), removed }])
+    }
+
+    /// The policies in force, key to value.
+    pub fn policies(&self) -> BTreeMap<String, String> {
+        let set = self.policies.iter().filter(|(_, fact)| !fact.v.is_empty());
+        set.map(|(key, fact)| (key.clone(), fact.v.clone())).collect()
+    }
+
+    /// Changes these policies and no others. An empty value clears one.
+    pub fn set_policies(&mut self, by: &str, changed: &BTreeMap<String, String>) -> Result<Vec<Change>, Refused> {
+        let mut changes = Vec::new();
+        for (key, value) in changed {
+            let fact = Fact {
+                stamp: self.next(by),
+                v: value.clone(),
+            };
+            if !self.fits_policy(key, &fact) {
+                return Err(Refused::TooLong);
+            }
+            changes.extend(self.take_policy(key, fact));
+        }
+        Ok(changes)
+    }
+
+    fn fits_policy(&self, key: &str, fact: &Fact<String>) -> bool {
+        let held = self.policies.get(key).map_or(0, |held| policy_bytes(key, &held.v));
+        policies_bytes(&self.policies) - held + policy_bytes(key, &fact.v) <= MAX_POLICIES_BYTES
+    }
+
+    /// `fact` is what this copy says from now on. What changed, if anything.
+    fn take_policy(&mut self, key: &str, fact: Fact<String>) -> Option<Change> {
+        let held = self.policies.get(key).map_or("", |held| &held.v);
+        let changed = (held != fact.v).then(|| Change::Policy {
+            key: key.into(),
+            by: fact.stamp.by.clone(),
+        });
+        self.policies.insert(key.into(), fact);
+        changed
     }
 
     /// Drops the cards of people who are out, to make room. Such a card is
@@ -480,6 +539,14 @@ impl GroupState {
             }
             self.photo = theirs.photo.clone();
         }
+        let unset = Fact::default();
+        for (key, fact) in &theirs.policies {
+            let news = fact.beats(self.policies.get(key).unwrap_or(&unset));
+            // Full: those held stay, as with the people below.
+            if fact.stamp.n <= ceiling && news && self.fits_policy(key, fact) {
+                changes.extend(self.take_policy(key, fact.clone()));
+            }
+        }
         // Near the bound the cards of people who are out make room, theirs too.
         let tight = people_bytes(&self.people) + self.news_bytes(theirs) > MAX_PEOPLE_BYTES;
         if tight {
@@ -570,11 +637,13 @@ impl GroupState {
 
     fn fits(&self) -> bool {
         let stamps = [&self.name.stamp, &self.details.stamp, &self.photo.stamp];
+        let policies = self.policies.values().map(|fact| &fact.stamp);
         fits_id(&self.id)
-            && stamps.iter().all(|stamp| fits_author(&stamp.by))
+            && stamps.into_iter().chain(policies).all(|stamp| fits_author(&stamp.by))
             && self.name.v.as_ref().is_none_or(|name| name.len() <= MAX_NAME_BYTES)
             && fits_details(&self.details.v)
             && fits_photo(&self.photo.v)
+            && policies_bytes(&self.policies) <= MAX_POLICIES_BYTES
             && self.people.len() <= MAX_PEOPLE
             && self.people.iter().all(|(id, person)| {
                 fits_id(id) && fits_author(&person.stamp.by) && bytes(&person.card).len() <= MAX_CARD_BYTES
@@ -731,7 +800,7 @@ mod tests {
                 if let Some(copy) = devices[at].copy.as_mut() {
                     let other = ids[rng.below(count)].clone();
                     let before = copy.clone();
-                    match rng.below(8) {
+                    match rng.below(9) {
                         0 => drop(copy.set_name(&me, Some(format!("name-{}", rng.below(5))))),
                         1 => drop(copy.set_photo(&me, format!("photo-{}", rng.below(3)))),
                         2 => {
@@ -744,6 +813,11 @@ mod tests {
                         }
                         3 | 4 => drop(copy.put_in(&me, &other, card(&other))),
                         5 => drop(copy.take_out(&me, &other)),
+                        8 => {
+                            let value = ["", "a", "b"][rng.below(3)];
+                            let policies = [(format!("p{}", rng.below(2)), value.into())].into();
+                            drop(copy.set_policies(&me, &policies));
+                        }
                         6 => drop(copy.restate_card(&me, card(&format!("{me}-{}", rng.below(4))))),
                         _ => drop(copy.take_out(&me, &me)),
                     }
@@ -859,6 +933,40 @@ mod tests {
                 "lossy={lossy}: {apart} of {together} ended apart"
             );
         }
+    }
+
+    /// Someone who hasn't heard of a policy, or whose build is from before
+    /// them all and drops them from its copy, takes none from the others,
+    /// whatever they change next. And a group without any is, byte for byte,
+    /// what those builds hold: they agree on its digest.
+    #[test]
+    fn who_does_not_know_a_policy_cannot_erase_it() {
+        let mut new = GroupState::default();
+        new.put_in("ann", "ann", card("ann")).unwrap();
+        new.put_in("ann", "bob", card("bob")).unwrap();
+        let mut json = serde_json::to_value(&new).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("policies").is_none());
+        let mut old: GroupState = serde_json::from_value(json).unwrap();
+        let policy = |key: &str, value: &str| BTreeMap::from([(key.to_owned(), value.to_owned())]);
+        let mut unaware = new.clone();
+        new.set_policies("ann", &policy("later", "x")).unwrap();
+        old.set_photo("bob", "photo".into()).unwrap();
+        new.merge(&old, CEILING);
+        assert_eq!((new.policies(), new.photo.v.as_str()), (policy("later", "x"), "photo"));
+
+        for value in ["empty", "never"] {
+            unaware.set_policies("bob", &policy("close", value)).unwrap();
+        }
+        assert!(unaware.max_count() > new.max_count(), "bob's is the greater stamp");
+        let mut merged = new.clone();
+        merged.merge(&unaware, CEILING);
+        unaware.merge(&new, CEILING);
+        assert_eq!(merged.digest(), unaware.digest());
+        assert_eq!(merged.policies().len(), 2);
+        // Cleared, it stays so whoever still has it.
+        merged.set_policies("ann", &policy("later", "")).unwrap();
+        merged.merge(&new, CEILING);
+        assert_eq!(merged.policies(), policy("close", "never"));
     }
 
     /// Put back by someone who is then taken out, before any other member
@@ -1020,6 +1128,13 @@ mod tests {
                     stamp: theirs.next(&by),
                     v: long(rng, MAX_PHOTO_BYTES),
                 };
+                for index in 0..rng.below(40) {
+                    let policy = Fact {
+                        stamp: theirs.next(&by),
+                        v: long(rng, 100),
+                    };
+                    theirs.policies.insert(format!("p{turn}-{index}"), policy);
+                }
                 let count = rng.below(MAX_PEOPLE);
                 let each = 340_000 / (count + 1);
                 for index in 0..count {
@@ -1057,6 +1172,12 @@ mod tests {
             drop(ours.put_in("ann", "dee", card(&"d".repeat(4000))));
             ours.restate_card("ann", card(&"a".repeat(4000)));
             ours.set_photo("ann", "p".repeat(MAX_PHOTO_BYTES)).unwrap();
+            for index in 0..MAX_POLICIES_BYTES {
+                let policy = [(format!("o{index}"), "o".into())].into();
+                if ours.set_policies(&by, &policy).is_err() {
+                    break;
+                }
+            }
             for id in ours.people.keys().cloned().collect::<Vec<_>>() {
                 ours.take_out(&by, &id);
             }

@@ -16,7 +16,8 @@
 //! 3. Nobody lists a member who is not in the call (no ghosts), observers included.
 //! 4. Nobody who wants in is left out, unless the call is full.
 //! 5. At most 12 people are in the call.
-//! 6. With auto-close, an empty room has no session anywhere.
+//! 6. Unless the group keeps its call open, an empty room has no session
+//!    anywhere.
 //!
 //! Randomized runs are seeded; a failure prints its seed, scenario and trace.
 //! `ROOM_CALL_SIM_RUNS` sets how many random runs (default 2000);
@@ -25,6 +26,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
+use idfon_protocol::policy::Close;
 use idfon_protocol::room_call::{
     Effect, LocalJoin, Refusal, RoomCall, RoomCallControl, EXPIRE_MS, MAX_CALL_MEMBERS, PROBE_MS, REFRESH_MS,
 };
@@ -67,6 +69,8 @@ enum Act {
     Crash,
     /// Come back with fresh state; re-join if it wanted in.
     Restart,
+    /// The group's `close` policy reaches this member.
+    Learn(Close),
 }
 
 #[derive(Clone, Debug)]
@@ -81,7 +85,7 @@ struct Partition {
 struct Scenario {
     name: String,
     members: usize,
-    auto_close: bool,
+    close: Close,
     latency_ms: (u64, u64),
     loss: f64,
     duplicate: f64,
@@ -105,7 +109,7 @@ impl Scenario {
         Self {
             name: name.into(),
             members,
-            auto_close: true,
+            close: Close::Empty,
             latency_ms: (10, 200),
             loss: 0.0,
             duplicate: 0.0,
@@ -128,6 +132,8 @@ struct Member {
     playing: BTreeSet<String>,
     view: BTreeSet<usize>,
     next_call: u64,
+    /// The group's policy, as this member has it.
+    close: Close,
     /// This member's clock: sim time plus this (never below zero).
     clock_offset: i64,
 }
@@ -161,7 +167,7 @@ impl<'a> Sim<'a> {
         let members = (0..sc.members)
             .map(|i| Member {
                 id: name(i),
-                call: RoomCall::new(ROOM, name(i), sc.auto_close),
+                call: RoomCall::new(ROOM, name(i), sc.close),
                 alive: true,
                 wants_in: false,
                 playing: BTreeSet::new(),
@@ -171,6 +177,7 @@ impl<'a> Sim<'a> {
                     .map(|v| v[i].clone())
                     .unwrap_or_else(|| (0..sc.members).collect()),
                 next_call: 0,
+                close: sc.close,
                 clock_offset: 0,
             })
             .collect::<Vec<_>>();
@@ -367,6 +374,14 @@ impl<'a> Sim<'a> {
                                 }
                             }
                         }
+                        Act::Learn(close) => {
+                            // Down, it learns it when it is back.
+                            self.members[who].close = close;
+                            if self.members[who].alive {
+                                let effects = self.members[who].call.set_close(close);
+                                self.apply(who, effects);
+                            }
+                        }
                         Act::Restart => {
                             if self.members[who].alive {
                                 continue;
@@ -376,7 +391,7 @@ impl<'a> Sim<'a> {
                             let member = &mut self.members[who];
                             member.clock_offset += delta;
                             member.alive = true;
-                            member.call = RoomCall::new(ROOM, name(who), self.sc.auto_close);
+                            member.call = RoomCall::new(ROOM, name(who), member.close);
                             if member.wants_in {
                                 self.join(who);
                             }
@@ -484,11 +499,8 @@ impl<'a> Sim<'a> {
                     problems.push(format!("{} wants in but is out (refused {:?})", m.id, m.call.refused));
                 }
             }
-            if reachable.is_empty() && self.sc.auto_close && m.call.call_id.is_some() {
-                problems.push(format!(
-                    "{} keeps session {:?} in an empty auto-close room",
-                    m.id, m.call.call_id
-                ));
+            if reachable.is_empty() && m.close == Close::Empty && m.call.call_id.is_some() {
+                problems.push(format!("{} keeps session {:?} in an empty room", m.id, m.call.call_id));
             }
         }
         if problems.is_empty() {
@@ -526,7 +538,7 @@ fn random_scenario(seed: u64) -> Scenario {
     let mut rng = Rng::new(seed ^ 0xA5A5);
     let members = rng.range(2, 15) as usize;
     let mut sc = Scenario::new("random", members);
-    sc.auto_close = rng.chance(0.7);
+    sc.close = if rng.chance(0.7) { Close::Empty } else { Close::Never };
     sc.latency_ms = (rng.range(1, 50), rng.range(50, 800));
     sc.loss = if rng.chance(0.5) {
         rng.below(25) as f64 / 100.0
@@ -715,7 +727,7 @@ fn the_last_two_leave_together() {
 fn keep_open_room_is_re_entered() {
     let mut sc = Scenario::new("keep open", 3);
     sc.settle_ms = 3_000; // lossless: converges without refresh or expiry
-    sc.auto_close = false;
+    sc.close = Close::Never;
     joins(&mut sc, &[(0, 0), (500, 1)]);
     sc.script.extend([(3_000, 0, Act::Leave), (3_500, 1, Act::Leave)]);
     joins(&mut sc, &[(6_000, 2), (6_500, 0)]);
@@ -732,6 +744,29 @@ fn rejoin_quickly_after_leaving() {
             .push((1_000 + k * 150, 1, if k % 2 == 0 { Act::Leave } else { Act::Join }));
     }
     check(&sc, 11);
+}
+
+/// The same chaos while the group changes its mind about `close`, twice:
+/// each member hears of it at its own time, some while they are down.
+#[test]
+fn random_runs_while_the_close_policy_changes() {
+    let runs: u64 = std::env::var("ROOM_CALL_SIM_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000);
+    let one = std::env::var("ROOM_CALL_SIM_SEED").ok().and_then(|v| v.parse().ok());
+    for seed in one.map_or(0..runs, |seed: u64| seed..seed + 1) {
+        let mut sc = random_scenario(seed);
+        let last = sc.script.iter().map(|(at, _, _)| *at).max().unwrap_or(0);
+        let mut rng = Rng::new(seed ^ 0x5A5A);
+        for who in 0..sc.members {
+            let first = rng.below(last + 1);
+            sc.script.push((first, who, Act::Learn(Close::Never)));
+            sc.script
+                .push((rng.range(first, last + 1), who, Act::Learn(Close::Empty)));
+        }
+        check(&sc, seed);
+    }
 }
 
 #[test]
