@@ -412,9 +412,15 @@ revoked for it or for everything is not "not yet"), is refused with
 `retryable: true` (`unauthorized` or `capability_denied`, "not in this group
 with the sender yet") and not kept, so it waits in the sender's outbox and
 arrives once the invite has. The shape alone decides: the refusal says
-nothing about which groups this identity is in. A blocked sender gets the
-refusal every message of theirs gets, and a group call's controls
-(time-bound) are refused for good as before.
+nothing about which groups this identity is in. A blocked stranger gets the
+same answer, and a group call's controls (time-bound) are refused for good.
+
+**A message from someone being added.** The apps add a contact with
+`peer.add` and grant in calls after it. A message from a known sender who
+was never given a `message.receive` grant is refused with `retryable: true`
+(`capability_denied`), so it waits in the sender's outbox (14 days at most)
+and arrives once the grant is there: a `peer.add` with no grant after it
+keeps their messages waiting. After `access.revoke` the refusal is for good.
 
 Outbound envelopes may carry `introduction` (an introduction token as JSON
 text, unsigned like `trace`): see "Introductions".
@@ -718,8 +724,8 @@ who are not contacts are there, `group_only`); `me` is "You".
   kept with its send only until that ends.
 - Takes at most 128 groups with any one person in them from others' states.
 - Block: a blocked peer's messages, 1:1 and in groups, are acknowledged and
-  dropped (no event; they can't tell); a blocked stranger is refused as
-  before. Their group states still merge and their changes are in `changes`.
+  dropped (no event; they can't tell); a blocked stranger gets the answers
+  any stranger gets, and makes no request. Their group states still merge and their changes are in `changes`.
   In a group call they are not in the roster the app gets, are not sent your
   join, and their request for your audio is refused.
 - Rooms from before: at first load each group room becomes facts at `n` 0

@@ -558,8 +558,9 @@ reach, design the authorization first and add a negative test.
 - **A block holds in the daemon.** One list for every identity: a blocked
   contact's messages are taken and dropped, nothing 1:1 goes to them, and in
   a group call they are off the roster at once. A blocked stranger makes no
-  request, and only the owner adding someone ends a block of theirs, not a
-  group they turn up in. Tests:
+  request and gets the answers any stranger gets, so neither can tell. Only
+  the owner adding someone ends a block of theirs, not a group they turn up
+  in. Tests:
   `a_blocked_stranger_makes_no_request`,
   `a_blocked_person_added_to_a_group_stays_blocked`,
   `adding_someone_ends_their_block`,

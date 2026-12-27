@@ -555,12 +555,24 @@ fn a_blocked_stranger_makes_no_request() {
     let ann = Box::new("group-block-stranger");
     let eve = idfon_core::IdentityKey::generate();
     ann.rpc("peer.block", serde_json::json!({"peer_id": eve.peer_id()}));
-    let answer = ann.hears(&eve, "hello", None, None);
-    assert!(!answer.ok, "{answer:?}");
-    assert_eq!(
-        ann.rpc("request.list", serde_json::json!({}))["requests"],
-        serde_json::json!([])
-    );
+    // A stranger's text is taken, a file isn't: hers get the same answers,
+    // or they tell her of the block.
+    let dan = idfon_core::IdentityKey::generate();
+    for text in ["hello", "IDFON-FILE/1\nticket=x"] {
+        let (blocked, other) = (ann.hears(&eve, text, None, None), ann.hears(&dan, text, None, None));
+        assert_eq!(blocked.ok, other.ok, "{text}: {blocked:?}");
+    }
+    let theirs = |from| {
+        (1..25)
+            .map(|n| ann.hears(from, &format!("text {n}"), None, None).ok)
+            .collect::<Vec<_>>()
+    };
+    let answers = theirs(&dan);
+    assert_eq!((answers[0], answers[23]), (true, false), "a stranger's request is full");
+    assert_eq!(theirs(&eve), answers);
+    let requests = ann.rpc("request.list", serde_json::json!({}))["requests"].clone();
+    assert_eq!(requests.as_array().unwrap().len(), 1);
+    assert_eq!(requests[0]["peer_id"], dan.peer_id());
 }
 
 /// The daemon makes peers of a group's members by itself. That is not the
@@ -576,6 +588,7 @@ fn a_blocked_person_added_to_a_group_stays_blocked() {
         peer_id: eve.peer_id(),
         blocked_at: "0".into(),
         name: None,
+        dropped: 0,
     });
     let mut theirs = ann.held(&room);
     let endpoint = endpoint_of(&eve);

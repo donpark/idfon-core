@@ -214,7 +214,7 @@ pub(super) fn is_blocked(state: &Store, identity: &str, peer: &str) -> bool {
     state
         .blocked_senders
         .iter()
-        .any(|blocked| blocked.peer_id == peer && (blocked.identity == identity || blocked.identity == "*"))
+        .any(|blocked| blocked.is_of(identity, peer))
 }
 
 /// How to reach a peer, for a group's state. Never a name: `Peer.name` is
@@ -1672,6 +1672,7 @@ pub(super) fn block(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
         peer_id: peer.clone(),
         blocked_at: now(),
         name,
+        dropped: 0,
     });
     block_changed(&mut state, &peer, "peer.blocked");
     if let Err(error) = state.save(&state.data_dir) {
@@ -1885,7 +1886,7 @@ fn judge(
     let blocked = is_blocked(state, identity, sender);
     let Some(room) = envelope.conversation.as_deref().filter(|room| is_group_id(room)) else {
         // A blocked contact can't tell: taken, and dropped. (A blocked
-        // stranger is refused as before, further on.)
+        // stranger's is too, further on: `hold_contact_request`.)
         let contact =
             known && !is_group_only(state, identity, sender) && !known_from_groups_only(state, identity, sender);
         if blocked && contact {

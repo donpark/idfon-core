@@ -780,6 +780,7 @@ mod tests {
             peer_id: "bob".into(),
             blocked_at: "0".into(),
             name: None,
+            dropped: 0,
         });
         let me = LocalJoin {
             ticket: "t".into(),
@@ -844,6 +845,7 @@ mod tests {
             peer_id: "bob".into(),
             blocked_at: "0".into(),
             name: None,
+            dropped: 0,
         });
         blocks_changed(&mut state);
         assert_eq!(roster(&state), ["cy"]);

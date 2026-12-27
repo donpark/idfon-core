@@ -745,6 +745,18 @@ struct BlockedSender {
     /// What the app called them, for its list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// Their texts dropped so far, up to `MAX_REQUEST_MESSAGES`: past it they
+    /// are told what a stranger whose request is full is told.
+    #[serde(default)]
+    dropped: usize,
+}
+
+impl BlockedSender {
+    /// Whether this is `identity`'s block of `peer`, its own or every
+    /// identity's (`peer.block`).
+    fn is_of(&self, identity: &str, peer: &str) -> bool {
+        self.peer_id == peer && (self.identity == identity || self.identity == "*")
+    }
 }
 
 /// Finished operations, and duplicate-index entries, kept before the oldest
@@ -8002,7 +8014,13 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             && grant.revoked_at.is_some()
             && (grant.conversation.is_none() || grant.conversation == envelope.conversation)
     });
-    let blocked = !known_peer && groups::is_blocked(&state, &receiving_identity, &envelope.sender.peer_id);
+    // The owner is adding them: the grants follow `peer.add` in calls of their
+    // own, and what they had waiting for us may come in between.
+    let being_added = !state.grants.iter().any(|grant| {
+        grant.identity == receiving_identity
+            && grant.subject == envelope.sender.peer_id
+            && grant.capability == idfon_protocol::Capability::MessageReceive
+    });
     drop(state);
     // A group asks its own state who may write in it, and a blocked
     // contact's message is taken and dropped (docs/protocol.md "Groups").
@@ -8015,12 +8033,8 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     // stranger included, and gains nothing past the checks above: the
     // signature, an endpoint the signer's newest set names (`vouches`),
     // and `adopt`, which moves only the signer's own records and only to a
-    // newer set its key signed. A stranger's is dropped, not held; one this
-    // identity blocked gets the refusal their other messages get.
+    // newer set its key signed. A stranger's is dropped, not held.
     if devices::is_announcement(text) {
-        if blocked {
-            return refuse_unknown_sender(request, &receiving_identity, &envelope, "blocked");
-        }
         return success(
             request,
             serde_json::json!({"message_id": envelope.message_id, "status": "delivered"}),
@@ -8038,7 +8052,8 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             return receive_message(request, store);
         }
         // Someone from a group we haven't been told of yet: they try again.
-        if !blocked && waits_for_its_group(&envelope) {
+        // Blocked too: another answer would tell them.
+        if waits_for_its_group(&envelope) {
             return refuse_until_in_group(request, &receiving_identity, &envelope, ErrorCode::Unauthorized);
         }
         // Not a contact: hold plain text as a contact request instead of
@@ -8057,7 +8072,7 @@ fn receive_message(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             &request.method,
             ErrorCode::CapabilityDenied,
             "sender lacks message.receive capability".into(),
-            false,
+            being_added,
         );
     }
     info_unless!(
@@ -8428,8 +8443,8 @@ fn ends_in_envelope_header(line: &str) -> bool {
         })
 }
 
-/// The refusal an unknown sender got before contact requests, unchanged so a
-/// blocked sender can't tell they are blocked.
+/// The refusal of a stranger's message that can't be a contact request,
+/// blocked or not, so a blocked sender can't tell they are blocked.
 fn refuse_unknown_sender(
     request: &Request,
     identity: &str,
@@ -8664,8 +8679,8 @@ fn known_from_groups_only(state: &Store, identity: &str, sender: &str) -> bool {
 /// A verified message from a sender who isn't a peer, or is one from groups
 /// only (`known_from_groups_only`): hold plain text as a
 /// contact request and acknowledge it, so the sender's outbox marks it
-/// delivered. Envelopes (files and the like), blocked senders and messages
-/// past the bounds are refused.
+/// delivered. Envelopes (files and the like) and messages past the bounds are
+/// refused; a blocked sender's text is acknowledged like the rest, and dropped.
 fn hold_contact_request(
     request: &Request,
     store: &Arc<Mutex<Store>>,
@@ -8675,9 +8690,6 @@ fn hold_contact_request(
     let idfon_protocol::MessageContent::Text { text } = &envelope.content;
     let sender = &envelope.sender.peer_id;
     let mut state = store.lock().expect("store mutex poisoned");
-    if groups::is_blocked(&state, identity, sender) {
-        return refuse_unknown_sender(request, identity, envelope, "blocked");
-    }
     if has_envelope(text) {
         return refuse_unknown_sender(request, identity, envelope, "not text");
     }
@@ -8695,6 +8707,24 @@ fn hold_contact_request(
         || serde_json::to_vec(envelope).map_or(true, |json| json.len() > MAX_REQUEST_ENVELOPE_BYTES)
     {
         return refuse("message is too long for a contact request");
+    }
+    // Answered as any other stranger's, and dropped: refused, it read "Not
+    // delivered" where others' read "Delivered", and told them of the block.
+    if let Some(block) = state
+        .blocked_senders
+        .iter_mut()
+        .find(|blocked| blocked.is_of(identity, sender))
+    {
+        if block.dropped >= MAX_REQUEST_MESSAGES {
+            return refuse("contact request is full");
+        }
+        block.dropped += 1;
+        state.save_or_warn();
+        tracing::info!(target: "idfon.daemon", identity = %identity, message_id = %envelope.message_id, sender = %sender, "a blocked stranger's message dropped");
+        return success(
+            request,
+            serde_json::json!({"message_id": envelope.message_id, "status": "held"}),
+        );
     }
     // Who introduced them, when the message carries a token valid for this
     // identity and this sender; anything else is dropped silently. It never
@@ -9211,6 +9241,7 @@ fn request_decline(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
             peer_id: held.peer_id.clone(),
             blocked_at: now(),
             name: None,
+            dropped: 0,
         });
     }
     let data_dir = state.data_dir.clone();
@@ -15408,21 +15439,16 @@ mod tests {
         };
         assert!(dispatch(from_stranger(devices::ANNOUNCEMENT, "s1"), &ben_store).ok);
         assert!(ben_store.lock().unwrap().contact_requests.is_empty());
-        // Once blocked, refused as their messages are: the same answer.
+        // Once blocked, the same answers: they can't tell.
         ben_store.lock().unwrap().blocked_senders.push(BlockedSender {
             identity: DEFAULT_IDENTITY.into(),
             peer_id: stranger.peer_id(),
             blocked_at: "0".into(),
             name: None,
+            dropped: 0,
         });
-        let announcement = dispatch(from_stranger(devices::ANNOUNCEMENT, "s2"), &ben_store);
-        let message = dispatch(from_stranger("hi", "s3"), &ben_store);
-        assert!(!announcement.ok, "{announcement:?}");
-        assert_eq!(
-            serde_json::to_value(&announcement.body).unwrap()["error"],
-            serde_json::to_value(&message.body).unwrap()["error"],
-            "a blocked sender's announcement is refused like their messages"
-        );
+        assert!(dispatch(from_stranger(devices::ANNOUNCEMENT, "s2"), &ben_store).ok);
+        assert!(dispatch(from_stranger("hi", "s3"), &ben_store).ok);
         assert!(ben_store.lock().unwrap().contact_requests.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(ben_dir).unwrap();
@@ -16487,6 +16513,30 @@ mod tests {
             if error.code == code && !error.retryable)
     }
 
+    /// The apps add someone, then grant: what comes in between is tried again,
+    /// not lost. Once revoked, it is refused.
+    #[test]
+    fn a_message_from_someone_being_added_is_tried_again() {
+        let dir = temp_dir("being-added");
+        let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
+        let bob = idfon_core::IdentityKey::generate();
+        let retryable = |id: &str| match dispatch(signed_text(&bob, id, "Hello", id, None), &store).body {
+            ResponseBody::Failure { error, .. } => Some(error.retryable),
+            ResponseBody::Success { .. } => None,
+        };
+        rpc_ok(
+            &store,
+            "peer.add",
+            serde_json::json!({"id": bob.peer_id(), "name": "Bob", "endpoint_id": bob.peer_id()}),
+        );
+        assert_eq!(retryable("m1"), Some(true));
+        let grant = serde_json::json!({"subject": bob.peer_id(), "capability": "message.receive"});
+        rpc_ok(&store, "access.grant", grant.clone());
+        assert_eq!(retryable("m1"), None);
+        rpc_ok(&store, "access.revoke", grant);
+        assert_eq!(retryable("m2"), Some(false));
+    }
+
     /// Bob is known from a group only. His first 1:1 message is held as a
     /// stranger's, not refused for good, and accepting it makes him a contact
     /// under the name given, still in his group.
@@ -16554,7 +16604,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Ignored, he may ask again; blocked, his 1:1 messages are refused as a
+    /// Ignored, he may ask again; blocked, his 1:1 messages are dropped as a
     /// stranger's. Neither touches his grants: he is still in the group, as a
     /// contact blocked in the app is.
     #[test]
@@ -16574,7 +16624,7 @@ mod tests {
             );
         }
         let blocked = dispatch(signed_text(&bob, "k3", "hello?", "k3", None), &store);
-        assert!(refused_with(&blocked, ErrorCode::Unauthorized));
+        assert_eq!(result_of(&blocked)["status"], "held");
         assert!(store.lock().unwrap().contact_requests.is_empty());
         let in_group = dispatch(signed_text(&bob, "k4", "in the group", "k4", Some(&room)), &store);
         assert_eq!(result_of(&in_group)["status"], "delivered");
@@ -16730,7 +16780,7 @@ mod tests {
 
     /// `access.revoke` turned them away: no request, whether they were a
     /// contact or only a group's, and a group they are let into later doesn't
-    /// undo it. Someone never granted anything is refused as before.
+    /// undo it.
     #[test]
     fn someone_revoked_on_purpose_makes_no_contact_request() {
         let dir = temp_dir("group-only-revoked");
@@ -16763,15 +16813,9 @@ mod tests {
         );
         let bob = idfon_core::IdentityKey::generate();
         met_in_a_group(&store, &bob, "Bob", &random_room_id());
-        let nobody = idfon_core::IdentityKey::generate();
-        rpc_ok(
-            &store,
-            "peer.add",
-            serde_json::json!({"id": nobody.peer_id(), "name": "Dee"}),
-        );
         revoke(&contact);
         revoke(&bob);
-        for (key, who) in [("k1", &contact), ("k2", &bob), ("k3", &nobody)] {
+        for (key, who) in [("k1", &contact), ("k2", &bob)] {
             let refused = dispatch(signed_text(who, key, "hello", key, None), &store);
             assert!(
                 refused_with(&refused, ErrorCode::CapabilityDenied),
@@ -16818,7 +16862,7 @@ mod tests {
     }
 
     #[test]
-    fn declining_with_block_refuses_later_messages() {
+    fn declining_with_block_drops_later_messages() {
         let dir = temp_dir("request-block");
         let store = Arc::new(Mutex::new(Store::load(&dir).unwrap()));
         let sender = idfon_core::IdentityKey::generate();
@@ -16831,17 +16875,9 @@ mod tests {
         );
         assert_eq!(result_of(&declined)["blocked"], true);
 
-        let refused = dispatch(signed_text(&sender, "msg-2", "buy now!!", "k2", None), &store);
-        assert!(matches!(
-            refused.body,
-            ResponseBody::Failure {
-                error: ApiError {
-                    code: ErrorCode::Unauthorized,
-                    ..
-                },
-                ..
-            }
-        ));
+        // The answer their first one got: refused, it told them of the block.
+        let later = dispatch(signed_text(&sender, "msg-2", "buy now!!", "k2", None), &store);
+        assert_eq!(result_of(&later)["status"], "held");
         assert!(store.lock().unwrap().contact_requests.is_empty());
         assert_eq!(
             events_of(&store, "contact.request").len(),
@@ -16912,7 +16948,8 @@ mod tests {
     /// A group's message can come before the group: its maker's phone sleeps,
     /// a member's doesn't. It is refused for now, never held as a contact
     /// request nor refused for good, so it waits in the sender's outbox. What
-    /// names no group is still a request, and a blocked sender learns nothing.
+    /// names no group is still a request, and a blocked sender learns nothing:
+    /// they get the same answers.
     #[test]
     fn a_groups_message_waits_until_its_sender_is_known_in_the_group() {
         let dir = temp_dir("group-not-yet");
@@ -16985,18 +17022,18 @@ mod tests {
             (ErrorCode::CapabilityDenied, false)
         );
 
-        // A blocked sender gets what every message of theirs gets.
+        // A blocked stranger's messages are answered as Cy's first ones were.
         let eve = idfon_core::IdentityKey::generate();
         store.lock().unwrap().blocked_senders.push(BlockedSender {
             identity: DEFAULT_IDENTITY.into(),
             peer_id: eve.peer_id(),
             blocked_at: now(),
             name: None,
+            dropped: 0,
         });
-        for conversation in [None, Some(room.as_str())] {
-            let sent = signed_text(&eve, "msg-e", "let me in", "ke", conversation);
-            assert_eq!(refusal(dispatch(sent, &store)), (ErrorCode::Unauthorized, false));
-        }
+        let from_eve = |conversation| dispatch(signed_text(&eve, "msg-e", "let me in", "ke", conversation), &store);
+        assert_eq!(result_of(&from_eve(None))["status"], "held");
+        assert_eq!(refusal(from_eve(Some(&room))), (ErrorCode::Unauthorized, true));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -24306,8 +24343,17 @@ mod tests {
             serde_json::json!({"to": don.peer_id, "text": "again", "idempotency_key": "m2", "retries": 0}),
         );
         let (_, response) = deliver(&mallory, "default", true);
-        assert!(!response.ok, "refused as before");
+        assert!(response.ok, "{response:?}");
         assert_eq!(don.store.lock().unwrap().swap_tokens.len(), 1);
+        assert_eq!(
+            don.rpc("request.list", serde_json::json!({}))["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|request| request["peer_id"] == mallory.peer_id.as_str())
+                .count(),
+            0
+        );
 
         // Jane brings it back over her own connection: added back, once.
         add_and_greet(&jane, "Jane", &qr, "j1");
