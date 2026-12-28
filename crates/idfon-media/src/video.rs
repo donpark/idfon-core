@@ -88,7 +88,10 @@ impl VideoPublisher {
                     live.node.publish_with(broadcast_path, Audience::Granted, |producer| {
                         Ok::<_, std::convert::Infallible>(producer.clone())
                     })?;
-                let catalog = moq_mux::catalog::Producer::new(&mut raw, moq_mux::catalog::Config::default())?;
+                // Players from before moq f12de56 follow a rendition's name, not
+                // the track it moves to when a file's codec settings change.
+                let config = moq_mux::catalog::Config::default().with_renamed_successors();
+                let catalog = moq_mux::catalog::Producer::new(&mut raw, config)?;
                 let reserve = catalog.reserve();
                 let data = std::fs::read(&path)?;
                 let first_chunk_len = data.len().min(256 * 1024);

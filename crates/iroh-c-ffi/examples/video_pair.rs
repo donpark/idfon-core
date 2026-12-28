@@ -536,12 +536,14 @@ fn main() {
             fps[w] += 1.0 / 5.0;
         }
     }
+    // The longest wait for a picture once the video was running.
+    let max_gap_ms = frames.windows(2).map(|pair| pair[1].0.saturating_sub(pair[0].0)).max();
     let record: serde_json::Value = serde_json::from_str(&live).unwrap_or(serde_json::Value::Null);
     let local = &record["report"]["local"];
     println!(
         "{}",
         serde_json::json!({
-            "name": args.name, "frames": frames.len(), "fps_5s": fps, "shapes": *SHAPES.lock().unwrap(),
+            "name": args.name, "frames": frames.len(), "fps_5s": fps, "max_gap_ms": max_gap_ms, "shapes": *SHAPES.lock().unwrap(),
             "goodput_kbps_mean": local["goodput_kbps_mean"], "delivery_bps_mean": local["delivery_bps_mean"],
             "video_frame_age_ms": local["video_frame_age_ms"], "rendition": local["video_rendition"],
             "paths": record["path_switches"],

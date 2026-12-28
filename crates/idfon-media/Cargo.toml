@@ -29,8 +29,8 @@ iroh = "1.7"
 # (VideoToolbox, VAAPI); iroh-live compiled it into every media build until
 # n0-computer/iroh-live#185 made it a default feature.
 iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50fafec228ebb314f502af4d5b0af850ee", default-features = false, features = ["crypto-aws-lc-rs", "media", "capture", "playback", "file", "openh264"] }
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "333b92575f", default-features = false, features = ["capture", "playback"] }
-moq-video = { git = "https://github.com/moq-dev/moq", rev = "333b92575f" }
+moq-audio = { git = "https://github.com/moq-dev/moq", rev = "f12de5667e", default-features = false, features = ["capture", "playback"] }
+moq-video = { git = "https://github.com/moq-dev/moq", rev = "f12de5667e" }
 n0-future = "0.3.2"
 # Resolves a live ticket's bare endpoint id on the LAN when relays are off
 # (`build_endpoint(false)`). iroh-live's own mDNS (`mdns`, iroh-mdns-sd) stays off.
@@ -40,7 +40,7 @@ moq-transport-iroh = { git = "https://github.com/n0-computer/iroh-live", rev = "
 # fMP4/MKV/TS/FLV/H.264 import (video file demuxing) and the in-memory
 # broadcast pair used to replay imported tracks. The moq crates name the
 # moq-dev rev iroh-live builds on, so the root's moq patch covers both.
-moq-mux = { git = "https://github.com/moq-dev/moq", rev = "333b92575f" }
+moq-mux = { git = "https://github.com/moq-dev/moq", rev = "f12de5667e" }
 idfon-core = { path = "../idfon-core" }
 idfon-protocol = { path = "../idfon-protocol" }
 thiserror = "2"
