@@ -3,11 +3,11 @@
 //! to play, so the recipient's notification extension can play it as the
 //! notification's sound with idfon closed.
 //!
-//! The sender records its phrases ahead of time and they reach the
-//! recipient's phone peer to peer (`IDFON-HOLLER/1` `action=phrase`), where
-//! each becomes a prepared sound file. A holler only names one: the edge
-//! carries this blob as the sealed payload of an ordinary doorbell and holds
-//! no audio. The phrase's digest and text are signed with the sender's
+//! A phrase is a voice message of the sender's that the recipient made a
+//! holler; her phone keeps it as a prepared sound file, and tells the
+//! sender's phone which ones it has (`IDFON-HOLLER/2` `action=have`). A
+//! holler only names one: the edge carries this blob as the sealed payload of
+//! an ordinary doorbell and holds no audio. The phrase's digest and text are signed with the sender's
 //! account key, like the doorbell's sender id (security review M3), so a
 //! contact holding the recipient's doorbell key can't holler as someone
 //! else or swap the phrase or its text.
@@ -16,7 +16,7 @@
 //! peer id) || sent_at (8, big-endian Unix seconds) || signature (64) ||
 //! urgency (1: 1 normal, 2 urgent) || holler id (16, a UUID's bytes) ||
 //! phrase id (16, a UUID's bytes) || phrase digest (16: the first 16 bytes
-//! of the SHA-256 of the phrase's Ogg audio) || text length (1) || text
+//! of the SHA-256 of the phrase's audio) || text length (1) || text
 //! (UTF-8, at most 60 characters, one line) || name (UTF-8, at most 64
 //! characters)`. The signature covers [`SIGNED`] `|| SHA3-256(recipient's
 //! doorbell key) || sent_at ||` everything after the signature: bound to one

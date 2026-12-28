@@ -509,6 +509,7 @@ sample_rate=48000
 duration_ms=4200
 sender_id=<endpoint id>
 ticket=<blob ticket>
+title=<one line, optional>
 ```
 
 The audio is a blob (`blob.put`, then `ticket=`): an **Ogg Opus** file (RFC
@@ -517,7 +518,8 @@ minute. The ID header's pre-skip is the encoder's lookahead, and the last
 page's granule is trimmed to the real length. `sample_rate=48000` is the
 rate Ogg Opus decodes at; the header's input rate says what was recorded (the
 apps record 16 kHz). `duration_ms` is what the row shows before the audio
-arrives.
+arrives. `title`, when it is there, is its name, at most 60 characters: a sound
+that came with the app.
 
 The apps encode with `idfon_voice_message_encode` and decode with
 `idfon_voice_message_decode` (iroh-c-ffi, `idfon_media::voice_message`):
@@ -528,88 +530,72 @@ bytes (`OggS`), not from `codec=`; messages sent before 2026-12 are 16 kHz
 16-bit WAV (`codec=pcm`, `RIFF`), which still play. A reference to an artifact
 can follow the envelope (`IDFON-REF/1`).
 
-### Holler — `IDFON-HOLLER/1`
+### Holler — `IDFON-HOLLER/2`
 
-A holler plays one of the sender's recorded phrases out loud on the
-recipient's phone, as the notification's own sound, so it sounds with idfon
-closed. The sender records the phrases ahead of time; they reach the
-recipient's phone peer to peer in this envelope, and her phone keeps each as
-a prepared sound file. Hollers are 1:1 only. A holler itself is one push,
-like a stone thrown: the edge carries only the sealed holler, as the payload
-of an ordinary doorbell; her phone plays it or it fails. Nothing is
-downloaded or decoded then, and nothing is delivered later.
+A holler is a voice message that its recipient lets its sender play out loud
+on the recipient's phone, as the notification's own sound, so it sounds with
+idfon closed. The recipient makes one out of a voice message she has, and her
+phone keeps it as a prepared sound file. Hollers are 1:1 only. A holler itself
+is one push, like a stone thrown: the edge carries only the sealed holler, as
+the payload of an ordinary doorbell; her phone plays it or it fails. Nothing
+is downloaded or decoded then, and nothing is delivered later.
 
 ```
-IDFON-HOLLER/1
-action=allow
-level=none|urgent|all
-have=<phrase id>.<digest>,…
+IDFON-HOLLER/2
+action=have
+have=<id>.<digest>,…
 ```
 
 ```
-IDFON-HOLLER/1
-action=phrase
-id=<uuid>
+IDFON-HOLLER/2
+action=name
+id=<id>
 text=<one line>
-audio=<base64 Ogg Opus>
 ```
 
 ```
-IDFON-HOLLER/1
-action=unphrase
-id=<uuid>
-```
-
-```
-IDFON-HOLLER/1
+IDFON-HOLLER/2
 action=played|failed
 ref=<holler id>
-reason=not_allowed|urgent_only|stale|too_soon|busy|missing|sounds_off
+reason=stale|too_soon|busy|missing|sounds_off
 ```
 
-A phrase's `digest` is the first 16 bytes (32 hex characters) of the
-SHA-256 of its Ogg audio.
+A holler's `id` says which voice message it is, the same on both phones: the
+first 16 bytes of the SHA-256 of the message's key (the one replies, edits and
+deletes name it by, e.g. `ios-…`), written as an uppercase UUID. `ios-1` is
+`18D54735-2093-901F-DA3F-36233CBC4F6B`. Its `digest` is the first 16 bytes (32
+hex characters) of the SHA-256 of the audio the recipient kept.
 
-- `action=allow` (recipient to sender): what the sender of this envelope
-  lets the receiver holler. `none`: no hollers (Off). `urgent`: only hollers
-  marked urgent play (Urgent Only); the rest fail. `all`: both. `have` lists the receiver's phrases that the
-  sender of this envelope keeps, as `<phrase id>.<digest>` (empty: none).
-  Sent when the setting changes and after the phone stores or removes a
-  phrase. The receiver keeps the latest per contact; a phrase counts as on
-  the other phone once `have` names its digest, and only such phrases can
-  be hollered. Durable (outbox).
-- `action=phrase` (sender to recipient): adds or replaces phrase `id`.
-  `text` is the line her notification shows: one line, at most 60
-  characters. `audio` is the recording, encoded as a voice message (Ogg
-  Opus, `IDFON-RECORDING/1`), at most 10 s. Up to 8 phrases per contact.
-  Sent when the sender saves a phrase, and again when the recipient's
-  `have` lacks one it has (at most once an hour per phrase). The recipient
-  keeps a phrase only from a sender she allows and only after checking the
-  audio; turning a sender Off deletes his phrases there, and an `allow`
-  with an empty `have` brings them back. Durable (outbox).
-- `action=unphrase` (sender to recipient): deletes phrase `id`. Durable
-  (outbox).
+- `action=have` (recipient to sender): all of the receiver's voice messages
+  that play on the phone of this envelope's sender; empty: none. Sent after
+  each change, and before a `failed` with `missing`. The receiver keeps the
+  latest per contact, and can holler exactly those. Durable (outbox).
+- `action=name` (sender to recipient): what the sender calls the holler `id`:
+  one line, at most 60 characters. Ignored for one the recipient doesn't have.
+  Durable (outbox).
 - `action=played|failed` (recipient to sender): what the recipient's phone
   did with the holler `ref` names (the id in its seal). `played`: the phone
-  handed the phrase's prepared sound to iOS as the notification's sound
+  handed the prepared sound to the system as the notification's sound
   (whether it sounded, under the Silent switch, no app can tell). `failed`:
   it didn't play, and the phone shows nothing of it. Sent by her app once it
   runs. A receiver keeps the latest per holler.
-- `reason` (`failed` only, optional): why. `not_allowed` (the recipient
-  has hollers from the sender Off), `urgent_only` (she allows urgent ones
-  only and this one wasn't), `stale` (it arrived over two minutes after
-  `sent_at`), `too_soon` (too soon after the sender's last holler), `busy`
-  (she was in a call), `missing` (her phone lacks that phrase, or has
-  another digest for it), `sounds_off` (idfon's notification sounds are off
-  in her Settings). A receiver reads an unknown reason as none.
+- `reason` (`failed` only, optional): why. `stale` (it arrived over two
+  minutes after `sent_at`), `too_soon` (too soon after the sender's last
+  holler), `busy` (she was in a call), `missing` (her phone doesn't have it, or
+  has another digest for it), `sounds_off` (idfon's notification sounds are
+  off). A receiver reads an unknown reason as none.
 
-None of it is chat history: each app keeps a holler card of its own (the
-sender's, with what it knows; the recipient's, for one that played).
-Builds that don't know the header drop it as an unknown envelope. The daemon doesn't interpret it, and agents drop
-it.
+A holler is at most 28 s long, and a phone keeps at most 8 per contact. When
+the sender deletes the voice message for both, the holler goes too. None of
+this is chat history: each app keeps a holler card of its own (the sender's,
+with what it knows; the recipient's, for one that played). Builds that don't
+know the header drop it as an unknown envelope, as this one does
+`IDFON-HOLLER/1`, in which the sender sent phrases ahead. The daemon doesn't
+interpret it, and agents drop it.
 
 **The holler doorbell.** The sender's app asks its daemon to seal the holler
-(`doorbell.seal` with `holler {urgency, id, phrase, digest, text}`) and
+(`doorbell.seal` with `holler {urgency, id, phrase, digest, text}`; `phrase` is
+what `have` calls `id`, and `urgency` is always `normal`) and
 rings the recipient's doorbell with it as the sealed payload, with
 `separate: true` so its push neither replaces nor is replaced by the pair's
 other doorbells. The edge sends its usual doorbell push and knows nothing
@@ -632,11 +618,10 @@ holler-specific: it holds no audio.
   phone decides itself whether it is fresh enough to play. A holler is not
   a doorbell: `idfon_doorbell_open` refuses it, and the other way round.
 - The recipient's notification extension opens it, records the holler id
-  before anything that can fail, decides (her setting, staleness, spacing,
-  a call), and sets the phrase's prepared sound file as the notification's
-  sound, with the text as its body. A phrase it lacks, or a refusal, fails:
-  the phone shows nothing (iOS's notification filtering; until the app has
-  it, a silent notification). As with the doorbell, it names only a signed
+  before anything that can fail, decides (staleness, spacing, a call), and
+  sets the prepared sound file as the notification's sound, with the text as
+  its body. One it lacks, or a refusal, fails: the phone shows nothing (iOS's
+  notification filtering). As with the doorbell, it names only a signed
   sender that is a contact.
 
 ## Group links
