@@ -1808,7 +1808,7 @@ dependencies = [
 [[package]]
 name = "hang"
 version = "0.22.8"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "bytes",
  "derive_more",
@@ -2778,7 +2778,7 @@ dependencies = [
 [[package]]
 name = "iroh-live"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2801,7 +2801,7 @@ dependencies = [
 [[package]]
 name = "iroh-live-node"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3276,7 +3276,7 @@ dependencies = [
 [[package]]
 name = "kio"
 version = "0.7.5"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -3290,7 +3290,7 @@ dependencies = [
 [[package]]
 name = "kio-macros"
 version = "0.7.1"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3300,7 +3300,7 @@ dependencies = [
 [[package]]
 name = "kixel-net"
 version = "0.1.3"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3684,7 +3684,7 @@ dependencies = [
 [[package]]
 name = "moq-audio"
 version = "0.22.12"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "block2",
  "bytes",
@@ -3703,9 +3703,6 @@ dependencies = [
  "objc2-foundation",
  "objc2-screen-capture-kit",
  "opusic-sys",
- "oxideav-aac",
- "oxideav-ac3",
- "oxideav-core 0.1.45",
  "rand 0.10.5",
  "ringbuf",
  "rubato",
@@ -3722,7 +3719,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-access"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "async-channel",
  "moq-net",
@@ -3735,7 +3732,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-adaptive"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "tracing",
 ]
@@ -3743,7 +3740,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-json"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "moq-json",
  "moq-net",
@@ -3754,7 +3751,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-player"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "derive_more",
  "hang",
@@ -3774,7 +3771,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-publisher"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3798,7 +3795,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-sources"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3819,7 +3816,7 @@ dependencies = [
 [[package]]
 name = "moq-json"
 version = "0.22.7"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "bytes",
  "kio",
@@ -3834,7 +3831,7 @@ dependencies = [
 [[package]]
 name = "moq-msf"
 version = "0.22.3"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "serde",
  "serde_json",
@@ -3844,7 +3841,7 @@ dependencies = [
 [[package]]
 name = "moq-mux"
 version = "0.22.12"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "base64 0.23.1",
  "bitstream-io",
@@ -3877,7 +3874,7 @@ dependencies = [
 [[package]]
 name = "moq-net"
 version = "0.22.7"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3898,7 +3895,7 @@ dependencies = [
 [[package]]
 name = "moq-transport-iroh"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "bytes",
  "iroh",
@@ -3914,7 +3911,7 @@ dependencies = [
 [[package]]
 name = "moq-transport-noq"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=e7571d24058a319f5670ad580bd1fbe153263c7b#e7571d24058a319f5670ad580bd1fbe153263c7b"
+source = "git+https://github.com/donpark/iroh-live?rev=3e84b5db6a670e5691c99293becfed92671a048b#3e84b5db6a670e5691c99293becfed92671a048b"
 dependencies = [
  "bytes",
  "kio",
@@ -3928,7 +3925,7 @@ dependencies = [
 [[package]]
 name = "moq-video"
 version = "0.22.12"
-source = "git+https://github.com/donpark/moq?rev=9f1617e65b5ce51b699e3b65bab4bd4d15517627#9f1617e65b5ce51b699e3b65bab4bd4d15517627"
+source = "git+https://github.com/donpark/moq?rev=3d3d7c005be87f565271b3dd06497173e00c3206#3d3d7c005be87f565271b3dd06497173e00c3206"
 dependencies = [
  "anyhow",
  "ash",
@@ -4847,46 +4844,6 @@ checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
 dependencies = [
  "cmake",
  "pkg-config",
-]
-
-[[package]]
-name = "oxideav-aac"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2ff4abc0aee8e2a21a075a4a2b1bb12aa9fbde14e0343908effe4037c9f2baf"
-dependencies = [
- "oxideav-core 0.3.0",
-]
-
-[[package]]
-name = "oxideav-ac3"
-version = "0.0.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee9b9b189b44ee1934f1166cd69e6bd3be03af0430bb26e46c74395771f1a6d0"
-dependencies = [
- "oxideav-core 0.1.45",
-]
-
-[[package]]
-name = "oxideav-core"
-version = "0.1.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eadbcf22a862034332b38b8a1fdf264474b04e7a3a85bf552a359e5b26988b8"
-dependencies = [
- "bytemuck",
- "serde_json",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "oxideav-core"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "955674e1e16afb39cbc6332076392acbcad6769b9662340bb084d06cb3a4c3ab"
-dependencies = [
- "bytemuck",
- "serde_json",
- "thiserror 2.0.24",
 ]
 
 [[package]]
