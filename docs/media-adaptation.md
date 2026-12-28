@@ -2384,6 +2384,27 @@ Measure first — everything below needs the same instrumentation to prove out.
     forward report (item 37): a phone that decodes too slowly should get a
     smaller picture.
 
+39. **A weak link sent the voice back and forth between two codecs**
+    (2026-12-28). A call can offer Opus with LiquidCodec beside it. The
+    listener moves to the cheap one when the link is constrained, and went
+    back after 10 good seconds. On a link with room for LiquidCodec but not
+    for Opus, those seconds are good because of the switch: it went back,
+    lost words, and left again, for as long as the call lasted. Now each
+    return that fails within 60 s doubles the wait before the next, up to
+    80 s; a link that held longer starts at 10 s again (`Policy`,
+    `a_return_that_fails_again_soon_waits_longer_for_the_next`). Voice only
+    through a relay capped at 64 kbps each way, 3 minutes, two calls each:
+
+    | per side | codec changes | dropouts | total |
+    | --- | --- | --- | --- |
+    | 10 s every time | 18-21 | 52-59 | 12.7-21.6 s |
+    | doubling | 7 | 18-33 | 5.4-7.2 s |
+
+    Left as it is: most of the rest falls in the first seconds of a weak
+    spell, before the switch. LiquidCodec from the start had no dropouts at
+    40, 64 or 96 kbps; Opus from the start had about 0.4 s in 45 s at 96 kbps,
+    where nothing asks for the switch, and none at 1.2 Mbps.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.

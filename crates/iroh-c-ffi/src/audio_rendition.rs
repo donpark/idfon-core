@@ -7,7 +7,8 @@
 //! 2. otherwise the first rendition this side can decode (LiquidCodec only once its implementation is
 //!    registered, so a call starts on Opus and moves to LiquidCodec when it is ready);
 //! 3. under a **constrained** network (sustained loss on the incoming audio, or a low delivery
-//!    rate), the cheapest decodable rendition, until the network has been good for a while.
+//!    rate), the cheapest decodable rendition, until the network has been good for a while: longer
+//!    each time the way back failed again soon.
 //!
 //! Loss is the incoming audio's own ([`IncomingLoss`]): the packets its decoder had to rebuild or
 //! conceal. The connection's loss counts would not do: they count this side's own packets, so the
@@ -175,11 +176,19 @@ impl IncomingLoss {
 
 /// Network constraint with hysteresis: down after two bad samples in a row, back up only after
 /// `RECOVER` of good ones, so a flapping link does not flip codecs.
+///
+/// A link that carries the cheap rendition well may still be too weak for the other: its samples
+/// are good because of the switch. Only going back tells, and costs dropouts when it is wrong, so
+/// each return that fails within `RELAPSE` doubles the wait before the next, up to `RECOVER_MAX`.
 #[derive(Debug)]
 pub(crate) struct Policy {
     bad_streak: u32,
     constrained_since: Option<Instant>,
     good_since: Option<Instant>,
+    /// The good samples this constrained stretch needs before it ends.
+    recover: Duration,
+    /// When the last constrained stretch ended.
+    recovered_at: Option<Instant>,
 }
 
 impl Policy {
@@ -187,14 +196,20 @@ impl Policy {
     const LOSS: f64 = 0.05;
     /// A delivery-rate estimate below this (bits/s) is constrained.
     const DELIVERY_BPS: u64 = 64_000;
-    /// Good samples needed before leaving the constrained state.
+    /// Good samples needed before leaving the constrained state, the first time.
     const RECOVER: Duration = Duration::from_secs(10);
+    /// The most that wait grows to.
+    const RECOVER_MAX: Duration = Duration::from_secs(80);
+    /// Constrained again this soon after leaving: the link was not good enough to leave.
+    const RELAPSE: Duration = Duration::from_secs(60);
 
     pub fn new() -> Self {
         Self {
             bad_streak: 0,
             constrained_since: None,
             good_since: None,
+            recover: Self::RECOVER,
+            recovered_at: None,
         }
     }
 
@@ -207,12 +222,21 @@ impl Policy {
             self.bad_streak += 1;
             if self.bad_streak >= 2 && self.constrained_since.is_none() {
                 self.constrained_since = Some(now);
+                let relapsed = self
+                    .recovered_at
+                    .is_some_and(|at| now.duration_since(at) < Self::RELAPSE);
+                self.recover = if relapsed {
+                    (self.recover * 2).min(Self::RECOVER_MAX)
+                } else {
+                    Self::RECOVER
+                };
             }
         } else {
             self.bad_streak = 0;
             let good_since = *self.good_since.get_or_insert(now);
-            if self.constrained_since.is_some() && now.duration_since(good_since) >= Self::RECOVER {
+            if self.constrained_since.is_some() && now.duration_since(good_since) >= self.recover {
                 self.constrained_since = None;
+                self.recovered_at = Some(now);
             }
         }
     }
@@ -304,6 +328,34 @@ mod tests {
         p.sample(t0 + Duration::from_secs(12), 0.0, Some(2_000_000));
         assert!(!p.constrained());
         assert_eq!(p.choose(&ladder(), Some("opus"), |_| true).unwrap().codec, "opus");
+    }
+
+    /// A link that is good only while the cheap rendition plays: each return that fails soon doubles
+    /// the wait before the next. A link that then held for long starts over.
+    #[test]
+    fn a_return_that_fails_again_soon_waits_longer_for_the_next() {
+        let mut p = Policy::new();
+        let mut t = Instant::now();
+        // Bad for a second, then good: how long until it leaves the constrained state.
+        let stretch = |p: &mut Policy, t: &mut Instant| {
+            for _ in 0..2 {
+                *t += Duration::from_millis(500);
+                p.sample(*t, 0.10, None);
+            }
+            assert!(p.constrained());
+            *t += Duration::from_millis(500);
+            let good = *t;
+            p.sample(*t, 0.0, None);
+            while p.constrained() {
+                *t += Duration::from_millis(500);
+                p.sample(*t, 0.0, None);
+            }
+            t.duration_since(good).as_secs()
+        };
+        let waits: Vec<u64> = (0..5).map(|_| stretch(&mut p, &mut t)).collect();
+        assert_eq!(waits, [10, 20, 40, 80, 80]);
+        t += Policy::RELAPSE;
+        assert_eq!(stretch(&mut p, &mut t), 10, "the link held: a new weak spell");
     }
 
     /// Feeds `loss` 500 ms readings of 20 ms Opus (25 packets each) with `made_up` of them made
