@@ -797,8 +797,8 @@ pub(super) async fn check(
             .cloned()
             .collect();
         let call = call_for(&mut state, &identity, &room);
-        if call.joined.is_some() {
-            // To ask is to say that this side is outside.
+        // This side is in it, or it stays open with nobody in it.
+        if call.joined.is_some() || call.stays_open() {
             let call = call_json(call, false);
             return success(request, serde_json::json!({ "call": call, "running": true }));
         }

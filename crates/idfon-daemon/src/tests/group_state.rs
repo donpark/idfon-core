@@ -1528,10 +1528,7 @@ fn whether_a_call_still_runs_is_asked_of_its_members() {
         }
         assert!(ann.hears(who, &control, Some(&room), None).ok);
     };
-    // What the check answers when `then` happens once both were asked, given
-    // the question's number.
-    let check = |then: &dyn Fn(Option<u64>)| {
-        ann.fake.take_sent_to();
+    let ask = || {
         let (store, transport) = (Arc::clone(&ann.store), Arc::clone(&ann.transport));
         let request = Request {
             version: PROTOCOL_VERSION,
@@ -1539,9 +1536,19 @@ fn whether_a_call_still_runs_is_asked_of_its_members() {
             method: "room.call.check".into(),
             params: serde_json::json!({"room": room}),
         };
-        let answer = ann
-            ._runtime
-            .spawn(async move { handle_request(request, &store, Some(&transport)).await.unwrap() });
+        ann._runtime
+            .spawn(async move { handle_request(request, &store, Some(&transport)).await.unwrap() })
+    };
+    let running = |answer: tokio::task::JoinHandle<Vec<u8>>| {
+        let response: Response = serde_json::from_slice(&ann._runtime.block_on(answer).unwrap()).unwrap();
+        assert!(response.ok, "{response:?}");
+        result_of(&response)["running"].clone()
+    };
+    // What the check answers when `then` happens once both were asked, given
+    // the question's number.
+    let check = |then: &dyn Fn(Option<u64>)| {
+        ann.fake.take_sent_to();
+        let answer = ask();
         std::thread::sleep(Duration::from_millis(200));
         let sent = ann.fake.take_sent_to().into_iter().map(|(_, envelope)| envelope);
         let asked: Vec<u64> = sent
@@ -1553,9 +1560,7 @@ fn whether_a_call_still_runs_is_asked_of_its_members() {
             .collect();
         assert_eq!(asked.len(), 2, "both are asked");
         then(Some(asked[0]));
-        let response: Response = serde_json::from_slice(&ann._runtime.block_on(answer).unwrap()).unwrap();
-        assert!(response.ok, "{response:?}");
-        result_of(&response)["running"].clone()
+        running(answer)
     };
     let members = || {
         let call = ann.rpc("room.call.status", serde_json::json!({"room": room}))["call"].clone();
@@ -1574,20 +1579,20 @@ fn whether_a_call_still_runs_is_asked_of_its_members() {
         false,
         "Bob isn't in it, Cy doesn't answer"
     );
-    let running = check(&|it| {
+    let runs = check(&|it| {
         says(&bob, "leave", it);
         says(&cy, "join", it);
     });
-    assert_eq!((running, members()), (true.into(), 1), "Cy is");
+    assert_eq!((runs, members()), (true.into(), 1), "Cy is");
 
     // Cy left while this side slept: what they said before comes first.
-    let running = check(&|it| {
+    let runs = check(&|it| {
         says(&cy, "join", None);
         std::thread::sleep(Duration::from_millis(100));
         says(&cy, "leave", it);
         says(&bob, "leave", it);
     });
-    assert_eq!((running, members()), (false.into(), 0), "an old join is no answer");
+    assert_eq!((runs, members()), (false.into(), 0), "an old join is no answer");
 
     // Cy's idfon is gone: still listed, until the question goes unanswered.
     says(&cy, "join", None);
@@ -1595,6 +1600,10 @@ fn whether_a_call_still_runs_is_asked_of_its_members() {
     assert_eq!((check(&|_| {}), members()), (serde_json::Value::Null, 0));
     says(&cy, "join", None);
     assert_eq!(members(), 1, "back once heard");
+
+    let open = serde_json::json!({"room": room, "policies": {"close": "never"}});
+    ann.rpc("room.update", open);
+    assert_eq!(running(ask()), true, "one that stays open is never over");
 }
 
 /// A call begun while a member's phone sleeps: the controls to them fail,

@@ -266,7 +266,8 @@ are in it or everyone has answered, within 6 s: `true`; `false`, those who
 answered are not in it; `null`, nobody answered, and since whoever is in a
 call has idfon awake it is over too. An answer names its question (`asked=`):
 a phone that wakes first reads what they said before. A listed member who
-doesn't answer leaves the roster until heard.
+doesn't answer leaves the roster until heard. A call that stays open
+(`close=never`) is never over: `true`, and nobody is asked.
 `room.call.status` answers `{ call, liveness }`. `liveness` holds the
 refreshes behind the roster: `refreshes_sent`, `last_sent_ago_ms`, per member
 `controls` heard and `last_ago_ms`, and `probing` (members lost by media). It

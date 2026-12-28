@@ -631,6 +631,11 @@ impl RoomCall {
         (now_ms.saturating_sub(self.last_refresh_ms) >= REFRESH_MS).then_some(true)
     }
 
+    /// Whether the call stays open with nobody in it.
+    pub fn stays_open(&self) -> bool {
+        self.close == Close::Never
+    }
+
     /// The group's policy says when the call is over: an empty one may be now.
     pub fn set_close(&mut self, close: Close) -> Vec<Effect> {
         self.close = close;
@@ -808,18 +813,16 @@ impl RoomCall {
                 self.enforce_cap(now_ms)
             }
             RoomCallAction::Ask => {
-                // Who asks is outside the call, whatever we had heard.
-                let mut effects = self.remove(sender);
+                // The roster stays as it is: a question that comes late can
+                // land after the join that followed it.
                 let mut answer = self
                     .join_control(true, now_ms)
                     .unwrap_or_else(|| self.control(RoomCallAction::Leave, &control.call_id, now_ms));
                 answer.asked = Some(control.seq);
-                effects.push(Effect::SendDirect {
+                vec![Effect::SendDirect {
                     peer: sender.to_string(),
                     text: answer.encode(),
-                });
-                effects.extend(self.end_if_empty());
-                effects
+                }]
             }
         }
     }
@@ -831,6 +834,12 @@ impl RoomCall {
             None => adopt(self),
             // Open and empty here: nobody holds on to it, so theirs is the call.
             Some(_) if self.people() == 0 => adopt(self),
+            // The answer to our question, from outside the call: theirs runs.
+            // Who we list may be left over from an older one, whose end we missed.
+            Some(mine) if self.joined.is_none() && control.asked.is_some() && control.call_id > mine => {
+                self.members.clear();
+                adopt(self);
+            }
             Some(mine) if mine == control.call_id => {}
             Some(mine) if control.call_id < mine => {
                 // Glare, and theirs wins: move to it and re-announce, unless
@@ -1132,14 +1141,17 @@ mod tests {
             audio_codec: None,
         };
         inside.join(mine, 150, || "c1".into());
-        // Listed there from before their idfon started anew.
+        // Cy joined, and the question, sent before that, comes last.
         inside.receive("cy", &join_of("cy", "c1", 1, &[]), 160);
-        assert_eq!(inside.people(), 2);
         let yes = answer(&mut inside);
         assert_eq!((yes.action, yes.reply), (RoomCallAction::Join, true));
-        assert_eq!(inside.people(), 1, "who asks is not in it");
-        asker.receive("dee", &yes, 300);
-        assert_eq!((asker.people(), asker.call_id.as_deref()), (1, Some("c1")));
+        assert_eq!(inside.people(), 2, "a late question takes nobody out");
+
+        // Bob is left over from an older call, whose end the asker missed.
+        asker.receive("bob", &join_of("bob", "c0", 1, &[]), 310);
+        asker.receive("dee", &yes, 320);
+        assert_eq!(asker.members.keys().collect::<Vec<_>>(), ["dee"]);
+        assert_eq!(asker.call_id.as_deref(), Some("c1"));
     }
 
     /// One member naming a smaller and smaller `call_id` cut the call and had
