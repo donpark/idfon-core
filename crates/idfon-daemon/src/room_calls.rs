@@ -8,10 +8,11 @@
 //! The state machine's sends go out as ordinary room or direct messages with
 //! `conversation` = the room id, but time-bound (`is_time_bound` in lib.rs):
 //! neither end stores, saves or announces them, since the next refresh
-//! replaces each. Received controls arrive on a path that has no
-//! transport (the receiver dispatches over a fake one), so their replies wait
-//! in an outbox that drains on the live transport, recorded when the identity
-//! comes online. Media is the app's: every change is published as a
+//! replaces each. The newest one a member has not had is kept in memory and
+//! sent again when that member is heard from ([`heard`]). Received controls
+//! arrive on a path that has no transport (the receiver dispatches over a fake
+//! one), so their replies wait in an outbox that drains on the live transport,
+//! recorded when the identity comes online. Media is the app's: every change is published as a
 //! `room.call.updated` event carrying the roster, and the app subscribes to or
 //! drops members from it. A member whose media link stays down is reported
 //! back (`room.call.peer_lost`): that is how a dead phone leaves a room whose
@@ -23,7 +24,9 @@ use std::sync::{Arc, Mutex};
 
 use idfon_protocol::level::Levels;
 use idfon_protocol::policy::Close;
-use idfon_protocol::room_call::{is_room_call_control, Effect, LocalJoin, RoomCall, RoomCallControl};
+use idfon_protocol::room_call::{
+    is_room_call_control, Effect, LocalJoin, RoomCall, RoomCallAction, RoomCallControl, EXPIRE_MS,
+};
 use idfon_protocol::{ErrorCode, Request, Response, PROTOCOL_VERSION};
 
 use super::{
@@ -46,7 +49,37 @@ pub(super) struct RoomCalls {
     live: Option<Arc<TransportMode>>,
     /// The time every call here runs on.
     clock: CallClock,
+    /// The newest control to each member: a leave until it arrives, a join
+    /// for as long as this side is in the call.
+    // carried-state: scope=room, ends=settle() once a leave arrived, drop_unused() after EXPIRE_MS, heard() once they are out of the room
+    owed: HashMap<Owed, OwedControl>,
+    /// Numbers the entries of `owed`, in order.
+    last_owed: u64,
 }
+
+/// Whom a control is owed to: (identity, room id, peer).
+type Owed = (String, String, String);
+
+/// A control on its way, or one that did not arrive. Controls are not kept
+/// like messages (`is_time_bound`): one sent to a phone that slept was tried
+/// a few times and gone, and the phone, awake for the "started a call"
+/// message seconds later, showed no call until the next announcement, up to
+/// 2 min on. A leave lost that way left it showing a call that was over.
+struct OwedControl {
+    number: u64,
+    text: String,
+    /// [`steady_ms`] when it was first sent.
+    at: u64,
+    /// [`steady_ms`] when it last arrived.
+    arrived: Option<u64>,
+    /// Sent again since they were heard, and not failed yet.
+    again: bool,
+}
+
+/// A member outside the call whom our join reached this long ago gets it
+/// again when heard from: their idfon may have started anew since, and calls
+/// are forgotten in a restart. Their phone then showed no call either.
+const REMIND_MS: u64 = 30_000;
 
 impl RoomCalls {
     /// The transport the identities run on, once one is online.
@@ -90,6 +123,7 @@ impl std::fmt::Debug for RoomCalls {
         f.debug_struct("RoomCalls")
             .field("calls", &self.calls.len())
             .field("outbox", &self.outbox.len())
+            .field("owed", &self.owed.len())
             .finish()
     }
 }
@@ -268,6 +302,137 @@ fn drop_unused(state: &mut Store) {
         .room_calls
         .calls
         .retain(|key, call| !call.is_idle() && rooms.contains(key));
+    // Past that, whoever missed our leave has dropped us by themselves; a
+    // join is sent again, and so owed anew, well before.
+    let now = steady_ms();
+    state
+        .room_calls
+        .owed
+        .retain(|_, control| now.saturating_sub(control.at) < EXPIRE_MS);
+}
+
+/// A control `text` leaves for `peer`: owed to them until it arrives. The
+/// newest one takes the place of any before it. Returns its number.
+pub(super) fn owe(state: &mut Store, identity: &str, room_id: &str, peer: &str, text: &str) -> u64 {
+    let calls = &mut state.room_calls;
+    let to = (identity.to_owned(), room_id.to_owned(), peer.to_owned());
+    if let Some(control) = calls.owed.get(&to).filter(|control| control.text == text) {
+        return control.number;
+    }
+    calls.last_owed += 1;
+    let control = OwedControl {
+        number: calls.last_owed,
+        text: text.to_owned(),
+        at: steady_ms(),
+        arrived: None,
+        again: false,
+    };
+    calls.owed.insert(to, control);
+    calls.last_owed
+}
+
+/// What became of a control that was sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sent {
+    Arrived,
+    /// For good: another try would get the same.
+    Refused,
+    Failed,
+}
+
+/// Control `number` for `peer` was sent. A failed one stays owed; one a newer
+/// control replaced says nothing.
+pub(super) fn settle(state: &mut Store, identity: &str, room_id: &str, peer: &str, number: u64, sent: Sent) {
+    let to = (identity.to_owned(), room_id.to_owned(), peer.to_owned());
+    let owed = &mut state.room_calls.owed;
+    let Some(control) = owed.get_mut(&to).filter(|control| control.number == number) else {
+        return;
+    };
+    control.again = false;
+    let joins = || RoomCallControl::decode(&control.text).is_some_and(|control| control.action == RoomCallAction::Join);
+    match sent {
+        Sent::Failed => {}
+        Sent::Arrived if joins() => control.arrived = Some(steady_ms()),
+        Sent::Arrived | Sent::Refused => {
+            owed.remove(&to);
+        }
+    }
+}
+
+/// The number of the newest owed control: taken before a received message is
+/// handled, so [`heard`] leaves out the answers that message got.
+pub(super) fn last_owed(store: &Arc<Mutex<Store>>) -> u64 {
+    store.lock().expect("store mutex poisoned").room_calls.last_owed
+}
+
+/// How many controls have not arrived.
+#[cfg(test)]
+pub(super) fn owed_count(state: &Store) -> usize {
+    let owed = state.room_calls.owed.values();
+    owed.filter(|control| control.arrived.is_none()).count()
+}
+
+/// As if every control had arrived `ms` earlier.
+#[cfg(test)]
+pub(super) fn arrived_earlier(state: &mut Store, ms: u64) {
+    for control in state.room_calls.owed.values_mut() {
+        control.arrived = control.arrived.map(|at| at.saturating_sub(ms));
+    }
+}
+
+/// `peer` was just heard from, so they can be reached: send them again what
+/// they missed, up to control number `until`, or may have forgotten
+/// ([`REMIND_MS`]). Call outside the store lock.
+pub(super) fn heard(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>, identity: &str, peer: &str, until: u64) {
+    let again: Vec<Outbound> = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        let state = &mut *state;
+        let now = steady_ms();
+        let calls = &state.room_calls.calls;
+        let in_call = |room: &str| {
+            let call = calls.get(&key(identity, room));
+            call.is_some_and(|call| call.members.contains_key(peer))
+        };
+        let missed: Vec<Owed> = state
+            .room_calls
+            .owed
+            .iter()
+            .filter(|((owner, room, to), control)| {
+                owner == identity
+                    && to == peer
+                    && control.number <= until
+                    && !control.again
+                    && control
+                        .arrived
+                        .is_none_or(|at| now.saturating_sub(at) >= REMIND_MS && !in_call(room))
+            })
+            .map(|(to, _)| to.clone())
+            .collect();
+        // A blocked member's messages are taken without a word, so nothing
+        // may answer them here either.
+        if missed.is_empty() || crate::groups::is_blocked(state, identity, peer) {
+            return;
+        }
+        let mut again = Vec::new();
+        for to in missed {
+            let in_room = state
+                .rooms
+                .iter()
+                .any(|room| room.identity == identity && room.id == to.1 && room.members.iter().any(|m| m == peer));
+            if !in_room {
+                state.room_calls.owed.remove(&to);
+                continue;
+            }
+            if let Some(control) = state.room_calls.owed.get_mut(&to) {
+                control.again = true;
+                let text = control.text.clone();
+                tracing::info!(target: "idfon.daemon", room = %to.1, peer = %peer, age_ms = now.saturating_sub(control.at), missed = control.arrived.is_none(), "room call control sent again");
+                again.push((to.0, to.1, Effect::SendDirect { peer: to.2, text }));
+            }
+        }
+        again
+    };
+    send(store, transport, again);
 }
 
 /// Run every call's clock: refreshes and expiry. Called about once a second.
@@ -378,6 +543,10 @@ pub(super) fn flush_live(store: &Arc<Mutex<Store>>) {
 /// Send what the outbox holds on `transport`. Call outside the store lock.
 pub(super) fn flush(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>) {
     let pending: Vec<Outbound> = std::mem::take(&mut store.lock().expect("store mutex poisoned").room_calls.outbox);
+    send(store, transport, pending);
+}
+
+fn send(store: &Arc<Mutex<Store>>, transport: &Arc<TransportMode>, pending: Vec<Outbound>) {
     for (identity, room_id, effect) in pending {
         let (method, params) = match effect {
             Effect::SendRoom(text) => (
@@ -608,7 +777,6 @@ fn liveness_json(call: &RoomCall, now: u64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use idfon_protocol::room_call::RoomCallAction;
 
     fn room(id: &str, close: &str) -> idfon_protocol::Room {
         serde_json::from_value(serde_json::json!({

@@ -1504,3 +1504,79 @@ fn people_known_from_groups_only_are_bounded() {
     assert_eq!(known, 1, "room for one more");
     assert_eq!(ann.held(&room).members().count(), 4, "all of them are in the group");
 }
+
+/// A call begun while a member's phone sleeps: the controls to them fail,
+/// and the "started a call" message, which waits for them, woke it. It
+/// opened the group and saw no call, because the join was not sent again
+/// before the next announcement. What they missed goes again as soon as they
+/// are heard from: that you are in the call, or that you left it.
+#[test]
+fn a_member_who_missed_a_call_control_gets_it_once_heard_from() {
+    let ann = Box::new("call-asleep");
+    let bob = ann.contact("Bob");
+    let room = ann.group(&[&bob]);
+    ann.states_to(&bob.peer_id());
+    ann.fake.take_sent_to();
+    let controls = || -> Vec<String> {
+        let sent = ann.fake.take_sent_to().into_iter().map(|(_, envelope)| envelope);
+        sent.filter(is_time_bound_envelope)
+            .map(|envelope| {
+                let idfon_protocol::MessageContent::Text { text } = envelope.content;
+                text.lines()
+                    .find_map(|line| line.strip_prefix("action="))
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    // Bob's phone tells us it is awake, as its app does when a push wakes it.
+    let hear = || {
+        let _entered = ann._runtime.enter();
+        let until = room_calls::last_owed(&ann.store);
+        room_calls::heard(&ann.store, &ann.transport, "default", &bob.peer_id(), until);
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{what}");
+    };
+    let owed = || room_calls::owed_count(&ann.store.lock().unwrap());
+
+    // Asleep: a dial that goes nowhere holds its try open.
+    ann.fake.set_mode(idfon_core::transport::FakeMode::Stall);
+    let tries = ann.fake.attempts();
+    ann.rpc("room.call.join", serde_json::json!({"room": room, "ticket": "t"}));
+    wait("the join is tried", &|| ann.fake.attempts() > tries);
+    ann.fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+    hear();
+    wait("the join arrives", &|| owed() == 0);
+    assert_eq!(controls(), ["join"]);
+    hear();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(controls().is_empty(), "once");
+    // Later they may have started anew, and a restart forgets the call.
+    room_calls::arrived_earlier(&mut ann.store.lock().unwrap(), 31_000);
+    hear();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(controls(), ["join"]);
+
+    // Asleep again: they would go on seeing a call that is over.
+    ann.fake.set_mode(idfon_core::transport::FakeMode::Stall);
+    let tries = ann.fake.attempts();
+    ann.rpc("room.call.leave", serde_json::json!({"room": room}));
+    wait("the leave is tried", &|| ann.fake.attempts() > tries);
+    ann.fake.set_mode(idfon_core::transport::FakeMode::Deliver);
+    // Blocked, they are told nothing.
+    ann.rpc("peer.block", serde_json::json!({"peer_id": bob.peer_id()}));
+    hear();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(controls().is_empty(), "nothing to someone blocked");
+    ann.store.lock().unwrap().blocked_senders.clear();
+    hear();
+    wait("the leave arrives", &|| owed() == 0);
+    assert_eq!(controls(), ["leave"]);
+}

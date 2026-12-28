@@ -234,6 +234,14 @@ in the same place in line; the same ticket again changes nothing.
 Room control is event-driven (idfon-home #128): a member announces its join
 and leave at once, re-announces 10, 30 and 60 s after joining (everyone
 answers, so a join lost at the start heals there), then refreshes every 2 min.
+A control is tried for 30 s and never stored, so a member whose phone slept
+missed it, and the "started a call" message that woke the phone opened a group
+that showed no call. So the daemon keeps the newest control to each member in
+memory and sends it again when that member is next heard from, or a queued
+message reaches them: a join or leave that never arrived at once, a join that
+arrived over 30 s ago too, while they are not in the call (their daemon may
+have restarted, and calls are not stored). Info line `room call control sent
+again`.
 These times run on a clock that nobody sets and that counts sleep. Sessions
 started at once settle on the smallest call id; one member can move the call
 that way at most 3 times in 5 min.

@@ -3732,6 +3732,13 @@ impl OutboxRound {
             // again. Only the first send's worker said so, so a peer
             // reached through the outbox stayed spaced out.
             doorbell::delivered(&operation.identity, &peer.id);
+            let (store, transport) = (Arc::clone(&self.store), Arc::clone(transport));
+            let (identity, peer) = (operation.identity.clone(), peer.id.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                let owed = room_calls::last_owed(&store);
+                room_calls::heard(&store, &transport, &identity, &peer, owed);
+            })
+            .await;
         }
         let mut state = self.store.lock().expect("store mutex poisoned");
         learn_needs_update(&mut state, &operation, &result);
@@ -3972,12 +3979,14 @@ fn spawn_receiver(
                         method: "message.receive".into(),
                         params,
                     };
+                    let owed = room_calls::last_owed(&store);
                     let response = dispatch(request, &store);
                     // Only what waits on this identity: resending the other
                     // card's queue the moment this one hears from someone
                     // who knows both would tie the two together in time.
                     if response.ok && !sender.is_empty() {
                         resume_queued(&store, &transport, Some(&sender), Some(&identity), false, 2);
+                        room_calls::heard(&store, &transport, &identity, &sender, owed);
                     }
                     match response.body {
                         ResponseBody::Success { result, .. } => Ok(idfon_protocol::MessageAck {
@@ -7428,6 +7437,13 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     );
     let operation_id = operation.operation_id.clone();
     let response_message_id = envelope.message_id.clone();
+    // A call control names its room; it is owed to them until it arrives.
+    let owed = envelope.conversation.clone().filter(|_| time_bound).map(|room| {
+        let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+        let mut state = store.lock().expect("store mutex poisoned");
+        let number = room_calls::owe(&mut state, &identity.id, &room, &peer.id, text);
+        (room, number)
+    });
     if durable && !time_bound {
         // An outbox item from the start: it goes in queue order with what
         // waits for this peer already (`OutboxRound`), and a new send makes
@@ -7552,7 +7568,18 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
             // Delivered: the next wait for them may ring their doorbell again.
             doorbell::delivered(&worker_identity, &worker_peer.id);
         }
-        if !time_bound {
+        if let Some((room, number)) = owed {
+            let sent = match &delivery {
+                Ok(_) => room_calls::Sent::Arrived,
+                Err(error) if refused(error) || behind(error).is_some() => room_calls::Sent::Refused,
+                Err(_) => room_calls::Sent::Failed,
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut state = worker_store.lock().expect("store mutex poisoned");
+                room_calls::settle(&mut state, &worker_identity, &room, &worker_peer.id, number, sent);
+            })
+            .await;
+        } else if !time_bound {
             let identity = worker_identity.clone();
             let reason = failure_reason(&delivery);
             let _ = tokio::task::spawn_blocking(move || {
