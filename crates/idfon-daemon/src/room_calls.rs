@@ -203,6 +203,8 @@ fn call_for<'a>(state: &'a mut Store, identity: &str, room: &idfon_protocol::Roo
 }
 
 /// The event payload: the roster and this side's place in it.
+/// `lost`: members whose media link broke and who may be back
+/// ([`RoomCall::peer_lost`]). Someone who left is in neither list.
 fn call_json(call: &RoomCall, ended: bool) -> serde_json::Value {
     serde_json::json!({
         "room": call.room,
@@ -210,6 +212,7 @@ fn call_json(call: &RoomCall, ended: bool) -> serde_json::Value {
         "joined": call.joined.is_some(),
         "people": call.people(),
         "members": call.members.values().collect::<Vec<_>>(),
+        "lost": call.lost().collect::<Vec<_>>(),
         "refused": call.refused,
         "waiting": call.waiting.is_some(),
         "needs_update": call.needs_update(),
@@ -458,10 +461,11 @@ pub(super) fn tick_all(store: &Arc<Mutex<Store>>) {
                 );
             }
             let effects = call.tick(now);
-            if effects.is_empty() {
+            // A lost member given up on sends nothing, but the app hears.
+            if effects.is_empty() && call_json(call, false) == before {
                 continue;
             }
-            any = true;
+            any |= !effects.is_empty();
             let call = call.clone();
             let identity = key
                 .split_once(':')
@@ -925,6 +929,64 @@ mod tests {
         assert!(state.room_calls.calls[&key(identity, "r-1")].joined.is_none());
         assert_eq!(state.room_calls.outbox.len(), 1, "the others are told");
         assert!(!leave_room(&mut state, identity, "r-1"), "once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An app that leaves a call once this side is alone in it must tell
+    /// someone who left from someone whose link broke: the second is `lost`
+    /// until the probes give up, and giving up is told too.
+    #[test]
+    fn the_app_hears_who_is_lost_and_when_they_are_given_up_on() {
+        let dir = std::env::temp_dir().join(format!("idfond-room-lost-{}", wall_ms()));
+        let mut state = Store::load(&dir).unwrap();
+        let identity = crate::DEFAULT_IDENTITY;
+        let mut group = room("r-1", "empty");
+        group.members = vec!["bob".into(), "cy".into()];
+        state.rooms.push(group.clone());
+        let me = LocalJoin {
+            ticket: "t".into(),
+            addr: None,
+            audio_codec: None,
+        };
+        let now = state.room_calls.now_ms();
+        call_for(&mut state, identity, &group).join(me, now, || "call-1".into());
+        let control = |action, member: &str, seq| {
+            let mut control = RoomCallControl::bare(action, "r-1", "call-1", seq);
+            control.ticket = Some(format!("ticket-{member}"));
+            control.encode()
+        };
+        for member in ["bob", "cy"] {
+            let join = control(RoomCallAction::Join, member, 1);
+            assert!(on_received(&mut state, identity, member, Some("r-1"), &join, None));
+        }
+        let call = state.room_calls.calls.get_mut(&key(identity, "r-1")).unwrap();
+        call.peer_lost("bob", now);
+        let leave = control(RoomCallAction::Leave, "cy", 2);
+        on_received(&mut state, identity, "cy", Some("r-1"), &leave, None);
+        let last = |state: &Store| state.events.iter().next_back().unwrap().data.clone();
+        assert_eq!(last(&state)["members"], serde_json::json!([]));
+        assert_eq!(
+            last(&state)["lost"],
+            serde_json::json!(["bob"]),
+            "cy left, bob may be back"
+        );
+
+        // Lost longer ago than the probes go on.
+        let call = state.room_calls.calls.get_mut(&key(identity, "r-1")).unwrap();
+        call.receive(
+            "bob",
+            &RoomCallControl::decode(&control(RoomCallAction::Join, "bob", 2)).unwrap(),
+            now,
+        );
+        call.peer_lost("bob", now.saturating_sub(EXPIRE_MS + 1));
+        let events = state.events.len();
+        let store = Arc::new(Mutex::new(state));
+        tick_all(&store);
+        let state = store.lock().unwrap();
+        assert_eq!(state.events.len(), events + 1);
+        assert_eq!(last(&state)["lost"], serde_json::json!([]));
+        assert_eq!(last(&state)["joined"], true);
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 

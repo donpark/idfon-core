@@ -254,7 +254,10 @@ other, a dead phone leaves sooner, through its media: the apps poll
 report it with `room.call.peer_lost { room, peer }`. That drops the member on
 this side only (info line `room call member lost`) and probes it with a direct
 join every 30 s for 5 min; a member still alive answers and is back, so a loss
-on our side (a tunnel) heals within 30 s of the network returning.
+on our side (a tunnel) heals within 30 s of the network returning. While it is
+probed the member is in the call's `lost` (peer ids) and not in `members`:
+someone who left is in neither, so an app that acts on being alone in a call
+can tell the two apart. `room.call.updated` tells of every change of either.
 `room.call.status` answers `{ call, liveness }`. `liveness` holds the
 refreshes behind the roster: `refreshes_sent`, `last_sent_ago_ms`, per member
 `controls` heard and `last_ago_ms`, and `probing` (members lost by media). It
