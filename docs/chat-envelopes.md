@@ -543,12 +543,14 @@ is downloaded or decoded then, and nothing is delivered later.
 ```
 IDFON-HOLLER/2
 action=have
+at=<ms>
 have=<id>.<digest>,…
 ```
 
 ```
 IDFON-HOLLER/2
 action=name
+at=<ms>
 id=<id>
 text=<one line>
 ```
@@ -564,12 +566,18 @@ A holler's `id` says which voice message it is, the same on both phones: the
 first 16 bytes of the SHA-256 of the message's key (the one replies, edits and
 deletes name it by, e.g. `ios-…`), written as an uppercase UUID. `ios-1` is
 `18D54735-2093-901F-DA3F-36233CBC4F6B`. Its `digest` is the first 16 bytes (32
-hex characters) of the SHA-256 of the audio the recipient kept.
+hex characters) of the SHA-256 of the audio the recipient kept. `at` is when
+the list or the name last changed, in milliseconds of the sending phone's
+clock; a list's is always later than in the list before. These can arrive out
+of order, and again at launch: one no newer than the last is ignored.
 
 - `action=have` (recipient to sender): all of the receiver's voice messages
-  that play on the phone of this envelope's sender; empty: none. Sent after
-  each change, and before a `failed` with `missing`. The receiver keeps the
-  latest per contact, and can holler exactly those. Durable (outbox).
+  that play on the phone of this envelope's sender; empty: none. An id comes
+  once; a list that repeats one is malformed. Sent after each change, and
+  again, with a new `at`, after a `failed` with `missing`. The receiver keeps
+  the latest per contact, and can holler exactly those, less any message it
+  took back since. Durable (outbox); a list the outbox didn't take goes again
+  when the app is next opened.
 - `action=name` (sender to recipient): what the sender calls the holler `id`:
   one line, at most 60 characters. Ignored for one the recipient doesn't have.
   Durable (outbox).
