@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! IDFON-LIVE/1
-//! action=join            (join | leave | full)
+//! action=join            (join | leave | full | ask)
 //! room=<room id>
 //! call_id=<session id>
 //! inc=<n>                (the sender's incarnation: new after a restart)
@@ -18,6 +18,7 @@
 //! audio_codec=liquid
 //! reply=1                (a roster reply or refresh, which is answered only by
 //!                         members who did not know the sender)
+//! asked=<n>              (an answer to a question: the `seq` of that `ask`)
 //! needs=a,b              (policies the sender follows that nobody can safely
 //!                         ignore; no line: none)
 //! ```
@@ -33,6 +34,10 @@
 //!   one locally, and the lost member is probed: a direct join every
 //!   [`PROBE_MS`] that a live member answers, so a loss on our side (a tunnel,
 //!   a stuck leg) heals in seconds instead of waiting for a refresh.
+//! - **Ask** goes to the room from someone outside the call, who wants to know
+//!   whether it still runs. Who is in answers directly with its join, everyone
+//!   else with a leave, and `asked` tells that answer from an older control
+//!   still on its way. A build that doesn't know it ignores it.
 //! - **Order.** Each sender's controls carry an increasing `seq`; a receiver
 //!   drops anything not newer than the last it saw from that sender, so a
 //!   join delayed behind its own leave cannot resurrect the member. `seq`
@@ -113,6 +118,7 @@ pub enum RoomCallAction {
     Join,
     Leave,
     Full,
+    Ask,
 }
 
 /// One `IDFON-LIVE/1` control with a `room=` line.
@@ -134,6 +140,8 @@ pub struct RoomCallControl {
     pub audio_codec: Option<String>,
     /// A roster reply or refresh: answered only by members who did not know the sender.
     pub reply: bool,
+    /// The `seq` of the question this answers.
+    pub asked: Option<u64>,
     /// The policies a member has to follow (`join` only).
     pub needs: Vec<String>,
 }
@@ -152,6 +160,7 @@ impl RoomCallControl {
             addr: None,
             audio_codec: None,
             reply: false,
+            asked: None,
             needs: Vec::new(),
         }
     }
@@ -162,6 +171,7 @@ impl RoomCallControl {
             RoomCallAction::Join => "join",
             RoomCallAction::Leave => "leave",
             RoomCallAction::Full => "full",
+            RoomCallAction::Ask => "ask",
         };
         let mut text = format!(
             "{LIVE_PREFIX}action={action}\nroom={}\ncall_id={}",
@@ -189,6 +199,9 @@ impl RoomCallControl {
         if self.reply {
             text.push_str("\nreply=1");
         }
+        if let Some(asked) = self.asked {
+            text.push_str(&format!("\nasked={asked}"));
+        }
         if !self.needs.is_empty() {
             text.push_str(&format!("\nneeds={}", self.needs.join(",")));
         }
@@ -209,6 +222,7 @@ impl RoomCallControl {
             "join" => RoomCallAction::Join,
             "leave" => RoomCallAction::Leave,
             "full" => RoomCallAction::Full,
+            "ask" => RoomCallAction::Ask,
             _ => return None,
         };
         let room = fields.get("room").filter(|room| !room.is_empty())?.to_string();
@@ -240,6 +254,7 @@ impl RoomCallControl {
             addr,
             audio_codec,
             reply: fields.get("reply").is_some_and(|r| *r == "1"),
+            asked: fields.get("asked").and_then(|v| v.parse().ok()),
             needs: fields
                 .get("needs")
                 .map(|names| names.split(',').filter(|name| !name.is_empty()))
@@ -312,6 +327,9 @@ struct Seen {
     /// Controls accepted from this sender (stale ones aren't counted).
     #[serde(default)]
     heard: u64,
+    /// The last of this side's questions they answered (its `seq`).
+    #[serde(default)]
+    answered: u64,
 }
 
 /// What this side has heard from one member of the call, for diagnostics:
@@ -440,7 +458,7 @@ impl RoomCall {
             RoomCallAction::Leave => {
                 self.needs_update.remove(sender);
             }
-            RoomCallAction::Full => {}
+            RoomCallAction::Full | RoomCallAction::Ask => {}
         }
     }
 
@@ -558,6 +576,19 @@ impl RoomCall {
             ));
         }
         effects
+    }
+
+    /// This side, outside the call, asks everyone whether they are in it.
+    /// Returns the question's number too, for [`has_answered`](Self::has_answered).
+    pub fn ask(&mut self, now_ms: u64, new_call_id: impl FnOnce() -> String) -> (u64, Effect) {
+        let call_id = self.call_id.clone().unwrap_or_else(new_call_id);
+        let ask = self.control(RoomCallAction::Ask, &call_id, now_ms);
+        (ask.seq, Effect::SendRoom(ask.encode()))
+    }
+
+    /// Whether `peer` has answered that question, or a later one.
+    pub fn has_answered(&self, peer: &str, question: u64) -> bool {
+        self.seen.get(peer).is_some_and(|seen| seen.answered >= question)
     }
 
     /// A member's media transport is gone (the app saw its link stay down):
@@ -748,6 +779,7 @@ impl RoomCall {
                 seq,
                 at_ms: now_ms,
                 heard,
+                answered: control.asked.unwrap_or(known.map_or(0, |seen| seen.answered)),
             },
         );
         // Heard from: no longer probed (a join re-adds it, a leave ends it).
@@ -774,6 +806,20 @@ impl RoomCall {
                     return Vec::new();
                 }
                 self.enforce_cap(now_ms)
+            }
+            RoomCallAction::Ask => {
+                // Who asks is outside the call, whatever we had heard.
+                let mut effects = self.remove(sender);
+                let mut answer = self
+                    .join_control(true, now_ms)
+                    .unwrap_or_else(|| self.control(RoomCallAction::Leave, &control.call_id, now_ms));
+                answer.asked = Some(control.seq);
+                effects.push(Effect::SendDirect {
+                    peer: sender.to_string(),
+                    text: answer.encode(),
+                });
+                effects.extend(self.end_if_empty());
+                effects
             }
         }
     }
@@ -921,6 +967,7 @@ mod tests {
             addr: Some("{\"id\":\"x\"}".into()),
             audio_codec: Some("liquid".into()),
             reply: true,
+            asked: Some(7),
             needs: vec!["sends".into(), "later".into()],
         };
         let text = control.encode();
@@ -1051,6 +1098,48 @@ mod tests {
             Some("ilv1:a2"),
             "announced again, for whoever missed it"
         );
+    }
+
+    /// Someone outside the call asks whether it runs: who is in answers with
+    /// the join, who isn't with a leave, and the asker is in it for neither.
+    #[test]
+    fn a_question_is_answered_with_a_join_or_a_leave() {
+        let mut asker = RoomCall::new("r", "cy", Close::Empty);
+        let (question, Effect::SendRoom(ask)) = asker.ask(100, || "c9".into()) else {
+            panic!("asked of the room");
+        };
+        let ask = RoomCallControl::decode(&ask).unwrap();
+        let answer = |call: &mut RoomCall| {
+            let effects = call.receive("cy", &ask, 200);
+            let Some(Effect::SendDirect { peer, text }) = effects.last() else {
+                panic!("an answer to who asked: {effects:?}");
+            };
+            assert_eq!(peer, "cy");
+            RoomCallControl::decode(text).unwrap()
+        };
+
+        let mut out = RoomCall::new("r", "bob", Close::Empty);
+        let no = answer(&mut out);
+        assert_eq!(no.action, RoomCallAction::Leave);
+        assert!(!asker.has_answered("bob", question));
+        asker.receive("bob", &no, 300);
+        assert_eq!((asker.people(), asker.has_answered("bob", question)), (0, true));
+
+        let mut inside = RoomCall::new("r", "dee", Close::Empty);
+        let mine = LocalJoin {
+            ticket: "t".into(),
+            addr: None,
+            audio_codec: None,
+        };
+        inside.join(mine, 150, || "c1".into());
+        // Listed there from before their idfon started anew.
+        inside.receive("cy", &join_of("cy", "c1", 1, &[]), 160);
+        assert_eq!(inside.people(), 2);
+        let yes = answer(&mut inside);
+        assert_eq!((yes.action, yes.reply), (RoomCallAction::Join, true));
+        assert_eq!(inside.people(), 1, "who asks is not in it");
+        asker.receive("dee", &yes, 300);
+        assert_eq!((asker.people(), asker.call_id.as_deref()), (1, Some("c1")));
     }
 
     /// One member naming a smaller and smaller `call_id` cut the call and had

@@ -193,9 +193,14 @@ fn room_call_state() {
         audio_codec: None,
     };
     let control = |rng: &mut Rng| {
-        let actions = [RoomCallAction::Join, RoomCallAction::Leave, RoomCallAction::Full];
+        let actions = [
+            RoomCallAction::Join,
+            RoomCallAction::Leave,
+            RoomCallAction::Full,
+            RoomCallAction::Ask,
+        ];
         RoomCallControl {
-            action: actions[rng.below(3)],
+            action: actions[rng.below(4)],
             room: "r1".into(),
             call_id: format!("c{}", rng.below(9)),
             inc: rng.number(),
@@ -205,6 +210,7 @@ fn room_call_state() {
             addr: None,
             audio_codec: None,
             reply: rng.one_in(2),
+            asked: rng.one_in(4).then(|| rng.number()),
             needs: rng.one_in(9).then(|| "later".into()).into_iter().collect(),
         }
     };

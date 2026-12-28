@@ -315,12 +315,17 @@ fn drop_unused(state: &mut Store) {
 }
 
 /// A control `text` leaves for `peer`: owed to them until it arrives. The
-/// newest one takes the place of any before it. Returns its number.
-pub(super) fn owe(state: &mut Store, identity: &str, room_id: &str, peer: &str, text: &str) -> u64 {
+/// newest one takes the place of any before it. Returns its number; a
+/// question is not owed (None): it is about now, and must not take the place
+/// of a leave they still miss.
+pub(super) fn owe(state: &mut Store, identity: &str, room_id: &str, peer: &str, text: &str) -> Option<u64> {
+    if RoomCallControl::decode(text).is_some_and(|control| control.action == RoomCallAction::Ask) {
+        return None;
+    }
     let calls = &mut state.room_calls;
     let to = (identity.to_owned(), room_id.to_owned(), peer.to_owned());
     if let Some(control) = calls.owed.get(&to).filter(|control| control.text == text) {
-        return control.number;
+        return Some(control.number);
     }
     calls.last_owed += 1;
     let control = OwedControl {
@@ -331,7 +336,7 @@ pub(super) fn owe(state: &mut Store, identity: &str, room_id: &str, peer: &str, 
         again: false,
     };
     calls.owed.insert(to, control);
-    calls.last_owed
+    Some(calls.last_owed)
 }
 
 /// What became of a control that was sent.
@@ -521,11 +526,13 @@ pub(super) fn on_received(
     let call = call_for(state, identity, &room);
     let before = call_json(call, false);
     let effects = match levels.and_then(|theirs| Levels::ours().behind(theirs)) {
-        Some(behind) => {
+        // A question is answered whatever the build: the answer says which
+        // of the two has to update.
+        Some(behind) if control.action != RoomCallAction::Ask => {
             call.receive_unfit(sender, &control, behind, now);
             Vec::new()
         }
-        None => call.receive(sender, &control, now),
+        _ => call.receive(sender, &control, now),
     };
     let call = call.clone();
     // A refresh that changes nothing is the steady state: debug only.
@@ -751,6 +758,108 @@ pub(super) fn status(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
     let liveness = call.map(|call| liveness_json(call, now));
     let call = call.map(|call| call_json(call, false));
     success(request, serde_json::json!({ "call": call, "liveness": liveness }))
+}
+
+/// How long [`check`] waits for the others: someone in a call has their idfon
+/// awake, so by then an answer has come over a relay too.
+const CHECK_MS: u64 = if cfg!(test) { 600 } else { 6_000 };
+
+/// `room.call.check { room }`: whether the room's call runs, asked of its
+/// members, for an app about to act on old news of it: a "started a call"
+/// notification can be opened long after the call, on a phone that slept
+/// through its end. Answers `{ call, running }`: `true`, someone is in it;
+/// `false`, those who answered are not; `null`, nobody answered. A member
+/// this side had listed who doesn't answer is off the roster until heard.
+///
+/// WARNING: Regression Zone. Only answers count, never that a member was just
+/// heard: a phone that wakes reads their old join first, and their leave a
+/// moment later.
+pub(super) async fn check(
+    request: &Request,
+    store: &Arc<Mutex<Store>>,
+    transport: Option<&Arc<TransportMode>>,
+) -> Response {
+    let Some(transport) = transport else {
+        return transport_not_ready(request);
+    };
+    let (identity, room, others, question) = {
+        let mut state = store.lock().expect("store mutex poisoned");
+        let (identity, room) = match find_room(request, &state) {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+        let now = state.room_calls.now_ms();
+        let me = self_peer(&state, &identity);
+        let others: Vec<String> = room
+            .members
+            .iter()
+            .filter(|member| **member != me && !crate::groups::is_blocked(&state, &identity, member))
+            .cloned()
+            .collect();
+        let call = call_for(&mut state, &identity, &room);
+        if call.joined.is_some() {
+            // To ask is to say that this side is outside.
+            let call = call_json(call, false);
+            return success(request, serde_json::json!({ "call": call, "running": true }));
+        }
+        let (question, ask) = call.ask(now, new_call_id);
+        state.room_calls.outbox.push((identity.clone(), room.id.clone(), ask));
+        (identity, room, others, question)
+    };
+    flush(store, transport);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(CHECK_MS);
+    loop {
+        let is_late = tokio::time::Instant::now() >= deadline;
+        if let Some(answer) = checked(store, &identity, &room, &others, question, is_late) {
+            tracing::info!(target: "idfon.daemon", room = %room.id, asked = others.len(), running = %answer["running"], "room call checked");
+            return success(request, answer);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// [`check`]'s answer, once someone says they are in the call, all `others`
+/// have answered or it `is_late`.
+fn checked(
+    store: &Arc<Mutex<Store>>,
+    identity: &str,
+    room: &idfon_protocol::Room,
+    others: &[String],
+    question: u64,
+    is_late: bool,
+) -> Option<serde_json::Value> {
+    let mut state = store.lock().expect("store mutex poisoned");
+    let state = &mut *state;
+    let now = state.room_calls.now_ms();
+    let Some(call) = state.room_calls.calls.get_mut(&key(identity, &room.id)) else {
+        // Nothing kept: nobody has answered.
+        return is_late.then(|| serde_json::json!({ "call": null, "running": null }));
+    };
+    let (answered, silent): (Vec<&String>, Vec<&String>) =
+        others.iter().partition(|peer| call.has_answered(peer, question));
+    let is_in = call.joined.is_some()
+        || !call.needs_update().is_empty()
+        || answered.iter().any(|peer| call.members.contains_key(*peer));
+    if !is_in && !silent.is_empty() && !is_late {
+        return None;
+    }
+    let running = if is_in {
+        Some(true)
+    } else {
+        (!answered.is_empty()).then_some(false)
+    };
+    if !is_in {
+        let before = call_json(call, false);
+        let mut effects = Vec::new();
+        for peer in silent {
+            effects.extend(call.peer_lost(peer, now));
+        }
+        let call = call.clone();
+        apply(state, identity, &call, effects, Some(before));
+    }
+    let call = state.room_calls.calls.get(&key(identity, &room.id));
+    let call = call.map(|call| call_json(call, false));
+    Some(serde_json::json!({ "call": call, "running": running }))
 }
 
 /// The refreshes behind the roster, and the members lost by media still

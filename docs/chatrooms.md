@@ -258,6 +258,15 @@ on our side (a tunnel) heals within 30 s of the network returning. While it is
 probed the member is in the call's `lost` (peer ids) and not in `members`:
 someone who left is in neither, so an app that acts on being alone in a call
 can tell the two apart. `room.call.updated` tells of every change of either.
+`room.call.check { room }` asks the members whether they are in the call
+(`action=ask`, answered with a join or a leave), for an app acting on old news
+of one: a "started a call" notification opened after the call, on a phone that
+slept through its end. It answers `{ call, running }` once someone says they
+are in it or everyone has answered, within 6 s: `true`; `false`, those who
+answered are not in it; `null`, nobody answered, and since whoever is in a
+call has idfon awake it is over too. An answer names its question (`asked=`):
+a phone that wakes first reads what they said before. A listed member who
+doesn't answer leaves the roster until heard.
 `room.call.status` answers `{ call, liveness }`. `liveness` holds the
 refreshes behind the roster: `refreshes_sent`, `last_sent_ago_ms`, per member
 `controls` heard and `last_ago_ms`, and `probing` (members lost by media). It

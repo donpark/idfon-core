@@ -2609,6 +2609,7 @@ fn routed_identity(state: &Store, method: &str, params: &serde_json::Value) -> R
         | "room.call.join"
         | "room.call.leave"
         | "room.call.status"
+        | "room.call.check"
         | "room.call.peer_lost" => room(),
         // A new room acts as the one identity every member knows; members
         // that know both leave the choice open (`room_create` refuses a mix).
@@ -2807,6 +2808,9 @@ async fn handle_request(
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+    if request.method == "room.call.check" {
+        return encode_json(&room_calls::check(&request, store, transport).await).map_err(io::Error::other);
     }
     if request.method == "peer.list.compact" {
         return Ok(compact_peers(
@@ -7438,11 +7442,11 @@ fn send_message(request: &Request, store: &Arc<Mutex<Store>>, transport: Option<
     let operation_id = operation.operation_id.clone();
     let response_message_id = envelope.message_id.clone();
     // A call control names its room; it is owed to them until it arrives.
-    let owed = envelope.conversation.clone().filter(|_| time_bound).map(|room| {
+    let owed = envelope.conversation.clone().filter(|_| time_bound).and_then(|room| {
         let idfon_protocol::MessageContent::Text { text } = &envelope.content;
         let mut state = store.lock().expect("store mutex poisoned");
-        let number = room_calls::owe(&mut state, &identity.id, &room, &peer.id, text);
-        (room, number)
+        let number = room_calls::owe(&mut state, &identity.id, &room, &peer.id, text)?;
+        Some((room, number))
     });
     if durable && !time_bound {
         // An outbox item from the start: it goes in queue order with what

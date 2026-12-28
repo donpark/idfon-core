@@ -1505,6 +1505,98 @@ fn people_known_from_groups_only_are_bounded() {
     assert_eq!(ann.held(&room).members().count(), 4, "all of them are in the group");
 }
 
+/// "Started a call", opened after the call: this side slept through its end,
+/// or never heard of it, so its members are asked. One still listed who
+/// doesn't answer isn't in it either.
+#[test]
+fn whether_a_call_still_runs_is_asked_of_its_members() {
+    let ann = Box::new("call-check");
+    let (bob, cy) = (ann.contact("Bob"), ann.contact("Cy"));
+    let room = ann.group(&[&bob, &cy]);
+    for member in [&bob, &cy] {
+        ann.states_to(&member.peer_id());
+    }
+    let seq = std::cell::Cell::new(0);
+    let says = |who: &idfon_core::IdentityKey, action: &str, asked: Option<u64>| {
+        seq.set(seq.get() + 1);
+        let mut control = format!(
+            "IDFON-LIVE/1\naction={action}\nroom={room}\ncall_id=c1\ninc=1\nseq={}\nticket=t",
+            seq.get()
+        );
+        if let Some(asked) = asked {
+            control += &format!("\nasked={asked}");
+        }
+        assert!(ann.hears(who, &control, Some(&room), None).ok);
+    };
+    // What the check answers when `then` happens once both were asked, given
+    // the question's number.
+    let check = |then: &dyn Fn(Option<u64>)| {
+        ann.fake.take_sent_to();
+        let (store, transport) = (Arc::clone(&ann.store), Arc::clone(&ann.transport));
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: "check".into(),
+            method: "room.call.check".into(),
+            params: serde_json::json!({"room": room}),
+        };
+        let answer = ann
+            ._runtime
+            .spawn(async move { handle_request(request, &store, Some(&transport)).await.unwrap() });
+        std::thread::sleep(Duration::from_millis(200));
+        let sent = ann.fake.take_sent_to().into_iter().map(|(_, envelope)| envelope);
+        let asked: Vec<u64> = sent
+            .filter_map(|envelope| {
+                let idfon_protocol::MessageContent::Text { text } = &envelope.content;
+                let control = idfon_protocol::room_call::RoomCallControl::decode(text)?;
+                (control.action == idfon_protocol::room_call::RoomCallAction::Ask).then_some(control.seq)
+            })
+            .collect();
+        assert_eq!(asked.len(), 2, "both are asked");
+        then(Some(asked[0]));
+        let response: Response = serde_json::from_slice(&ann._runtime.block_on(answer).unwrap()).unwrap();
+        assert!(response.ok, "{response:?}");
+        result_of(&response)["running"].clone()
+    };
+    let members = || {
+        let call = ann.rpc("room.call.status", serde_json::json!({"room": room}))["call"].clone();
+        call["members"].as_array().map_or(0, Vec::len)
+    };
+
+    // Never heard of it.
+    assert_eq!(check(&|_| {}), serde_json::Value::Null, "nobody answers");
+    assert_eq!(
+        room_calls::owed_count(&ann.store.lock().unwrap()),
+        0,
+        "a question is not owed"
+    );
+    assert_eq!(
+        check(&|it| says(&bob, "leave", it)),
+        false,
+        "Bob isn't in it, Cy doesn't answer"
+    );
+    let running = check(&|it| {
+        says(&bob, "leave", it);
+        says(&cy, "join", it);
+    });
+    assert_eq!((running, members()), (true.into(), 1), "Cy is");
+
+    // Cy left while this side slept: what they said before comes first.
+    let running = check(&|it| {
+        says(&cy, "join", None);
+        std::thread::sleep(Duration::from_millis(100));
+        says(&cy, "leave", it);
+        says(&bob, "leave", it);
+    });
+    assert_eq!((running, members()), (false.into(), 0), "an old join is no answer");
+
+    // Cy's idfon is gone: still listed, until the question goes unanswered.
+    says(&cy, "join", None);
+    assert_eq!(members(), 1);
+    assert_eq!((check(&|_| {}), members()), (serde_json::Value::Null, 0));
+    says(&cy, "join", None);
+    assert_eq!(members(), 1, "back once heard");
+}
+
 /// A call begun while a member's phone sleeps: the controls to them fail,
 /// and the "started a call" message, which waits for them, woke it. It
 /// opened the group and saw no call, because the join was not sent again
