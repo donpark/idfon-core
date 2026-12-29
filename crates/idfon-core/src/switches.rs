@@ -92,10 +92,11 @@ impl Switches {
         !self.asking(now) && self.due_in(now).is_zero()
     }
 
-    /// Whether HEVC is off only because nothing answered: no lookup has
-    /// finished, or the last one failed, and there is no yes from before.
+    /// Whether HEVC is off only for want of an answer: no lookup has finished,
+    /// the last one failed, or the last yes is too old (a no clears it).
     fn undecided(&self, now: SystemTime) -> bool {
-        !self.hevc(now) && !matches!(self.checked, Some((_, true)))
+        let answered = matches!(self.checked, Some((_, true)));
+        !self.hevc(now) && (self.hevc_yes_at.is_some() || !answered)
     }
 
     /// [`Self::due`] for a call, which settles its codec once: a failure
@@ -230,6 +231,11 @@ pub async fn ask(resolver: &DnsResolver) -> bool {
             None
         }
     };
+    take_in(answer)
+}
+
+/// A lookup finished, with `answer` or without one.
+fn take_in(answer: Option<Answer>) -> bool {
     tracing::info!(target: "quality", ?answer, "feature switches");
     switches().record(SystemTime::now(), answer.as_ref().map(|answer| answer.hevc));
     FINISHED.send_replace(());
@@ -400,12 +406,46 @@ mod tests {
             switches.start(now + RECHECK);
             assert!(!switches.wait_for_call(now + RECHECK), "the last answer does");
         }
-        // The yes ran out while nothing answered: undecided again.
-        switches.record(now, Some(true));
-        switches.record(now + VALID, None);
-        assert!(switches.due_for_call(now + VALID));
-        switches.start(now + VALID);
-        assert!(switches.wait_for_call(now + VALID));
+        // The yes ran out: while nothing answered, or in a day of suspension.
+        for failure in [true, false] {
+            switches.record(now, Some(true));
+            if failure {
+                switches.record(now + VALID, None);
+            }
+            assert!(switches.due_for_call(now + VALID));
+            switches.start(now + VALID);
+            assert!(switches.wait_for_call(now + VALID), "after a failure: {failure}");
+        }
+    }
+
+    /// The wait ends with the lookup, answered or not, and at the limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_goes_on_as_soon_as_the_lookup_finishes() {
+        let limit = Duration::from_millis(500);
+        let wait = || async {
+            let started = tokio::time::Instant::now();
+            answer_for_call(limit).await;
+            started.elapsed()
+        };
+        assert_eq!(wait().await, Duration::ZERO, "nothing asked");
+        let yes = Answer {
+            hevc: true,
+            relays: None,
+        };
+        for answer in [None, Some(yes)] {
+            *switches() = Switches::default();
+            switches().start(SystemTime::now());
+            let lookup = async {
+                tokio::time::sleep(limit / 5).await;
+                take_in(answer)
+            };
+            let (waited, answered) = tokio::join!(wait(), lookup);
+            assert!(waited >= limit / 5 && waited < limit / 2, "{waited:?}");
+            assert_eq!(hevc(), answered);
+        }
+        *switches() = Switches::default();
+        switches().start(SystemTime::now());
+        assert!(wait().await >= limit);
     }
 
     /// A lookup that never finishes (its task suspended or dropped) stops

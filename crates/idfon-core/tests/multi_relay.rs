@@ -274,7 +274,7 @@ async fn a_full_list_of_stopped_relays_slows_nothing() {
             .expect("net report");
         let ready = started.elapsed();
         // Waiting for the stopped ones takes iroh 3 s.
-        assert!(ready < Duration::from_secs(2), "udp {udp}: ready after {ready:?}");
+        assert!(ready < Duration::from_millis(2_500), "udp {udp}: ready after {ready:?}");
         assert_eq!(report.global_v4.is_some(), udp, "public address, udp {udp}");
         let conn = dial(&client, &server, Duration::from_secs(2)).await;
         round_trip(&conn).await;

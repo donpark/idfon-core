@@ -281,6 +281,26 @@ mod tests {
         assert!(built_in_urls().all(|url| list.map.contains(&url)));
     }
 
+    /// The file counts as the answer before the first one, also when the daemon
+    /// starts again in the same process: what a forged answer left there gives
+    /// way at the second real one, and a real list outlives one forged answer.
+    #[test]
+    fn a_full_saved_list_makes_room_at_the_second_answer() {
+        let file = file("saved-list");
+        std::fs::write(&file, "aa,ab").unwrap();
+        let mut list = List::built_in();
+        list.keep_in(file.clone());
+        assert_eq!(list.map.len(), MAX_RELAYS);
+
+        list.answered(regions(&["sjc"]));
+        list.keep_in(file.clone());
+        assert!(!knows(&list, "sjc"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "sjc", "for the next start");
+        list.answered(regions(&["sjc"]));
+        assert!(knows(&list, "sjc"));
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
     /// Answers that keep changing can't grow the map past what iroh probes.
     #[test]
     fn the_map_stays_small() {
