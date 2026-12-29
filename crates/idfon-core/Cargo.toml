@@ -55,10 +55,12 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 
 # `test-utils`: a local relay server and its insecure TLS trust for the
 # stream-affinity tests (tests/affinity.rs). `unstable-net-report`: whether an
-# endpoint learned its public address (tests/multi_relay.rs).
+# endpoint learned its public address (tests/multi_relay.rs). `n0-error`: makes
+# iroh's DNS errors (tests/relay_list.rs).
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 iroh = { version = "1.7", features = ["test-utils", "unstable-net-report"] }
 iroh-relay = { version = "1.7", features = ["server", "test-utils"] }
+n0-error = "1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time", "process", "io-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 idfon-stress = { path = "../idfon-stress" }

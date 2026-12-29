@@ -10,10 +10,10 @@
 //! while a TXT record at [`HOST`] says `hevc=1` and that answer is under a day
 //! old. No answer yet, a failed lookup, or a stale answer means H.264.
 //!
-//! To turn HEVC off everywhere, set the record to `hevc=0` or delete it (iroh's
-//! resolver answers a missing name with no records, which reads as off). A
-//! running process asks again at most an hour after its last answer, at its
-//! next call. Only a lookup that fails (no network, blocked DNS) keeps the last
+//! To turn HEVC off everywhere, set the record to `hevc=0` or delete it (a name
+//! that doesn't exist reads as off, too; the relays it named stay). A running
+//! process asks again at most an hour after its last answer, at its next call.
+//! Only a lookup that fails (no network, blocked DNS) keeps the last
 //! `hevc=1`, for up to a day of wall-clock time. A lookup that never finishes
 //! is given up after 30 s, and the next call asks again. Decoding is not
 //! switched: once no build sends HEVC, nothing decodes it.
@@ -29,7 +29,7 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
-use iroh::dns::DnsResolver;
+use iroh::dns::{DnsError, DnsResolver};
 
 /// The TXT record that holds the switches: whitespace-separated `name=value`.
 pub const HOST: &str = "_features.idfon.net";
@@ -226,6 +226,9 @@ async fn look_up() -> bool {
 pub async fn ask(resolver: &DnsResolver) -> bool {
     let answer = match resolver.lookup_txt(HOST, LOOKUP_TIMEOUT).await {
         Ok(records) => Some(parse(records.map(|record| record.to_string()))),
+        // The record was deleted: an answer without any TXT string, not a
+        // failure, which would keep HEVC on for up to a day.
+        Err(DnsError::NxDomain { .. }) => Some(Answer::default()),
         Err(err) => {
             tracing::info!(target: "quality", %err, "feature switches unreachable");
             None

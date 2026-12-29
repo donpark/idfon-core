@@ -16,21 +16,35 @@ use iroh::{
 
 type Answer<T> = Pin<Box<dyn Future<Output = Result<BoxIter<T>, DnsError>> + Send>>;
 
-/// DNS that says what the test puts here; `None` never answers. No server: a
-/// real resolver asks public ones when its own fails.
+#[derive(Debug, Clone, Copy)]
+enum Dns {
+    Says(&'static str),
+    /// The name is there, without a TXT record.
+    Empty,
+    /// The name is not there (NXDOMAIN), as after its only record is deleted.
+    NoName,
+    /// Never answers.
+    Silent,
+}
+
+/// DNS that says what the test puts here. No server: a real resolver asks
+/// public ones when its own fails.
 #[derive(Debug, Clone)]
-struct FakeDns(Arc<Mutex<Option<&'static str>>>);
+struct FakeDns(Arc<Mutex<Dns>>);
 
 impl Resolver for FakeDns {
     fn lookup_txt(&self, host: String) -> Answer<TxtRecordData> {
         assert_eq!(host, switches::HOST);
         let said = *self.0.lock().unwrap();
         Box::pin(async move {
-            let Some(text) = said else {
-                return std::future::pending().await;
+            let text = match said {
+                Dns::Says(text) => Some(text),
+                Dns::Empty => None,
+                Dns::NoName => return Err(n0_error::e!(DnsError::NxDomain)),
+                Dns::Silent => std::future::pending().await,
             };
-            let record = TxtRecordData::from(vec![text.to_string()]);
-            Ok(Box::new(std::iter::once(record)) as BoxIter<_>)
+            let records = text.map(|text| TxtRecordData::from(vec![text.to_string()]));
+            Ok(Box::new(records.into_iter()) as BoxIter<_>)
         })
     }
 
@@ -74,19 +88,31 @@ async fn an_answer_reaches_running_endpoints_and_the_next_run() {
     };
     assert!(knows(&bound, "aa") && !knows(&bound, "sjc"));
 
-    let record = Arc::new(Mutex::new(Some("hevc=1 relays=icn,ewr,sjc")));
+    let record = Arc::new(Mutex::new(Dns::Says("hevc=1 relays=icn,ewr,sjc")));
     let resolver = DnsResolver::custom(FakeDns(record.clone()));
     assert!(switches::ask(&resolver).await);
     assert!(switches::hevc());
     assert!(knows(&bound, "sjc"), "a copy of the map learns nothing");
     assert_eq!(saved(), "icn,ewr,sjc");
 
-    *record.lock().unwrap() = None;
+    *record.lock().unwrap() = Dns::Silent;
     assert!(!switches::ask(&resolver).await);
     assert!(switches::hevc() && knows(&bound, "sjc"));
     assert_eq!(saved(), "icn,ewr,sjc", "no answer changes nothing");
 
-    *record.lock().unwrap() = Some("hevc=1");
+    // Deleting the record switches HEVC off, and must not take relays away.
+    for deleted in [Dns::Empty, Dns::NoName] {
+        assert!(switches::hevc());
+        *record.lock().unwrap() = deleted;
+        assert!(switches::ask(&resolver).await, "{deleted:?} is an answer");
+        assert!(!switches::hevc(), "{deleted:?}");
+        assert!(knows(&bound, "sjc"));
+        assert_eq!(saved(), "icn,ewr,sjc", "{deleted:?}");
+        *record.lock().unwrap() = Dns::Says("hevc=1 relays=icn,ewr,sjc");
+        switches::ask(&resolver).await;
+    }
+
+    *record.lock().unwrap() = Dns::Says("hevc=1");
     assert!(switches::ask(&resolver).await);
     assert_eq!(saved(), "", "a record without relays= names none");
     std::fs::remove_dir_all(dir).unwrap();

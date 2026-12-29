@@ -193,8 +193,8 @@ plus the ones looked up (`idfon_core::relay_list`):
   net report (within 5 minutes). One the record no longer names stays while
   the process runs, unless the map is full: then it makes room for a named
   one, once two answers in a row left it out (a single one could be forged).
-- **No answer changes nothing,** and neither does a missing record. The last
-  answer is kept in `<data dir>/relays` and never expires. A region the record
+- **No answer changes nothing,** and neither does a deleted record, though
+  that one switches HEVC off. The last answer is kept in `<data dir>/relays` and never expires. A region the record
   drops is forgotten at the next start; a built-in one never is. Our record
   without `relays=` is an answer that names none, so it clears a saved list.
 

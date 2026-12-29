@@ -2199,6 +2199,7 @@ dependencies = [
  "iroh",
  "iroh-gossip",
  "iroh-relay",
+ "n0-error",
  "noq-proto",
  "rand_core 0.10.1",
  "rcan",
