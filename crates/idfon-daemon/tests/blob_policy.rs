@@ -70,7 +70,7 @@ async fn large_blob_is_not_served_over_an_excluded_relay() {
 
 #[tokio::test]
 async fn large_blob_is_served_over_an_allowed_relay() {
-    fetch_through_relay(|_| Paths::direct_or_private_relay(), 512 * 1024)
+    fetch_through_relay(|_| Paths::DirectOrPrivateRelay, 512 * 1024)
         .await
         .unwrap();
 }

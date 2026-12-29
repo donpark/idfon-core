@@ -22,7 +22,11 @@ pub mod path;
 #[cfg(not(target_family = "wasm"))]
 pub mod relay;
 #[cfg(not(target_family = "wasm"))]
+pub mod relay_list;
+#[cfg(not(target_family = "wasm"))]
 pub mod strangers;
+#[cfg(not(target_family = "wasm"))]
+pub mod switches;
 #[cfg(not(target_family = "wasm"))]
 pub mod tls;
 pub mod transport;

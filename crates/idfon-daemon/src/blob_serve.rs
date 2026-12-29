@@ -5,7 +5,7 @@
 //! iroh picks. This runs the same per-stream handlers, but first sticks the
 //! response stream to an allowed path ([`idfon_core::affinity`]): under the
 //! default `auto`, a direct path or a relay other than the shared free ones
-//! (ours, n0's: `affinity::shared_relays`). With
+//! (ours, n0's: `affinity::is_shared_relay`). With
 //! no allowed path, the response waits up to [`HOLD`] and then resets; the
 //! fetcher's retry resumes from the ranges it already has.
 //!

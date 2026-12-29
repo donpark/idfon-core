@@ -27,8 +27,9 @@ wins):
 
      ```toml
      [relay]
-     # comma-separated relay URLs, or "none" for no relay (required)
-     urls = "https://relay.idfon.net:8443"
+     # comma-separated relay URLs, "idfon" for idfon's relays, or "none" for no
+     # relay (required)
+     urls = "idfon"
      # shared bearer token; leave unset for allowlist / HTTP-callout relays
      token = "…"
      # relay-only: drop IP transports (enterprise NAT / tests)
@@ -41,12 +42,15 @@ wins):
 There is no third tier. n0's public relays are never used: they are for
 development and hobby use, and every endpoint starting from iroh's N0 preset
 would also publish its address to n0's DNS. idfon's own processes set the
-relay where they start: the apps' Relay setting defaults to our relay
-(`https://relay.idfon.net:8443`), as do the edge and agents' deployments;
-tests set `none` (direct on loopback) or run a local relay.
+relay where they start: the phone apps' Relay setting defaults to `idfon`; the
+Mac app, the edge and the agents' deployments list our relays by URL; tests
+set `none` (direct on loopback) or run a local relay.
 
-Field semantics: `urls` is a comma-separated relay URL list, or `none` (no
-relay: direct paths only). Unset, empty or unparseable is an error, never a
+Field semantics: `urls` is a comma-separated relay URL list, `idfon` (idfon's
+relays, whichever they are now: "A relay list that grows" below) or `none` (no
+relay: direct paths only). `idfon` may stand in a list beside relays of your
+own; it then means the ones known at that start, and `token` goes to yours
+only. Unset, empty or unparseable is an error, never a
 fallback. A plain-`http://` URL is taken as a loopback dev relay
 (`iroh-relay --dev`): no QUIC address discovery is probed for it, since
 it has no TLS and the probe would hold homing for its 3 s timeout.
@@ -122,9 +126,8 @@ idfon runs one free relay per region (idfon-home
 `docs/relay-capacity-2026-12-12.md`; `affinity::IDFON_RELAYS` names them):
 `https://relay.idfon.net:8443` (San Francisco, beside the edge),
 `https://icn.relay.idfon.net` (Seoul) and `https://ewr.relay.idfon.net` (New
-Jersey), live since 2026-12-12. Every endpoint lists them all in `urls`: the
-apps' default, the edge and demo deployments, and the agents' `.env`. There
-is no lookup service: an endpoint takes the closest
+Jersey), live since 2026-12-12. Every endpoint has them all in its map. There
+is no lookup service for which relay a peer is on: an endpoint takes the closest
 relay as home (iroh's net report), `RelayLookup` answers every id with every
 relay, and iroh sends a dial's first packets through each. The peer's home
 relay delivers them (as does any relay the peer is connected to, such as one
@@ -159,11 +162,39 @@ What it costs and where it stops:
   Running a net report when the home relay's connection fails would cut the
   wait (not done: `Endpoint::network_change` would also make every
   connection revalidate its paths).
-- **Every endpoint must list every relay.** A build whose `urls` lacks a
-  relay can't dial peers homed there (they can still dial it). Add a region
-  to the apps' default, the deployments and `affinity::IDFON_RELAYS` (which
-  keeps file data off the free relays; spell each URL exactly as the apps
-  do, since it compares whole URLs) before peers home on it.
+- **Every endpoint must know every relay.** One whose map lacks a relay can't
+  dial peers homed there (they can still dial it). With `urls = "idfon"` it
+  learns of new ones by itself (next section); a deployment that lists URLs
+  has to be told before peers home on a new one.
+
+## A relay list that grows (`urls = "idfon"`)
+
+A relay added after a build shipped would strand its users from everyone on
+that build. So `idfon` means the relays built in (`affinity::IDFON_RELAYS`)
+plus the ones looked up (`idfon_core::relay_list`):
+
+- **The record.** `_features.idfon.net`, a TXT record it shares with the HEVC
+  switch (`idfon_core::switches`): `hevc=1 relays=icn,ewr`. A region id can
+  only mean `https://<region>.relay.idfon.net`, so a forged answer (DNS isn't
+  signed) can't name someone else's server: the relay must still show a
+  certificate for our name. At most 8 relays in all; the rest are ignored.
+- **When.** The daemon asks at start and hourly, and the apps when they come
+  to the front; nothing waits for the answer. After a failure it waits longer
+  each time, up to the hour. A process on relays of its own never asks.
+- **One live map.** Every endpoint in the process shares one `RelayMap`, and
+  `RelayLookup` reads it at each dial, so a looked-up relay works at once for
+  endpoints already running; they consider it as a home at their next full
+  net report (within 5 minutes). Nothing is taken out while the process runs.
+- **No answer changes nothing.** The last one is kept in `<data dir>/relays`
+  and never expires. A region the record drops is forgotten at the next
+  start; a built-in one never is.
+
+A new relay is listed, stopped, for days before it runs, so that no phone
+homes on it while another doesn't know it. A stopped relay refuses
+connections, which slows neither a start nor a dial, also where UDP is
+blocked. Tests: `relay_list.rs`; `tests/multi_relay.rs`
+`a_relay_added_while_running_is_used_without_a_restart`,
+`a_listed_relay_that_is_stopped_slows_nothing`.
 
 ## Direct paths for contacts only (`relay-gate`)
 

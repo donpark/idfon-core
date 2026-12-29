@@ -15,7 +15,6 @@ pub mod level;
 pub mod liquid;
 pub mod media;
 mod mixer;
-mod switches;
 pub mod tiles;
 pub mod util;
 pub mod video;

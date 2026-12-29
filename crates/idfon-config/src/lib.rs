@@ -45,7 +45,7 @@ const fn secret(env: &'static str, key: &'static str, help: &'static str) -> Set
 
 /// Every setting read through this crate.
 pub const SETTINGS: &[Setting] = &[
-    setting("IDFON_RELAY_URLS", "relay.urls", "relay URLs, comma-separated, or none (required: no default)"),
+    setting("IDFON_RELAY_URLS", "relay.urls", "relay URLs, comma-separated, idfon for idfon's relays, or none (required: no default)"),
     secret("IDFON_RELAY_TOKEN", "relay.token", "relay bearer token"),
     setting("IDFON_RELAY_ONLY", "relay.only", "drop direct IP paths, relay only (true/false)"),
     setting("IDFON_RELAY_BULK", "relay.bulk", "file transfers: auto (direct, or a relay other than the shared free ones), direct-only, or any"),

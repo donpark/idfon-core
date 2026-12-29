@@ -143,7 +143,11 @@ reach, design the authorization first and add a negative test.
   `relay::apply` adds the map and `RelayLookup` (every id → our relays) in
   place of DNS. There is no default relay: an unset relay is an error, never
   a fallback; tests set `RelayConfig::disabled()` (`none`) or run a local
-  relay. Tests: `a_peer_on_another_relay_is_never_reached_through_it`,
+  relay. The one thing that adds to a running map is `relay_list`, from an
+  unsigned DNS answer: it takes region ids only and builds
+  `https://<region>.relay.idfon.net` itself. Never let that record name a
+  host or URL. Tests: `an_answer_names_only_our_own_hosts`,
+  `a_peer_on_another_relay_is_never_reached_through_it`,
   `a_stale_relay_address_connects_through_our_relay`,
   `no_relay_configured_is_an_error_not_a_default`.
 - **Strangers never get a direct path (`relay-gate` builds).** iroh hands a

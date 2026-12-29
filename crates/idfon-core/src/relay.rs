@@ -11,6 +11,9 @@
 //!    The apps hold their persisted setting in their own store and pass it
 //!    down as a parameter.
 //!
+//! `urls = "idfon"` ([`IDFON`]) means idfon's relays, whichever they are now
+//! ([`crate::relay_list`]).
+//!
 //! There is no default: with no relay set, binding fails ([`RelayError`]).
 //! n0's public relays are never used, and neither is n0's DNS: instead of
 //! publishing and looking up addresses there, every endpoint id resolves to
@@ -35,7 +38,8 @@ use iroh::{
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayConfig {
-    /// Comma-separated `https://…` relay URLs, or `none` for no relay.
+    /// Comma-separated `https://…` relay URLs, `idfon` for idfon's relays,
+    /// or `none` for no relay.
     /// `None` when the source does not set it (an empty string also counts
     /// as unset).
     pub urls: Option<String>,
@@ -53,7 +57,7 @@ pub struct RelayConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BulkPolicy {
     /// Direct paths, or any relay except the shared free ones (ours, n0's):
-    /// [`crate::affinity::shared_relays`].
+    /// [`crate::affinity::is_shared_relay`].
     #[default]
     Auto,
     /// Direct paths only.
@@ -199,8 +203,15 @@ impl RelayConfig {
         (!config.is_unset()).then_some(config)
     }
 
-    /// The effective relay map: `Custom` for a URL list, `Disabled` for
-    /// `none`. Unset or unparseable is an error, never a fallback.
+    /// Whether idfon's relays are among them, so that a relay added to the
+    /// list ([`crate::relay_list`]) matters to this process.
+    pub fn uses_idfon(&self) -> bool {
+        self.urls.as_deref().is_some_and(|urls| urls.split(',').any(is_idfon))
+    }
+
+    /// The effective relay map: `Custom` for a URL list or `idfon`,
+    /// `Disabled` for `none`. Unset or unparseable is an error, never a
+    /// fallback.
     pub fn relay_mode(&self) -> Result<RelayMode, RelayError> {
         let urls = self.urls.as_deref().ok_or(RelayError::Unset)?;
         relay_mode_from(urls, self.token.as_deref())
@@ -218,15 +229,23 @@ impl RelayConfig {
 /// The `urls` value that disables relays.
 pub const NONE: &str = "none";
 
+/// The `urls` value that means idfon's relays ([`crate::relay_list`]): alone,
+/// their live map; in a list with others, the ones known when it is read.
+pub const IDFON: &str = "idfon";
+
+fn is_idfon(word: &str) -> bool {
+    word.trim().eq_ignore_ascii_case(IDFON)
+}
+
 /// Why an endpoint can't be built: relay selection has no default.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RelayError {
     #[error(
         "no relay configured: set IDFON_RELAY_URLS, --relay-urls, or relay.urls in \
-         ~/.idfon/config.toml (\"none\" for no relay)"
+         ~/.idfon/config.toml (\"idfon\" for idfon's relays, \"none\" for no relay)"
     )]
     Unset,
-    #[error("invalid relay URLs {0:?}: expected comma-separated relay URLs or \"none\"")]
+    #[error("invalid relay URLs {0:?}: expected comma-separated relay URLs, \"idfon\" or \"none\"")]
     Invalid(String),
 }
 
@@ -354,7 +373,8 @@ pub async fn dialable(endpoint: &iroh::Endpoint) {
     }
 }
 
-/// Address lookup that answers every endpoint id with every relay in the map.
+/// Address lookup that answers every endpoint id with every relay in the map,
+/// one added since the endpoint was bound included.
 ///
 /// It replaces n0's DNS (pkarr): nothing is published anywhere, and a peer
 /// known only by its id (a live ticket, a card whose relay is someone
@@ -370,14 +390,13 @@ pub async fn dialable(endpoint: &iroh::Endpoint) {
 /// of relays, not dozens (docs/relay-config.md, "Several relays").
 #[derive(Debug, Clone)]
 pub struct RelayLookup {
-    urls: Vec<RelayUrl>,
+    /// Shared with the endpoint, not a copy.
+    map: RelayMap,
 }
 
 impl RelayLookup {
     pub fn new(map: &RelayMap) -> Self {
-        Self {
-            urls: map.urls::<Vec<_>>(),
-        }
+        Self { map: map.clone() }
     }
 }
 
@@ -386,10 +405,11 @@ impl AddressLookup for RelayLookup {
         &self,
         endpoint_id: EndpointId,
     ) -> Option<stream::BoxStream<'static, Result<Item, address_lookup::Error>>> {
-        if self.urls.is_empty() {
+        if self.map.is_empty() {
             return None;
         }
-        let data = EndpointData::new(self.urls.iter().cloned().map(TransportAddr::Relay).collect());
+        let relays: Vec<RelayUrl> = self.map.urls();
+        let data = EndpointData::new(relays.into_iter().map(TransportAddr::Relay).collect());
         let item = Item::new(EndpointInfo::from_parts(endpoint_id, data), "idfon-relay", None);
         Some(stream::iter([Ok(item)]).boxed())
     }
@@ -431,13 +451,19 @@ fn relay_mode_from(urls: &str, token: Option<&str>) -> Result<RelayMode, RelayEr
     if urls.trim().eq_ignore_ascii_case(NONE) {
         return Ok(RelayMode::Disabled);
     }
+    if is_idfon(urls) {
+        // The shared map itself. The token is another relay's: ours take none.
+        return Ok(RelayMode::Custom(crate::relay_list::map()));
+    }
     let invalid = || RelayError::Invalid(urls.to_string());
     let list: Vec<&str> = urls.split(',').map(str::trim).filter(|url| !url.is_empty()).collect();
     if list.is_empty() {
         return Err(invalid());
     }
+    let with_idfon = list.iter().any(|word| is_idfon(word));
     let configs = list
         .into_iter()
+        .filter(|word| !is_idfon(word))
         .map(|url| {
             let url: RelayUrl = url.parse().map_err(|_| invalid())?;
             // A plain-http relay is a loopback dev relay (`iroh-relay --dev`):
@@ -454,6 +480,9 @@ fn relay_mode_from(urls: &str, token: Option<&str>) -> Result<RelayMode, RelayEr
         Some(token) if !token.is_empty() => map.with_auth_token(token),
         _ => map,
     };
+    if with_idfon {
+        map.extend(&crate::relay_list::map());
+    }
     Ok(RelayMode::Custom(map))
 }
 
@@ -497,6 +526,40 @@ mod tests {
             RelayMode::Custom(map) => assert_eq!(map.len(), 2),
             _ => panic!("expected RelayMode::Custom"),
         }
+    }
+
+    /// `idfon` alone is the shared map: what the list learns later reaches the
+    /// endpoints already bound. Beside a relay of one's own, idfon's are
+    /// added to it, and never see its token.
+    #[test]
+    fn idfon_means_idfons_relays() {
+        let map = |urls: &str, token: Option<&str>| match relay_mode_from(urls, token) {
+            Ok(RelayMode::Custom(map)) => map,
+            other => panic!("{urls}: {other:?}"),
+        };
+        let idfons = crate::relay_list::map();
+        assert_eq!(map(" Idfon ", Some("tok")), idfons);
+        assert!(idfons.relays::<Vec<_>>().iter().all(|relay| relay.auth_token.is_none()));
+
+        let own: RelayUrl = "https://relay.corp:8443".parse().unwrap();
+        let mixed = map("https://relay.corp:8443, idfon", Some("tok"));
+        assert_eq!(mixed.len(), idfons.len() + 1);
+        assert_eq!(mixed.get(&own).unwrap().auth_token.as_deref(), Some("tok"));
+        assert!(idfons
+            .urls::<Vec<_>>()
+            .iter()
+            .all(|url| mixed.get(url).unwrap().auth_token.is_none()));
+        assert!(!idfons.contains(&own));
+
+        let uses = |urls: &str| {
+            RelayConfig {
+                urls: Some(urls.into()),
+                ..RelayConfig::default()
+            }
+            .uses_idfon()
+        };
+        assert!(uses("idfon") && uses("https://relay.corp:8443, idfon"));
+        assert!(!uses("none") && !uses("https://relay.corp:8443") && !RelayConfig::default().uses_idfon());
     }
 
     #[test]

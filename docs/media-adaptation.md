@@ -493,7 +493,7 @@ we run: cloud encoding can owe royalties), never a bundled software codec, and
 not for server-side transcoding or stored distribution (LL-HLS channels)
 without checking first. If idfon ever has to stop sending HEVC, builds people
 do not update must stop too. So HEVC is fail-closed behind a remote switch
-(`iroh-c-ffi/src/switches.rs`): a build encodes it only while the TXT record
+(`idfon-core/src/switches.rs`): a build encodes it only while the TXT record
 `_features.idfon.net` says `hevc=1` and that answer is under a day old. A
 missing record, `hevc=0`, or no answer yet means H.264; a failed lookup keeps
 the last yes for at most a day. Each publish starts a lookup if one is due

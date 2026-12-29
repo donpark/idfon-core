@@ -70,6 +70,36 @@ async fn endpoint(home: &Relay, all: &[&RelayUrl]) -> Endpoint {
     endpoint
 }
 
+/// A relay that is set up and stopped: its port refuses connections.
+fn stopped_relay() -> RelayUrl {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("https://{}", listener.local_addr().unwrap()).parse().unwrap()
+}
+
+/// A relay-only endpoint as the apps bind it: `map` is the relays it may use
+/// and what its lookup answers, shared and not copied.
+async fn app_endpoint(map: &RelayMap) -> Endpoint {
+    idfon_core::tls::builder()
+        .relay_mode(RelayMode::Custom(map.clone()))
+        .address_lookup(RelayLookup::new(map))
+        .clear_ip_transports()
+        .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+        .bind()
+        .await
+        .unwrap()
+}
+
+async fn homed_on(endpoint: &Endpoint, url: &RelayUrl) {
+    let mut addr = endpoint.watch_addr();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !addr.get().relay_urls().any(|home| home == url) {
+            addr.updated().await.unwrap();
+        }
+    })
+    .await
+    .expect("home relay");
+}
+
 fn home_of(endpoint: &Endpoint) -> Option<RelayUrl> {
     endpoint.addr().relay_urls().next().cloned()
 }
@@ -174,5 +204,70 @@ async fn a_dead_relays_endpoints_move_at_their_next_net_report() {
     round_trip(&conn).await;
     assert_eq!(selected_relay(&conn), Some(r1.url.clone()));
     client.close().await;
+    server.close().await;
+}
+
+/// What `relay_list` does with a relay it learns of: it adds it to the map the
+/// running endpoints share. They reach peers homed there at once, with no
+/// restart, and can settle there themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_added_while_running_is_used_without_a_restart() {
+    let (r1, r2) = (relay().await, relay().await);
+    let map = RelayMap::from_iter([r1.map.get(&r1.url).unwrap()]);
+    let client = app_endpoint(&map).await;
+    homed_on(&client, &r1.url).await;
+    let server = endpoint(&r2, &[&r1.url, &r2.url]).await;
+
+    let unknown = tokio::time::timeout(Duration::from_secs(2), client.connect(server.id(), ALPN)).await;
+    assert!(!matches!(unknown, Ok(Ok(_))), "used a relay outside its map");
+
+    map.insert(r2.url.clone(), r2.map.get(&r2.url).unwrap());
+    let conn = dial(&client, &server, Duration::from_secs(5)).await;
+    round_trip(&conn).await;
+    assert_eq!(selected_relay(&conn), Some(r2.url.clone()));
+
+    // It is in the shared map already; this only runs the next full net report
+    // now (by itself, 44 s after a home dies, or within 5 minutes).
+    r1.server.shutdown().await.unwrap();
+    client.insert_relay(r2.url.clone(), r2.map.get(&r2.url).unwrap()).await;
+    homed_on(&client, &r2.url).await;
+    client.close().await;
+    server.close().await;
+}
+
+/// A new relay is listed before it runs (the private repo's
+/// `docs/relay-list.md`), so for days every phone's map holds one that
+/// refuses connections. That must not slow a start or a dial, also where UDP
+/// is blocked and iroh asks every relay over HTTPS before it picks a home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_relay_that_is_stopped_slows_nothing() {
+    let (r1, r2) = (relay().await, relay().await);
+    let stopped = stopped_relay();
+    let server = endpoint(&r2, &[&r1.url, &r2.url]).await;
+    for udp in [true, false] {
+        let config = |url: &RelayUrl, live: Option<&Relay>| {
+            let quic = live
+                .and_then(|relay| relay.map.get(url).unwrap().quic.clone())
+                .filter(|_| udp);
+            RelayConfig::new(url.clone(), quic)
+        };
+        let map = RelayMap::from_iter([
+            config(&r1.url, Some(&r1)),
+            config(&r2.url, Some(&r2)),
+            config(&stopped, None),
+        ]);
+        let started = std::time::Instant::now();
+        let client = app_endpoint(&map).await;
+        tokio::time::timeout(Duration::from_secs(10), client.online())
+            .await
+            .expect("online");
+        let online = started.elapsed();
+        let conn = dial(&client, &server, Duration::from_secs(2)).await;
+        round_trip(&conn).await;
+        let dialed = started.elapsed() - online;
+        println!("udp {udp}: online after {online:?}, dialed in {dialed:?}");
+        assert!(online < Duration::from_secs(2), "udp {udp}: online after {online:?}");
+        client.close().await;
+    }
     server.close().await;
 }

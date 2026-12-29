@@ -31,21 +31,18 @@ pub enum Paths {
     Any,
     /// Direct (IP) paths only.
     Direct,
+    /// Direct paths, plus relay paths through any relay except the shared
+    /// free ones ([`is_shared_relay`]).
+    DirectOrPrivateRelay,
     /// Direct paths, plus relay paths through any relay not listed.
     DirectOrRelayExcept(Arc<[RelayUrl]>),
 }
 
 impl Paths {
-    /// Direct paths, plus relay paths through any relay except the shared
-    /// free ones ([`shared_relays`]).
-    pub fn direct_or_private_relay() -> Self {
-        Self::DirectOrRelayExcept(shared_relays())
-    }
-
     /// The paths file-transfer data may use under `policy`.
     pub fn for_bulk(policy: BulkPolicy) -> Self {
         match policy {
-            BulkPolicy::Auto => Self::direct_or_private_relay(),
+            BulkPolicy::Auto => Self::DirectOrPrivateRelay,
             BulkPolicy::DirectOnly => Self::Direct,
             BulkPolicy::Any => Self::Any,
         }
@@ -56,6 +53,9 @@ impl Paths {
         match self {
             Self::Any => true,
             Self::Direct => path.is_ip(),
+            Self::DirectOrPrivateRelay => {
+                path.is_ip() || matches!(path.remote_addr(), TransportAddr::Relay(url) if !is_shared_relay(url))
+            }
             Self::DirectOrRelayExcept(excluded) => {
                 path.is_ip() || matches!(path.remote_addr(), TransportAddr::Relay(url) if !excluded.contains(url))
             }
@@ -70,33 +70,37 @@ impl Paths {
 
 /// Our free-tier relays, one per region (idfon-home
 /// `docs/relay-capacity-2026-12-12.md`): San Francisco, Seoul, New Jersey.
-/// File data never goes through them (`bulk = auto`): relay bandwidth is a
-/// cost, so the free tier relays only small traffic. List a new region here
-/// before any app's relay setting names it, spelled exactly as the apps name
-/// it (scheme, host, port): exclusion compares whole URLs.
+/// These are the ones built in; a process may learn of more
+/// ([`crate::relay_list`]). A new region goes in here once it runs, for the
+/// next release; it is `https://<region>.relay.idfon.net`, as the list spells
+/// it.
 pub const IDFON_RELAYS: &[&str] = &[
     "https://relay.idfon.net:8443",
     "https://icn.relay.idfon.net",
     "https://ewr.relay.idfon.net",
 ];
 
-/// The shared free relays file data stays off under `bulk = auto`: ours
-/// ([`IDFON_RELAYS`]) and n0's public ones (production and staging; idfon
-/// never uses them, but a peer's stale address may still name one).
-pub fn shared_relays() -> Arc<[RelayUrl]> {
+/// Whether `url` is one of the shared free relays file data stays off under
+/// `bulk = auto`: ours, or n0's public ones (production and staging; idfon
+/// never uses them, but a peer's stale address may still name one). Relay
+/// bandwidth is a cost, so the free tier relays only small traffic. Ours go by
+/// name, `relay.idfon.net` and everything under it, so one this build doesn't
+/// list counts too.
+pub fn is_shared_relay(url: &RelayUrl) -> bool {
     // carried-state: scope=build, ends=never needed: built once from compiled-in relay lists, nothing to go stale
-    static SHARED: OnceLock<Arc<[RelayUrl]>> = OnceLock::new();
-    SHARED
+    static N0: OnceLock<Vec<RelayUrl>> = OnceLock::new();
+    let ours = url.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        host.strip_suffix("relay.idfon.net")
+            .is_some_and(|region| region.is_empty() || region.ends_with('.'))
+    });
+    ours || N0
         .get_or_init(|| {
-            let mut urls: Vec<RelayUrl> = IDFON_RELAYS
-                .iter()
-                .map(|url| url.parse().expect("valid relay URL"))
-                .collect();
-            urls.extend(iroh::defaults::prod::default_relay_map().urls::<Vec<RelayUrl>>());
+            let mut urls: Vec<RelayUrl> = iroh::defaults::prod::default_relay_map().urls();
             urls.extend(iroh::defaults::staging::default_relay_map().urls::<Vec<RelayUrl>>());
-            urls.into()
+            urls
         })
-        .clone()
+        .contains(url)
 }
 
 /// The best open path `paths` allows: direct before relay, the selected

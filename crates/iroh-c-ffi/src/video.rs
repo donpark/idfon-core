@@ -965,7 +965,7 @@ fn camera_off(call: &MediaCall, ticket: &BroadcastTicket) -> bool {
 
 /// Whether a group member's video may ride `conn`'s selected path: a direct
 /// path, or a relay that is not one of the shared free ones
-/// (`idfon_core::affinity::shared_relays`). On the free tier, video between
+/// (`idfon_core::affinity::is_shared_relay`). On the free tier, video between
 /// members who reach each other only through our relay would not fit its
 /// 1 Mbit/s per client and would multiply relay egress, so they get the
 /// speaking line instead; a paid relay (another URL) carries it. No selected
@@ -995,7 +995,7 @@ pub(crate) fn group_path(conn: &iroh::endpoint::Connection) -> GroupPath {
     let Some(selected) = paths.iter().find(|path| path.is_selected()) else {
         return GroupPath::None;
     };
-    if idfon_core::affinity::Paths::direct_or_private_relay().allows(&selected) {
+    if idfon_core::affinity::Paths::DirectOrPrivateRelay.allows(&selected) {
         GroupPath::Allowed
     } else {
         GroupPath::FreeRelay

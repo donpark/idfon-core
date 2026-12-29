@@ -155,6 +155,9 @@ struct RunScoped {
     outbox_rounds: HashSet<OutboxQueue>,
     /// The outbox clock (`OUTBOX_TICK`), dropped (aborted) with the run.
     outbox_ticker: Option<AbortOnDrop>,
+    /// Asks for relays added since (`idfon_core::switches::keep_fresh`);
+    /// `None` on relays of the user's own.
+    relay_list: Option<AbortOnDrop>,
     /// Starts the identities whose endpoints failed to at launch
     /// (`start_identities`); ends once all run.
     identity_retries: Option<AbortOnDrop>,
@@ -172,6 +175,7 @@ impl std::fmt::Debug for RunScoped {
             .field("live", &self.live.len())
             .field("outbox_rounds", &self.outbox_rounds.len())
             .field("outbox_ticker", &self.outbox_ticker.is_some())
+            .field("relay_list", &self.relay_list.is_some())
             .field("identity_retries", &self.identity_retries.is_some())
             .finish()
     }
@@ -2047,6 +2051,13 @@ pub async fn run(config: DaemonConfig) -> io::Result<()> {
             Some(59_000 + (hash % 900) as u16)
         });
     let store = Arc::new(Mutex::new(Store::load(&data_dir)?));
+    // The relays the last run learned of, before anything binds; what is new
+    // since is asked for beside it and never waited for.
+    if transport == "iroh" && idfon_core::relay::resolve().uses_idfon() {
+        idfon_core::relay_list::keep_in(data_dir.join("relays"));
+        let asking = AbortOnDrop::new(tokio::spawn(idfon_core::switches::keep_fresh()));
+        store.lock().expect("store mutex poisoned").run.relay_list = Some(asking);
+    }
     // The feature set serves in-process callers the moment the store is open:
     // local reads (contacts, identities, rooms) never wait on endpoint binds.
     let live = LiveGuard::install(Arc::clone(&store));

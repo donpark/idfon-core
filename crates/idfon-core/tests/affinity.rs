@@ -70,7 +70,7 @@ async fn direct_paths_are_allowed_everywhere() {
     let (_client, _server, conn, _accepted) = direct_pair().await;
     let direct = affinity::wait(&conn, &Paths::Direct, Duration::from_secs(5)).await;
     assert!(direct.is_some(), "a loopback pair has a direct path");
-    assert_eq!(affinity::pick(&conn, &Paths::direct_or_private_relay()), direct);
+    assert_eq!(affinity::pick(&conn, &Paths::DirectOrPrivateRelay), direct);
 }
 
 #[tokio::test]
@@ -78,7 +78,7 @@ async fn relay_paths_follow_the_excluded_list() {
     let (map, url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
     let (_client, _server, conn, _accepted) = relay_pair(&map).await;
     // The local relay is not one of n0's public relays: allowed under auto.
-    assert!(affinity::pick(&conn, &Paths::direct_or_private_relay()).is_some());
+    assert!(affinity::pick(&conn, &Paths::DirectOrPrivateRelay).is_some());
     // Listed as excluded (as n0's relays are under auto), it is not.
     assert_eq!(affinity::pick(&conn, &except(&url)), None);
     assert_eq!(affinity::pick(&conn, &Paths::Direct), None);
@@ -88,22 +88,22 @@ async fn relay_paths_follow_the_excluded_list() {
     );
 }
 
+/// Ours count by name: a relay added since this build must not carry file
+/// data either.
 #[test]
 fn shared_relays_are_ours_and_the_n0_defaults() {
-    let shared = affinity::shared_relays();
-    let ours = affinity::IDFON_RELAYS.len();
-    assert_eq!(shared[0].as_str(), "https://relay.idfon.net:8443/");
-    assert!(
-        shared[..ours]
-            .iter()
-            .all(|url| url.host_str().is_some_and(|host| host.ends_with(".idfon.net"))),
-        "{shared:?}"
-    );
-    assert!(shared.len() >= ours + 4, "{shared:?}");
-    assert!(
-        shared[ours..].iter().all(|url| url.as_str().contains(".n0.iroh.link")),
-        "{shared:?}"
-    );
+    let shared = |url: &str| affinity::is_shared_relay(&url.parse().unwrap());
+    assert!(affinity::IDFON_RELAYS.iter().all(|url| shared(url)));
+    assert!(shared("https://sjc.relay.idfon.net"), "not built in");
+    let n0: Vec<RelayUrl> = iroh::defaults::prod::default_relay_map().urls();
+    assert!(!n0.is_empty() && n0.iter().all(affinity::is_shared_relay));
+    for private in [
+        "https://relay.corp:8443",
+        "https://myrelay.idfon.net",
+        "https://relay.idfon.net.corp",
+    ] {
+        assert!(!shared(private), "{private}");
+    }
 }
 
 /// A stream attached with no allowed path is refused, untouched; the
@@ -132,7 +132,7 @@ async fn attach_without_an_allowed_path_is_refused() {
 async fn attached_stream_delivers_on_an_allowed_relay() {
     let (map, _url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
     let (_client, _server, conn, accepted) = relay_pair(&map).await;
-    let pin = Pin::new(conn.clone(), Paths::direct_or_private_relay(), Duration::from_secs(1));
+    let pin = Pin::new(conn.clone(), Paths::DirectOrPrivateRelay, Duration::from_secs(1));
     let mut send = conn.open_uni().await.unwrap();
     pin.attach(&send, Duration::from_secs(5)).await.unwrap();
     assert!(pin.current().is_some());

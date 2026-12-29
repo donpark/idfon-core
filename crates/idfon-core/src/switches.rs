@@ -1,5 +1,7 @@
-//! Remote switches: features the project can turn off in every shipped build,
-//! including builds people decline to update.
+//! Remote switches: what the project can change in every shipped build,
+//! including builds people decline to update. One DNS record holds them: the
+//! HEVC switch, and the regions with a relay (`relays=icn,ewr`,
+//! [`crate::relay_list`]).
 //!
 //! HEVC (H.265) is covered by patent pools. The apps encode it with the OS's
 //! own VideoToolbox encoder, but if a license question ever means idfon must
@@ -19,12 +21,16 @@
 //! The record lives in the idfon.net zone (DigitalOcean DNS):
 //! `doctl compute domain records create idfon.net --record-type TXT
 //! --record-name _features --record-data "hevc=1" --record-ttl 300`.
+//!
+//! Who asks: a process whose endpoints use idfon's relays, for as long as it
+//! runs ([`keep_fresh`]), and the apps when they come to the front or a call
+//! starts ([`refresh`]).
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// The TXT record that holds the switches: whitespace-separated `name=value`.
-pub(crate) const HOST: &str = "_features.idfon.net";
+pub const HOST: &str = "_features.idfon.net";
 /// How long a `hevc=1` answer lasts without a fresh one.
 const VALID: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long after an answer a process asks again.
@@ -77,8 +83,14 @@ impl Switches {
         if self.in_flight.is_some() && !self.lookup_lost(now) {
             return false;
         }
+        self.due_in(now).is_zero()
+    }
+
+    /// How long until the last answer is old enough to ask again.
+    fn due_in(&self, now: SystemTime) -> Duration {
         self.checked
-            .is_none_or(|(at, wait)| since(now, at).is_none_or(|age| age >= wait))
+            .and_then(|(at, wait)| Some(wait.saturating_sub(since(now, at)?)))
+            .unwrap_or_default()
     }
 
     /// A lookup starts at `now`.
@@ -115,60 +127,103 @@ fn switches() -> std::sync::MutexGuard<'static, Switches> {
 }
 
 /// Whether this build may encode HEVC now.
-pub(crate) fn hevc() -> bool {
+pub fn hevc() -> bool {
     switches().hevc(SystemTime::now())
 }
 
-/// Starts a lookup in the background when one is due. Cheap otherwise.
-pub(crate) fn refresh() {
-    // Unit tests stay off the network; the switch is fail-closed there.
-    if cfg!(test) {
-        return;
+/// Starts a lookup on `runtime`, made only then, when one is due. Cheap
+/// otherwise.
+pub fn refresh(runtime: &LazyLock<tokio::runtime::Runtime>) {
+    if start_due() {
+        runtime.spawn(look_up());
     }
-    {
-        let mut switches = switches();
-        let now = SystemTime::now();
-        if !switches.due(now) {
-            return;
+}
+
+/// Asks now, and again whenever the last answer is an hour old, until it is
+/// dropped. After a failure it waits longer each time, up to that hour: a
+/// device can be offline for days.
+pub async fn keep_fresh() {
+    let mut patience = RETRY;
+    loop {
+        if start_due() {
+            patience = if look_up().await {
+                RETRY
+            } else {
+                (patience * 2).min(RECHECK)
+            };
         }
-        if switches.lookup_lost(now) {
-            tracing::info!(target: "quality", "feature switch lookup never finished; asking again");
-        }
-        switches.start(now);
+        let due_in = switches().due_in(SystemTime::now());
+        tokio::time::sleep(due_in.max(patience)).await;
     }
-    crate::util::TOKIO_EXECUTOR.spawn(async {
-        let answer = match iroh::dns::DnsResolver::new().lookup_txt(HOST, LOOKUP_TIMEOUT).await {
-            Ok(records) => Some(parse_hevc(records.map(|record| record.to_string()))),
-            Err(err) => {
-                tracing::info!(target: "quality", %err, "feature switches unreachable");
-                None
-            }
-        };
-        switches().record(SystemTime::now(), answer);
-        tracing::info!(target: "quality", hevc = ?answer, "feature switches");
-        SETTLED.send_replace(true);
-    });
+}
+
+/// Marks a lookup started when one is due; the caller then runs [`look_up`].
+fn start_due() -> bool {
+    // Tests stay off the network; the HEVC switch is fail-closed there.
+    if crate::relay::on_loopback() {
+        return false;
+    }
+    let mut switches = switches();
+    let now = SystemTime::now();
+    if !switches.due(now) {
+        return false;
+    }
+    if switches.lookup_lost(now) {
+        tracing::info!(target: "quality", "feature switch lookup never finished; asking again");
+    }
+    switches.start(now);
+    true
+}
+
+/// Asks once. False when nothing answered.
+async fn look_up() -> bool {
+    let answer = match iroh::dns::DnsResolver::new().lookup_txt(HOST, LOOKUP_TIMEOUT).await {
+        Ok(records) => Some(parse(records.map(|record| record.to_string()))),
+        Err(err) => {
+            tracing::info!(target: "quality", %err, "feature switches unreachable");
+            None
+        }
+    };
+    tracing::info!(target: "quality", ?answer, "feature switches");
+    switches().record(SystemTime::now(), answer.as_ref().map(|answer| answer.hevc));
+    SETTLED.send_replace(true);
+    let answered = answer.is_some();
+    if let Some(regions) = answer.and_then(|answer| answer.relays) {
+        crate::relay_list::answered(regions);
+    }
+    answered
 }
 
 /// Waits up to `limit` for the process's first lookup to finish, so the first
 /// call after launch does not fall back to H.264 only because the answer was
 /// still on its way. Later lookups never block.
-pub(crate) async fn first_answer(limit: Duration) {
+pub async fn first_answer(limit: Duration) {
     let mut settled = SETTLED.subscribe();
     let _ = tokio::time::timeout(limit, settled.wait_for(|settled| *settled)).await;
 }
 
-/// Whether the TXT strings switch HEVC on: `hevc=1` in any of them.
-fn parse_hevc(records: impl Iterator<Item = String>) -> bool {
-    let mut hevc = false;
+/// What the TXT strings say.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Answer {
+    /// `hevc=1`; anything else, or nothing, is off.
+    hevc: bool,
+    /// The regions of `relays=`; `None` when it isn't there or names none,
+    /// which changes nothing.
+    relays: Option<Vec<String>>,
+}
+
+fn parse(records: impl Iterator<Item = String>) -> Answer {
+    let mut answer = Answer::default();
     for record in records {
         for pair in record.split_whitespace() {
             if let Some(value) = pair.strip_prefix("hevc=") {
-                hevc = value == "1";
+                answer.hevc = value == "1";
+            } else if let Some(value) = pair.strip_prefix("relays=") {
+                answer.relays = crate::relay_list::parse(value);
             }
         }
     }
-    hevc
+    answer
 }
 
 #[cfg(test)]
@@ -181,13 +236,25 @@ mod tests {
 
     #[test]
     fn only_hevc_1_switches_hevc_on() {
-        assert!(parse_hevc(records(&["hevc=1"])));
-        assert!(parse_hevc(records(&["other=x hevc=1"])));
-        assert!(parse_hevc(records(&["other=x", "hevc=1"])));
-        assert!(!parse_hevc(records(&["hevc=0"])));
-        assert!(!parse_hevc(records(&["hevc=yes"])));
-        assert!(!parse_hevc(records(&["hevc"])));
-        assert!(!parse_hevc(records(&[])));
+        let hevc = |strings: &[&str]| parse(records(strings)).hevc;
+        assert!(hevc(&["hevc=1"]));
+        assert!(hevc(&["other=x hevc=1"]));
+        assert!(hevc(&["other=x", "hevc=1"]));
+        assert!(!hevc(&["hevc=0"]));
+        assert!(!hevc(&["hevc=yes"]));
+        assert!(!hevc(&["hevc"]));
+        assert!(!hevc(&[]));
+    }
+
+    /// The two share a record, and neither changes what the other says.
+    #[test]
+    fn relays_stand_beside_the_hevc_switch() {
+        let both = parse(records(&["hevc=1 relays=icn,sjc"]));
+        assert!(both.hevc);
+        assert_eq!(both.relays, Some(vec!["icn".to_string(), "sjc".to_string()]));
+        for silent in [&["hevc=1"][..], &["hevc=1 relays="], &["relays=evil.example"], &[]] {
+            assert_eq!(parse(records(silent)).relays, None, "{silent:?}");
+        }
     }
 
     #[test]

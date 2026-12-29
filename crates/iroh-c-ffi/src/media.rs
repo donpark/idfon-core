@@ -1403,12 +1403,14 @@ pub fn media_video_camera_wanted() -> u8 {
     }))
 }
 
-/// Ask for the remote switches now (the HEVC switch, `crate::switches`), so
-/// a publish with video soon after does not wait for the first answer: the
-/// app calls it when a room screen opens. Cheap; returns at once.
+/// Ask for the remote switches now (`idfon_core::switches`), unless the last
+/// answer is under an hour old. The app calls it when a room screen opens, so
+/// a publish with video soon after does not wait for the HEVC switch, and
+/// when it comes to the front, for relays added meanwhile. Cheap; returns at
+/// once.
 #[ffi_export]
 pub fn media_switches_refresh() {
-    crate::switches::refresh();
+    idfon_core::switches::refresh(&crate::util::TOKIO_EXECUTOR);
 }
 
 // --- The media plane --------------------------------------------------------
@@ -2294,12 +2296,12 @@ fn group_video_rungs_for(codec: VideoCodec, landscape: bool) -> Vec<VideoRenditi
 }
 
 /// The codec the ladder encodes with: HEVC while the remote switch allows it
-/// (`crate::switches`: HEVC is patent-pooled, so it must be possible to turn
+/// (`idfon_core::switches`: HEVC is patent-pooled, so it must be possible to turn
 /// it off in builds people do not update) and this device can open an HEVC
 /// encoder (VideoToolbox, Apple platforms only); H.264 otherwise. Every receiver decodes both: the apps decode with VideoToolbox,
 /// and nothing else decodes call video.
 fn live_video_codec() -> VideoCodec {
-    let (codec, reason) = if !crate::switches::hevc() {
+    let (codec, reason) = if !idfon_core::switches::hevc() {
         (VideoCodec::H264, "switch off")
     } else if !hevc_encoder() {
         (VideoCodec::H264, "no HEVC encoder")
@@ -2406,7 +2408,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
     let file_audio = config.file_audio.clone();
     let result = tokio_executor(async {
         // Overlaps the switch lookup with endpoint setup.
-        crate::switches::refresh();
+        idfon_core::switches::refresh(&crate::util::TOKIO_EXECUTOR);
         let setup_started = std::time::Instant::now();
         tracing::info!(target: "idfon.media", "live endpoint setup begin");
         let plane = plane(&call.identity()).await?;
@@ -2479,7 +2481,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             // launch waits briefly for the switch rather than settle for H.264.
             // The app asks for it early (`media_switches_refresh`) when a room
             // screen opens, so a room's join does not wait here.
-            crate::switches::first_answer(std::time::Duration::from_millis(500)).await;
+            idfon_core::switches::first_answer(std::time::Duration::from_millis(500)).await;
             let rungs = if room { group_video_rungs() } else { live_video_rungs() };
             let encoding = VideoEncoding::ladder(rungs);
             broadcast.set_video(shell_video_source(capture.clone()), encoding.clone())?;
@@ -6145,7 +6147,7 @@ mod tests {
     /// up), the ladder is H.264 even where the encoder opens.
     #[test]
     fn the_ladder_is_h264_until_the_switch_allows_hevc() {
-        assert!(!crate::switches::hevc());
+        assert!(!idfon_core::switches::hevc());
         assert!(super::live_video_rungs()
             .iter()
             .all(|rung| rung.config.codec == VideoCodec::H264));
