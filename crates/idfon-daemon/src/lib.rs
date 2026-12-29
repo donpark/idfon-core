@@ -1739,8 +1739,9 @@ impl Store {
     /// [`Self::save`] to the store's own data dir, for callers that go on
     /// either way: a failed save is logged, not returned.
     /// Allows direct paths to each identity's peers: contacts (room members
-    /// are peers too) and our own enrolled devices. Everyone else stays on the
-    /// relay (security review H10, idfon-home docs/ip-exposure.md).
+    /// are peers too) and our own enrolled devices. Everyone else, someone
+    /// blocked too, stays on the relay (security review H10, idfon-home
+    /// docs/ip-exposure.md).
     #[cfg(feature = "relay-gate")]
     fn refresh_direct_gates(&self) {
         let Some(DirectGates(manager)) = &self.direct_gates else {
@@ -1752,7 +1753,8 @@ impl Store {
             let Some(gate) = manager.direct_gate(&identity.id) else {
                 return;
             };
-            gate.set_allowed(self.peer_endpoints(&identity.id));
+            let (contacts, members) = self.peer_endpoints(&identity.id);
+            gate.set_allowed(contacts.into_iter().chain(members));
         }
     }
 
@@ -1766,27 +1768,33 @@ impl Store {
         };
         let mut changed = false;
         for identity in &self.identities {
-            changed |= manager
-                .known_remotes(&identity.id)
-                .set(self.peer_endpoints(&identity.id));
+            let (contacts, members) = self.peer_endpoints(&identity.id);
+            changed |= manager.known_remotes(&identity.id).set(contacts, members);
         }
         if changed {
             relay_auth::poke();
         }
     }
 
-    /// `identity`'s peers' endpoints: contacts (room members are peers too)
-    /// and our own enrolled devices.
-    fn peer_endpoints(&self, identity: &str) -> Vec<iroh::EndpointId> {
-        self.peers
-            .iter()
-            .filter(|peer| peer.identity == identity)
-            .flat_map(|peer| {
-                let devices = peer.devices.iter().map(|device| device.endpoint_id.as_str());
-                peer.endpoint_id.as_deref().into_iter().chain(devices)
-            })
-            .filter_map(|id| id.parse::<iroh::EndpointId>().ok())
-            .collect()
+    /// The endpoints of `identity`'s contacts and our own enrolled devices,
+    /// and those of the people it knows from groups only. Someone blocked is
+    /// in neither: as a peer they kept a contact's place in the known lane.
+    fn peer_endpoints(&self, identity: &str) -> (Vec<iroh::EndpointId>, Vec<iroh::EndpointId>) {
+        let (mut contacts, mut members) = (Vec::new(), Vec::new());
+        for peer in self.peers.iter().filter(|peer| peer.identity == identity) {
+            if groups::is_blocked(self, identity, &peer.id) {
+                continue;
+            }
+            let theirs = if groups::is_group_only(self, identity, &peer.id) {
+                &mut members
+            } else {
+                &mut contacts
+            };
+            let devices = peer.devices.iter().map(|device| device.endpoint_id.as_str());
+            let ids = peer.endpoint_id.as_deref().into_iter().chain(devices);
+            theirs.extend(ids.filter_map(|id| id.parse::<iroh::EndpointId>().ok()));
+        }
+        (contacts, members)
     }
 
     fn save_or_warn(&self) {
@@ -8437,9 +8445,17 @@ fn transport_remote_addr(params: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 /// Contact-request bounds (docs/protocol.md "Contact requests"): pending
-/// senders per identity (the oldest is dropped), messages held per sender,
-/// and bytes per held text.
+/// senders per identity, messages held per sender, and bytes per held text.
 const MAX_REQUEST_SENDERS: usize = 64;
+/// Of those, how many may have come in the last hour without an introduction.
+/// Keys are free: a flood of made-up senders notified the phone each time and
+/// pushed the real requests out within a minute.
+const MAX_NEW_REQUEST_SENDERS: usize = 20;
+const NEW_REQUEST_SECS: u64 = 60 * 60;
+/// A full list drops only requests older than this for a new one: long enough
+/// to be seen, and a flood shuts others out no longer than a day. A sender
+/// who is told to wait tries again for 14 days, so they get their turn.
+const REQUEST_KEPT_SECS: u64 = 24 * 60 * 60;
 const MAX_REQUEST_MESSAGES: usize = 20;
 const MAX_REQUEST_TEXT_BYTES: usize = 8 * 1024;
 /// A stranger's whole message, as JSON: the text plus everything around it
@@ -8805,18 +8821,35 @@ fn hold_contact_request(
     let request_id = match position {
         Some(index) => state.contact_requests[index].request_id.clone(),
         None => {
-            while state
-                .contact_requests
-                .iter()
-                .filter(|held| held.identity == identity)
-                .count()
-                >= MAX_REQUEST_SENDERS
-            {
-                let oldest = state
-                    .contact_requests
-                    .iter()
-                    .position(|held| held.identity == identity)
-                    .expect("counted above");
+            // Either way: a clock that was ahead must not keep a request new,
+            // or its place, for years.
+            let age = |held: &idfon_protocol::ContactRequest| {
+                held.received_at
+                    .parse::<u64>()
+                    .map_or(u64::MAX, |at| now_secs().abs_diff(at))
+            };
+            let theirs = || state.contact_requests.iter().filter(|held| held.identity == identity);
+            let new = theirs().filter(|held| held.introduction.is_none() && age(held) < NEW_REQUEST_SECS);
+            let too_many_new = introduction.is_none() && new.count() >= MAX_NEW_REQUEST_SENDERS;
+            let full = theirs().count() >= MAX_REQUEST_SENDERS;
+            // Who a contact introduced takes the place of one nobody did.
+            let oldest = state.contact_requests.iter().position(|held| {
+                held.identity == identity
+                    && (age(held) > REQUEST_KEPT_SECS || (introduction.is_some() && held.introduction.is_none()))
+            });
+            if too_many_new || (full && oldest.is_none()) {
+                tracing::warn!(target: "idfon.daemon", identity = %identity, message_id = %envelope.message_id, sender = %sender, "contact request not taken yet: too many");
+                // Not `CapabilityDenied`: retryable, a sender's daemon reads
+                // that as "not in the group yet" (`not_in_group_yet`).
+                return error_response(
+                    request.id.clone(),
+                    &request.method,
+                    ErrorCode::RateLimited,
+                    "too many contact requests right now".into(),
+                    true,
+                );
+            }
+            if let Some(oldest) = oldest.filter(|_| full) {
                 let dropped = state.contact_requests.remove(oldest);
                 tracing::info!(target: "idfon.daemon", identity = %identity, request_id = %dropped.request_id, "contact request dropped: too many pending");
             }
@@ -17149,26 +17182,48 @@ mod tests {
             MAX_REQUEST_MESSAGES
         );
 
-        // More senders than the cap: the oldest request is dropped.
-        let first_id = store.lock().unwrap().contact_requests[0].request_id.clone();
-        for index in 0..MAX_REQUEST_SENDERS {
+        // A flood of made-up senders is told to wait, and what is held stays.
+        let from_a_newcomer = |id: &str| {
             let other = idfon_core::IdentityKey::generate();
-            assert!(dispatch(signed_text(&other, &format!("m-{index}"), "hi", "k", None), &store).ok);
+            dispatch(signed_text(&other, id, "hi", "k", None), &store)
+        };
+        let told_to_wait = |answer: Response| {
+            let ResponseBody::Failure { error, .. } = answer.body else {
+                panic!("taken");
+            };
+            assert_eq!((error.code, error.retryable), (ErrorCode::RateLimited, true));
+        };
+        let made_older = |seconds: u64| {
+            for mut held in store.lock().unwrap().contact_requests.iter_mut() {
+                held.received_at = (held.received_at.parse::<u64>().unwrap() - seconds).to_string();
+            }
+        };
+        let first_id = store.lock().unwrap().contact_requests[0].request_id.clone();
+        for index in 1..MAX_NEW_REQUEST_SENDERS {
+            assert!(from_a_newcomer(&format!("early-{index}")).ok);
         }
+        told_to_wait(from_a_newcomer("flood"));
+        while store.lock().unwrap().contact_requests.len() < MAX_REQUEST_SENDERS {
+            made_older(NEW_REQUEST_SECS / 10);
+            from_a_newcomer("later");
+        }
+        made_older(NEW_REQUEST_SECS);
+        told_to_wait(from_a_newcomer("no room"));
+        assert_eq!(store.lock().unwrap().contact_requests[0].request_id, first_id);
+        // A day later it goes, for someone new.
+        made_older(REQUEST_KEPT_SECS);
+        assert!(from_a_newcomer("newest").ok);
         let state = store.lock().unwrap();
         assert_eq!(state.contact_requests.len(), MAX_REQUEST_SENDERS);
         assert!(!state.contact_requests.iter().any(|held| held.request_id == first_id));
         drop(state);
         // Newest first.
         let requests = result_of(&rpc_call(&store, "request.list", serde_json::json!({})))["requests"].clone();
-        assert_eq!(
-            requests[0]["messages"][0]["message_id"],
-            format!("m-{}", MAX_REQUEST_SENDERS - 1)
-        );
+        assert_eq!(requests[0]["messages"][0]["message_id"], "newest");
         // Kept apart from the state row, which nearly every save writes.
         let state = store.lock().unwrap();
         let row = state.persisted.lock().unwrap().as_ref().unwrap().state.clone();
-        assert!(!row.contains("m-1"), "{row}");
+        assert!(!row.contains("newest"), "{row}");
         // A store that still has them there loads, and the next save moves them.
         let mut older: serde_json::Value = serde_json::from_str(&row).unwrap();
         older["contact_requests"] = serde_json::to_value(&state.contact_requests).unwrap();
@@ -21456,6 +21511,7 @@ mod tests {
     /// behind strangers' streams.
     #[tokio::test]
     async fn saving_fills_the_known_lane_with_contacts_only() {
+        use idfon_core::transport::Standing;
         no_relay();
         let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public();
         let (phone, mac, own_ipad, stranger) = (endpoint(1), endpoint(2), endpoint(3), endpoint(4));
@@ -21473,25 +21529,51 @@ mod tests {
         });
         let mut own = test_peer("my-account", "default", "my iPad");
         own.endpoint_id = Some(own_ipad.to_string());
-        store.peers.extend([bob, own]);
+        // A group's member, whose device list also names a contact's phone, and
+        // a contact who is blocked, whose list names that phone too.
+        let (member, blocked) = (endpoint(5), endpoint(6));
+        let names_the_phone = |id: &str, own: iroh::EndpointId| {
+            let mut peer = test_peer(id, "default", id);
+            peer.endpoint_id = Some(own.to_string());
+            peer.devices.push(bob.devices[0].clone());
+            peer.devices[0].endpoint_id = phone.to_string();
+            peer
+        };
+        let (carol, eve) = (names_the_phone("carol", member), names_the_phone("eve", blocked));
+        store.peers.extend([bob, own, carol, eve]);
+        groups::set_group_only(&mut store, "default", "carol", true);
+        store.blocked_senders.push(BlockedSender {
+            identity: "default".into(),
+            peer_id: "eve".into(),
+            blocked_at: now(),
+            name: None,
+            dropped: 0,
+        });
 
         let manager = Arc::new(idfon_core::transport::TransportManager::bind(None, None).await.unwrap());
         let known = manager.known_remotes("default");
         store.known_remotes = Some(KnownRemoteLists(Arc::clone(&manager)));
         store.save(&dir).unwrap();
-        for contact in [phone, mac, own_ipad] {
-            assert!(known.contains(&contact));
+        for (remote, standing) in [
+            (phone, Standing::Contact),
+            (mac, Standing::Contact),
+            (own_ipad, Standing::Contact),
+            (member, Standing::Member),
+            (blocked, Standing::Stranger),
+            (stranger, Standing::Stranger),
+        ] {
+            assert_eq!(known.standing(&remote), standing);
         }
-        assert!(!known.contains(&stranger));
         // The bound endpoint reads the same list.
         assert!(manager.current("default").unwrap().known_remotes().contains(&phone));
 
         store.peers.retain(|peer| peer.id != "bob-account");
         store.save(&dir).unwrap();
-        assert!(!known.contains(&phone) && !known.contains(&mac));
+        assert_eq!(known.standing(&phone), Standing::Member);
+        assert!(!known.contains(&mac));
         assert!(known.contains(&own_ipad));
         // Only a change wakes the relay enrollment, not every save.
-        assert!(!known.set([own_ipad]) && known.set([own_ipad, phone]));
+        assert!(!known.set([own_ipad], [member, phone]) && known.set([own_ipad, phone], [member]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -24158,6 +24240,24 @@ mod tests {
             "message.send",
             serde_json::json!({"to": c.peer_id, "text": "about the bike", "idempotency_key": "k2", "retries": 0}),
         );
+        // A flood of strangers fills C's requests, and does not keep B out.
+        for stranger in 0..MAX_REQUEST_SENDERS {
+            c.store
+                .lock()
+                .unwrap()
+                .contact_requests
+                .push(idfon_protocol::ContactRequest {
+                    request_id: format!("flood-{stranger}"),
+                    identity: "default".into(),
+                    peer_id: format!("stranger-{stranger}"),
+                    endpoint_id: String::new(),
+                    endpoint_addr: None,
+                    received_at: now(),
+                    messages: Vec::new(),
+                    introduction: None,
+                    device_set: None,
+                });
+        }
         let delivered = deliver(&b, &[&c], 2);
         assert_eq!(delivered.len(), 2);
         for (introduction, response) in &delivered {
@@ -24168,6 +24268,13 @@ mod tests {
             );
             assert!(response.ok, "{response:?}");
         }
+
+        let mut state = c.store.lock().unwrap();
+        assert_eq!(state.contact_requests.len(), MAX_REQUEST_SENDERS);
+        state
+            .contact_requests
+            .retain(|held| !held.request_id.starts_with("flood"));
+        drop(state);
 
         // C sees a held request, introduced by A, who is C's contact.
         let requests = c.rpc("request.list", serde_json::json!({}))["requests"].clone();

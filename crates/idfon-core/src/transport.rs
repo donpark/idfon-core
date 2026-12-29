@@ -1,10 +1,10 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock, Weak},
     time::Duration,
 };
 use tokio::{
@@ -76,6 +76,17 @@ const INBOUND_STREAMS: usize = 8;
 /// [`MAX_FRAME_BYTES`].
 const INBOUND_FRAMES: usize = 64;
 
+/// Of those, what one remote may hold over all its connections: as many as
+/// one connection serves ([`INBOUND_STREAMS`]). A contact who opened eight
+/// connections held every slot, and nobody else's messages or calls came in.
+const INBOUND_REMOTE_FRAMES: usize = 8;
+
+/// The same as [`INBOUND_FRAMES`] for people known from groups only
+/// ([`Standing::Member`]). Anyone in a group can add members, and keys are
+/// free, so a share per remote alone would let one member hold the
+/// contacts' lane.
+const INBOUND_MEMBER_FRAMES: usize = 32;
+
 /// The same for every other remote, in a lane of its own: one stranger with
 /// free keys held all the frame slots with streams that sent a byte, and
 /// every contact's message then waited out its timeout behind them.
@@ -96,8 +107,14 @@ struct InboundLimits {
     /// [`INBOUND_STREAMS`].
     streams: usize,
     /// [`INBOUND_FRAMES`], shared by the endpoint's connections from
-    /// `known` remotes.
+    /// contacts and own devices.
     frames: Arc<Semaphore>,
+    /// [`INBOUND_MEMBER_FRAMES`], shared by those from group members.
+    member_frames: Arc<Semaphore>,
+    /// Each known remote's own share of them ([`INBOUND_REMOTE_FRAMES`]).
+    // carried-state: scope=request, ends=a remote's last message being read drops its share; share_of
+    // removes the dead entries when it adds one
+    shares: Arc<Mutex<HashMap<EndpointId, Weak<Semaphore>>>>,
     /// [`INBOUND_STRANGER_FRAMES`], shared by every other remote.
     stranger_frames: Arc<Semaphore>,
     /// Who holds those, so that a silent one gives way.
@@ -109,11 +126,27 @@ struct InboundLimits {
     frame_timeout: Duration,
 }
 
+impl InboundLimits {
+    /// The slots `remote`'s connections share.
+    fn share_of(&self, remote: EndpointId) -> Arc<Semaphore> {
+        let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(theirs) = shares.get(&remote).and_then(Weak::upgrade) {
+            return theirs;
+        }
+        shares.retain(|_, theirs| theirs.strong_count() > 0);
+        let theirs = Arc::new(Semaphore::new(INBOUND_REMOTE_FRAMES));
+        shares.insert(remote, Arc::downgrade(&theirs));
+        theirs
+    }
+}
+
 impl Default for InboundLimits {
     fn default() -> Self {
         Self {
             streams: INBOUND_STREAMS,
             frames: Arc::new(Semaphore::new(INBOUND_FRAMES)),
+            member_frames: Arc::new(Semaphore::new(INBOUND_MEMBER_FRAMES)),
+            shares: Arc::default(),
             stranger_frames: Arc::new(Semaphore::new(INBOUND_STRANGER_FRAMES)),
             stranger_readers: Arc::default(),
             known: Arc::default(),
@@ -147,16 +180,34 @@ fn transport_config(window: Option<u32>) -> iroh::endpoint::QuicTransportConfig 
 }
 
 /// The remotes an endpoint knows: its identity's contacts and own devices,
-/// kept current by the daemon. Their inbound messages are read in a lane of
-/// their own ([`INBOUND_FRAMES`]), so strangers, who reach the message path
-/// before any message is authorized, cannot hold a contact's up.
+/// and the people it knows from groups only, kept current by the daemon. The
+/// inbound messages of each are read in a lane of their own
+/// ([`INBOUND_FRAMES`]), so strangers, who reach the message path before any
+/// message is authorized, cannot hold a contact's up.
 #[derive(Debug, Default)]
-pub struct KnownRemotes(RwLock<HashSet<EndpointId>>);
+pub struct KnownRemotes(RwLock<HashMap<EndpointId, Standing>>);
+
+/// What a remote is to an endpoint's owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// A contact's device, or one of the owner's own.
+    Contact,
+    /// Known from groups only: another member added them, not the owner.
+    Member,
+    Stranger,
+}
 
 impl KnownRemotes {
-    /// Replaces the list; whether that changed it.
-    pub fn set(&self, remotes: impl IntoIterator<Item = EndpointId>) -> bool {
-        let remotes: HashSet<EndpointId> = remotes.into_iter().collect();
+    /// Replaces the list; whether that changed it. An endpoint in both is a
+    /// contact's: a member's device list may name any.
+    pub fn set(
+        &self,
+        contacts: impl IntoIterator<Item = EndpointId>,
+        members: impl IntoIterator<Item = EndpointId>,
+    ) -> bool {
+        let members = members.into_iter().map(|remote| (remote, Standing::Member));
+        let contacts = contacts.into_iter().map(|remote| (remote, Standing::Contact));
+        let remotes: HashMap<EndpointId, Standing> = members.chain(contacts).collect();
         let mut known = self.0.write().unwrap_or_else(PoisonError::into_inner);
         let changed = *known != remotes;
         *known = remotes;
@@ -164,7 +215,12 @@ impl KnownRemotes {
     }
 
     pub fn contains(&self, remote: &EndpointId) -> bool {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).contains(remote)
+        self.standing(remote) != Standing::Stranger
+    }
+
+    pub fn standing(&self, remote: &EndpointId) -> Standing {
+        let known = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        known.get(remote).copied().unwrap_or(Standing::Stranger)
     }
 }
 
@@ -1129,13 +1185,21 @@ where
     // sender that reads no answer kept its slot for as long as its connection.
     let (frame, frame_slot) = tokio::time::timeout(limits.frame_timeout, async {
         let closed = || TransportError::Failed("the endpoint is closing".into());
-        let (slot, turn) = if limits.known.contains(&remote_id) {
-            let slot = Arc::clone(&limits.frames).acquire_owned().await;
-            (slot.map_err(|_| closed())?, None)
+        let lane = match limits.known.standing(&remote_id) {
+            Standing::Contact => Some(&limits.frames),
+            Standing::Member => Some(&limits.member_frames),
+            Standing::Stranger => None,
+        };
+        let (slot, turn) = if let Some(lane) = lane {
+            // Their own share first: what waits for that waits in nobody's way.
+            let share = limits.share_of(remote_id).acquire_owned().await;
+            let share = share.map_err(|_| closed())?;
+            let slot = Arc::clone(lane).acquire_owned().await;
+            ((slot.map_err(|_| closed())?, Some(share)), None)
         } else {
             let place = limits.stranger_readers.place(&limits.stranger_frames).await;
             let (slot, turn) = place.ok_or_else(closed)?;
-            (slot, Some(turn))
+            ((slot, None), Some(turn))
         };
         let given_up = async {
             match &turn {
@@ -2351,7 +2415,7 @@ mod tests {
             let mut receiver = IrohTransport::builder().bind().await.unwrap();
             receiver.inbound.stranger_frames = Arc::new(Semaphore::new(1));
             let contact = IrohTransport::builder().bind().await.unwrap();
-            receiver.known_remotes().set([contact.endpoint().id()]);
+            receiver.known_remotes().set([contact.endpoint().id()], []);
             let receiver = Arc::new(receiver);
             let task = accept_all(&receiver);
             let addr = receiver.endpoint().addr();
@@ -2379,6 +2443,55 @@ mod tests {
             for endpoint in [
                 stranger.endpoint(),
                 other.endpoint(),
+                contact.endpoint(),
+                receiver.endpoint(),
+            ] {
+                endpoint.close().await;
+            }
+        });
+    }
+
+    /// One contact's silent streams held every slot of the contacts' lane, and
+    /// so did a group's members, whom any member can add with free keys.
+    #[test]
+    fn no_known_remote_holds_up_a_contacts_messages() {
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            // One more than one remote may hold.
+            receiver.inbound.frames = Arc::new(Semaphore::new(INBOUND_REMOTE_FRAMES + 1));
+            receiver.inbound.member_frames = Arc::new(Semaphore::new(1));
+            let contact = IrohTransport::builder().bind().await.unwrap();
+            let silent = IrohTransport::builder().bind().await.unwrap();
+            let member = IrohTransport::builder().bind().await.unwrap();
+            let contacts = [contact.endpoint().id(), silent.endpoint().id()];
+            receiver.known_remotes().set(contacts, [member.endpoint().id()]);
+            let receiver = Arc::new(receiver);
+            let task = accept_all(&receiver);
+            let addr = receiver.endpoint().addr();
+
+            let mut held = Vec::new();
+            for remote in [&silent, &silent, &member] {
+                let connection = remote.endpoint().connect(addr.clone(), MESSAGE_ALPN).await.unwrap();
+                for _ in 0..INBOUND_STREAMS {
+                    let (mut stream, recv) = connection.open_bi().await.unwrap();
+                    stream.write_all(&[0]).await.unwrap();
+                    held.push((stream, recv));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(receiver.inbound.frames.available_permits(), 1);
+            assert_eq!(receiver.inbound.member_frames.available_permits(), 0);
+            tokio::time::timeout(Duration::from_secs(3), contact.send(&addr, &text_message("contact")))
+                .await
+                .expect("served at once")
+                .expect("delivered");
+
+            task.abort();
+            for endpoint in [
+                silent.endpoint(),
+                member.endpoint(),
                 contact.endpoint(),
                 receiver.endpoint(),
             ] {
@@ -2439,8 +2552,8 @@ mod tests {
     }
 
     /// One stranger's connection held 125 MB on a phone, on any protocol that
-    /// leaves a stream unread. Now it holds two messages; a contact's, call
-    /// media and what we dial ourselves hold what they did.
+    /// leaves a stream unread. Now it holds two messages, and a contact's
+    /// eight; call media and what we dial ourselves hold what they did.
     #[test]
     fn a_strangers_connection_holds_little_memory() {
         const LIMITED: &[u8] = b"idfon-test/limited";
@@ -2464,7 +2577,7 @@ mod tests {
 
                 let contact = IrohTransport::builder().bind().await.unwrap();
                 contact.endpoint().set_alpns(vec![LIMITED.to_vec()]);
-                manager.known_remotes("default").set([contact.endpoint().id()]);
+                manager.known_remotes("default").set([contact.endpoint().id()], []);
                 // Without a relay a gated endpoint can dial nobody else.
                 #[cfg(feature = "relay-gate")]
                 if let Some(gate) = manager.direct_gate("default") {
@@ -2478,7 +2591,11 @@ mod tests {
                 let connection = stranger.endpoint().connect(addr.clone(), MEDIA).await.unwrap();
                 assert_eq!(unread_bytes_taken(&connection).await, ALL, "call media");
                 let connection = contact.endpoint().connect(addr, LIMITED).await.unwrap();
-                assert_eq!(unread_bytes_taken(&connection).await, ALL, "a contact");
+                assert_eq!(
+                    unread_bytes_taken(&connection).await,
+                    crate::strangers::CONTACT_WINDOW as usize,
+                    "a contact"
+                );
 
                 let target = contact.endpoint().addr();
                 let (dialed, accepted) = tokio::join!(receiver.endpoint().connect(target, LIMITED), async {
@@ -2496,6 +2613,53 @@ mod tests {
         });
     }
 
+    /// A contact's connection took 125 MB, and they could open any number. Now
+    /// each protocol keeps their newest few, and what a group member or a
+    /// request for a file leaves unread is as little as a stranger's.
+    #[test]
+    fn a_known_remotes_connections_are_bounded_too() {
+        const LIMITED: &[u8] = b"idfon-test/limited";
+        const FILES: &[u8] = b"idfon-test/files";
+        no_relay();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut receiver = IrohTransport::builder().bind().await.unwrap();
+            receiver.limit_strangers(Strangers::new());
+            let (tx, mut held) = mpsc::channel(32);
+            let _limited = receiver.add_limited_side_channel(LIMITED, tx.clone(), Reach::Counted);
+            let _files = receiver.add_limited_side_channel(FILES, tx, Reach::Requests);
+            let contact = IrohTransport::builder().bind().await.unwrap();
+            let member = IrohTransport::builder().bind().await.unwrap();
+            let (contact, member) = (contact.endpoint(), member.endpoint());
+            receiver.known_remotes().set([contact.id()], [member.id()]);
+            let receiver = Arc::new(receiver);
+            let task = accept_all(&receiver);
+            let addr = receiver.endpoint().addr();
+
+            for (remote, alpn) in [(member, LIMITED), (contact, FILES)] {
+                let connection = remote.connect(addr.clone(), alpn).await.unwrap();
+                let taken = unread_bytes_taken(&connection).await;
+                assert!(taken <= STRANGER_WINDOW as usize, "{taken} bytes");
+            }
+            // Handshakes are finished side by side: one after the other here.
+            let mut connections = Vec::new();
+            for _ in 0..9 {
+                connections.push(contact.connect(addr.clone(), LIMITED).await.unwrap());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::timeout(Duration::from_secs(5), connections[0].closed())
+                .await
+                .expect("the oldest closes");
+            assert!(connections[1..].iter().all(|other| other.close_reason().is_none()));
+
+            task.abort();
+            held.close();
+            for endpoint in [contact, member, receiver.endpoint()] {
+                endpoint.close().await;
+            }
+        });
+    }
+
     /// Strangers could keep any number of connections open. The oldest makes
     /// room for the newest, who may be someone with a new card; a contact's
     /// stays, and so does a stranger's on another protocol (a download).
@@ -2507,7 +2671,7 @@ mod tests {
             let mut receiver = IrohTransport::builder().bind().await.unwrap();
             receiver.limit_strangers(Strangers::at_most(2));
             let contact = IrohTransport::builder().bind().await.unwrap();
-            receiver.known_remotes().set([contact.endpoint().id()]);
+            receiver.known_remotes().set([contact.endpoint().id()], []);
             let receiver = Arc::new(receiver);
             let task = accept_all(&receiver);
             let addr = receiver.endpoint().addr();

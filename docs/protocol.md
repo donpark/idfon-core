@@ -394,8 +394,8 @@ connection. The sender's transport returns it as an error without dialing
 again, and the send stops retrying: it ends `failed`, durable or not, since
 the same message would be refused again. Only a refusal with
 `retryable: true` is retried like an unreachable peer: the receiver could
-not save it, or it is a group's message that came before the group (next
-paragraph). The daemon logs `message send refused by the receiver`
+not save it, has too many contact requests, or it is a group's message that
+came before the group (next paragraph). The daemon logs `message send refused by the receiver`
 with the code.
 
 **A conversation is never a person.** An app files a message under the
@@ -878,8 +878,11 @@ group join link reaches the group's owner (`chat-envelopes.md`, "Group links").
   16 KiB for the whole message as JSON (past any, `capability_denied`); a
   message whose `message_id`, `idempotency_key`, `conversation`, sender ids,
   `trace` or `telemetry` is over 512 bytes is refused for every sender
-  (`invalid_request`); at most 64 pending senders per identity (a new
-  one drops the oldest request).
+  (`invalid_request`); at most 64 pending senders per identity, 20 of them
+  new in the last hour without an introduction. Past either, a new sender is
+  refused with `rate_limited` and `retryable: true`, so the message waits in
+  their outbox; only a request older than a day makes room, or, for a sender
+  a contact introduced, one that nobody introduced.
 - A sender blocked with `request.decline { block: true }` is refused with the
   same `unauthorized` error an unknown sender used to get, and makes no
   request. The block lasts until `request.unblock` or `peer.unblock` (one call), or until they are added as

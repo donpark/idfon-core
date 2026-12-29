@@ -263,7 +263,7 @@ fn serve_on(provider: &mut BlobProvider, transport: &Arc<IrohTransport>) {
         }
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<iroh::endpoint::Connection>(8);
-    let guard = transport.add_limited_side_channel(BLOBS_ALPN, tx, Reach::Counted);
+    let guard = transport.add_limited_side_channel(BLOBS_ALPN, tx, Reach::Requests);
     // Under the `bulk` path policy, and only this endpoint's blobs.
     let protocol = PolicedBlobs::new(provider.store.as_ref(), id, transport.known_remotes());
     runtime().spawn(async move {

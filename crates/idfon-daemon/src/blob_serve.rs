@@ -338,7 +338,7 @@ mod tests {
         let store = MemStore::new();
         let hash = store.blobs().add_slice(b"a photo").await.unwrap().hash;
         let mut protocol = PolicedBlobs::with_paths(&store, Paths::Any, HOLD);
-        protocol.reading.remotes.set([contact.id()]);
+        protocol.reading.remotes.set([contact.id()], []);
         protocol.reading.timeout = Duration::from_secs(2);
         let strangers = protocol.reading.strangers.clone();
         let _router = iroh::protocol::Router::builder(provider.clone())

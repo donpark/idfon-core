@@ -1,16 +1,17 @@
-//! What an endpoint allows remotes that its owner doesn't know.
+//! What an endpoint allows the remotes that connect to it.
 //!
 //! Anyone who knows an endpoint id can connect, as often as they like, and
 //! keys are free. A QUIC handshake grants every remote a hundred streams each
 //! way of a megabyte and more, with no total: one stranger's connection held
 //! 125 MB of a phone for as long as it stayed open. So an endpoint that knows
 //! its remotes ([`KnownRemotes`], kept by the daemon) accepts connections with
-//! a small receive window for all their streams together, and lifts it right
-//! after the handshake for the remotes it knows and for call media, which is
-//! never limited. Strangers' connections are counted as well: past
+//! a small receive window for all their streams together, and widens it right
+//! after the handshake for contacts and own devices ([`CONTACT_WINDOW`]) and for
+//! call media, which is never limited. Strangers' connections are counted as well: past
 //! [`STRANGER_CONNECTIONS`] of a protocol the oldest closes. Not the newest: that may be
 //! someone who just got the owner's card, and whoever fills the places could
-//! then keep everybody new out.
+//! then keep everybody new out. A remote the endpoint knows has a few of its
+//! own on each protocol, counted apart: a contact is not always a friend.
 //!
 //! Connections we dial are left alone.
 
@@ -19,19 +20,24 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, QuicTransportConfig, ServerConfig, WeakConnectionHandle};
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointId};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, timeout_at, Instant};
 
-use crate::transport::KnownRemotes;
+use crate::transport::{KnownRemotes, Standing};
 
 /// What a stranger may send on one connection before we have read it, all
 /// streams together: the two messages served at once ([`STRANGER_STREAMS`]),
 /// each a whole frame.
 pub(crate) const STRANGER_WINDOW: u32 = 2 * 1024 * 1024 + 64 * 1024;
 
-/// The same for everybody else, once the handshake says who it is: more than
-/// a connection's streams add up to.
+/// The same for a contact or an own device, once the handshake says who it is:
+/// the eight messages served at once, each a whole frame. It was a gigabyte,
+/// so one contact could still fill a phone's memory.
+pub(crate) const CONTACT_WINDOW: u32 = 8 * 1024 * 1024;
+
+/// The same for call media and for what we dial: more than a connection's
+/// streams add up to.
 const OPEN_WINDOW: u32 = 1 << 30;
 
 /// Message streams served at once on a stranger's connection.
@@ -41,6 +47,15 @@ pub(crate) const STRANGER_STREAMS: usize = 2;
 /// ([`Reach::Counted`]): 64 MB at the very most. Each has its own, or the idle
 /// connections of people who wrote would end a stranger's download.
 const STRANGER_CONNECTIONS: usize = 32;
+
+/// One known remote's connections open at once on each such protocol, the
+/// oldest closes: the one it keeps, redials after its network changed, and
+/// messages sent side by side before one is kept, which dial one each.
+const KNOWN_CONNECTIONS: usize = 8;
+
+/// The same on a protocol that only answers requests ([`Reach::Requests`]):
+/// a phone opens a connection per file, and an album is many.
+const KNOWN_REQUEST_CONNECTIONS: usize = 32;
 
 /// How long a stranger's message keeps its place while others wait for one.
 /// A sender writes its message at once, so a place held longer is held by a
@@ -57,7 +72,13 @@ pub enum Reach {
     Small,
     /// A small window, and their connections are counted.
     Counted,
+    /// As `Counted`, and the window stays small for contacts too: only
+    /// requests come in (files).
+    Requests,
 }
+
+/// A protocol, and the known remote on it; `None` is all the strangers.
+type Whose = (Vec<u8>, Option<EndpointId>);
 
 /// The strangers on one endpoint.
 pub(crate) struct Strangers {
@@ -65,10 +86,10 @@ pub(crate) struct Strangers {
     /// (`relay-gate`): one config of its own per connection would drop the
     /// gate, so there the endpoint's own config has the small window.
     config: RwLock<Option<Arc<ServerConfig>>>,
-    /// Their open connections on each protocol, oldest first.
-    // carried-state: scope=connection, ends=meet() drops closed ones and those of remotes known since;
-    // drops with the transport
-    open: Mutex<HashMap<Vec<u8>, VecDeque<WeakConnectionHandle>>>,
+    /// The open connections, oldest first.
+    // carried-state: scope=connection, ends=meet() drops closed ones and strangers' whose remote is known
+    // since; drops with the transport
+    open: Mutex<HashMap<Whose, VecDeque<WeakConnectionHandle>>>,
     /// [`STRANGER_CONNECTIONS`], fewer in tests.
     most: usize,
 }
@@ -103,23 +124,38 @@ impl Strangers {
     /// An inbound connection is up, on a protocol that lets strangers `reach`
     /// this far.
     pub(crate) fn meet(&self, connection: &Connection, reach: Reach, known: &KnownRemotes) {
-        if reach == Reach::Open || known.contains(&connection.remote_id()) {
+        if reach == Reach::Open {
             lift(connection);
             return;
+        }
+        let remote = connection.remote_id();
+        let standing = known.standing(&remote);
+        // Not for a group's member: any of them can add more, with free keys,
+        // and what they send fits the small one (a group's state is 512 KB).
+        if standing == Standing::Contact && reach != Reach::Requests {
+            connection.set_receive_window(CONTACT_WINDOW.into());
         }
         if reach == Reach::Small {
             return;
         }
-        let mut protocols = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let open = protocols.entry(connection.alpn().to_vec()).or_default();
-        open.retain(|handle| {
-            handle
-                .upgrade()
-                .is_some_and(|other| other.close_reason().is_none() && !known.contains(&other.remote_id()))
+        let (whose, most) = match (standing, reach) {
+            (Standing::Stranger, _) => (None, self.most),
+            (_, Reach::Requests) => (Some(remote), KNOWN_REQUEST_CONNECTIONS),
+            _ => (Some(remote), KNOWN_CONNECTIONS),
+        };
+        let mut all = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(_, whose), open| {
+            open.retain(|handle| {
+                handle.upgrade().is_some_and(|other| {
+                    other.close_reason().is_none() && (whose.is_some() || !known.contains(&other.remote_id()))
+                })
+            });
+            !open.is_empty()
         });
-        while open.len() >= self.most {
+        let open = all.entry((connection.alpn().to_vec(), whose)).or_default();
+        while open.len() >= most {
             if let Some(oldest) = open.pop_front().and_then(|handle| handle.upgrade()) {
-                tracing::debug!(target: "idfon.core", "too many strangers: the oldest connection closes");
+                tracing::debug!(target: "idfon.core", known = whose.is_some(), "too many connections: the oldest closes");
                 oldest.close(0u8.into(), b"making room");
             }
         }

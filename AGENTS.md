@@ -195,11 +195,14 @@ reach, design the authorization first and add a negative test.
   an endpoint id can connect, so reading is bounded for everyone
   (`InboundLimits` in idfon-core's transport, `serve_sync` in idfon-daemon):
   8 message streams served at once per connection, 2 on a stranger's (more
-  wait unaccepted, so an outbox flush still goes through), 64 frames in flight per endpoint
-  from its known remotes (contacts and own devices, `KnownRemotes`, which
-  every save refreshes) and 16 from everyone else, in separate lanes (one
-  shared pool let a stranger's one-byte streams hold every slot while
-  contacts' messages timed out behind them), 10 s for a stream to deliver
+  wait unaccepted, so an outbox flush still goes through), and frames in
+  flight per endpoint in separate lanes: 64 from contacts and own devices, 32
+  from people known from groups only, 16 from everyone else, someone blocked
+  included (`KnownRemotes`, which every save refreshes). One shared pool let
+  a stranger's one-byte streams hold every slot while contacts' messages
+  timed out behind them; one contact did the same to the others until each
+  known remote got a share of 8, and a share per remote does not hold for a
+  group, whose members can add free keys. 10 s for a stream to deliver
   its frame or the connection closes, no unidirectional streams; sync
   serves one batch per connection, 8 connections at once. The answer is
   bounded too: the peer decides when it can be written, so the frame slot is
@@ -218,6 +221,7 @@ reach, design the authorization first and add a negative test.
   Tests: `a_connection_is_served_a_few_message_streams_at_a_time`,
   `message_frames_in_flight_are_bounded_across_connections`,
   `strangers_cannot_hold_up_a_known_remotes_messages`,
+  `no_known_remote_holds_up_a_contacts_messages`,
   `saving_fills_the_known_lane_with_contacts_only`,
   `a_stalled_message_stream_closes_the_connection`,
   `a_sender_that_takes_no_answer_holds_no_frame_slot`,
@@ -231,17 +235,21 @@ reach, design the authorization first and add a negative test.
   handshake grants anyone a hundred streams each way of a megabyte and more,
   and lowering the number later takes none back, so inbound connections
   start with a small window for all their streams together (2 MB) and
-  `Strangers::meet` lifts it for known remotes and call media. A gated
+  `Strangers::meet` widens it for contacts and own devices (8 MB; not on a
+  protocol that only answers requests, `Reach::Requests`, and not for group
+  members) and lifts it for call media. A gated
   endpoint (`relay-gate`) has the small window in its own config instead,
   because `Incoming::accept_with` would drop the gate, and `DirectGateHook`
   lifts it for what we dial. Past 32 strangers' connections on one protocol
-  (messages, files, gossip) the oldest closes, never the newest; a silent
+  (messages, files, gossip) the oldest closes, never the newest; one known
+  remote has 8 of its own there, 32 for files; a silent
   stranger's message gives its frame slot to the next one after a second;
   sync takes only the identity's own devices (`syncs_with`). A new side
   channel is `add_limited_side_channel` unless it carries call media, never
   limited (`Reach`). Tests: `a_strangers_connection_holds_little_memory` (run
   it with `--features relay-gate` too, and on every iroh or noq pin move),
   `the_oldest_strangers_connection_makes_room`,
+  `a_known_remotes_connections_are_bounded_too`,
   `a_newcomers_message_takes_a_silent_strangers_place`,
   `strangers_take_no_place_in_sync`.
 - **A side channel's guard ends only its own registration**
