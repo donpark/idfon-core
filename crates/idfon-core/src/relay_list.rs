@@ -13,11 +13,13 @@
 //! Every endpoint whose relay setting is `idfon` ([`crate::relay::IDFON`])
 //! shares one [`RelayMap`]. A looked-up relay is added to it, so endpoints
 //! already running may use it from then on, and probe it as a home at their
-//! next net report. Nothing is taken out while the process runs: a region the
-//! record no longer names is forgotten at the next start, a built-in one never.
+//! next net report. A region the record no longer names stays in the map while
+//! the process runs, unless a named one needs its place, and is forgotten at
+//! the next start; a built-in one never is.
 //!
 //! The last answer is kept in a file ([`keep_in`]) and never expires. No
-//! answer means no change here, where for the HEVC switch it means off.
+//! answer means no change here, where for the HEVC switch it means off. A
+//! record without `relays=` is an answer: it names no region.
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -26,9 +28,14 @@ use iroh::{RelayConfig, RelayMap, RelayUrl};
 
 use crate::affinity::IDFON_RELAYS;
 
-/// The most relays an endpoint uses, the built-in ones included: a first dial
-/// connects to every one (docs/relay-config.md, "Several relays").
-pub const MAX_RELAYS: usize = 8;
+/// The most relays an endpoint uses, the built-in ones included. iroh asks only
+/// the first five of a map, in URL order, for the endpoint's public address
+/// (`MAX_RELAYS` in its net_report.rs). With more, relays that don't answer
+/// can take all five places: the endpoint then learns no public address and
+/// starts 3 s late, and a forged DNS answer is enough to do it.
+pub const MAX_RELAYS: usize = 5;
+
+const _: () = assert!(IDFON_RELAYS.len() <= MAX_RELAYS);
 
 /// The map shared by every endpoint that uses idfon's relays.
 pub fn map() -> RelayMap {
@@ -41,7 +48,7 @@ pub fn keep_in(file: PathBuf) {
     list().keep_in(file);
 }
 
-/// A lookup answered with `regions` (from [`parse`]).
+/// A lookup answered with `regions` (from [`parse`]), or with none.
 pub(crate) fn answered(regions: Vec<String>) {
     list().answered(regions);
 }
@@ -82,43 +89,45 @@ fn list() -> MutexGuard<'static, List> {
     LIST.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+fn built_in_urls() -> impl Iterator<Item = RelayUrl> {
+    IDFON_RELAYS.iter().map(|url| url.parse().expect("valid relay URL"))
+}
+
 struct List {
     map: RelayMap,
-    /// The regions of the last answer, or the ones the last run saved.
-    regions: Vec<String>,
+    /// The regions of the last answer, or the ones the last run saved; `None`
+    /// before either.
+    regions: Option<Vec<String>>,
     /// Where they are saved, once [`keep_in`] said.
     file: Option<PathBuf>,
 }
 
 impl List {
     fn built_in() -> Self {
-        let relays = IDFON_RELAYS
-            .iter()
-            .map(|url| url.parse::<RelayUrl>().expect("valid relay URL"));
         Self {
-            map: relays.collect(),
-            regions: Vec::new(),
+            map: built_in_urls().collect(),
+            regions: None,
             file: None,
         }
     }
 
     fn keep_in(&mut self, file: PathBuf) {
         self.file = Some(file.clone());
-        if !self.regions.is_empty() {
+        if self.regions.is_some() {
             // An answer came first: newer than the file.
             return self.save();
         }
         let saved = std::fs::read_to_string(file).unwrap_or_default();
         if let Some(regions) = parse(&saved) {
             self.add(&regions);
-            self.regions = regions;
+            self.regions = Some(regions);
         }
     }
 
     fn answered(&mut self, regions: Vec<String>) {
         self.add(&regions);
-        if self.regions != regions {
-            self.regions = regions;
+        if self.regions.as_ref() != Some(&regions) {
+            self.regions = Some(regions);
             self.save();
         }
     }
@@ -128,7 +137,7 @@ impl List {
             if self.map.contains(&url) {
                 continue;
             }
-            if self.map.len() >= MAX_RELAYS {
+            if self.map.len() >= MAX_RELAYS && !self.make_room(regions) {
                 tracing::warn!(target: "idfon.relay", %url, "not used: {MAX_RELAYS} relays already");
                 continue;
             }
@@ -137,12 +146,27 @@ impl List {
         }
     }
 
+    /// Drops a looked-up relay that neither the new answer, `named`, nor the
+    /// one before it names. Not after a single answer: that one could be
+    /// forged, and an endpoint homed on the relay loses it (it moves at its
+    /// next net reports, 44 s measured).
+    fn make_room(&self, named: &[String]) -> bool {
+        let answers = named.iter().chain(self.regions.iter().flatten());
+        let keep: Vec<RelayUrl> = built_in_urls().chain(answers.map(|region| url_of(region))).collect();
+        let Some(url) = self.map.urls::<Vec<_>>().into_iter().find(|url| !keep.contains(url)) else {
+            return false;
+        };
+        tracing::info!(target: "idfon.relay", %url, "relay dropped, for one now named");
+        self.map.remove(&url).is_some()
+    }
+
     /// Whole or not at all: a file cut short would read as fewer relays. A
     /// failure costs the next start one lookup.
     fn save(&self) {
         let Some(file) = &self.file else { return };
         let temp = file.with_extension("tmp");
-        let written = std::fs::write(&temp, self.regions.join(",")).and_then(|()| std::fs::rename(&temp, file));
+        let regions = self.regions.as_deref().unwrap_or_default().join(",");
+        let written = std::fs::write(&temp, regions).and_then(|()| std::fs::rename(&temp, file));
         if let Err(error) = written {
             tracing::warn!(target: "idfon.relay", %error, "relay list not saved");
         }
@@ -240,15 +264,31 @@ mod tests {
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
-    /// Answers that keep changing can't grow the map: every dial would try
-    /// every relay in it.
+    /// Regions that went (forged once, or retired) make room for a real one, but
+    /// a single answer, which could be the forged one, drops nothing.
+    #[test]
+    fn a_full_list_makes_room_for_a_region_the_answers_keep_naming() {
+        let mut list = List::built_in();
+        list.answered(regions(&["sjc"]));
+        list.answered(regions(&["aa", "ab"]));
+        assert!(knows(&list, "sjc") && knows(&list, "aa") && !knows(&list, "ab"));
+
+        let real = regions(&["icn", "ewr", "sjc", "fra"]);
+        list.answered(real.clone());
+        assert!(knows(&list, "aa") && !knows(&list, "fra"), "one answer is not enough");
+        list.answered(real);
+        assert!(knows(&list, "sjc") && knows(&list, "fra") && !knows(&list, "aa"));
+        assert!(built_in_urls().all(|url| list.map.contains(&url)));
+    }
+
+    /// Answers that keep changing can't grow the map past what iroh probes.
     #[test]
     fn the_map_stays_small() {
         let mut list = List::built_in();
         for round in 0..5 {
             list.answered((0..MAX_RELAYS).map(|i| format!("r{round}{i}")).collect());
+            assert_eq!(list.map.len(), MAX_RELAYS);
         }
-        assert_eq!(list.map.len(), MAX_RELAYS);
-        assert!(knows(&list, "icn"));
+        assert!(built_in_urls().all(|url| list.map.contains(&url)));
     }
 }

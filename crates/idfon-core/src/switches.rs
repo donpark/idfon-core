@@ -23,11 +23,13 @@
 //! --record-name _features --record-data "hevc=1" --record-ttl 300`.
 //!
 //! Who asks: a process whose endpoints use idfon's relays, for as long as it
-//! runs ([`keep_fresh`]), and the apps when they come to the front or a call
-//! starts ([`refresh`]).
+//! runs ([`keep_fresh`]), and the apps when they come to the front
+//! ([`refresh`]) or a call starts ([`refresh_for_call`]).
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
+
+use iroh::dns::DnsResolver;
 
 /// The TXT record that holds the switches: whitespace-separated `name=value`.
 pub const HOST: &str = "_features.idfon.net";
@@ -52,11 +54,13 @@ const IN_FLIGHT_MAX: Duration = Duration::from_secs(30);
 struct Switches {
     /// When a lookup last answered `hevc=1`; `None` after any other answer.
     hevc_yes_at: Option<SystemTime>,
-    /// When the last lookup finished and how long until the next is due;
-    /// `None` before the first.
-    checked: Option<(SystemTime, Duration)>,
+    /// When the last lookup finished, and whether it answered; `None` before
+    /// the first.
+    checked: Option<(SystemTime, bool)>,
     /// When the lookup in flight started; `None` when none is.
     in_flight: Option<SystemTime>,
+    /// A call has waited for an answer since the last one came.
+    waited: bool,
 }
 
 /// How long since `at`, by the wall clock; `None` when the clock is behind
@@ -79,17 +83,44 @@ impl Switches {
             .is_some_and(|at| since(now, at).is_none_or(|out| out >= IN_FLIGHT_MAX))
     }
 
+    /// Whether a lookup is out that may still finish.
+    fn asking(&self, now: SystemTime) -> bool {
+        self.in_flight.is_some() && !self.lookup_lost(now)
+    }
+
     fn due(&self, now: SystemTime) -> bool {
-        if self.in_flight.is_some() && !self.lookup_lost(now) {
-            return false;
-        }
-        self.due_in(now).is_zero()
+        !self.asking(now) && self.due_in(now).is_zero()
+    }
+
+    /// Whether HEVC is off only because nothing answered: no lookup has
+    /// finished, or the last one failed, and there is no yes from before.
+    fn undecided(&self, now: SystemTime) -> bool {
+        !self.hevc(now) && !matches!(self.checked, Some((_, true)))
+    }
+
+    /// [`Self::due`] for a call, which settles its codec once: a failure
+    /// before it (at start, say, with the network not up yet) is asked again
+    /// at once.
+    fn due_for_call(&self, now: SystemTime) -> bool {
+        self.due(now) || (self.undecided(now) && !self.asking(now))
+    }
+
+    /// Whether a call should wait for the lookup in flight. Once until
+    /// something answers: where the lookup is blocked, every call would start
+    /// late for nothing.
+    fn wait_for_call(&mut self, now: SystemTime) -> bool {
+        let wait = !self.waited && self.undecided(now) && self.asking(now);
+        self.waited |= wait;
+        wait
     }
 
     /// How long until the last answer is old enough to ask again.
     fn due_in(&self, now: SystemTime) -> Duration {
         self.checked
-            .and_then(|(at, wait)| Some(wait.saturating_sub(since(now, at)?)))
+            .and_then(|(at, answered)| {
+                let wait = if answered { RECHECK } else { RETRY };
+                Some(wait.saturating_sub(since(now, at)?))
+            })
             .unwrap_or_default()
     }
 
@@ -107,7 +138,8 @@ impl Switches {
             Some(false) => self.hevc_yes_at = None,
             None => {}
         }
-        self.checked = Some((now, if answer.is_some() { RECHECK } else { RETRY }));
+        self.checked = Some((now, answer.is_some()));
+        self.waited &= answer.is_none();
     }
 }
 
@@ -117,10 +149,11 @@ static SWITCHES: Mutex<Switches> = Mutex::new(Switches {
     hevc_yes_at: None,
     checked: None,
     in_flight: None,
+    waited: false,
 });
-/// Whether the process's first lookup has finished, answered or not.
-// carried-state: scope=launch, ends=never reset, by design: only says the launch's first lookup finished
-static SETTLED: LazyLock<tokio::sync::watch::Sender<bool>> = LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+/// Says that a lookup finished, answered or not.
+// carried-state: scope=launch, ends=holds nothing: only wakes who waits for a lookup
+static FINISHED: LazyLock<tokio::sync::watch::Sender<()>> = LazyLock::new(|| tokio::sync::watch::Sender::new(()));
 
 fn switches() -> std::sync::MutexGuard<'static, Switches> {
     SWITCHES.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -134,7 +167,15 @@ pub fn hevc() -> bool {
 /// Starts a lookup on `runtime`, made only then, when one is due. Cheap
 /// otherwise.
 pub fn refresh(runtime: &LazyLock<tokio::runtime::Runtime>) {
-    if start_due() {
+    if start(Switches::due) {
+        runtime.spawn(look_up());
+    }
+}
+
+/// [`refresh`] for a call that starts with video: also when the last lookup
+/// failed a moment ago.
+pub fn refresh_for_call(runtime: &LazyLock<tokio::runtime::Runtime>) {
+    if start(Switches::due_for_call) {
         runtime.spawn(look_up());
     }
 }
@@ -145,7 +186,7 @@ pub fn refresh(runtime: &LazyLock<tokio::runtime::Runtime>) {
 pub async fn keep_fresh() {
     let mut patience = RETRY;
     loop {
-        if start_due() {
+        if start(Switches::due) {
             patience = if look_up().await {
                 RETRY
             } else {
@@ -157,15 +198,16 @@ pub async fn keep_fresh() {
     }
 }
 
-/// Marks a lookup started when one is due; the caller then runs [`look_up`].
-fn start_due() -> bool {
+/// Marks a lookup started when `due` says so; the caller then runs
+/// [`look_up`].
+fn start(due: fn(&Switches, SystemTime) -> bool) -> bool {
     // Tests stay off the network; the HEVC switch is fail-closed there.
     if crate::relay::on_loopback() {
         return false;
     }
     let mut switches = switches();
     let now = SystemTime::now();
-    if !switches.due(now) {
+    if !due(&switches, now) {
         return false;
     }
     if switches.lookup_lost(now) {
@@ -175,9 +217,13 @@ fn start_due() -> bool {
     true
 }
 
-/// Asks once. False when nothing answered.
 async fn look_up() -> bool {
-    let answer = match iroh::dns::DnsResolver::new().lookup_txt(HOST, LOOKUP_TIMEOUT).await {
+    ask(&DnsResolver::new()).await
+}
+
+/// Asks `resolver` once and takes in what it says. False when nothing answered.
+pub async fn ask(resolver: &DnsResolver) -> bool {
+    let answer = match resolver.lookup_txt(HOST, LOOKUP_TIMEOUT).await {
         Ok(records) => Some(parse(records.map(|record| record.to_string()))),
         Err(err) => {
             tracing::info!(target: "quality", %err, "feature switches unreachable");
@@ -186,7 +232,7 @@ async fn look_up() -> bool {
     };
     tracing::info!(target: "quality", ?answer, "feature switches");
     switches().record(SystemTime::now(), answer.as_ref().map(|answer| answer.hevc));
-    SETTLED.send_replace(true);
+    FINISHED.send_replace(());
     let answered = answer.is_some();
     if let Some(regions) = answer.and_then(|answer| answer.relays) {
         crate::relay_list::answered(regions);
@@ -194,12 +240,14 @@ async fn look_up() -> bool {
     answered
 }
 
-/// Waits up to `limit` for the process's first lookup to finish, so the first
-/// call after launch does not fall back to H.264 only because the answer was
-/// still on its way. Later lookups never block.
-pub async fn first_answer(limit: Duration) {
-    let mut settled = SETTLED.subscribe();
-    let _ = tokio::time::timeout(limit, settled.wait_for(|settled| *settled)).await;
+/// Waits up to `limit` for the lookup in flight when nothing has answered yet,
+/// so a call does not fall back to H.264 only because the answer was still on
+/// its way. Once until something answers; later lookups never block.
+pub async fn answer_for_call(limit: Duration) {
+    let mut finished = FINISHED.subscribe();
+    if switches().wait_for_call(SystemTime::now()) {
+        let _ = tokio::time::timeout(limit, finished.changed()).await;
+    }
 }
 
 /// What the TXT strings say.
@@ -207,23 +255,27 @@ pub async fn first_answer(limit: Duration) {
 struct Answer {
     /// `hevc=1`; anything else, or nothing, is off.
     hevc: bool,
-    /// The regions of `relays=`; `None` when it isn't there or names none,
-    /// which changes nothing.
+    /// The regions of `relays=`; none when the record has no such word. `None`
+    /// changes nothing: no record of ours, or a `relays=` that names none.
     relays: Option<Vec<String>>,
 }
 
 fn parse(records: impl Iterator<Item = String>) -> Answer {
-    let mut answer = Answer::default();
+    let mut hevc = None;
+    let mut relays = None;
     for record in records {
         for pair in record.split_whitespace() {
             if let Some(value) = pair.strip_prefix("hevc=") {
-                answer.hevc = value == "1";
+                hevc = Some(value == "1");
             } else if let Some(value) = pair.strip_prefix("relays=") {
-                answer.relays = crate::relay_list::parse(value);
+                relays = Some(crate::relay_list::parse(value));
             }
         }
     }
-    answer
+    Answer {
+        hevc: hevc.unwrap_or_default(),
+        relays: relays.unwrap_or_else(|| hevc.map(|_| Vec::new())),
+    }
 }
 
 #[cfg(test)]
@@ -246,13 +298,18 @@ mod tests {
         assert!(!hevc(&[]));
     }
 
-    /// The two share a record, and neither changes what the other says.
+    /// The two share a record, and neither changes what the other says. Our
+    /// record without `relays=` names none, which clears a forged list; a
+    /// record that isn't ours, or a slip in it, says nothing.
     #[test]
     fn relays_stand_beside_the_hevc_switch() {
         let both = parse(records(&["hevc=1 relays=icn,sjc"]));
         assert!(both.hevc);
         assert_eq!(both.relays, Some(vec!["icn".to_string(), "sjc".to_string()]));
-        for silent in [&["hevc=1"][..], &["hevc=1 relays="], &["relays=evil.example"], &[]] {
+        for none in [&["hevc=1"][..], &["other=x", "hevc=0"]] {
+            assert_eq!(parse(records(none)).relays, Some(Vec::new()), "{none:?}");
+        }
+        for silent in [&["hevc=1 relays="][..], &["relays=evil.example"], &["other=x"], &[]] {
             assert_eq!(parse(records(silent)).relays, None, "{silent:?}");
         }
     }
@@ -315,6 +372,40 @@ mod tests {
         switches.record(now, None);
         assert!(!switches.due(now + RETRY - Duration::from_secs(1)));
         assert!(switches.due(now + RETRY));
+    }
+
+    /// A lookup that failed as the app started must not cost the call right
+    /// after it its codec: the call asks again and waits. Where the lookup
+    /// keeps failing, only the first call pays for the wait.
+    #[test]
+    fn a_call_asks_again_after_a_failure_and_waits_once() {
+        let now = SystemTime::now();
+        let mut switches = Switches::default();
+        switches.start(now);
+        assert!(!switches.due_for_call(now), "one lookup at a time");
+        switches.record(now, None);
+        assert!(!switches.due(now), "only a call asks again at once");
+        assert!(switches.due_for_call(now));
+        assert!(!switches.wait_for_call(now), "nothing to wait for");
+
+        switches.start(now);
+        assert!(switches.wait_for_call(now));
+        switches.record(now, None);
+        switches.start(now);
+        assert!(!switches.wait_for_call(now), "a second call doesn't wait");
+
+        for answer in [true, false] {
+            switches.record(now, Some(answer));
+            assert!(!switches.due_for_call(now), "answered");
+            switches.start(now + RECHECK);
+            assert!(!switches.wait_for_call(now + RECHECK), "the last answer does");
+        }
+        // The yes ran out while nothing answered: undecided again.
+        switches.record(now, Some(true));
+        switches.record(now + VALID, None);
+        assert!(switches.due_for_call(now + VALID));
+        switches.start(now + VALID);
+        assert!(switches.wait_for_call(now + VALID));
     }
 
     /// A lookup that never finishes (its task suspended or dropped) stops

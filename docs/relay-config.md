@@ -177,24 +177,33 @@ plus the ones looked up (`idfon_core::relay_list`):
   switch (`idfon_core::switches`): `hevc=1 relays=icn,ewr`. A region id can
   only mean `https://<region>.relay.idfon.net`, so a forged answer (DNS isn't
   signed) can't name someone else's server: the relay must still show a
-  certificate for our name. At most 8 relays in all; the rest are ignored.
+  certificate for our name.
+- **Five relays in all,** the built-in ones included (`MAX_RELAYS`). iroh asks
+  only the first five of a map, in URL order, for the endpoint's public
+  address. With 3 running and 3 dead ones ahead of them, an endpoint started
+  in 3.0 s, not 0.4 s; with 5 dead ones it learned no public address, so few
+  direct paths (2026-12-29). A forged answer could list them. More than five
+  relays needs that limit raised in our iroh fork first.
 - **When.** The daemon asks at start and hourly, and the apps when they come
   to the front; nothing waits for the answer. After a failure it waits longer
   each time, up to the hour. A process on relays of its own never asks.
 - **One live map.** Every endpoint in the process shares one `RelayMap`, and
   `RelayLookup` reads it at each dial, so a looked-up relay works at once for
   endpoints already running; they consider it as a home at their next full
-  net report (within 5 minutes). Nothing is taken out while the process runs.
-- **No answer changes nothing.** The last one is kept in `<data dir>/relays`
-  and never expires. A region the record drops is forgotten at the next
-  start; a built-in one never is.
+  net report (within 5 minutes). One the record no longer names stays while
+  the process runs, unless the map is full: then it makes room for a named
+  one, once two answers in a row left it out (a single one could be forged).
+- **No answer changes nothing,** and neither does a missing record. The last
+  answer is kept in `<data dir>/relays` and never expires. A region the record
+  drops is forgotten at the next start; a built-in one never is. Our record
+  without `relays=` is an answer that names none, so it clears a saved list.
 
 A new relay is listed, stopped, for days before it runs, so that no phone
-homes on it while another doesn't know it. A stopped relay refuses
-connections, which slows neither a start nor a dial, also where UDP is
-blocked. Tests: `relay_list.rs`; `tests/multi_relay.rs`
-`a_relay_added_while_running_is_used_without_a_restart`,
-`a_listed_relay_that_is_stopped_slows_nothing`.
+homes on it while another doesn't know it. Relays that refuse connections add
+about 0.2 s to a start and nothing to a dial, also where UDP is blocked.
+Tests: `relay_list.rs` and `switches.rs`; `tests/relay_list.rs`;
+`tests/multi_relay.rs` `a_relay_added_while_running_is_used_without_a_restart`,
+`a_full_list_of_stopped_relays_slows_nothing`.
 
 ## Direct paths for contacts only (`relay-gate`)
 

@@ -2408,7 +2408,7 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
     let file_audio = config.file_audio.clone();
     let result = tokio_executor(async {
         // Overlaps the switch lookup with endpoint setup.
-        idfon_core::switches::refresh(&crate::util::TOKIO_EXECUTOR);
+        idfon_core::switches::refresh_for_call(&crate::util::TOKIO_EXECUTOR);
         let setup_started = std::time::Instant::now();
         tracing::info!(target: "idfon.media", "live endpoint setup begin");
         let plane = plane(&call.identity()).await?;
@@ -2477,11 +2477,11 @@ fn start_live(call: &Arc<MediaCall>, config: LiveConfig) -> anyhow::Result<Strin
             if !room {
                 capture.camera_switched_on();
             }
-            // The codec is fixed for the publication, so the first call after
-            // launch waits briefly for the switch rather than settle for H.264.
-            // The app asks for it early (`media_switches_refresh`) when a room
+            // The codec is fixed for the publication, so a call waits briefly
+            // for the switch's first answer rather than settle for H.264. The
+            // app asks for it early (`media_switches_refresh`) when a room
             // screen opens, so a room's join does not wait here.
-            idfon_core::switches::first_answer(std::time::Duration::from_millis(500)).await;
+            idfon_core::switches::answer_for_call(std::time::Duration::from_millis(500)).await;
             let rungs = if room { group_video_rungs() } else { live_video_rungs() };
             let encoding = VideoEncoding::ladder(rungs);
             broadcast.set_video(shell_video_source(capture.clone()), encoding.clone())?;

@@ -11,12 +11,12 @@
 
 use std::time::Duration;
 
-use idfon_core::relay::RelayLookup;
+use idfon_core::{affinity::IDFON_RELAYS, relay::RelayLookup, relay_list::MAX_RELAYS};
 use iroh::{
     endpoint::Connection, tls::CaTlsConfig, Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
     Watcher,
 };
-use iroh_relay::server::Server;
+use iroh_relay::{server::Server, RelayQuicConfig};
 
 const ALPN: &[u8] = b"idfon-test/multi-relay/0";
 
@@ -70,23 +70,23 @@ async fn endpoint(home: &Relay, all: &[&RelayUrl]) -> Endpoint {
     endpoint
 }
 
-/// A relay that is set up and stopped: its port refuses connections.
-fn stopped_relay() -> RelayUrl {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("https://{}", listener.local_addr().unwrap()).parse().unwrap()
+/// A relay that doesn't run: nothing listens on `port`, over TCP or UDP.
+fn stopped_relay(port: u16) -> RelayUrl {
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "port {port}"
+    );
+    format!("https://127.0.0.1:{port}").parse().unwrap()
 }
 
-/// A relay-only endpoint as the apps bind it: `map` is the relays it may use
-/// and what its lookup answers, shared and not copied.
+/// An endpoint as the apps bind it, with UDP on loopback: `map` is the relays
+/// it may use and what its lookup answers, shared and not copied.
 async fn app_endpoint(map: &RelayMap) -> Endpoint {
-    idfon_core::tls::builder()
+    let builder = idfon_core::tls::builder()
         .relay_mode(RelayMode::Custom(map.clone()))
         .address_lookup(RelayLookup::new(map))
-        .clear_ip_transports()
-        .ca_tls_config(CaTlsConfig::insecure_skip_verify())
-        .bind()
-        .await
-        .unwrap()
+        .ca_tls_config(CaTlsConfig::insecure_skip_verify());
+    idfon_core::relay::loopback_only(builder).bind().await.unwrap()
 }
 
 async fn homed_on(endpoint: &Endpoint, url: &RelayUrl) {
@@ -227,7 +227,7 @@ async fn a_relay_added_while_running_is_used_without_a_restart() {
     assert_eq!(selected_relay(&conn), Some(r2.url.clone()));
 
     // It is in the shared map already; this only runs the next full net report
-    // now (by itself, 44 s after a home dies, or within 5 minutes).
+    // now (by itself: 46 s after a home died, measured, or within 5 minutes).
     r1.server.shutdown().await.unwrap();
     client.insert_relay(r2.url.clone(), r2.map.get(&r2.url).unwrap()).await;
     homed_on(&client, &r2.url).await;
@@ -236,37 +236,48 @@ async fn a_relay_added_while_running_is_used_without_a_restart() {
 }
 
 /// A new relay is listed before it runs (the private repo's
-/// `docs/relay-list.md`), so for days every phone's map holds one that
-/// refuses connections. That must not slow a start or a dial, also where UDP
-/// is blocked and iroh asks every relay over HTTPS before it picks a home.
+/// `docs/relay-list.md`), and a forged DNS answer can list relays that were
+/// never there. A full list of them, ahead of the running ones in the order
+/// iroh asks in, must cost a start or a dial next to nothing, nor the
+/// endpoint's public address, without which it finds few direct paths. Also
+/// where UDP is blocked and iroh asks every relay over HTTPS before it picks a
+/// home.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_listed_relay_that_is_stopped_slows_nothing() {
-    let (r1, r2) = (relay().await, relay().await);
-    let stopped = stopped_relay();
-    let server = endpoint(&r2, &[&r1.url, &r2.url]).await;
+async fn a_full_list_of_stopped_relays_slows_nothing() {
+    let mut running = Vec::new();
+    for _ in IDFON_RELAYS {
+        running.push(relay().await);
+    }
+    let home = running.last().unwrap();
+    let all: Vec<_> = running.iter().map(|relay| &relay.url).collect();
+    let server = endpoint(home, &all).await;
     for udp in [true, false] {
-        let config = |url: &RelayUrl, live: Option<&Relay>| {
-            let quic = live
-                .and_then(|relay| relay.map.get(url).unwrap().quic.clone())
-                .filter(|_| udp);
-            RelayConfig::new(url.clone(), quic)
-        };
-        let map = RelayMap::from_iter([
-            config(&r1.url, Some(&r1)),
-            config(&r2.url, Some(&r2)),
-            config(&stopped, None),
-        ]);
+        let quic = |config: Option<RelayQuicConfig>| config.filter(|_| udp);
+        let map = RelayMap::from_iter(running.iter().map(|relay| {
+            let config = relay.map.get(&relay.url).unwrap();
+            RelayConfig::new(relay.url.clone(), quic(config.quic.clone()))
+        }));
+        let first = map.urls::<Vec<_>>().remove(0);
+        for port in 10..10 + (MAX_RELAYS - running.len()) as u16 {
+            let url = stopped_relay(port);
+            assert!(url < first, "{url} goes before the running ones");
+            let config = RelayConfig::new(url.clone(), quic(Some(RelayQuicConfig::new(port))));
+            map.insert(url, config.into());
+        }
+        assert_eq!(map.len(), MAX_RELAYS);
+
         let started = std::time::Instant::now();
         let client = app_endpoint(&map).await;
-        tokio::time::timeout(Duration::from_secs(10), client.online())
+        let mut reports = client.net_report();
+        let report = tokio::time::timeout(Duration::from_secs(10), reports.initialized())
             .await
-            .expect("online");
-        let online = started.elapsed();
+            .expect("net report");
+        let ready = started.elapsed();
+        // Waiting for the stopped ones takes iroh 3 s.
+        assert!(ready < Duration::from_secs(2), "udp {udp}: ready after {ready:?}");
+        assert_eq!(report.global_v4.is_some(), udp, "public address, udp {udp}");
         let conn = dial(&client, &server, Duration::from_secs(2)).await;
         round_trip(&conn).await;
-        let dialed = started.elapsed() - online;
-        println!("udp {udp}: online after {online:?}, dialed in {dialed:?}");
-        assert!(online < Duration::from_secs(2), "udp {udp}: online after {online:?}");
         client.close().await;
     }
     server.close().await;
