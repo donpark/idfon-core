@@ -861,6 +861,9 @@ struct Capture {
     focused: Arc<AtomicBool>,
     /// The mic send switch (`media_live_set_audio_enabled`).
     audio_enabled: AtomicBool,
+    /// How loud the mic is, and as of when, for speaking indicators
+    /// ([`Capture::mic_level`]).
+    mic_level: Mutex<Option<(f32, std::time::Instant)>>,
     /// The camera send switch (`media_live_set_video_enabled`).
     video_enabled: AtomicBool,
     /// Interleaved channel count the publisher was started with. Shell pushes
@@ -906,11 +909,16 @@ struct Capture {
 /// §5.5). A new watcher then waits for the camera to start (~0.5 s).
 const CAMERA_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// A mic level older than this says nothing: the mic stopped pushing (a route
+/// change), or the call was muted meanwhile.
+const MIC_LEVEL_FRESH: std::time::Duration = std::time::Duration::from_millis(300);
+
 impl Capture {
     fn new() -> Self {
         Self {
             focused: Arc::new(AtomicBool::new(true)),
             audio_enabled: AtomicBool::new(true),
+            mic_level: Mutex::new(None),
             video_enabled: AtomicBool::new(false),
             push_channels: AtomicU32::new(1),
             queue_rate: AtomicUsize::new(48_000),
@@ -957,6 +965,25 @@ impl Capture {
     /// The mic reaches the wire: focused, and not muted.
     fn sending_audio(&self) -> bool {
         self.focused.load(Ordering::Relaxed) && self.audio_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Take the mic's level from one push.
+    fn hear_mic(&self, input: &[f32], channels: u32, now: std::time::Instant) {
+        let before = self.mic_level(now);
+        let level = crate::mixer::smoothed_level(before, input, channels as usize);
+        *lock(&self.mic_level) = Some((if level.is_finite() { level } else { 0.0 }, now));
+    }
+
+    /// How loud what the mic sends is (smoothed RMS, 0..1): 0 while muted or
+    /// on hold, so an indicator never shows a voice nobody hears.
+    fn mic_level(&self, now: std::time::Instant) -> f32 {
+        if !self.sending_audio() {
+            return 0.0;
+        }
+        match *lock(&self.mic_level) {
+            Some((level, at)) if now.saturating_duration_since(at) < MIC_LEVEL_FRESH => level,
+            _ => 0.0,
+        }
     }
 
     /// The camera reaches the wire: focused, and on.
@@ -2722,6 +2749,7 @@ pub unsafe fn media_audio_push_frames(pcm: *const f32, frames: usize, channels: 
             continue;
         }
         capture.push_audio(input);
+        capture.hear_mic(input, channels, std::time::Instant::now());
     }
 }
 
@@ -4908,6 +4936,29 @@ pub fn media_live_member_levels(call: u64) -> char_p::Box {
         .try_into()
         .unwrap_or_else(|_| char_p::new("{}"))
 }
+
+/// How loud the call's speech is now, whoever speaks: the louder of what this
+/// side sends (0 while muted or on hold) and what it hears, a smoothed RMS in
+/// 0..1 (speech is roughly 0.02 and up). 0 for an unknown call. For one
+/// indicator that moves while anyone talks; who talks is
+/// `media_live_member_levels`. Cheap; poll it from the call UI.
+#[ffi_export]
+pub fn media_live_speech_level(call: u64) -> f32 {
+    let Some(call) = lookup(call) else {
+        return 0.0;
+    };
+    let heard = MIXER
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()
+        .map(|mixer| mixer.levels(call.id))
+        .unwrap_or_default();
+    heard
+        .into_iter()
+        .map(|(_, level)| level)
+        .fold(call.capture.mic_level(std::time::Instant::now()), f32::max)
+}
+
 /// CoreVideo capture is BGRA; `Surface::rgba` reads red first. Feeding BGRA
 /// straight in swaps red and blue, which encodes as blue skin on the wire.
 fn bgra_to_rgba(pixels: &mut [u8]) {
@@ -6351,6 +6402,28 @@ mod tests {
             20_000, 20_000, 20_000, 20_000, 1_000_000, 20_000, 20_000, 20_000, 20_000,
         ];
         assert_eq!(gaps, woke, "one jump for the sleep, then 20 ms frames");
+    }
+
+    /// A muted mic must read as silence at once: an indicator that still
+    /// moved would say you are heard.
+    #[test]
+    fn the_mic_level_is_what_the_call_sends() {
+        use std::sync::atomic::Ordering;
+        let capture = super::Capture::new();
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        assert_eq!(capture.mic_level(start), 0.0, "nothing pushed yet");
+        capture.hear_mic(&[0.5; 960], 1, start);
+        assert!((capture.mic_level(at(20)) - 0.5).abs() < 1e-3);
+        capture.audio_enabled.store(false, Ordering::Relaxed);
+        assert_eq!(capture.mic_level(at(20)), 0.0, "muted");
+        capture.audio_enabled.store(true, Ordering::Relaxed);
+        capture.focused.store(false, Ordering::Relaxed);
+        assert_eq!(capture.mic_level(at(20)), 0.0, "on hold");
+        capture.focused.store(true, Ordering::Relaxed);
+        assert_eq!(capture.mic_level(at(400)), 0.0, "the mic stopped pushing");
+        capture.hear_mic(&[0.0; 960], 1, at(400));
+        assert_eq!(capture.mic_level(at(401)), 0.0, "an old level doesn't come back");
     }
 
     /// The mic's startup is no gap, padding inside a frame is no gap, and a
@@ -10003,6 +10076,7 @@ mod tests {
             assert_eq!(super::media_live_add_member(handle, c"x".into(), c"".into()), 1);
             assert_eq!(super::media_live_remove_member(handle, c"x".into()), 1);
             assert_eq!(super::media_live_member_levels(handle).to_str(), "{}");
+            assert_eq!(super::media_live_speech_level(handle), 0.0);
             assert_eq!(super::media_live_set_audio_enabled(handle, 1), 1);
             assert_eq!(super::media_live_set_video_enabled(handle, 1), 1);
             assert!(super::media_live_summary(handle).to_str().is_empty());

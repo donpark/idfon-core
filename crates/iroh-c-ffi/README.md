@@ -74,6 +74,7 @@ void    media_live_unsubscribe(uint64_t call);
 uint8_t media_live_add_member(uint64_t call, char const *ticket, char const *addrs);
 uint8_t media_live_remove_member(uint64_t call, char const *peer);
 char *  media_live_member_levels(uint64_t call);
+float   media_live_speech_level(uint64_t call);
 uint8_t media_live_set_audio_enabled(uint64_t call, uint8_t enabled);
 uint8_t media_live_set_video_enabled(uint64_t call, uint8_t enabled);
 char *  media_live_summary(uint64_t call);
@@ -124,7 +125,7 @@ char *  media_video_settled_start(uint64_t call);
   preference. Set the preference again before a new subscribe.
 - For a stale handle: a returned string is empty, a returned `uint8_t` is 1
   (`media_live_state` is 0, idle; `media_call_quality` is 0, nothing to say;
-  `media_live_member_levels` is `{}`), and
+  `media_live_member_levels` is `{}`, `media_live_speech_level` is 0), and
   `media_live_last_error` / `media_video_last_error` say "unknown media call
   handle".
 

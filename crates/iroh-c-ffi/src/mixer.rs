@@ -253,11 +253,7 @@ impl MemberInput {
         let solo = heard == 1;
         let channels = channels.max(1) as usize;
         let out = out as usize;
-        if !pcm.is_empty() {
-            let rms = (pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32).sqrt();
-            let chunks = (pcm.len() / channels) as f32 / 960.0;
-            member.level = rms.max(member.level * 0.8f32.powf(chunks));
-        }
+        member.level = smoothed_level(member.level, pcm, channels);
         if solo {
             // Pass through: drop anything queued while others were in the mix.
             member.queue.clear();
@@ -411,6 +407,18 @@ fn run(inner: Arc<Inner>) {
         }
         (inner.sink)(&mix, channels);
     }
+}
+
+/// A speaking indicator's level after `pcm` (interleaved, `channels` wide):
+/// its RMS at once when louder, else the level before fading by a fifth every
+/// 960 frames (20 ms at 48 kHz).
+pub(crate) fn smoothed_level(before: f32, pcm: &[f32], channels: usize) -> f32 {
+    if pcm.is_empty() {
+        return before;
+    }
+    let rms = (pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32).sqrt();
+    let chunks = (pcm.len() / channels.max(1)) as f32 / 960.0;
+    rms.max(before * 0.8f32.powf(chunks))
 }
 
 #[cfg(test)]
