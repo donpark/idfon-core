@@ -2405,6 +2405,56 @@ Measure first — everything below needs the same instrumentation to prove out.
     40, 64 or 96 kbps; Opus from the start had about 0.4 s in 45 s at 96 kbps,
     where nothing asks for the switch, and none at 1.2 Mbps.
 
+40. **After a dropout the voice is late: two fixes measured, neither taken**
+    (2026-12-29). When the link comes back, what it held back lands at once:
+    Opus calls run 140-250 ms later than before the dropout for 2-4 s, until
+    `CatchUp` (item 30) has skipped enough quiet audio. Lab: voice only, real
+    speech, one-minute calls, both ends averaged, change against today's build
+    with a 90% CI by call.
+
+    **moq #14866** (upstream, 2026-12-28) stops concealing the first 100 ms of
+    a loss longer than the decoder waits for, and lets the subscription's wait
+    fall by the codec's warm-up once it has played that far. For Opus the
+    second part takes 80 ms off every `DecodeWait`, whose values were tuned
+    with those 80 ms on top.
+
+    | link | pairs of calls | silence, ms a minute | delay, ms |
+    | --- | --- | --- | --- |
+    | dropouts (`-fades`, `--outage` 0.5-1.5 s) | 32 | −182 [−299, −54] | −3 [−6, +1] |
+    | the same again, two of them relayed | 16 | −343 [−574, −144] | −3 [−9, +3] |
+    | `congested-cellular` | 8 | −1887 [−2669, −1120] | −61 [−87, −37] |
+    | `slow-3g` | 10 | −322 [−1113, +337] | +6 [−30, +37] |
+    | `weak-4g` | 20 | +443 [+1, +925] | −1 [−13, +11] |
+
+    (The lossy links without jitter; four pairs each of `congested-cellular`
+    and `weak-4g` with their own.)
+
+    It doesn't cure the lateness, and on `weak-4g` a few calls had silences of
+    a second or more (the median call didn't change): the link that got worse
+    the last time the wait was cut (`DecodeWait`'s Regression Zone). Giving
+    Opus the 80 ms back on every link was worse on the dropouts, +210
+    [+18, +462], and `weak-4g` was no better with it (+809 [+9, +1697], 8
+    pairs), so the shorter wait may not be the cause. The fix comes with the
+    next moq update; settle this then.
+
+    **`CatchUp` sooner** (a 100 ms window for 3 s after a dropout longer than
+    the target) on top of that: −13 ms of delay on the dropouts, +34 ms on
+    `congested-cellular`, nothing on the others, no less silence. Not worth a
+    change there. Starting on
+    the newest audio instead, and dropping the rest, lost about 330 ms of
+    speech a minute.
+
+    LiquidCodec: no difference found. Not tried on phones.
+
+    Two traps for the next comparison:
+
+    - **Start order counts.** Of the calls the runner starts together, the
+      first had less silence, also against the same code (LiquidCodec, 8 of 8
+      pairs, 127 ms). Rotate the order.
+    - **Netem's loss isn't seeded**, so two builds never lose the same packets.
+      Four `weak-4g` calls each said nothing; use 15 or more. `--fade-seed` and
+      `--outage` do repeat.
+
 Not doing now (deliberately): SVC/temporal layers (simulcast rungs suffice),
 opus-RED (FEC first), MPTCP/multipath QUIC (transport work, revisit after 2),
 MOS scoring beyond a simple E-model R-factor approximation.

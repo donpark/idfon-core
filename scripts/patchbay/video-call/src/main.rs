@@ -8,7 +8,8 @@
 //!     [--buffer-ms MS] [--jitter-ms MS] [--loss-pct PCT] [--nat] [--tls]
 //!     [--content FILE] [--audio opus|liquid] [--relay-cap BYTES_PER_SEC[:BURST]]
 //!     [--extra-addrs N] [--dual-stack] [--fade-seed N] [--wander-seed N] [--ping]
-//!     [--no-camera] [--camera-off FROM:TO] [--still EVERY:LASTS] [--gaps EVERY:MS] [--grant MIN:MAX]
+//!     [--no-camera] [--camera-off FROM:TO] [--still EVERY:LASTS] [--gaps EVERY:MS] [--outage EVERY:MS]
+//!     [--grant MIN:MAX]
 //!     [--start RUNG:BPS]
 //!     [--cell CARRIER/SCENARIO [--cell-start MS] [--cell-dir DIR]]
 //! ```
@@ -40,6 +41,11 @@
 //!
 //! `--gaps EVERY:MS` stops `a`'s frames for MS milliseconds every EVERY
 //! seconds, as a phone's camera flip rebuilds its capture session.
+//!
+//! `--outage EVERY:MS` loses every packet both ways for MS milliseconds, EVERY
+//! seconds after the last time, longer than a fade, as a phone's dead spot does;
+//! when is in `outages-<side>.out`. It needs `--loss-pct 0`, and doesn't mix with
+//! what else changes the link: `-fades`, `-wander`, `--switch-at`, `--cell`.
 //!
 //! Topology: routers `net-a`, `net-b` (public IPv4, or home NAT with `--nat`)
 //! and `dc` with the relay. The condition goes on the egress of both `a` and
@@ -155,6 +161,9 @@ struct Args {
     still: Option<String>,
     /// `--gaps EVERY:MS`: `a`'s frames stop MS milliseconds every EVERY seconds.
     gaps: Option<String>,
+    /// `--outage EVERY:MS`: both sides lose every packet for MS milliseconds,
+    /// EVERY seconds after the last time.
+    outage: Option<(u64, u64)>,
     /// `a`'s uplink waits this many ms (min, max) for a send slot when idle.
     grant: Option<(u32, u32)>,
     /// `b`'s downlink: Mbit/s, and the ms of packets its queue holds.
@@ -205,6 +214,7 @@ fn args() -> Result<Args> {
         camera_off: None,
         still: None,
         gaps: None,
+        outage: None,
         grant: None,
         downlink: None,
         download: None,
@@ -265,6 +275,15 @@ fn args() -> Result<Args> {
                             "--gaps EVERY:MS needs MS under EVERY seconds"
                         );
                         args.gaps = Some(value);
+                    }
+                    "--outage" => {
+                        let (every, ms) = value.split_once(':').context("--outage EVERY:MS")?;
+                        let (every, ms): (u64, u64) = (every.parse()?, ms.parse()?);
+                        anyhow::ensure!(
+                            0 < ms && ms < every * 1_000,
+                            "--outage EVERY:MS needs MS under EVERY seconds"
+                        );
+                        args.outage = Some((every, ms));
                     }
                     "--start" => {
                         let (rung, bps) = value.split_once(':').context("--start RUNG:BPS")?;
@@ -708,6 +727,34 @@ async fn run(args: Args) -> Result<()> {
                 &format!("fades-{name}"),
             )?);
         }
+        if let Some((every, ms)) = args.outage {
+            anyhow::ensure!(
+                !args.cond.ends_with("-fades")
+                    && !args.cond.ends_with("-wander")
+                    && args.switch_at.is_none()
+                    && args.cell.is_none(),
+                "--outage sets the delay itself: not with -fades, -wander, --switch-at or --cell"
+            );
+            // It couldn't put the condition's burst loss back.
+            anyhow::ensure!(cond.loss_pct == 0.0, "--outage needs --loss-pct 0");
+            let mut delay = format!("{}ms", cond.latency_ms);
+            if cond.jitter_ms > 0 {
+                delay += &format!(" {}ms", cond.jitter_ms);
+            }
+            let outages = OUTAGE_LOOP
+                .replace("{every}", &every.to_string())
+                .replace("{secs}", &format!("{}.{:03}", ms / 1_000, ms % 1_000))
+                .replace("{ms}", &ms.to_string())
+                .replace("{delay}", &delay);
+            queues.push(spawn(
+                dev,
+                Path::new("/bin/bash"),
+                &["-c", &outages],
+                &[],
+                &out,
+                &format!("outages-{name}"),
+            )?);
+        }
         if args.cond.ends_with("-wander") {
             let mut extra = String::new();
             if cond.jitter_ms > 0 {
@@ -925,6 +972,14 @@ const QUEUE_LOOP: &str =
 const FADE_LOOP: &str = "while :; do sleep $((4 + RANDOM % 9)).$((RANDOM % 10)); ms=$((150 + RANDOM % 301)); \
     t=$(date +%s%3N); tc qdisc change dev eth0 root handle 1: netem delay {delay} loss 100%; \
     sleep 0.$(printf %03d $ms); tc qdisc change dev eth0 root handle 1: netem delay {delay}; echo \"fade $t $ms\"; done";
+
+/// `--outage EVERY:MS` on one side's uplink: all of its packets are lost for MS
+/// milliseconds, EVERY seconds after the last time (both sides at once, as each
+/// runs this). Prints `outage <wall ms> <ms>` for each. Longer than a fade, so past
+/// what the audio decoder waits for a missing packet.
+const OUTAGE_LOOP: &str = "while :; do sleep {every}; t=$(date +%s%3N); \
+    tc qdisc change dev eth0 root handle 1: netem delay {delay} loss 100%; sleep {secs}; \
+    tc qdisc change dev eth0 root handle 1: netem delay {delay}; echo \"outage $t {ms}\"; done";
 
 /// A `-wander` condition's uplink delay: `{base}` ms plus 16-26 ms held
 /// 0.3-1.5 s at a time, and one step in ten a dip to `{base}` ms for

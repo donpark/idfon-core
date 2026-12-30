@@ -31,6 +31,9 @@
 # it off); --still EVERY:LASTS (a's picture still LASTS of every EVERY
 # seconds: its encoder sends little); --gaps EVERY:MS (a's frames stop MS ms
 # every EVERY seconds, as a camera flip rebuilds the capture session);
+# --outage EVERY:MS (both sides lose every packet for MS ms, EVERY seconds
+# after the last time, as in a dead spot; needs --loss-pct 0; not with -fades,
+# -wander, --switch-at or --cell);
 # --grant MIN:MAX (a's uplink waits MIN-MAX ms for a send slot
 # whenever it was idle, as a phone asks its cell for airtime: 18:24 LTE,
 # 5:11 5G; adds to --cond); --downlink MBIT:BUFFER_MS (one queue for all b
