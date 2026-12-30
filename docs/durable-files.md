@@ -180,7 +180,7 @@ Two upload tokens, two policies:
   count against quota.
 - `--files-max-expiry-days` still caps any requested term (ops included).
 - **Scope: published resources only.** The size cap (and the 24h term) cover
-  the durable store. Live audio/video (`idfon send --stream`), 1:1 calls, and
+  the durable store. Live audio/video (`idfon live publish`), 1:1 calls, and
   connected-only `BlobTicket` transfers are runtime streams from the
   publisher's endpoint; they are gated by grants/tickets but not by this cap.
   A streaming/media policy would be a separate control.
@@ -216,7 +216,7 @@ Delivered end to end (2026-11-01). The pack is still the same bundle — a
 content-derived `built` stamp plus every file's size and SHA-256 — but the
 served bytes are content-addressed while the installed layout is unchanged:
 
-- `scripts/build-phonon-pack.sh` writes the pack layout and `bundle.json`,
+- `scripts/build-phonon-pack.sh` (now in the project's private archive) writes the pack layout and `bundle.json`,
   then `scripts/link-phonon-sha256.py` verifies every listed size/hash and
   hardlinks it at `<pack>/sha256/<sha256>` (no doubled disk).
 - `bundle.json` is a **name** (`/models/phonon-31m/bundle.json`, `no-store`).

@@ -1,7 +1,7 @@
 # Crates
 
-What each crate is for, one line each. Every crate has a `README.md` with the
-detail; `docs/README.md` indexes the design docs.
+What each crate is for, one line each. Most have a `README.md` with the
+detail (the others say it at the top of `src/lib.rs`); `docs/README.md` indexes the design docs.
 
 Read the list **bottom-up for the layers**: `idfon-protocol` and `idfon-core` are
 the shared floor, the transports and services sit on them, and the apps reach all
@@ -15,6 +15,7 @@ the voice-agent runner live in idfon-sdk.
 | `idfon-protocol` | Versioned wire types shared by the daemon and clients (messages, peers, capabilities, calls, blocks, vCards). No transport, no policy. |
 | `idfon-core` | Identity, signing, capability tickets, signed paths, relay selection, transport seams. Native + wasm (the Worker uses the gated subset). |
 | `idfon-config` | Where idfon keeps things (home, daemon data, socket, `config.toml`, profiles) and its settings: env var over `~/.idfon/config.toml`. No networking deps. |
+| `idfon-seal` | Hybrid post-quantum sealing (X-Wing: ML-KEM-768 + X25519) for what idfon encrypts outside iroh's TLS: the message doorbell, the holler, and moving to a new phone. |
 | `idfon-telemetry` | One process-wide tracing subscriber, installed once; `IDFON_LOG` > `RUST_LOG` > `IROH_C_LOG`. |
 
 ## Daemon and its clients
@@ -43,6 +44,7 @@ the voice-agent runner live in idfon-sdk.
 | Crate | What it is |
 | --- | --- |
 | `idfon-media` | The media plane: live-call sessions, MoQ video, the capture/render adapter seam, headless pub/sub, connection health. |
+| `idfon-adapt` | Call media adaptation policy, free of I/O: which video rung to play, the video rate, and a simulator to tune them in. |
 
 ## Voice
 
@@ -55,7 +57,7 @@ the voice-agent runner live in idfon-sdk.
 
 | Crate | What it is |
 | --- | --- |
-| `iroh-c-ffi` | The C ABI the iOS and mac apps link: daemon, client, media, and voice surfaces in one dylib/staticlib. |
+| `iroh-c-ffi` | The C ABI the iOS, Android and mac apps link: daemon, client, media, and voice surfaces in one dylib/staticlib. |
 
 ## Tests
 
@@ -70,6 +72,6 @@ cargo test -p <crate>            # the crate
 cargo check --workspace --all-targets
 ```
 
-`docs/build.md` maps a change to the subprojects that must be rebuilt — the Apple
+`docs/build.md` maps a change to the subprojects that must be rebuilt — the
 apps and the c-FFI artifact have an ordering that a bare `cargo build` does not
 express.

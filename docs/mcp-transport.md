@@ -41,8 +41,8 @@ the agent already speaks.
 
 **Benefits of idfon also being an MCP server:**
 
-- **Actuators.** `idfon.send_message`, `idfon.list_contacts`, `idfon.put_blob`,
-  `idfon.start_stream` become MCP tools. Without them an agent can read from
+- **Actuators.** The CLI's commands on a fixed list (`send`, `peer_list`, `put`,
+  `live_publish`, …) are MCP tools. Without them an agent can read from
   remote servers but cannot do anything with the user's idfon identity.
 - **Consent MCP does not have.** MCP has no model for "this agent may use my
   camera for this session." Mapping tools to grants/leases/kill-switch makes

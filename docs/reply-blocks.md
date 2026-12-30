@@ -98,12 +98,12 @@ per spec.
 | Piece | Path |
 | --- | --- |
 | The model (parse, validate, ids, upsert, encode) | `crates/idfon-protocol/src/blocks.rs` |
-| Envelope splitter + `RenderEnvelope` | `ios/Idfon/Models.swift`, `mac/Sources/Idfon/Models.swift` |
-| Thread rows | `ios/Idfon/ChatViewController.swift`, `mac/Sources/Idfon/ChatViewController.swift` |
-| The live tree, actions, audit | `JSONRenderView`, `RenderTools`, `RenderBlockViewController` (both apps) |
+| Envelope splitter + `RenderEnvelope` | `IdfonShared` (`Envelopes.swift`), shared by the Apple apps |
+| Thread rows | `ChatViewController.swift` in each Apple app |
+| The live tree, actions, audit | `JSONRenderView`, `RenderTools`, `RenderBlockViewController` (both Apple apps) |
 
 **The envelope header list is duplicated on purpose and must stay in step**
-(`ENVELOPE_HEADERS` in Rust, `MessageBody.prefixes` in both shells). A header one
+(`ENVELOPE_HEADERS` in Rust, `Envelopes.swift` for the Apple apps). A header one
 side knows and the other does not is a block that gets cut in the wrong place.
 
 ## Status

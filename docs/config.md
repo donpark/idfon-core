@@ -42,7 +42,7 @@ apply.
 ```toml
 # ~/.idfon/config.toml
 [relay]
-urls = "https://relay.example:8443"
+urls = "idfon"    # idfon's relays, your own relay's URL, or "none"
 only = false
 # which paths file transfers and call media may use (docs/relay-config.md)
 bulk = "auto"     # auto | direct-only | any
@@ -55,10 +55,32 @@ url = "https://idfon.net"
 idle_exit_secs = 300
 ```
 
-The full list is `idfon_config::SETTINGS` (relay, edge, files, mcp, daemon,
-endpoint). Libraries never read settings on their own: e.g. the endpoint port
+All of them (`idfon_config::SETTINGS`):
+
+| Key | Env var | What it sets |
+| --- | --- | --- |
+| `relay.urls` | `IDFON_RELAY_URLS` | relay URLs, comma-separated, idfon for idfon's relays, or none (required: no default) |
+| `relay.token` | `IDFON_RELAY_TOKEN` | relay bearer token (secret) |
+| `relay.only` | `IDFON_RELAY_ONLY` | drop direct IP paths, relay only (true/false) |
+| `relay.bulk` | `IDFON_RELAY_BULK` | file transfers: auto (direct, or a relay other than the shared free ones), direct-only, or any |
+| `relay.media` | `IDFON_RELAY_MEDIA` | call media: any (relay fallback) or direct-only |
+| `relay.ca_file` | `IDFON_RELAY_CA_FILE` | PEM bundle for a relay with a private CA |
+| `tls.key_exchange` | `IDFON_TLS_KEY_EXCHANGE` | peer and relay connections: prefer-hybrid (default; X25519 fallback) or require-hybrid (post-quantum X25519MLKEM768 only) |
+| `edge.url` | `IDFON_EDGE_URL` | public edge base URL (gateway fallback, `publish`, `web`) |
+| `edge.token` | `IDFON_EDGE_TOKEN` | edge bearer token (secret) |
+| `edge.ticket` | `IDFON_EDGE_TICKET` | edge capability ticket (secret) |
+| `files.token` | `IDFON_FILES_TOKEN` | upload token for `idfon publish` (default: edge.token) (secret) |
+| `files.ops_token` | `IDFON_FILES_OPS_TOKEN` | operations token for `publish --permanent` (secret) |
+| `mcp.command` | `IDFON_MCP_COMMAND` | local MCP server inbound idfon/mcp/1 streams splice to |
+| `mcp.files_dir` | `IDFON_MCP_FILES_DIR` | the one folder `idfon mcp server` tools share from and save to without asking (default: ~/idfon-files) |
+| `daemon.idle_exit_secs` | `IDFON_IDLE_EXIT_SECS` | auto-started daemon idle shutdown, seconds (0 = never) |
+| `endpoint.port` | `IDFON_ENDPOINT_PORT` | UDP port to pin the endpoint to, so its address survives restarts |
+| `endpoint.direct_paths` | `IDFON_DIRECT_PATHS` | who may reach this device directly: contacts (default) or everyone; others use the relay (`relay-gate` builds) |
+| `ask.peer` | `IDFON_ASK_PEER` | who `idfon ask` asks by default: a contact, such as the idfon app on your phone |
+
+Libraries never read settings on their own: e.g. the endpoint port
 applies only where a binary opts in (`IrohTransport::builder().port_from_config()`).
-To add a setting: add a row there, then read it with `idfon_config::get("IDFON_…")`
+To add a setting: add a row to `SETTINGS` and to this table, then read it with `idfon_config::get("IDFON_…")`
 (or `flag` for booleans: `1|true|yes|on` / `0|false|no|off`). It appears in
 `config show` automatically.
 

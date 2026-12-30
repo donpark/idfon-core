@@ -81,12 +81,10 @@ degenerate case).
 
 ## Endpoint identity and channel context
 
-Idfon identities are named local contexts. Each identity owns its Iroh key and
-endpoint, and can have its own set of channels. The selected identity is
-the active context: its endpoint starts automatically and its channels are
-shown in the home view. Selecting an identity may copy its full Iroh ticket
-for sharing; the Endpoint ID remains cryptographic identity metadata rather
-than channel bootstrap data.
+There are two identities, the named one and the anonymous one, each with its own
+account key and endpoint (`docs/identity.md`). None is "selected": each contact
+is bound to the identity whose card they hold, and whatever is aimed at them
+goes out as that identity. Other selves (Work, Personal) are tags on contacts.
 
 A channel ticket identifies the remote endpoint and provides the bootstrap
 information needed to connect. Possessing a ticket or endpoint ID is not, by

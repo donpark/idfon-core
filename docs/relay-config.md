@@ -248,6 +248,7 @@ Our relay has the same choice in its own config: `[tls] key_exchange =
 | `idfon` CLI | (its daemon's) | `--relay-…` flags, forwarded to the daemon it auto-starts |
 | mac app | **Relay** settings (UserDefaults) | launch args; the in-process daemon + media endpoints via the FFI setter |
 | iOS app | **Relay** settings (UserDefaults) | launch args; the in-process daemon + media endpoints via the FFI setter |
+| Android app | **Relay** setting (its preferences) | none; the in-process daemon + media endpoints via the FFI setter |
 
 The resolution itself lives in one place, `idfon_core::relay`
 (`crates/idfon-core/src/relay.rs`): `resolve()` (precedence),
@@ -261,9 +262,8 @@ so no relay map crosses the C ABI and nothing is compiled in.
 
 ## Why the vendored libs matter
 
-The apps link prebuilt Rust artifacts (`ios/Vendor/…/libiroh_c_ffi.a`,
-`mac/Vendor/libiroh_c_ffi.dylib`, staged by `ios/build-deps.sh` /
-`mac/build-deps.sh`). A change in `idfon-core` reaches the apps only after
+The apps link prebuilt Rust artifacts (`libiroh_c_ffi.a` on iOS, `.so` on
+Android, `.dylib` on macOS), staged by each app's `build-deps.sh`. A change in `idfon-core` reaches the apps only after
 those scripts re-stage the libs — see `docs/build.md`. The relay selection
 above is read at runtime, so once the libs are current, changing relay needs
 **no rebuild**: settings, a launch arg, a flag, or `~/.idfon/config.toml`.

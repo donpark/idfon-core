@@ -5,7 +5,7 @@
 daemon-side view materialization from `IDFON-DIAG/1` envelopes); the approval
 model below is design. Companion to `docs/mcp-transport.md` (the
 transport binding), `docs/diag.md` (`IDFON-DIAG/1`), and
-`docs/callkit-brittleness.md` (why this exists: every incident becomes a
+the iPhone app's `docs/callkit-brittleness.md` (why this exists: every incident becomes a
 *question* instead of log archaeology).
 
 External agents diagnose and debug idfon — apps, daemons, the edge — through

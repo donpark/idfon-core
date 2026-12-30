@@ -10,7 +10,7 @@ The service boundary is **text**: the voice service never owns content, so
 engines can be swapped without touching the channel or any agent.
 
 - **Kind:** library
-- **Read more:** `docs/voice-side-channel.md`, `docs/voice-decisions.md`
+- **Read more:** idfon-sdk's `docs/voice-side-channel.md`
 
 ```sh
 cargo test -p idfon-voice

@@ -94,8 +94,6 @@ session identity.
 
 ### Identity
 
-| method | params | result |
-|---|---|---|
 Two identities, the named one (`default`) and the anonymous one; other
 selves are tags on contacts (`docs/identity.md`). A request aimed at a
 contact acts as the identity that contact is bound to; `identity` overrides.
@@ -142,7 +140,8 @@ contact's account names is refused with `invalid_request`, unless it is the
 account id itself and no set is known (a single-key node such as the edge
 or an agent holder). Ids that are not keys take any endpoint. A card with
 your own account id must name a device your account signed for
-(`peer.device.add` links one without). Also refused with `invalid_request`: an
+(`peer.device.add` links one without; `peer.device.update` and
+`peer.device.remove` take its `ref` and `endpoint_id`). Also refused with `invalid_request`: an
 `endpoint_addr` that is another endpoint's address, and someone else's card
 that points at this device. An endpoint in a set that is another contact's
 identity key, or one of yours, is not used. A newer set, from a card or a message, replaces the contact's
@@ -699,6 +698,7 @@ member who is not a peer.
 | `room.update` | `{ room, name?, icon?, repo?, kind?, policies? }` | `{ room }`. An empty `name`, `icon` or `repo` clears it. `members` is refused for a group (`room.add`, `room.remove`); for other rooms it works as before. `policies`: those to change, an empty value clears one; one this build doesn't know is refused |
 | `room.photo.set` | `{ room, photo }` | `{ room }`. `photo`: base64 JPEG, at most 64 KiB of text; `""` removes it |
 | `room.photo` | `{ room }` | `{ photo, by }`: the base64 JPEG, `""` when none; who set it |
+| `room.send` and `room.call.*` | see `chatrooms.md` | a message to the room; its group call (`join`, `leave`, `status`, `check`, `peer_lost`) |
 | `room.leave` | `{ room }` | `{ removed }`. For a group: the others are told first, then it is gone here |
 | `room.expect` | `{ room, from: peer ref }` | `{ room, from, until }`. For 7 days this identity takes that group's state from `from` though they are not a contact, and their messages in it (`message.receive`, scoped to it). At most 32 waiting per identity; the oldest goes |
 | `room.join` | as before | For a group id: the room when held, else `invalid_request` ("a group is joined by being added") |

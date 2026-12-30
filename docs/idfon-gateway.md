@@ -106,7 +106,7 @@ The daemon can also serve a **live, user-visible directory** in place.
 handshake maps to a peer via `knows_endpoint`, and no peer or no active grant is
 a 403. Grants are revoked live — the check runs per request. `idfon provider
 start --root DIR` / `idfon provider stop` control it; grant with `idfon access
-allow --subject <peer> --capability resource.read`.
+grant <peer> resource.read`.
 
 The daemon keeps **no copy and no registry** of what it serves: the path is
 resolved on request, so a file the owner deletes or renames is gone (or moved)

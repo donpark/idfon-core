@@ -8,6 +8,11 @@ changes that gets there.
 > `iroh-managing-ids.md`, `iroh-names.md`, and `iroh-multi-endpoints.md`
 > (uncommitted scratch, now removed). Those notes are generic Iroh analyses;
 > this one is idfon-specific and grounds every claim in the code.
+>
+> Built since: signed device sets (§5, 2026-12-18) and sync between one
+> account's own devices (§6). §2 describes the model **before** them, when an
+> identity's key was also its endpoint key. Today they are two keys, and there are
+> two identities (`docs/identity.md`).
 
 ## 1. Problem and constraints
 

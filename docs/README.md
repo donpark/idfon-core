@@ -3,6 +3,11 @@
 **Read this first, then open only the files you need.** Do not bulk-read `docs/`
 — most questions touch one or two entries below.
 
+Older docs and dated entries name files that aren't here. `ios/…` and `mac/…`
+are the private app repositories. `ports/…`, `docs/voice-decisions.md`,
+`docs/voice-tyger*.md` and other files you can't find are in a private archive
+of the project's early history, as are issues under `donpark/idfon-legacy`.
+
 Status legend: **current** = describes the code as it is; **as-built** = a plan
 kept because it records decisions; **design** = not all implemented.
 
@@ -10,7 +15,7 @@ kept because it records decisions; **design** = not all implemented.
 
 | Doc | Covers | Read when |
 | --- | --- | --- |
-| `../AGENTS.md` | repository working rules, the **security invariants** (state sync own-account only, call media members-only, remote handlers check the QUIC remote id; each with its guard test) and the iOS shipping checklist (gated IPA, credentials, build numbers, upload verification, TestFlight push smoke test) | shipping an iOS update, checking agent workflow rules, or touching sync, call media, or any remote-reachable handler |
+| `../AGENTS.md` | repository working rules, the **security invariants** (state sync own-account only, call media members-only, remote handlers check the QUIC remote id; each with its guard test), the regression zones and the checks to run | checking agent workflow rules, or touching sync, call media, or any remote-reachable handler |
 | `carried-state.md` | state that outlives what made it (statics, singletons, saved values, memos): scope and end, version, expiry, the authority check, self-healing; the `carried-state:` annotation, `scripts/carried-state.py`, `idfon_core::memo` and IdfonShared `MemoSlot` | adding a static, a singleton field, a saved value or a queue; changing what a saved value means or how it is written; a failure path that could leave a user stuck |
 | `communication-model.md` | identities, peers, messages, grants | anything about the core model |
 | `daemon.md` | why there is a daemon at all; the daemon as packaging of the feature functions | questioning the process model |
@@ -33,7 +38,7 @@ kept because it records decisions; **design** = not all implemented.
 | --- | --- |
 | `idfon-gateway.md` | `idfon://` addressing, loopback gateway, HTTP/3 provider |
 | `multi-device.md` | one account across devices; signed device sets: the identity key signs, each device runs its own endpoint key (§5) |
-| `relay-config.md` | relay selection at runtime — parameter (flags / app launch args / FFI / `IDFON_RELAY_*`) > configuration (app Relay settings, `~/.idfon/relay.conf`), no default (bind fails); our relays only (no n0 relays or DNS); several regional relays with no lookup service (IPv6 required); `idfon`, a relay list that grows without an update; who honors it and why the vendored libs must be re-staged (as-built) | configuring a relay, adding a relay region, changing relay without a binary rebuild, precedence questions |
+| `relay-config.md` | relay selection at runtime — parameter (flags / app launch args / FFI / `IDFON_RELAY_*`) > configuration (app Relay settings, `~/.idfon/config.toml`), no default (bind fails); our relays only (no n0 relays or DNS); several regional relays with no lookup service (IPv6 required); `idfon`, a relay list that grows without an update; who honors it and why the vendored libs must be re-staged (as-built) | configuring a relay, adding a relay region, changing relay without a binary rebuild, precedence questions |
 | `config.md` | where idfon keeps things (home, daemon data, socket, `config.toml`), profiles, every setting and its env var, the `/tmp` data migration, `idfon config path`/`show` (as-built) | finding a file, adding a setting, running a second daemon, or debugging "wrong identity" |
 | `chatrooms.md` | rooms, direct fan-out, gossip |
 | `identity.md` | the named and the anonymous identity, routing by contact (identity follows the card), the anonymous endpoint's lazy start, tags on contacts and what each lets contacts see (presence, photo), introductions and Ask Contacts Not to Share My Card (the automation rules), the migration |
@@ -63,6 +68,7 @@ kept because it records decisions; **design** = not all implemented.
 | `troubleshooting.md` | known issues, diagnoses, fixes; agent profile identity vs display name, active speech-route introspection, and idempotent send/retry workflow |
 | `observability.md` | unified telemetry: shared subscriber, structured fields, `trace` correlation, opt-in OTLP, the external-agent seam (as-built; open items in §10) |
 | `diag.md` | `IDFON-DIAG/1` app diagnostics over iroh: protocol, app reporter, the `monitor` filing agent, query examples (issue #63) |
-| `disk-hygiene.md` | the ANE/CoreAI compile leftovers (scratch workdirs, coreai-cache registrations, daemon caches): the mechanism, `pnpm ane list`/`pnpm ane clean` usage, the output contract for scripts and agents, the flush experiment |
+| `disk-hygiene.md` | the ANE/CoreAI compile leftovers on a Mac that loads the voice models (scratch workdirs, coreai-cache registrations, daemon caches): the mechanism, and the archived `pnpm ane` tools |
+
 The edge and relay-auth docs (`idfon-edge.md`, `edge-deploy-checklist.md`,
-`relay-auth.md`, `relay-test-plan.md`) moved to the idfon-edge repo.
+`relay-auth.md`, `relay-test-plan.md`) are with the edge server, which is private.

@@ -4,6 +4,10 @@ The recurring ~300 GB "System Data" balloon (2026-10-23, 2026-10-27) is the ANE
 compiler's leftover state from model loads. This doc says what collects where,
 how to list and clean it, and the output contract for scripts and agents.
 
+> The tools below (`pnpm ane`, `scripts/coreai-cache-prune.sh`) and the export
+> pipeline (`ports/…`) are not in this repo. They moved to the project's private
+> archive with the model work; run them from there.
+
 ## The mechanism
 
 Every runtime load of a **source** `.aimodel` makes the Core AI runtime attempt

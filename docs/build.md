@@ -1,16 +1,21 @@
 # Build map: what to rebuild after a change
 
-This repo is one Cargo workspace — all of `crates/*`, including the C-FFI
-crate `crates/iroh-c-ffi`. Several projects consume the shared Rust core (the
-CLI, the daemon, the two apps, the eve agents). Each consumes it through its
-own entrypoint, and cargo/SwiftPM/Xcode cache per target dir — so a change only
-needs the subprojects that actually link it. **When you change something shared,
-say which subprojects must be rebuilt.**
+idfon-core is one Cargo workspace: all of `crates/*`, including the C-FFI crate
+`crates/iroh-c-ffi`. The CLI and the Eve agents (idfon-sdk), the edge
+(idfon-edge) and the apps (idfon-ios, idfon-android, idfon-mac) build it from
+`../idfon-core`, each through its own entrypoint, and cargo/SwiftPM/Xcode cache
+per target dir. So a change only needs the subprojects that actually link it.
+**When you change something shared, say which subprojects must be rebuilt.**
+
+The edge and the apps are private. In the private repo all of these are
+directories side by side, and `pnpm sdk|ios|android|mac <script>` at its root
+runs a directory's script. In a public checkout you have idfon-core and
+idfon-sdk.
 
 ## The Rust target dir
 
 `target/` holds the whole workspace (`crates/*`, incl. `iroh-c-ffi`), built by
-`cargo build`/`cargo test` at the repo root. idfon-sdk and idfon-edge build into
+`cargo build`/`cargo test` in idfon-core. idfon-sdk and idfon-edge build into
 it too (their `.cargo/config.toml`).
 
 `crates/iroh-c-ffi` produces `libiroh_c_ffi.{dylib,so}` (macOS/Linux/Android)
@@ -24,9 +29,9 @@ script already does this internally, so you rarely call cargo directly.
 `$ORIGIN` rpath come from `build.rs` (`crates/iroh-c-ffi`, `crates/idfond`),
 and `-A unexpected_cfgs` lives in the root `.cargo/config.toml`. A RUSTFLAGS
 value set in a script overrides that config and is a different cargo
-fingerprint — a full ~550-crate recompile. One exception:
-`ios/build-deps.sh` sets it (byte-identically on both its cargo lines) for
-the iOS link args.
+fingerprint — a full ~550-crate recompile. One exception: idfon-ios's
+`build-deps.sh` sets it (byte-identically on all its cargo lines) for the iOS
+link args.
 
 ## Android
 
@@ -42,60 +47,62 @@ in the environment: `ANDROID_NDK_HOME`, and for the target
 
 ## Change → rebuild
 
+"The c-FFI libs" are `libiroh_c_ffi` for each consumer: `pnpm iroh build` here
+(the host dylib), then `idfond`, and each app's `build-deps.sh`.
+
 | You changed | Rebuild |
 | --- | --- |
 | `crates/*` library logic | `cargo test -p <crate>`; add the consumer build below only if you need its artifact |
-| `crates/idfon-protocol` (wire/persisted types) | `cargo test -p idfon-protocol`; a change to a persisted shape or envelope also needs the c-FFI libs rebuilt (`ios/build-deps.sh`, the `iroh-c-ffi` dylib, then `idfond`) — the state decoder runs inside `libiroh_c_ffi` |
-| `crates/idfon-config` | the workspace (core, client, daemon, CLI, `idfond`) and the c-FFI artifact, so the Apple apps too |
-| `crates/idfon-core` | the workspace. A change to `transport`/`relay` (relay selection, `docs/relay-config.md`) also needs the c-FFI libs rebuilt — `ios/build-deps.sh` (device staticlib) and the `iroh-c-ffi` dylib, then `idfond` — or the apps won't pick it up. |
-| `crates/idfon-daemon` (feature functions) | `cargo test -p idfon-daemon`, then the c-FFI libs rebuilt (`ios/build-deps.sh`, the `iroh-c-ffi` dylib, then `idfond`) — every app links the feature core through `libiroh_c_ffi`, whether it reaches it over the RPC socket or in-process (`idfon_request`). |
-| `crates/idfon-director` (voice-agent harness) | `cargo test -p idfon-director`; the Apple staticlib is `cargo build -p idfon-director --features afm --target aarch64-apple-ios --release` (produces `libidfon_director.a`). `ios/build-deps.sh` builds and stages it into `ios/Vendor/device/`, and the Xcode project links it, so `pnpm ios build` covers it. `--features afm` links Apple Foundation Models via `fm-rs` and is Apple-only; the crate builds without it everywhere. It wraps `yoagent` (decision #31); the portable contract is `docs/voice-agent-loop-contract.md`. The mac app does **not** link it yet. |
-| `crates/iroh-c-ffi/src/*` | the c-ffi artifact, then every consumer that links it: cli, mac, ios (staticlib). An export change also needs the apps' own C headers changed: nothing generates them |
-| `crates/idfond` (daemon) | `pnpm cli build`, `pnpm mac build` (both bundle `idfond`) |
-| `crates/idfon-cli` (CLI binary) | `pnpm cli build` |
-| Apple SwiftPM pins (`ios/Idfon.xcodeproj/…/swiftpm/Package.resolved`, `mac/Package.swift` + `Package.resolved`) | **both** `pnpm ios build` and `pnpm mac build` — the two resolve independently, so one succeeding proves nothing about the other. FluidAudio is `FluidInference/FluidAudio` `.upToNextMinor(0.18.3)` in all Apple pins (`mac/`, `ios/`, `mac/Idfon.xcodeproj`); `tools/asr-tap-latency` and `tools/asr-bundle-swap` pin the v0.18.3 revision (`c8b41f98`) so they build offline. v0.18.3 ships upstream #1109 (`setEncoderOutputCallback`, the tap path); the `donpark/FluidAudio` fork is retired. |
-| `ios/Idfon/*` (Swift) | `pnpm ios build` |
-| `mac/Sources/*` (Swift) | `pnpm mac build`, or `mac/Idfon.xcodeproj` (same sources; run-script phases build + embed the Rust deps) |
-| `integrations/eve-idfon` or `agents/*` | `pnpm eve build` or `pnpm agent build <name>` |
-| `crates/idfon-voice`, `crates/idfon-voice-agent` | `pnpm voice build` (dylib + the `eve-idfon-voice` holder + the `agents/voice` bundle) |
-| `crates/idfon-radio` (station programming) | `cargo test -p idfon-radio`; the holder links it, so `pnpm voice build` ships it |
+| `crates/idfon-protocol` (wire/persisted types) | `cargo test -p idfon-protocol`; a change to a persisted shape or envelope also needs the c-FFI libs: the state decoder runs inside `libiroh_c_ffi` |
+| `crates/idfon-config` | the workspace (core, client, daemon, `idfond`), the CLI and the c-FFI libs, so the apps too |
+| `crates/idfon-core` | the workspace. A change to `transport`/`relay` (relay selection, `docs/relay-config.md`) also needs the c-FFI libs, or the apps won't pick it up |
+| `crates/idfon-daemon` (feature functions) | `cargo test -p idfon-daemon`, then the c-FFI libs: every app links the feature core through `libiroh_c_ffi`, whether it reaches it over the RPC socket or in-process (`idfon_request`) |
+| `crates/idfon-director` (voice-agent harness) | `cargo test -p idfon-director`, then the iOS and mac apps' `build-deps.sh`, which build it with `--features afm` (Apple Foundation Models via `fm-rs`, Apple only; the crate builds without it everywhere) and stage `libidfon_director`. It wraps `yoagent`; the portable contract is idfon-sdk `docs/voice-agent-loop-contract.md` |
+| `crates/iroh-c-ffi/src/*` | the c-FFI libs, then every consumer that links them: CLI, mac, iOS, Android. An export change also needs the apps' own C headers changed: nothing generates them |
+| `crates/idfond` (daemon) | `pnpm cli build` in idfon-sdk and the mac app (both bundle `idfond`) |
+| `swift/*` | the iOS and mac apps, which resolve their packages independently: one succeeding proves nothing about the other |
+| idfon-sdk `crates/idfon-cli` | `pnpm cli build` |
+| idfon-sdk `integrations/eve-idfon` or `agents/*` | `pnpm eve build` or `pnpm agent build <name>` |
+| `crates/idfon-voice`, idfon-sdk `crates/idfon-voice-agent` | `pnpm voice build` (dylib + the `eve-idfon-voice` holder + the `agents/voice` bundle) |
+| idfon-sdk `crates/idfon-radio` (station programming) | `cargo test -p idfon-radio`; the holder links it, so `pnpm voice build` ships it |
 | docs only | nothing |
 
 Note: `idfond` is a workspace member whose `build.rs` links the release c-FFI
 dylib (even for debug builds), so `cargo build --release` /
-`cargo test --workspace` at the root implicitly need
+`cargo test --workspace` implicitly need
 `cargo build --release -p iroh-c-ffi` first. Build it first if a bare workspace
 command fails with `iroh-c-ffi dylib ... missing`.
 
 ## Build-time options
 
-- `IDFON_TTS_PHONON=0` — opts out of the Phonon 31m TTS engine. Phonon is
-  compiled in **by default** (the Xcode project sets `PHONON_TTS`, so archives
-  and the Xcode UI match `ios/build.sh`/`device.sh`; 2026-10-25: it is the
-  voice-agent mouth). Phonon builds raise the macOS floor to 15 (`ptts` in
-  `mac/Package.swift`), and the opt-out keeps the floor at 14 with the engine
-  absent from the binary and the picker — such a build speaks through Apple's
-  synthesiser only (Kokoro was removed 2026-11-01). Models: `scripts/fetch-phonon-31m.sh`
-  (170 MB of files, 115 MB distinct — the flow LM's weights are exported twice
-  and hardlinked). Details:
-  `docs/voice-side-channel.md` ("TTS (build-time option)").
+- `IDFON_TTS_PHONON=0` builds the iOS and mac apps without the Phonon 31m TTS
+  engine, which is compiled in **by default** (the Xcode project sets
+  `PHONON_TTS`). Such a build speaks through Apple's synthesiser only. Details:
+  idfon-sdk `docs/voice-side-channel.md` ("TTS (build-time option)").
 
 ## Consumer entrypoints
 
+In idfon-core:
+
 | Command | Entry | Produces |
 | --- | --- | --- |
-| `pnpm build` | `scripts/build.sh` | everything host-side for the daemons/agents: voice stack → `scripts/build-cli.sh` (daemon + CLI + `cli/<platform>/bin/`) → `pnpm eve build` |
-| `pnpm clean` | `scripts/build.sh clean` | every package's clean + agent bundles + the voice crates' cargo artifacts |
+| `pnpm build` | `scripts/iroh.sh`, `scripts/idfond.sh` | the host dylib, then `idfond` |
+| `pnpm test` | `scripts/test-rust.sh` | the workspace's tests |
+| `pnpm clean` | `scripts/cargo-gc.py` | deletes the cargo units no current build uses; `pnpm clean:all` is `cargo clean` |
+
+In idfon-sdk:
+
+| Command | Entry | Produces |
+| --- | --- | --- |
+| `pnpm build` | `scripts/build.sh` | everything host-side for the daemon and agents: voice stack → `scripts/build-cli.sh` (daemon + CLI + `cli/<platform>/bin/`) → `pnpm eve build` |
+| `pnpm clean` | `scripts/build.sh clean` | removes what that made |
 | `pnpm voice build` / `pnpm voice clean` | `scripts/voice.sh` | the voice stack alone: iroh dylib + `eve-idfon-voice` (signed) + `agents/voice` bundle |
 | `pnpm cli build [TARGET]` | `scripts/build-cli.sh` | dylib + `idfond` + `idfon` → `cli/<platform>/bin/` |
-| `pnpm mac build` | `mac/build.sh` → `mac/build-deps.sh` + `swift build` | `mac/build/Idfon.app` |
-| `pnpm ios build` | `ios/build.sh` → `ios/build-deps.sh` + `xcodebuild` | device `.app` in `ios/.derived/` (device only, no simulator) |
-| `pnpm ios ship` | `ios/upload.sh` | TestFlight upload: build bump → archive → CLI export → gates (entitlements + profile `aps-environment=production`) → `ios/build/export/Idfon.ipa` → altool upload (see `docs/testflight-plan.md` "How to ship an app update") |
-| `pnpm ios archive` | `ios/upload.sh archive` | same export + gates, stops before upload at `ios/build/export/Idfon.ipa` (no Organizer staging — the raw archive is development-entitled) |
-| `pnpm ios test` | `ios/test.sh` → `xcodebuild test` | runs `ios/IdfonTests` on a connected iPhone (Debug) |
 | `pnpm eve build` | `scripts/eve.sh` | eve extension + every installed agent |
 | `pnpm agent build <name>` | `scripts/agent.sh` | one agent |
-| `pnpm all build` | every `@idfon/*` package | all of the host-buildable above |
+
+Each app has `build-deps.sh` (the Rust libs, staged where the app links them)
+and its own build script; its AGENTS.md says how to test and ship it.
 
 Typical call sites pass `[TARGET]` for cross builds (e.g.
 `scripts/build-cli.sh aarch64-apple-darwin`); cross targets need the toolchains

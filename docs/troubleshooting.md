@@ -3,6 +3,11 @@
 Notes on real failure modes observed during testing, their root causes, and
 the fixes. Kept so the same class of bug is easy to recognize next time.
 
+Each entry is as it was on its date. Since then: the daemon's `state.json` is
+`state.db` (SQLite, `docs/daemon.md`), `pnpm pair` is idfon-sdk's, the on-device
+Kokoro and Parakeet engines are gone, and `ios/…` and `mac/…` are the private app
+repositories.
+
 ## Where to look first
 
 Most triage starts by joining one flow across processes. See
@@ -84,7 +89,7 @@ disables VPIO's echo cancellation, and enabling input voice processing with no
 connected playback bus leaves the AEC reference empty and often drops the
 output level too. The session is back on `.voiceChat` (VPIO's native mode): TTS
 renders on the app's single playback bus (`AudioIO`, see
-[audio-media.md](audio-media.md)), a route guard re-asserts the loudspeaker, and
+the apps' `docs/audio-media.md`), a route guard re-asserts the loudspeaker, and
 other-audio ducking is minimized. Verified on device (ringback and reply volume
 normal, no self-bleed).
 
@@ -655,7 +660,7 @@ whisper level. The session mode and playback bus now live in the one audio owner
 (`AudioIO`, `ios/Idfon/AudioIO.swift`): the voice-agent profile uses
 `.playAndRecord`/`.voiceChat` (VPIO's native AEC mode) and TTS renders as PCM on
 the owner's playback bus, i.e. the AEC reference. See
-[audio-media.md](audio-media.md).
+the apps' `docs/audio-media.md`.
 
 ## Live-call playback crackles / breaks up (2026-09-26, FIXED; re-verified 2026-09-29)
 
