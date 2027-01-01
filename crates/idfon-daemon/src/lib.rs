@@ -35,6 +35,7 @@ mod event_log;
 mod groups;
 mod inbound_hold;
 mod introductions;
+mod kept;
 mod links;
 mod live;
 mod markdown;
@@ -45,6 +46,8 @@ mod relay_auth;
 pub mod rest;
 mod room_calls;
 mod swaps;
+
+pub use kept::{keep_profile, restore_profile, KEPT_FORMAT};
 
 use axum::{
     extract::{Path as AxumPath, State},
@@ -891,11 +894,10 @@ fn with_state_db<T>(
 }
 
 /// Closes `data_dir`'s kept connection, as the end of the daemon that saved
-/// there would. A test that changes the database's files behind SQLite's
-/// back closes it first: whenever it closes (another test's save past
-/// [`STATE_DBS_KEPT`] closes them all), its last checkpoint writes the WAL it
-/// still holds open into the database file.
-#[cfg(test)]
+/// there would: its last checkpoint writes the WAL into the database file. A
+/// restore moves that file next (`kept.rs`), and a test that changes the
+/// files behind SQLite's back closes it first, or another test's save past
+/// [`STATE_DBS_KEPT`] would close it at any time.
 fn close_state_db(data_dir: &Path) {
     if let Some(dbs) = STATE_DBS.get() {
         dbs.lock().unwrap_or_else(|poison| poison.into_inner()).remove(data_dir);
@@ -14384,7 +14386,7 @@ mod tests {
     /// #120). An earlier process with the same id may have left one behind, so
     /// it is cleared. Kept short: some tests bind a socket in it, and macOS
     /// allows a socket path 103 bytes, about half of them its temp folder.
-    fn temp_dir(name: &str) -> PathBuf {
+    pub(super) fn temp_dir(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "idfond-{name}-{}-{}",

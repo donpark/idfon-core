@@ -109,6 +109,80 @@ pub unsafe extern "C" fn idfon_daemon_run(
     }
 }
 
+/// Nothing to keep yet, or the profile could not be read or written. The
+/// reason goes to stderr.
+pub const IDFON_PROFILE_EFAILED: i32 = -2;
+
+/// A copy of the profile in `data_dir` for the phone's own secret store:
+/// identity keys, contacts, groups, grants and blocks, no messages
+/// (`idfon_daemon::keep_profile`). JSON; its `name`, `account` (id) and
+/// `contacts` (a count) are for asking whether to restore it, and `format` for
+/// whether this build can (`idfon_profile_format`). It holds private keys:
+/// never send it or write it to a file. Free it with
+/// `idfon_client_result_free`. May run while the daemon does. Returns 0, or a
+/// negative code.
+///
+/// # Safety
+///
+/// `data_dir` is NULL or a NUL-terminated string; `out` and `out_len` are
+/// NULL or valid for one write each.
+#[no_mangle]
+pub unsafe extern "C" fn idfon_profile_keep(data_dir: *const c_char, out: *mut *mut u8, out_len: *mut usize) -> i32 {
+    if data_dir.is_null() || out.is_null() || out_len.is_null() {
+        return IDFON_DAEMON_EARG;
+    }
+    let Ok(data_dir) = unsafe { CStr::from_ptr(data_dir) }.to_str() else {
+        return IDFON_DAEMON_EARG;
+    };
+    match idfon_daemon::keep_profile(data_dir.as_ref()) {
+        Ok(copy) => {
+            let boxed: Box<[u8]> = copy.into_boxed_slice();
+            unsafe {
+                *out_len = boxed.len();
+                *out = Box::into_raw(boxed).cast();
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("idfon profile copy: {error}");
+            IDFON_PROFILE_EFAILED
+        }
+    }
+}
+
+/// The highest `format` of a copy this build reads. One above it is a later
+/// build's: keep it, and ask for an update.
+#[no_mangle]
+pub extern "C" fn idfon_profile_format() -> u32 {
+    idfon_daemon::KEPT_FORMAT
+}
+
+/// Puts a copy made by [`idfon_profile_keep`] into `data_dir`. Call it before
+/// `idfon_daemon_run`, and only where there is no profile: one that is there
+/// is never replaced. Whole or not at all. Returns 0, or a negative code.
+///
+/// # Safety
+///
+/// `data_dir` is NULL or a NUL-terminated string; `copy` is NULL or valid for
+/// `copy_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn idfon_profile_restore(data_dir: *const c_char, copy: *const u8, copy_len: usize) -> i32 {
+    if data_dir.is_null() || copy.is_null() {
+        return IDFON_DAEMON_EARG;
+    }
+    let Ok(data_dir) = unsafe { CStr::from_ptr(data_dir) }.to_str() else {
+        return IDFON_DAEMON_EARG;
+    };
+    let copy = unsafe { std::slice::from_raw_parts(copy, copy_len) };
+    match idfon_daemon::restore_profile(data_dir.as_ref(), copy) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("idfon profile restore: {error}");
+            IDFON_PROFILE_EFAILED
+        }
+    }
+}
+
 /// One request/response round-trip into the embedded feature set: the same
 /// functions the daemon packaging serves over the RPC bridge
 /// (`idfon_client_request`), called directly in-process — the embedder (the

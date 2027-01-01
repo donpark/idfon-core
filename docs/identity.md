@@ -188,6 +188,33 @@ introduced sees "introduced by Don" on your recipient's contact request.
   `identity.use` is gone (requests route by contact).
 - `daemon.status` reports `default` as `identity`.
 
+## A copy that outlives the app
+
+A phone deletes an app's files with the app, and with them every contact. The
+phone's own secret store (the iPhone's Keychain) can stay, so an app may keep a
+copy of the profile there and offer it after a reinstall (`kept.rs`, C ABI
+`idfon_profile_keep` and `idfon_profile_restore`):
+
+- **In:** both identity keys, the identities, contacts, tags, groups, grants
+  and blocks. **Out:** messages and their history, contact requests, sessions,
+  MCP records, `screen.*` grants (asked again), group photos (a member's copy
+  brings them back) and the endpoint keys. Every field of `Store` is on one of the two lists; a test
+  fails on a new one until it is.
+- **A restored profile is the account on a new device:** it makes its own
+  endpoint keys, signs a newer device set, and contacts follow it
+  (`multi-device.md` §5). The device it was copied from is out.
+- **Restoring never replaces a profile,** and is whole or not at all: keys
+  first, the database last. A copy whose keys don't match its identities is
+  refused.
+- **A copy from a newer format** is refused too. An app must not write over it
+  while it has no profile of its own: it asks for an update
+  (`idfon_profile_format`). Raise the format only when older builds would
+  misread the copy.
+- **Message numbers** go on from the clock, past any sent after the copy was
+  made.
+- The copy holds private identity keys. It is handed over in process only: no
+  request returns it, and none ever may.
+
 ## Migration
 
 On load, any identity other than the pair collapses into `default`, and a
