@@ -2157,14 +2157,14 @@ checksum = "dfdd7caa900436d8f13b2346fe10257e0c05c1f1f9e351f4f5d57c03bd5f45da"
 
 [[package]]
 name = "idfon-adapt"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "idfon-stress",
 ]
 
 [[package]]
 name = "idfon-client"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "idfon-config",
  "idfon-protocol",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-config"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "libc",
  "toml",
@@ -2184,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-core"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-daemon"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-director"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-gateway"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "axum",
  "blake3",
@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-h3"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "axum",
  "http",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-mcp"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-media"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-protocol"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.23.1",
  "idfon-stress",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-seal"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "aws-lc-rs",
  "idfon-stress",
@@ -2372,11 +2372,11 @@ dependencies = [
 
 [[package]]
 name = "idfon-stress"
-version = "1.0.0"
+version = "1.0.2"
 
 [[package]]
 name = "idfon-telemetry"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-voice"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "idfond"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "clap",
  "idfon-config",
